@@ -41,6 +41,20 @@ techniques (a fake PCI nub, a root helper) are ones the project already uses. Ag
 from the guest kext and Virtualization.framework's host side), we would emulate a virtio PCI transport (capabilities, queues,
 notifications), and what codecs the guest offers is Apple's choice.
 
+**3. Our own VA bundle.** The VA bundles' code is in the dyld shared cache (the bundle folders are empty; `dyld_info -exports`
+reads it). The decode entry points are two C functions, `AVD_CreateAVDAccelerator` and `AVD_DestroyAVDAccelerator`, exported
+by both `AMDRadeonVADriver2.bundle` and Intel's `AppleIntelKBLGraphicsVADriver.bundle` (Apple's own `AppleVADriver.bundle` has a
+different set, `AVACreateRenderer` and others). So the interface is AppleGVA's, not AMD's, and two independent implementations
+of it can be compared. Besides these, AMD's bundle carries AddrLib (the `Addr*` functions, open source in Mesa) and
+`AMDAVD_ASMF_*` key-exchange functions (likely the protected-content path, left out). It links only IOKit, IOSurface and
+IOAccelerator besides system libraries. We write a bundle that exports the same two functions and builds VCN 5 commands with
+code from Mesa's `radeon_vcn_dec.c` or RADV's video code (MIT), submitting through our kext. AMD's and Intel's bundles are read
+only to learn the interface; none of their code is used or shipped. For: no command translation (route 1), no virtio emulation
+(route 2), and Mesa's VCN 5 code. Against: what `AVD_CreateAVDAccelerator` receives and returns (probably an object whose
+functions AppleGVA calls) has to be read from AppleGVA's call sites, and it is not yet known whether AppleGVA loads a VA bundle
+from outside the sealed `/System/Library/Extensions` (how our Metal bundle is found is the first thing to compare). If it does
+not, this route needs another way in. Encode entry points are not in these exports; how hardware encode is reached is unread.
+
 Not a route: MediaExtension (above).
 
 ## Steps
@@ -49,8 +63,10 @@ Not a route: MediaExtension (above).
    sparse checkouts. Then in the kext: load the firmware through the PSP, power VCN up through the SMU, set up the unified queue
    and its fence, and map it for a client VMID. Test: RADV decodes one H.264 frame through Vulkan Video with our winsys (the
    winsys gets a video queue), compared with a software decode.
-1. **Read both private interfaces** far enough to pick a route: the VA driver's calls into AMDRadeonX6000 (selectors and
-   submission layout), and the virtio-VT message set (guest kext plus host framework). Write the findings here, then decide.
+1. **Read the private interfaces** far enough to pick a route. First, for route 3: where AppleGVA looks for VA bundles and how
+   it picks one (`IOGVACodec`), then the `AVD_CreateAVDAccelerator` interface from AppleGVA's call sites and the two bundles.
+   Then, if route 3 is closed: the VA driver's calls into AMDRadeonX6000 (selectors and submission layout) and the virtio-VT
+   message set (guest kext plus host framework). Write the findings here, then decide.
 2. Decode on the chosen route: H.264 and HEVC in QuickTime and Safari; then AV1 and VP9.
 3. Encode: H.264 and HEVC (VideoToolbox's hardware encoder, e.g. QuickTime export and screen recording).
 
