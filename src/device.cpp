@@ -744,6 +744,21 @@ bool RDNA4Device::dpcdWrite(uint8_t aux, uint32_t address, const uint8_t *data, 
 	return true;
 }
 
+// debug.rdna4_hpdmask (rdna4-hpdmask at boot): the hot-plug pins taken as low, bit 0 HPD1: a monitor "unplugged" and "plugged in"
+// without touching its cable, to test hot-plug (not the boot display's own pin: the firmware lit it).
+static int gHpdMask;
+SYSCTL_INT(_debug, OID_AUTO, rdna4_hpdmask, CTLFLAG_RW | CTLFLAG_LOCKED, &gHpdMask, 0,
+           "AMDRadeonRDNA4: hot-plug pins taken as low (bit 0 HPD1), to test hot-plug");
+
+static uint32_t unmaskedHpd(uint32_t hpdY)
+{
+	for (uint32_t i = 0; i < 4; i++)
+		if (gHpdMask >> i & 1)
+			hpdY &= ~(0xffu << (8 * i));
+
+	return hpdY;
+}
+
 void RDNA4Device::probeEDID() {
 	// Default-on since the AUX path was verified on hardware (2026-07-11);
 	// "rdna4-noedid=1" opts out if a sink misbehaves.
@@ -759,7 +774,8 @@ void RDNA4Device::probeEDID() {
 
 	// Hot-plug detect pin states (DC_GPIO_HPD_Y, hpd1-4 at bits 0/8/16/24):
 	// distinguishes "no monitor asserting presence" from engine failures.
-	uint32_t hpdY = regReadDmu(2, 0x28f7);
+	(void)PE_parse_boot_argn("rdna4-hpdmask", &gHpdMask, sizeof(gHpdMask));
+	uint32_t hpdY = unmaskedHpd(regReadDmu(2, 0x28f7));
 	FBLOG("edid: HPD_Y=0x%08x (hpd1=%u hpd2=%u hpd3=%u hpd4=%u)", hpdY,
 	      (hpdY >> 0) & 1, (hpdY >> 8) & 1, (hpdY >> 16) & 1, (hpdY >> 24) & 1);
 	auto hpdHigh = [&](uint8_t pin) {
@@ -782,6 +798,14 @@ void RDNA4Device::probeEDID() {
 		AtomBios::PathRecords rec {};
 		atomBios.getPathRecords(paths[i], rec);
 		uint8_t inst = rec.ddcLine;  // AUX engine / DDC line index
+
+		// (not the lit boot display's pin: its EDID is the boot framebuffer's, and without it another connector's was taken for it)
+		const bool bootPin = pipe.valid() && rec.hasHpd && rec.hpdPin == pipe.hpd;
+
+		if (!bootPin && rec.hasHpd && rec.hpdPin >= 1 && rec.hpdPin <= 4 && (gHpdMask >> (rec.hpdPin - 1) & 1)) {
+			FBLOG("edid: connector %zu: HPD%u taken as low (rdna4-hpdmask): not read", i, rec.hpdPin);
+			continue;
+		}
 
 		// A DisplayPort connector behind a passive DP++ (DP-to-HDMI)
 		// adapter carries TMDS, and the sink's DDC is on the AUX pads in
@@ -2755,6 +2779,7 @@ bool RDNA4Device::init(IOPCIDevice *pci, IOService *ownerService) {
 		gSleepTestDev = this;
 		sysctl_register_oid(&sysctl__debug_rdna4_head2sleep);
 		sysctl_register_oid(&sysctl__debug_rdna4_otghz);
+		sysctl_register_oid(&sysctl__debug_rdna4_hpdmask);
 	}
 	if (systemSleepWanted() && !sleepWakeNotifier) {
 		if (rmmio && pipe.valid() && !coldBoot)   // what a cold start after the wake compares against
@@ -4991,9 +5016,10 @@ void RDNA4Device::secondLinkBack() {
 
 uint8_t RDNA4Device::secondSinkHpd(bool orAnother) {
 	// DC_GPIO_HPD_Y: one byte per pin, HPD1 lowest (probeEDID).
-	const uint32_t hpdY = regReadDmu(2, 0x28f7);
-	if (hpdY == 0xFFFFFFFF)
+	const uint32_t raw = regReadDmu(2, 0x28f7);
+	if (raw == 0xFFFFFFFF)
 		return 0;
+	const uint32_t hpdY = unmaskedHpd(raw);
 	auto high = [&](uint8_t hpd) { return hpd && ((hpdY >> (8 * (hpd - 1))) & 1); };
 	const Pipe2::Config &now = Pipe2::config();
 	if (xp().lit && (high(now.hpd) || !orAnother))   // its own connector first
