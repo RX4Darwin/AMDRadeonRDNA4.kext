@@ -4193,6 +4193,19 @@ RDNA4_ANSWER_MISSING
 					[what appendFormat:@"; attr %d: %u %u 0x%x %u", i, pipeline.attributes[4 * i], pipeline.attributes[4 * i + 1],
 					                   pipeline.attributes[4 * i + 2], pipeline.attributes[4 * i + 3]];
 			RLOG(@"RDNA4MTL trace: %@", what);
+			// RDNA4MTL_DUMP=1 in the process's environment: both stages' RGFX blobs (header, code, value table) in hex, for disassembling
+			// a hung draw's shaders (issue 23's Dawn pipeline in a sandboxed GPU process, which cannot write files)
+			static const BOOL dump = getenv("RDNA4MTL_DUMP") != nullptr;
+			for (int st = 0; dump && st < 2; st++) {
+				const uint32_t *h = st ? pipeline.ps : pipeline.vs;
+				const uint32_t words = kHead + h[2] / 4 + 2 * (h[7] & 0xffff);
+				for (uint32_t at = 0; at < words; at += 64) {
+					NSMutableString *hex = [NSMutableString string];
+					for (uint32_t i = at; i < words && i < at + 64; i++)
+						[hex appendFormat:@"%08x", h[i]];
+					RLOG(@"RDNA4MTL dump: code 0x%llx %s %u/%u %@", pipeline.code, st ? "fs" : "vs", at, words, hex);
+				}
+			}
 		}
 		// The target's copy current before it is drawn into, as the textures read: the whole copy goes back into the surface after the command
 		// buffer. A texture of a surface another texture or the CPU had drawn, drawn into with load (Core Animation's partial repaints of
