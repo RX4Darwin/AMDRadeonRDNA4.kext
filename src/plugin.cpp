@@ -2745,6 +2745,17 @@ int PvScanout::portOf(IOService *fb)
 		for (uint32_t i = 0; i < pvPortCount; i++)
 			if (pvPorts[i] == h)
 				return static_cast<int>(i) + 1;
+
+		// A monitor plugged in after the ports were numbered, on macOS's own displays: its head takes the next port (the
+		// paravirtual GPU's displays are fixed at its start).
+		if (!pvHeads && h->connected && pvPortCount < RDNA4Device::kMaxExtra) {
+			pvPortWidth[pvPortCount] = h->surface.width;
+			pvPortHeight[pvPortCount] = h->surface.height;
+			pvPorts[pvPortCount++] = h;
+
+			return static_cast<int>(pvPortCount);
+		}
+
 		return -1;
 	}
 	for (const auto &e : fbTable)

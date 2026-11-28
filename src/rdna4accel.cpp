@@ -1653,17 +1653,23 @@ void RDNA4Accel::waitForWindowServer()
 	if (gFamilyClients)
 		rdna4Log("AMDRadeonRDNA4: accel: the lit framebuffers' IODisplayConnects: %s after %u ms\n", missing ? "NOT all there" : "all there",
 		         connectMs);
+	// Before Tahoe the framebuffers without a monitor stay shown, as any card's unused ports: WindowServer then takes a monitor
+	// plugged in later as a connection change of a framebuffer it knows (rdna4-accelbare=1 hides them, =0 shows them on Tahoe
+	// too). Sequoia 15.8.2 presents on the pipes of the ones with a display whatever their place among the others.
+	uint32_t hide = getKernelVersion() >= KernelVersion::Tahoe;
+	(void)PE_parse_boot_argn("rdna4-accelbare", &hide, sizeof(hide));
 	uint32_t lit = 0;
 	if (gFamilyClients) {
 		eachFramebuffer([&](IORegistryEntry *e) {
 			auto *fb = OSDynamicCast(IOService, e);
 			const bool on = fb && isLit(fb);
 			lit += on;
-			if (e->metaCast("IONDRVFramebuffer") && !on && gBareCount < 8) {
+			if (e->metaCast("IONDRVFramebuffer") && !on && hide && gBareCount < 8) {
 				gBare[gBareCount++] = e->getRegistryEntryID();
 				ndrvServerNeverOpens(fb);
 			}
-			rdna4Log("AMDRadeonRDNA4: accel: framebuffer %s 0x%llx: %s\n", e->getName(), e->getRegistryEntryID(), on ? "lit" : "bare");
+			rdna4Log("AMDRadeonRDNA4: accel: framebuffer %s 0x%llx: %s\n", e->getName(), e->getRegistryEntryID(),
+			         on ? "lit" : hide ? "bare" : "no monitor, shown");
 			return true;
 		});
 		__atomic_store_n(&gBareKnown, true, __ATOMIC_RELEASE);
