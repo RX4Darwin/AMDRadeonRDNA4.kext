@@ -5427,6 +5427,54 @@ static void superResolutionInstall(void);   // (at the end of the file)
 extern "C" void rdna4RegisterVideoDecoders(io_service_t accelerator);   // (RDNA4VA.mm)
 static void metalFXInstall(void);           // (at the end of the file)
 
+// Before Tahoe a GL window's surface is WindowServer's: SkyLight there makes the accelerator surface when OpenGL.framework binds the
+// window's surface (CGSBindSurface), and none of the calls above is made in the GL process (Sequoia 15.8.2: the drawable had no size, its
+// 0x1 textures failed and kitty's window stayed empty). There the drawable's buffers are this process's own, at the size the window
+// system has for the surface (CGSGetSurfaceBounds, in pixels), asked by the connection and window the surface was bound with.
+// One surface an id, whichever drawable asks: two GL contexts on one window (Qt's, in Mixxx) each make a drawable for its surface, and
+// with buffers of its own each drew where the other's frames were not: the waveforms jumped between the two (2026-11-29).
+struct GLBinding { int cid, wid; };
+static std::unordered_map<uint32_t, GLBinding> gGLBindings;   // by surface id (gGLSurfacesLock)
+static std::unordered_map<uint32_t, GLSurface> gGLServerSurfaces;   // WindowServer's surfaces we draw for, by id (gGLSurfacesLock)
+static int (*gRealRemoveSurface)(int, int, int);
+static int glRemoveSurface(int cid, int wid, int sid)
+{
+	{
+		std::lock_guard<std::mutex> hold(gGLSurfacesLock);
+		auto it = gGLServerSurfaces.find((uint32_t)sid);
+		if (it != gGLServerSurfaces.end()) {
+			for (IOSurfaceRef b : it->second.buffers)
+				if (b)
+					CFRelease(b);
+			gGLServerSurfaces.erase(it);
+		}
+		gGLBindings.erase((uint32_t)sid);
+	}
+	return gRealRemoveSurface(cid, wid, sid);
+}
+static int (*gRealBindSurface)(int, int, int, int, int, int);
+static int glBindSurface(int cid, int wid, int sid, int a, int b, int c)
+{
+	const int r = gRealBindSurface(cid, wid, sid, a, b, c);
+	std::lock_guard<std::mutex> hold(gGLSurfacesLock);
+	gGLBindings[(uint32_t)sid] = { cid, wid };
+	RTRACE(40, @"GL surface 0x%x bound: connection 0x%x, window 0x%x (0x%x 0x%x 0x%x) -> %d", sid, cid, wid, a, b, c, r);
+	return r;
+}
+// (the caller holds gGLSurfacesLock) `g` as the window system has the surface with its id now; false when it is not bound or has no size
+static bool glServerSurface(GLSurface &g)
+{
+	static int (*bounds)(int, int, int, CGRect *) = (int (*)(int, int, int, CGRect *))dlsym(RTLD_DEFAULT, "CGSGetSurfaceBounds");
+	auto it = gGLBindings.find(g.id);
+	CGRect r = {};
+	if (!bounds || it == gGLBindings.end() || bounds(it->second.cid, it->second.wid, (int)g.id, &r) || r.size.width < 1 || r.size.height < 1)
+		return false;
+	if (g.width != (uint32_t)r.size.width || g.height != (uint32_t)r.size.height)
+		RTRACE(40, @"GL surface 0x%x: the window system's, %.0fx%.0f", g.id, r.size.width, r.size.height);
+	g.width = (uint32_t)r.size.width, g.height = (uint32_t)r.size.height;
+	return true;
+}
+
 static void glSurfacesInstall(void)
 {
 	static std::mutex lock;
@@ -5453,7 +5501,13 @@ static void glSurfacesInstall(void)
 	                rebindImport(sky, "IOAccelSetSurfaceFramebufferShape", (void *)glSetShape, (void **)&gRealSetShape) &&
 	                rebindImport(sky, "IOAccelSetSurfaceScale", (void *)glSetScale, (void **)&gRealSetScale) &&
 	                rebindImport(sky, "IOAccelWaitForSurface", (void *)glWaitForSurface, (void **)&gRealWaitForSurface);
-	RLOG(@"RDNA4MTL: GL window surfaces in this process: %@", ok ? @"ours" : @"NOT redirected (SkyLight's imports not found)");
+	bool bind = false;
+	for (uint32_t i = 0; i < _dyld_image_count(); i++)
+		if (strstr(_dyld_get_image_name(i), "/OpenGL.framework/Versions/A/OpenGL"))
+			bind |= rebindImport((const struct mach_header_64 *)_dyld_get_image_header(i), "CGSBindSurface", (void *)glBindSurface, (void **)&gRealBindSurface) &&
+			        rebindImport((const struct mach_header_64 *)_dyld_get_image_header(i), "CGSRemoveSurface", (void *)glRemoveSurface, (void **)&gRealRemoveSurface);
+	RLOG(@"RDNA4MTL: GL window surfaces in this process: %@%@", ok ? @"ours" : @"NOT redirected (SkyLight's imports not found)",
+	     bind ? @", their bindings followed" : @"");
 }
 
 // A GL window's drawable: the IOSurfaces of the surface with its id (setDrawableSurface)
@@ -5462,7 +5516,17 @@ static void glSurfacesInstall(void)
 @implementation RDNA4GLDrawable {
 	uint32_t _sid;
 }
-- (GLSurface *)surface { return glSurfaceWithId(_sid); }   // (the caller holds gGLSurfacesLock)
+// (the caller holds gGLSurfacesLock) this process's surface with the id, else WindowServer's (before Tahoe): its size, our buffers
+- (GLSurface *)surface
+{
+	if (GLSurface *g = glSurfaceWithId(_sid))
+		return g;
+	if (!_sid || !gGLBindings.count(_sid))
+		return nullptr;
+	GLSurface &g = gGLServerSurfaces[_sid];
+	g.id = _sid;
+	return glServerSurface(g) ? &g : nullptr;
+}
 - (int)setDrawableSurface:(unsigned)surface mode:(unsigned long long)mode colorDepthMode:(unsigned)depth face:(unsigned)face level:(unsigned)level
                  volatile:(unsigned)vol fixedSource:(unsigned)fixed scaleOptions:(unsigned)scale scaledWidth:(unsigned)w scaledHeight:(unsigned)h
 {
@@ -5479,6 +5543,11 @@ static void glSurfacesInstall(void)
 	if (!g || i >= 2)
 		return nullptr;
 	glSurfaceBuffers(*g);
+	// WindowServer's surface (before Tahoe): one buffer for both. There the renderer draws a frame into one of the two in turn and then
+	// copies the first into the layer's own surface, which is what the window shows: with two, every other frame shown was the one
+	// before (Mixxx's waveforms jumped back and forth, their beat grid doubled, 2026-11-29).
+	if (!glSurfaceWithId(_sid))
+		i = 0;
 	return g->buffers[i] ? (IOSurfaceRef)CFRetain(g->buffers[i]) : nullptr;
 }
 - (unsigned)width { std::lock_guard<std::mutex> hold(gGLSurfacesLock); GLSurface *g = [self surface]; return g ? g->width : 0; }
