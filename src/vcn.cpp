@@ -60,7 +60,8 @@ constexpr uint32_t kVidSoc = 0x1fc00, kAonSoc = 0x1f800, kVidIp = 0, kAonIp = 0x
 constexpr uint32_t kStackBytes = 128u << 10, kContextBytes = 512u << 10;   // AMDGPU_VCN_STACK_SIZE, _CONTEXT_SIZE
 constexpr uint32_t kRingBytes = 0x1000;                                    // amdgpu_ring_init(512 dwords) -> 4 KiB
 constexpr uint32_t kAlignDw = 64;                                           // the unified ring's align_mask 0x3f
-constexpr uint32_t kCmdEnd = 1;                                             // VCN_ENC_CMD_END (NO_OP is 0)
+constexpr uint32_t kCmdEnd = 1, kCmdIb = 2, kCmdFence = 3, kCmdTrap = 4;     // VCN_ENC_CMD_* (NO_OP is 0)
+constexpr uint32_t kRingMaskDw = kRingBytes / 4 - 1;
 
 // struct amdgpu_vcn5_fw_shared: 532 bytes
 constexpr uint32_t kShPresent = 0, kShSqEnabled = 16, kShSqMode = 17, kShSmuIface = 120, kShBytes = 0x1000;
@@ -200,7 +201,76 @@ void RDNA4Compute::stageVcn() {
 	const bool moved = now != rptr;
 	CLOG("unified ring test: %s (rptr 0x%x -> 0x%x after %u us, wptr 0x%x); STATUS 0x%08x, firmware 0x%08x",
 	     moved ? "PASS" : "FAIL", rptr, now, us, wptr + kAlignDw, r(Status), hdr.ucodeVersion);
-	env.owner->setProperty("Compute,VCN", moved ? "ring test passed" : "ring test failed");
+	if (!moved) {
+		env.owner->setProperty("Compute,VCN", "ring test failed");
+		return;
+	}
+
+	// amdgpu_vcn_unified_ring_test_ib, in VMID 0 at the pool's addresses: the encoder's session create and close
+	// (amdgpu_vcn_enc_ring_test_ib), then the decoder's create and destroy messages (amdgpu_vcn_dec_sw_ring_test_ib).
+	// Each IB goes in with vcn_v2_0_enc_ring_emit_ib, then a fence (_emit_fence) the test waits for.
+	trail("vcn: IB test");
+	uint32_t wp = wptr + kAlignDw, seq = 0;
+	auto submit = [&](uint32_t ibOff, uint32_t ibDw, const char *what) {
+		const uint64_t ib = poolMc(kVcnOffset + ibOff), fence = poolMc(kVcnOffset + kVcnFence);
+		const uint32_t cmds[] = { kCmdIb, 0, static_cast<uint32_t>(ib), static_cast<uint32_t>(ib >> 32), ibDw,
+		                          kCmdFence, static_cast<uint32_t>(fence), static_cast<uint32_t>(fence >> 32), ++seq,
+		                          kCmdTrap };
+		for (uint32_t i = 0; i < kAlignDw; i++)
+			*poolDw(kVcnOffset + kVcnRing + ((wp + i) & kRingMaskDw) * 4) = i < 10 ? cmds[i] : 0;
+		wp += kAlignDw;
+		flushHdp();
+		reinterpret_cast<volatile uint32_t *>(doorbells)[kDoorbellRing] = wp & kRingMaskDw;
+		uint32_t waited = 0;
+		for (; waited < 1000000 && *poolDw(kVcnOffset + kVcnFence) != seq; waited += 10)
+			IODelay(10);
+		const bool ok = *poolDw(kVcnOffset + kVcnFence) == seq;
+		CLOG("IB test: %s: %s (fence %u after %u us, rptr 0x%x)", what, ok ? "fenced" : "NOT fenced",
+		     *poolDw(kVcnOffset + kVcnFence), waited, r(RbRptr));
+		return ok;
+	};
+	// amdgpu_vcn_unified_ring_ib_header: the queue checksum (over the packed dwords that follow it) and engine info.
+	auto header = [&](volatile uint32_t *ib, uint32_t packDw, bool enc) {
+		ib[0] = 0x10, ib[1] = 0x30000002, ib[3] = packDw;
+		ib[4] = 0x10, ib[5] = 0x30000001, ib[6] = enc ? 2 : 3, ib[7] = packDw * 4;
+		uint32_t sum = 0;
+		for (uint32_t i = 0; i < packDw; i++)
+			sum += ib[4 + i];
+		ib[2] = sum;
+	};
+	auto encMsg = [&](uint32_t op) {   // amdgpu_vcn_enc_get_create_msg / _destroy_msg: 0x11 packed dwords
+		volatile uint32_t *ib = poolDw(kVcnOffset + kVcnIb);
+		const uint64_t session = poolMc(kVcnOffset + kVcnSession);
+		const uint32_t body[] = { 0x18, 1, 1, static_cast<uint32_t>(session >> 32), static_cast<uint32_t>(session), 0,
+		                          0x14, 2, 0x1c, 0, 0, 8, op };
+		for (uint32_t i = 0; i < 24; i++)
+			ib[i] = i >= 8 && i - 8 < 13 ? body[i - 8] : 0;
+		header(ib, 0x11, true);
+		return 8u + 13;   // the IB's length is what was written (amdgpu's ib->length_dw), the zeros after it are padding
+	};
+	auto decMsg = [&](bool create) {   // amdgpu_vcn_dec_get_create_msg / _destroy_msg, sent by amdgpu_vcn_dec_sw_send_msg
+		volatile uint32_t *msg = poolDw(kVcnOffset + kVcnDecMsg);
+		const uint32_t c[] = { 0x28, 0x38, 1, 0, 1, 0, 1, 0x28, 0x10, 0, 7, 0, 0x780, 0x440 };
+		const uint32_t d[] = { 0x28, 0x18, 0, 2, 1, 0 };
+		for (uint32_t i = 0; i < 1024; i++)
+			msg[i] = create ? (i < 14 ? c[i] : 0) : (i < 6 ? d[i] : 0);
+		volatile uint32_t *ib = poolDw(kVcnOffset + kVcnIb);
+		const uint64_t m = poolMc(kVcnOffset + kVcnDecMsg);
+		for (uint32_t i = 0; i < 72; i++)
+			ib[i] = 0;
+		ib[8] = 33 * 4 + 8, ib[9] = 1;               // sizeof(amdgpu_vcn_decode_buffer) + 8, AMDGPU_VCN_IB_FLAG_DECODE_BUFFER
+		ib[10] = 1, ib[11] = static_cast<uint32_t>(m >> 32), ib[12] = static_cast<uint32_t>(m);   // MSG_BUFFER, its address
+		header(ib, 33 + 4 + 2, false);
+		return 8u + 2 + 33;
+	};
+	*poolDw(kVcnOffset + kVcnFence) = 0;
+	flushHdp();
+	const bool ibOk = submit(kVcnIb, encMsg(0x08000001), "encoder session create") &&
+	                  submit(kVcnIb, encMsg(0x08000002), "encoder session close") &&
+	                  submit(kVcnIb, decMsg(true), "decoder create") &&
+	                  submit(kVcnIb, decMsg(false), "decoder destroy");
+	CLOG("IB test: %s", ibOk ? "PASS" : "FAIL");
+	env.owner->setProperty("Compute,VCN", ibOk ? "ring and IB tests passed" : "IB test failed");
 	trail("vcn: done");
 #endif
 }

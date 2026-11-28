@@ -308,7 +308,8 @@ private:
 	void stageDmub();
 	static uint32_t dmubRead(void *ctx, uint32_t reg);
 	// rdna4-vcn=1, after stage 3: the video engine started and its unified queue ring-tested (src/vcn.cpp), its memory in the
-	// pool at kVcnOffset: shared state (4 KiB), ring (4 KiB), stack (128 KiB), context (512 KiB).
+	// pool at kVcnOffset: shared state (4 KiB), ring (4 KiB), the IB test's fence, IB and decoder message,
+	// stack (128 KiB), context (512 KiB), the IB test's encoder session (128 KiB + 4 KiB).
 	void stageVcn();
 	static void dmubWrite(void *ctx, uint32_t reg, uint32_t value);
 
@@ -357,7 +358,8 @@ private:
 	static constexpr uint32_t kFillOffset     = 16u << 20;            // CONST_FILL target
 	static constexpr uint32_t kFillBytes      = 1u << 20;
 	static constexpr uint32_t kVcnOffset      = 10u << 20;            // video engine (stageVcn), kVcnBytes
-	static constexpr uint32_t kVcnRing        = 0x1000, kVcnStack = 0x10000, kVcnContext = 0x30000, kVcnBytes = 0xb0000;
+	static constexpr uint32_t kVcnRing        = 0x1000, kVcnFence = 0x2000, kVcnIb = 0x3000, kVcnDecMsg = 0x4000;
+	static constexpr uint32_t kVcnStack       = 0x10000, kVcnContext = 0x30000, kVcnSession = 0xb0000, kVcnBytes = 0xd1000;
 	static constexpr uint32_t kDmubOffset     = 18u << 20;            // display firmware windows (DmubLoad::kBlockBytes)
 	uint64_t poolMc(uint32_t off) const { return pool.mcAddress + off; }
 	volatile uint32_t *poolDw(uint32_t off) const {
