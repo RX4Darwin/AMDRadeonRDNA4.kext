@@ -46,7 +46,7 @@ froze the machine at `ODM_MEM_PWR_CTRL2`; the kext never reads it, and `docs/emu
 |---|---|
 | **Tahoe 26.6.2** | **Tested**: the main test system. Everything in *Features* runs here, Metal, OpenGL and Vulkan included. |
 | Tahoe 26.0 - 26.6.1, 26.7 and later | **Needs testing.** The displays and compute should run as on 26.6.2. OpenGL on the card needs Tahoe 26.6.2's renderer (the kext patches it as it loads; any other version stays in software), and the driver's IOSurface lookup follows 26.6.2's IOSurface internals. |
-| **Sequoia 15.8.2** | **Tested** by a contributor (Jan Claußen, PR 6): the Metal desktop through the paravirtual GPU. OpenGL stays in software. |
+| **Sequoia 15.8.2** | **Tested** by a contributor (Jan Claußen) on an RX 9070: the desktop on the driver's own accelerator with three 4K displays (two behind passive DP++ adapters), hot-plug, and OpenGL windows (kitty) on the driver's Metal device; before that the Metal desktop through the paravirtual GPU (PR 6). System sleep is not usable on that machine (`rdna4-syssleep=0`). |
 | Sequoia 15.0 - 15.7 | **Needs testing.** |
 | Sonoma 14, Ventura 13, Monterey 12 | **Needs testing.** The kext builds for macOS 11 and later; the paravirtual GPU path has not been tried on them. |
 | **Big Sur 11.6.6 / 11.7.10** | **Tested** for the displays (two displays, mode switching, hot-plug, display sleep) and compute, until October 2026. Metal through the paravirtual GPU not tried. |
@@ -147,7 +147,8 @@ units (WMMA) at 53 TFLOPS in FP16. See *Compute runtime* below.
 ### Not implemented yet
 
 - Apps started before the driver's accelerator is ready (a few seconds after boot) draw on the CPU until restarted.
-- A display plugged in after boot gets no accelerated display for it (they are counted at boot).
+- On Tahoe a display plugged in after boot gets no accelerated display for it (they are counted at boot; `rdna4-accelbare=0`
+  shows WindowServer the unused ports as before Tahoe, where it works: not tried on Tahoe).
 - In the paravirtual mode (`rdna4-pvgpu=1`): no ray tracing, Metal heaps, argument buffers or indirect command buffers,
   and at most 16 textures a stage (so Chrome's WebGL via Dawn does not run). The native driver (the default) has these.
 - Display Stream Compression (DSC) beyond one mode: 3840x2160 at 144 Hz works on the DisplayPort boot display behind
@@ -330,8 +331,12 @@ default).
 | `rdna4-nosleep=1` | Display sleep does nothing (the screen stays on). |
 | `rdna4-noedid=1` | No EDID read (for a monitor that misbehaves on DDC). |
 | `rdna4-boot4k=0` | An HDMI boot display behind a passive DP++ adapter stays at what the firmware lit. |
+| `rdna4-accelbare=<0,1>` | Whether WindowServer is shown the driver's framebuffers without a monitor (`0`, the default before Tahoe: a monitor plugged in later appears) or not (`1`, the default on Tahoe). |
+| `rdna4-hpdmask=<bits>` | Hot-plug pins taken as low (bit 0 HPD1), also `sysctl debug.rdna4_hpdmask`: a monitor unplugged and plugged in without touching its cable, to test hot-plug. |
 | `rdna4-dpdual-khz=<kHz>` | The TMDS clock a passive DP++ adapter is taken to carry. |
 | `rdna4-accel=0` | WindowServer not on the driver's own accelerator (default 4; after a boot where it did not survive, the next boot leaves it out). |
+| `rdna4-earlypresent=0` | WindowServer's commits wait until its draws are on the ring, as before (default: its presents wait instead, so it can draw the next display's frame meanwhile). |
+| `rdna4-headvbl=0` | No VBL interrupts from the heads' vertical blanks on the driver's own accelerator (default on: IOFramebuffer's VBL time, which display links tick by, follows the display). |
 | `rdna4-accelgl=0` | OpenGL in software on the driver's own accelerator (default 1: Apple's GL-on-Metal renderer on the driver's Metal device; `sysctl debug.rdna4_accelgl` switches it for apps started afterwards). |
 | `rdna4-webkitgpu=0` | Leave Safari's sandboxed GPU process to the system policy (default on: it is allowed to load the driver bundle, so WebGL runs on the card). |
 | `rdna4-compute=<0-7>` | The compute bring-up stage (default 7, with the runtime; 3: the power-management firmware and the display clocks only; `0` off). |
