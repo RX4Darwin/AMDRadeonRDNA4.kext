@@ -85,11 +85,11 @@ LILU_STAMP   = $(LILU_SHIM)/.stamp
 # AMD firmware for the compute bring-up (src/compute.cpp, stage 2+): the
 # linux-firmware blobs in lib/linux-firmware/amdgpu/ (tools/build/fetch-firmware.sh).
 # There is one set a chip (src/fwset.hpp), and the display microcontroller's
-# firmware, which both chips take. A set is embedded when all of it and the
+# and video engine's firmware, which both chips take. A set is embedded when all of it and the
 # display firmware are present; with no set the kext builds without firmware
 # and those stages report it.
 FW_DIR       = lib/linux-firmware/amdgpu
-FW_COMMON    = $(FW_DIR)/dcn_4_0_1_dmcub.bin
+FW_COMMON    = $(FW_DIR)/dcn_4_0_1_dmcub.bin $(FW_DIR)/vcn_5_0_0.bin
 FW_NAVI48    = $(FW_DIR)/psp_14_0_3_sos.bin $(FW_DIR)/smu_14_0_3.bin \
                $(FW_DIR)/sdma_7_0_1.bin $(FW_DIR)/gc_12_0_1_pfp.bin \
                $(FW_DIR)/gc_12_0_1_me.bin $(FW_DIR)/gc_12_0_1_mec.bin \

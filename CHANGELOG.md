@@ -5,6 +5,11 @@ otherwise). The newest version is on top. How versions and branches work is in `
 
 ## After 0.4.0 (on `next`, no number yet)
 
+- The first step toward hardware video decode and encode (`docs/vcn-plan.md`), with `rdna4-vcn=1`, off by default: the
+  video engine (VCN 5.0.0) starts on the kext's own firmware (`vcn_5_0_0.bin` through the PSP, dynamic power gating as Linux
+  does it) and its queue answers a test command. Nothing decodes yet. On the rig (Tahoe 26.6.2): the ring test passed in
+  two boots.
+
 - A restart or shutdown in the first two minutes after a boot no longer turns acceleration off for good: the boot guard was
   left "pending" as after a hang, so every boot after it skipped the accelerator until `debug.rdna4_accel=0` (reported in
   issue 34). On the rig: a restart 62 s after boot, and the next boot accelerated.

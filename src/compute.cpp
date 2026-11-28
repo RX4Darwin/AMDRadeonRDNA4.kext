@@ -775,7 +775,7 @@ void RDNA4Compute::runStages() {
 	bool hung = logPreviousTrail(prev, sizeof(prev));
 	uint32_t done = StageSurvey;
 	char note[96];
-	static const char *const kFeatures[] = { "gfx", "ih", "vm", "flip", "pm", "vmidtest" };
+	static const char *const kFeatures[] = { "gfx", "ih", "vm", "flip", "pm", "vmidtest", "vcn" };
 	for (size_t i = 0; hung && i < sizeof(kFeatures) / sizeof(kFeatures[0]); i++) {
 		const size_t n = strlen(kFeatures[i]);
 		if (!strncmp(prev, kFeatures[i], n) && prev[n] == ':') {
@@ -909,6 +909,11 @@ void RDNA4Compute::runStages() {
 	if (done >= StageGfx && featureAllowed("pm") && requestedGfxCap(capMHz)) {
 		if (!bringupStepAllowed("gfxcap")) return;
 		gfxCapApply(capMHz);
+	}
+	uint32_t vcnOn = 0;
+	if (done >= StageGfx && Trial::bootArg("rdna4-vcn", vcnOn) && vcnOn && featureAllowed("vcn")) {
+		if (!bringupStepAllowed("vcn")) return;
+		stageVcn();
 	}
 	env.owner->setProperty("Compute,Stage", static_cast<uint64_t>(done), 32);
 	CLOG("bring-up finished at stage %u", done);

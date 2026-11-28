@@ -51,3 +51,6 @@ _rdna4_fw_\name\()_end:
 
 // The display microcontroller's firmware (DCN 4.0.1, both chips), loaded through the PSP with rdna4-dmubload=1.
 	FWBLOB dmcub, "lib/linux-firmware/amdgpu/dcn_4_0_1_dmcub.bin"
+
+// The video engine's firmware (VCN 5.0.0, both chips), loaded through the PSP with rdna4-vcn=1.
+	FWBLOB vcn, "lib/linux-firmware/amdgpu/vcn_5_0_0.bin"
