@@ -749,7 +749,9 @@ void head2Init(Head2 *h, RDNA4Device &dev, const Modes::Mode *mode, size_t n) {
 	}
 	h->ndrv.init(switching ? h->table : mode, switching ? n : 1, mode->id, h->edid, h->edidLen, be);
 	h->ndrv.adaptiveSync = vrrWanted();
-	h->ndrv.hdr = hdrWanted(h->edid, h->edidLen);
+	// HDR twins only where the sink can be told (Backend::setHdr): a head has no HDR metadata packet yet, and macOS composed the LG
+	// TV's desktop for HDR10 while the TV showed it as SDR, dark and dull (2026-11-28).
+	h->ndrv.hdr = be.setHdr && hdrWanted(h->edid, h->edidLen);
 	if (gScaledOffered)
 		offerScaledOn(h);
 	for (size_t i = 0; switching && i < n; i++) {
