@@ -194,6 +194,8 @@ public:
 	bool bootUhdPipe(uint8_t pipeIndex) const;
 	bool releaseBootPipe();
 	bool bootReleased { false };
+	bool bootDetFreed { false };   // the released boot plane's DET segments are back in the pool (freeBootDet)
+	void freeBootDet();
 
 	// The second pipe (pipe2.hpp), for a head whose surface is at CPU
 	// address `surfacePhys` in the console's memory range. `level` is

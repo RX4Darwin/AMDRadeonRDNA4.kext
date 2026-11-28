@@ -4317,8 +4317,41 @@ bool RDNA4Device::releaseBootPipe()
 	pipe.link = Pipe::kNone;
 	pipe.hpd = 0;
 	bootReleased = true;
+	freeBootDet();
 
 	return true;
+}
+
+/*
+ * The released boot pipe's plane blanked and its DET segments given back, while its timing generator still runs: a DET
+ * size is taken at the pipe's own vupdate (dcn401_wait_for_det_update), so it must be 0 there before another plane may
+ * have the segments. Without them a third 3840x2160 head has no share left (3 10 7 of 21, card, 2026-11-28).
+ */
+void RDNA4Device::freeBootDet()
+{
+	constexpr uint32_t kHubpCntl = 0x05f4;      // HUBP0_DCHUBP_CNTL: HUBP_BLANK_EN bit 0, HUBP_IN_BLANK bit 3
+	constexpr uint32_t kDet0Ctrl = 0x04bb;      // DCHUBBUB_DET0_CTRL: DET0_SIZE bits 0-4, DET0_SIZE_CURRENT bits 8-12
+
+	if (pipe.hubp >= Pipe::kMaxOtg)
+		return;
+
+	const uint32_t det = kDet0Ctrl + pipe.hubp;
+	const uint32_t had = regReadDmu(2, det) & 0x1f;
+	uint32_t now = had, blank = 0;
+
+	regWriteDmu(2, kHubpCntl + hubpOff(), regReadDmu(2, kHubpCntl + hubpOff()) | 0x1);
+
+	for (int i = 0; i < 100 && !(blank = regReadDmu(2, kHubpCntl + hubpOff()) & 0x8); i++)
+		IOSleep(1);
+
+	regWriteDmu(2, det, regReadDmu(2, det) & ~0x1fu);
+
+	for (int i = 0; i < 100 && (now = regReadDmu(2, det) >> 8 & 0x1f) != 0; i++)
+		IOSleep(1);
+
+	bootDetFreed = now == 0;
+	FBLOG("boot4k: the boot plane %s, its %u DET segments %s", blank ? "blanked" : "did NOT blank", had,
+	      bootDetFreed ? "given back" : "set to 0, not taken by the pipe after 100 ms");
 }
 
 // ---------------------------------------------------------------------------
@@ -4796,8 +4829,8 @@ bool RDNA4Device::sinkTakesUhd(uint8_t hpd, bool *y420) const
 /* Whether a pipe scans out: the boot pipe, or an extra one that is lit. */
 bool RDNA4Device::pipeInUse(uint32_t p) const
 {
-	if (p == pipe.otg)   // released too, its timing generator runs on and its plane keeps its DET (releaseBootPipe)
-		return true;
+	if (p == pipe.otg)   // released too, its timing generator runs on; its plane keeps its DET unless it could be freed
+		return !bootDetFreed;
 
 	for (const ExtraPipe &x : extra) {
 		if (x.pipe == p && x.lit)
@@ -4862,6 +4895,16 @@ uint32_t RDNA4Device::shrinkCompbuf(const Pipe2::Config &c, uint32_t others)
 uint32_t RDNA4Device::detShare(uint32_t plan, uint32_t others) const
 {
 	const uint32_t left = others < Pipe2::kDetSegmentsTotal ? Pipe2::kDetSegmentsTotal - others : 0;
+
+	// An equal share of the buffer for each display there is, as Linux gives them (7 each for three): the plan's 10 for the
+	// first two 3840x2160 heads left the third none.
+	uint32_t sinks = 0;
+
+	for (uint32_t hpdY = regReadDmu(2, 0x28f7), i = 0; i < 4; i++)   // DC_GPIO_HPD_Y: hpd1-4 at bits 0, 8, 16, 24
+		sinks += hpdY >> (8 * i) & 1;
+
+	if (sinks > 2)
+		plan = min(plan, max(Pipe2::kDetSegmentsTotal / sinks, kMinDetSegments));
 
 	if (plan <= left)
 		return plan;
