@@ -1761,6 +1761,12 @@ bool RDNA4Compute::gfxOffAllow() {
 			CLOG("gfxoff: AllowGfxOff timed out: treated as possibly allowed (flag kept, the guard stays armed)");
 			gcState = kGcOff;
 			ok = true;
+
+			// An SMU that takes seconds to answer holds the next GC access back as long (its DisallowGfxOff waits for this
+			// answer): the RX 9070 on the Sequoia rig answered after 2 to 4 s, 205 times in 16 minutes, and the desktop froze
+			// each time (2026-11-28).
+			if (++gfxOffLate == kGfxOffLateMax)
+				CLOG("gfxoff: %u AllowGfxOff messages unanswered after 100 ms: not allowed again this boot", gfxOffLate);
 		} else {
 			gcState = kGcOn;
 			if (!gfxOffRearm)
@@ -1816,7 +1822,7 @@ void RDNA4Compute::gfxOffTick(thread_call_param_t self, thread_call_param_t) {
 	uint64_t idle = 0;
 	absolutetime_to_nanoseconds(mach_absolute_time() - c->gcLastUse, &idle);
 	if (c->gcState == kGcOn && c->gcBusy == 0 && idle >= 100000000ull && !c->powerSleeping && !c->shutdownQuiesced &&
-	    !c->bringupRunning && c->rtLock && IOLockTryLock(c->rtLock)) {
+	    !c->bringupRunning && c->gfxOffLate < kGfxOffLateMax && c->rtLock && IOLockTryLock(c->rtLock)) {
 		if (c->gcState == kGcOn)
 			c->gfxOffAllow();
 		IOLockUnlock(c->rtLock);
