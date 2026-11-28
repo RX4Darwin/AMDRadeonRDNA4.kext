@@ -5,6 +5,10 @@ otherwise). The newest version is on top. How versions and branches work is in `
 
 ## After 0.4.0 (on `next`, no number yet)
 
+- An HDMI boot display gets its high refresh modes: the mode table held them to 25 % over the boot pixel clock, below the
+  display clock the driver raises itself, so a 1080p monitor offered 60 Hz only. Found and fixed by the reporter of issue 34
+  (Dell AW2720HF at 144 and 240 Hz on an RX 9060 XT); not run on the rig, which has no HDMI display.
+
 - HDR in the HiDPI "looks like" sizes, and those sizes at the monitor's top refresh too (on the 4K144 mode over DSC), with
   variable refresh: "looks like 2560x1440" on the 4K Samsung at 144 Hz with HDR, drawn at 5120x2880 and scaled down, is as
   sharp as SDR, where 2560x1440 HDR (scaled up 1.5x) looked soft. Scaling up uses a bicubic filter now. On the rig: seen sharp,

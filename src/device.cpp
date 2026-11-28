@@ -2836,8 +2836,9 @@ void RDNA4Device::buildModeTable() {
 	// Modes reuse the GOP framebuffer's memory and pitch, so none may be
 	// larger than it. TMDS stays at 340 MHz or less unless the sink takes
 	// HDMI 2.0 scrambling (SCDC and a higher character rate in its EDID), and
-	// within 25 % of the boot pixel clock, which the GOP's DISPCLK is known to
-	// carry, until DISPCLK is read and raised explicitly.
+	// within what DISPCLK carries: the clock the kext holds once the firmware
+	// runs (dispclkTargetKHz), else 25 % over the boot pixel clock, which the
+	// GOP's DISPCLK is known to carry.
 	Modes::Limits lim {};
 	lim.maxHActive = fbWidth;
 	lim.maxVActive = fbHeight;
@@ -2849,8 +2850,12 @@ void RDNA4Device::buildModeTable() {
 	lim.maxPixelClockKHz = ModeSet::kScrambleFromKHz;
 	if (hdmi2.scdc && hdmi2.maxTmdsKHz > lim.maxPixelClockKHz)
 		lim.maxPixelClockKHz = hdmi2.maxTmdsKHz < ModeSet::kMaxTmdsKHz ? hdmi2.maxTmdsKHz : ModeSet::kMaxTmdsKHz;
-	if (bootTimingValid && bootTiming.pixelClockKHz && bootTiming.pixelClockKHz * 5 / 4 < lim.maxPixelClockKHz)
-		lim.maxPixelClockKHz = bootTiming.pixelClockKHz * 5 / 4;
+	if (bootTimingValid && bootTiming.pixelClockKHz) {
+		// (the Dell AW2720HF's 1080p at 144 and 240 Hz over HDMI on a 148.5 MHz boot: issue 34)
+		const uint32_t carriedKHz = max(bootTiming.pixelClockKHz * 5 / 4, dispclkTargetKHz());
+		if (carriedKHz < lim.maxPixelClockKHz)
+			lim.maxPixelClockKHz = carriedKHz;
+	}
 	// A passive DP++ adapter carries no more than its ID block says; the
 	// boot mode stays, the firmware has shown that it gets through.
 	const uint32_t adaptorKHz = pipe.valid() ? dpDualMaxKHz(pipe.hpd) : 0;
