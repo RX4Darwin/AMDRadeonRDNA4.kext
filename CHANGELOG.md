@@ -5,6 +5,10 @@ otherwise). The newest version is on top. How versions and branches work is in `
 
 ## After 0.4.0 (on `next`, no number yet)
 
+- A restart or shutdown in the first two minutes after a boot no longer turns acceleration off for good: the boot guard was
+  left "pending" as after a hang, so every boot after it skipped the accelerator until `debug.rdna4_accel=0` (reported in
+  issue 34). On the rig: a restart 62 s after boot, and the next boot accelerated.
+
 - An HDMI boot display gets its high refresh modes: the mode table held them to 25 % over the boot pixel clock, below the
   display clock the driver raises itself, so a 1080p monitor offered 60 Hz only. Found and fixed by the reporter of issue 34
   (Dell AW2720HF at 144 and 240 Hz on an RX 9060 XT); not run on the rig, which has no HDMI display.

@@ -17,6 +17,8 @@
 #include <Headers/kern_patcher.hpp>
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceTreeSupport.h>
+#include <IOKit/IOMessage.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <libkern/OSKextLib.h>
 #include <sys/sysctl.h>
 #include <sys/vnode.h>
@@ -1176,6 +1178,18 @@ void guardSet(const char *what)
 	OSSafeReleaseNULL(nvram);
 }
 
+// A restart or power off while the guard is "pending" is no hang: the next boot tries again. Without this, shutting down within
+// kGuardSeconds of a boot skipped acceleration on every boot after it, until debug.rdna4_accel=0 (issue 34).
+IOReturn guardAtShutdown(void *, void *, UInt32 type, IOService *, void *, vm_size_t)
+{
+	if ((type == kIOMessageSystemWillPowerOff || type == kIOMessageSystemWillRestart) && guardIs("pending")) {
+		guardSet("shut down");
+		rdna4Log("AMDRadeonRDNA4: accel: %s before the guard's %u s: guard cleared\n",
+		         type == kIOMessageSystemWillRestart ? "restart" : "power off", kGuardSeconds);
+	}
+	return kIOReturnSuccess;
+}
+
 // rdna4-accel (a boot-arg, or a test boot's: rdna4-trial "armed rdna4-accel=4"): the steps at boot, before WindowServer if it can,
 // once the family is solved, the GPU known and its first framebuffer up (the rest of the boot heads a moment later).
 // The boot thread's end (whatever the outcome): what WindowServer's first wrangler open waits for (RDNA4Accel::waitForWindowServer)
@@ -1278,6 +1292,7 @@ void accelAtBoot(void *, wait_result_t)
 		return;
 	}
 	guardSet("pending");
+	(void)registerPrioritySleepWakeInterest(guardAtShutdown, nullptr);   // (stays: a no-op once the guard is not pending)
 	// Without the paravirtual GPU nothing loads the family (our kext cannot depend on it): loaded here, solved when it comes
 	for (const KextName &k : kKexts) {
 		const OSReturn loaded = OSKextLoadKextWithIdentifier(k.bundle);
