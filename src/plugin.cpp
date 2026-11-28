@@ -858,10 +858,11 @@ void fillHead(Head2 *h, RDNA4Device &dev) {
 	              : "EDID of the boot display (no second sink)");
 }
 
-// With the heads as the paravirtual displays (rdna4-boot4k=0 turns it off): the boot display, which the firmware lit behind a passive DP++
-// adapter at what it carries (2560x1440), is taken over by the first head with no display of its own whose pipe has a table
-// for its connector: once the display clocks are up the firmware's stream goes down (RDNA4Device::releaseBootPipe) and that
-// head lights the connector at 3840x2160, as the port-0 paravirtual display. The head on the second connector does the same.
+// rdna4-boot4k=0 turns it off: the boot display, which the firmware lit behind a passive DP++ adapter at what it carries (2560x1440),
+// is taken over by the first head with no display of its own whose pipe has a table for its connector: once the display clocks
+// are up the firmware's stream goes down (RDNA4Device::releaseBootPipe) and that head lights the connector at 3840x2160, as the
+// port-0 display. The head on the second connector does the same. With the heads as macOS's own displays (no paravirtual GPU)
+// the boot framebuffer then reports no display, and the head's framebuffer the monitor with all of its modes.
 Head2 *pvBootHead { nullptr };
 
 void pickBootHead(RDNA4Device &dev) {
@@ -869,7 +870,7 @@ void pickBootHead(RDNA4Device &dev) {
 
 	(void)Trial::option("rdna4-boot4k", on);
 
-	if (!pvHeads || head2Level < 2 || hotplugLevel < 2 || !on)
+	if (head2Level < 2 || hotplugLevel < 2 || !on)
 		return;
 
 	for (size_t i = 0; i < headCount; i++) {
@@ -964,6 +965,12 @@ void fillHeads(RDNA4Device &dev) {
 	for (size_t i = 0; i < headCount; i++)
 		fillHead(heads[i], dev);
 	pickBootHead(dev);
+
+	if (pvBootHead && !pvHeads && bootState) {
+		bootState->ndrv.setConnected(false);
+		FBLOG("boot4k: the boot framebuffer reports no display: the monitor is head %zu's", pvBootHead->slot + 2);
+	}
+
 	dev.selectExtra(0);
 }
 
@@ -1272,11 +1279,27 @@ int cursorPort(void *fb)
 	return port >= 0 && PvScanout::cursorReady(static_cast<uint32_t>(port)) ? port : -1;
 }
 
+// A framebuffer of ours WindowServer sees with nothing lit on it: one without a monitor, the boot one whose monitor a head took over, a
+// head still waiting for the display clocks. It has a hardware cursor too, one nothing shows: WindowServer takes a hardware cursor only
+// when every framebuffer has one, and with such a framebuffer shown it drew the pointer into every display's frames (2026-11-28).
+bool cursorIdle(void *fb)
+{
+	auto *service = static_cast<IOService *>(fb);
+	PvScanout::Head lit;
+
+	if (!gAccelCursor || !PvScanout::ours(service))
+		return false;
+
+	const int port = PvScanout::portOf(service);
+
+	return port < 0 || !PvScanout::head(static_cast<uint32_t>(port), lit);
+}
+
 IOReturn wrapSetCursorImage(void *fb, void *image)
 {
 	const int port = cursorPort(fb);
 	if (port < 0)
-		return FunctionCast(wrapSetCursorImage, orgSetCursorImage)(fb, image);
+		return cursorIdle(fb) ? kIOReturnSuccess : FunctionCast(wrapSetCursorImage, orgSetCursorImage)(fb, image);
 
 	IOHardwareCursorDescriptor desc {};
 	desc.majorVersion = 1;   // (AppleParavirtFramebuffer's IOFBCursorInfo)
@@ -1301,8 +1324,8 @@ IOReturn wrapSetCursorImage(void *fb, void *image)
 	}
 	if (!ok)   // IOFramebuffer draws this one itself: the plane's image before must not stay beside it (two pointers)
 		(void)PvScanout::cursorMove(static_cast<uint32_t>(port), 0, 0, false);
-	static uint32_t logged;
-	if (logged++ < 6)
+	static uint32_t logged[8];   // (the first few of each head: one head's used to use the lines up)
+	if (port < 8 && logged[port]++ < 3)
 		FBLOG("cursor: our accelerator's: port %d: image %ux%u, hot spot %u,%u: %s", port, info.cursorWidth, info.cursorHeight,
 		      info.cursorHotSpotX, info.cursorHotSpotY, ok ? "on the head's plane" : "not converted (IOFramebuffer's test, or too large)");
 	if (pixels)
@@ -1314,7 +1337,7 @@ IOReturn wrapSetCursorImage(void *fb, void *image)
 // does not have one for each head.
 IOReturn wrapFbGetAttribute(void *fb, IOSelect attribute, uintptr_t *value)
 {
-	if (attribute == kIOHardwareCursorAttribute && value && cursorPort(fb) >= 0) {
+	if (attribute == kIOHardwareCursorAttribute && value && (cursorPort(fb) >= 0 || cursorIdle(fb))) {
 		*value = 1;
 		return kIOReturnSuccess;
 	}
@@ -1371,7 +1394,7 @@ IOReturn wrapSetCursorState(void *fb, SInt32 x, SInt32 y, bool visible)
 {
 	const int port = cursorPort(fb);
 	if (port < 0)
-		return FunctionCast(wrapSetCursorState, orgSetCursorState)(fb, x, y, visible);
+		return cursorIdle(fb) ? kIOReturnSuccess : FunctionCast(wrapSetCursorState, orgSetCursorState)(fb, x, y, visible);
 	const uint32_t *hot = port < 8 ? gCursorHot[port] : gCursorHot[0];
 	const uint64_t from = mach_absolute_time();
 	const bool ok = PvScanout::cursorMove(static_cast<uint32_t>(port), x + static_cast<int32_t>(hot[0]), y + static_cast<int32_t>(hot[1]),
@@ -2672,6 +2695,18 @@ bool PvScanout::enabled()
 	return pvHeads;
 }
 
+bool PvScanout::ours(IOService *fb)
+{
+	if (headFor(fb))
+		return true;
+
+	for (const auto &e : fbTable)
+		if (e.fb == fb)
+			return e.state && e.state == bootState;
+
+	return false;
+}
+
 // The extra heads by port (port - 1), numbered by the first count().
 const Head2 *pvPorts[RDNA4Device::kMaxExtra] {};
 // The size each of them is lit in, or will be: what its paravirtual display is announced with.
@@ -2704,6 +2739,9 @@ int PvScanout::portOf(IOService *fb)
 {
 	(void)PvScanout::count();   // (numbers the ports)
 	if (Head2 *h = headFor(fb)) {
+		if (h == pvBootHead)
+			return 0;
+
 		for (uint32_t i = 0; i < pvPortCount; i++)
 			if (pvPorts[i] == h)
 				return static_cast<int>(i) + 1;
@@ -2711,7 +2749,7 @@ int PvScanout::portOf(IOService *fb)
 	}
 	for (const auto &e : fbTable)
 		if (e.fb == fb)
-			return e.state && e.state == bootState ? 0 : -1;
+			return e.state && e.state == bootState && !pvBootHead ? 0 : -1;
 	return -1;
 }
 
@@ -3058,9 +3096,10 @@ bool PvScanout::edid(uint32_t port, const uint8_t *&data, size_t &len)
 // cursor only when every display has one: with port 0's alone it went on drawing the pointer into the frames (2026-11-18).
 static RDNA4Device *pvCursorDevice(uint32_t port, Head2 *&extra)
 {
-	extra = port ? pvHead(port) : nullptr;
+	// (port 0 on macOS's own displays: the head that took the boot display over, if one did; not tried as a paravirtual display)
+	extra = port || !pvHeads ? pvHead(port) : nullptr;
 
-	if (port == 0)
+	if (port == 0 && !extra)
 		return !pvBootHead && bootState && bootState->dev.supportsHardwareCursor() ? &bootState->dev : nullptr;
 
 	return extra && extra->connected && extra->dev && extra->dev->supportsHardwareCursor() ? extra->dev : nullptr;

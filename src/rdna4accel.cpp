@@ -194,14 +194,36 @@ public:
 			litFirst = true;
 			IOService *gpu = RDNA4AccelCensus::gpu();
 			IORegistryIterator *it = gpu ? IORegistryIterator::iterateOver(gpu, gIOServicePlane, kIORegistryIterateRecursively) : nullptr;
-			while (IORegistryEntry *e = it ? it->getNextObject() : nullptr)
-				if (e->metaCast("IOFramebuffer") && RDNA4Accel::showsFramebuffer(e)) {
-					rdna4Log("AMDRadeonRDNA4: accel: display machine: framebuffer %s 0x%llx (lit) first\n", e->getName(), e->getRegistryEntryID());
+			// Among them the ones with a display first: the boot framebuffer whose monitor a head took over (boot4k) stays shown
+			// (hidden, the heads lit after their open never got a display in WindowServer, 2026-11-28: the controller's connection
+			// changes seem to reach it through its first framebuffer), but has none, and must not take a display's place among
+			// the pipes.
+			for (int pass = 0; pass < 2; pass++) {
+				while (IORegistryEntry *e = it ? it->getNextObject() : nullptr) {
+					if (!e->metaCast("IOFramebuffer") || !RDNA4Accel::showsFramebuffer(e) || hasDisplay(e) != !pass)
+						continue;
+
+					rdna4Log("AMDRadeonRDNA4: accel: display machine: framebuffer %s 0x%llx (%s) first\n", e->getName(),
+					         e->getRegistryEntryID(), pass ? "shown, no display" : "lit");
 					super::found_framebuffer(static_cast<IOFramebuffer *>(e));
 				}
+
+				if (it)
+					it->reset();
+			}
 			OSSafeReleaseNULL(it);
 		}
 		return super::found_framebuffer(fb);
+	}
+	// Whether a shown framebuffer is a head with a display (its port known), not only shown
+	static bool hasDisplay(IORegistryEntry *e)
+	{
+#ifdef AMDRadeonRDNA4_PVGPU
+		return PvScanout::portOf(OSDynamicCast(IOService, e)) >= 0;
+#else
+		(void)e;
+		return true;
+#endif
 	}
 	bool litFirst = false;
 	using super = IOAccelDisplayMachine;
