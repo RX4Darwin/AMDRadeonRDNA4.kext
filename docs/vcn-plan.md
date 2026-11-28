@@ -1,0 +1,57 @@
+# Hardware video decode and encode (VCN), plan
+
+Status, 2026-11-28: nothing written yet. This is the survey and the first steps. Goal: VideoToolbox's hardware decode (H.264,
+HEVC, then AV1 and VP9) and encode (H.264, HEVC) on the card, so Safari, QuickTime, Music videos and apps that ask for hardware
+encode get it.
+
+## What the card has
+
+- Navi 48 has VCN 5.0.0 (plus JPEG 5.0.0). Linux drives it in `amdgpu/vcn_v5_0_0.c` through one "unified queue" ring per instance,
+  as VCN 4 does. The firmware is `vcn_5_0_0.bin`, loaded through the PSP like the other firmware the kext already loads. It is
+  not in our `lib/linux-firmware` sparse checkout yet, and neither is the Linux VCN source in `lib/linux`.
+- Mesa builds the commands: `radeonsi`'s `radeon_vcn_dec.c` / `radeon_vcn_enc*.c`, and RADV's Vulkan Video (`radv_video*.c`),
+  which covers VCN 5 decode (H.264, H.265, AV1, VP9) and encode (H.264, H.265, AV1). We already run RADV on the card
+  (docs/vulkan-port.md), so its video code is the nearest working driver for these commands.
+
+## What macOS has (Tahoe 26.6.2 on the rig)
+
+- **AMD's own path:** `AMDRadeonVADriver2.bundle` (7.1.6) is still shipped. AMDRadeonX6000.kext's Navi personalities (Navi 10 to
+  23) publish `IOGVACodec` = `AMDVCN2`, `IOVARendererID` = 16908288 and `IOGVA*DecodeCapabilities` / `EncodeCapabilities`, and
+  AppleGVA picks the VA driver from those. The VA driver then talks to the X6000 accelerator: the shared user client's
+  `CreateVcnContext` / `RemoveVcnContext` (selectors 263-264, docs/metal-spike.md) and the video context (user-client type 0x100,
+  selector table not decoded). Its commands are for VCN 2/3.
+- **Apple's paravirtual path:** `AppleVideoToolboxParavirtualization.kext` matches a virtio PCI device `106b:1a03` (through
+  AppleVirtIO's PCI transport) and depends on `AppleParavirtIOSurface`. In a VM the guest's VideoToolbox sessions are carried over
+  virtio to the host, which decodes them with its own VideoToolbox. The host side is in Virtualization.framework.
+- `MediaExtension` decoders (macOS 15+) are app extensions that apps opt into. They do not replace the built-in H.264/HEVC
+  decoders, so they are no route to system-wide hardware decode.
+
+## Routes
+
+**1. AMD's VA driver on our accelerator.** We publish AMD's `IOGVA*` properties and answer the VA driver's VCN context and
+submission calls, translating its VCN 3-era decode commands into VCN 5 unified-queue submissions. The decode messages
+(`rdecode`) are largely shared between VCN 3 and 5. For: the user-space side is AMD's finished driver, with every codec it knows.
+Against: the kext interface is undocumented and has to be read out of AMDRadeonX6000 and the VA bundle (the route A problem from
+docs/metal-spike.md on a smaller scale), and encode's firmware interface changed more between VCN 3 and 5 than decode's.
+
+**2. Apple's paravirtual VideoToolbox on a device of ours.** The kext publishes a virtio device `106b:1a03`, as it does the
+paravirtual GPU nub, and serves the queue's requests with a user-space daemon that decodes and encodes with RADV's Vulkan Video
+on the card, writing into the sessions' IOSurfaces. For: Mesa's maintained VCN 5 code does the hardware part, and the
+techniques (a fake PCI nub, a root helper) are ones the project already uses. Against: the virtio protocol is private (read it
+from the guest kext and Virtualization.framework's host side), we would emulate a virtio PCI transport (capabilities, queues,
+notifications), and what codecs the guest offers is Apple's choice.
+
+Not a route: MediaExtension (above).
+
+## Steps
+
+0. **VCN 5 on the card (common to both routes).** Add `vcn_5_0_0.bin` and Linux's `vcn_v5_0_0.c` / VCN 5 register headers to the
+   sparse checkouts. Then in the kext: load the firmware through the PSP, power VCN up through the SMU, set up the unified queue
+   and its fence, and map it for a client VMID. Test: RADV decodes one H.264 frame through Vulkan Video with our winsys (the
+   winsys gets a video queue), compared with a software decode.
+1. **Read both private interfaces** far enough to pick a route: the VA driver's calls into AMDRadeonX6000 (selectors and
+   submission layout), and the virtio-VT message set (guest kext plus host framework). Write the findings here, then decide.
+2. Decode on the chosen route: H.264 and HEVC in QuickTime and Safari; then AV1 and VP9.
+3. Encode: H.264 and HEVC (VideoToolbox's hardware encoder, e.g. QuickTime export and screen recording).
+
+Needs the rig for step 0 on: video files to decode and someone to look at the result for step 2.
