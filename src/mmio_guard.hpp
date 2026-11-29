@@ -19,4 +19,11 @@ constexpr bool validRegisterRead32(unsigned long long length, unsigned int byteO
 	       static_cast<unsigned long long>(byteOffset) <= length - sizeof(unsigned int);
 }
 
+// Validate a register addressed as a dword index without multiplying the index
+// by four in its original 32-bit type.
+constexpr bool validRegisterDword32(unsigned long long length, unsigned int dwordOffset) noexcept {
+	return validRegisterAperture(length) &&
+	       static_cast<unsigned long long>(dwordOffset) < length / sizeof(unsigned int);
+}
+
 } // namespace RDNA4
