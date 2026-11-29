@@ -359,7 +359,12 @@ $(HOST)/test-gputimeline: test/test-gputimeline.cpp src/gputimeline.cpp src/gput
 check-isa:
 	bash test/check-isa.sh
 
-test: $(ATOMDUMP) $(PVSTREAM_TEST) $(PVDRAW_TEST) $(FSR1_TEST) $(DMUBLOAD_TEST) $(DSC_TEST) $(HOST)/test-gfx12tri $(HOST)/test-gfx12tricol $(HOST)/test-w12k-pm4 $(HOST)/test-gputimeline
+MMIO_GUARD_TEST = $(HOST)/mmio-guard-test
+$(MMIO_GUARD_TEST): test/test-mmio-guard.cpp src/mmio_guard.hpp
+	@mkdir -p $(HOST)
+	$(CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -Isrc -o $@ test/test-mmio-guard.cpp
+
+test: $(ATOMDUMP) $(PVSTREAM_TEST) $(PVDRAW_TEST) $(FSR1_TEST) $(DMUBLOAD_TEST) $(DSC_TEST) $(HOST)/test-gfx12tri $(HOST)/test-gfx12tricol $(HOST)/test-w12k-pm4 $(HOST)/test-gputimeline $(MMIO_GUARD_TEST)
 	@if [ -f $(ROM) ]; then echo "$(ATOMDUMP) $(ROM)"; $(ATOMDUMP) $(ROM); else echo "$(ATOMDUMP)   (no $(ROM))"; $(ATOMDUMP); fi
 	$(PVSTREAM_TEST)
 	$(PVDRAW_TEST)
@@ -371,6 +376,7 @@ test: $(ATOMDUMP) $(PVSTREAM_TEST) $(PVDRAW_TEST) $(FSR1_TEST) $(DMUBLOAD_TEST) 
 	$(HOST)/test-w12k-pm4
 	$(HOST)/test-gputimeline
 	python3 -I tools/rig/gpu-timeline.py --selftest
+	$(MMIO_GUARD_TEST)
 	sh test/test-efi.sh
 	bash test/check-isa.sh
 
