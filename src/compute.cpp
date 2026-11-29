@@ -2570,7 +2570,7 @@ bool RDNA4Compute::gcHubFlush() {
 		// rdGc returns kBad (all ones) when the MMIO read fails. Since that
 		// sentinel has bit 0 set, testing the bit alone would mistake an
 		// inaccessible invalidation engine for a completed TLB flush.
-		if (value != kBad && (value & 1))
+		if (GpuVm::invalidateAcknowledged(value, 1u))
 			return true;
 		IODelay(10);
 	}
@@ -2586,7 +2586,7 @@ bool RDNA4Compute::gcHubFlush() {
 	bool engine0Ack = false;
 	for (uint32_t us = 0; us < 10000; us += 10) {
 		a0 = rdGc(ack0);
-		if (a0 != kBad && (a0 & 1)) {
+		if (GpuVm::invalidateAcknowledged(a0, 1u)) {
 			engine0Ack = true;
 			break;
 		}
