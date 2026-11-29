@@ -4444,10 +4444,15 @@ void RDNA4Compute::rtRelease(const void *owner) {
 		 * live object leaves untouched PDEs/PTEs behind, so clear the complete
 		 * image before releasing the VMID or its backing VRAM. */
 		rdna4Step("rtRelease: clearing the page table in VRAM (vmTableSync)");
-		bzero(c->tableShadow, kVmTableBytes);
-		const bool tableCleared = vmTableSync(*c, 0, kVmTableBytes);
-		if (!tableCleared)
-			RLOG("vmid %u: page-table teardown clear failed; retaining VRAM backing", c->vmid);
+		bool tableCleared = false;
+		if (ownedVmidsReleased) {
+			bzero(c->tableShadow, kVmTableBytes);
+			tableCleared = vmTableSync(*c, 0, kVmTableBytes);
+			if (!tableCleared)
+				RLOG("vmid %u: page-table teardown clear failed; retaining VRAM backing", closingVmid);
+		} else {
+			RLOG("vmid %u: page-table clear skipped because VMID retirement was not confirmed; retaining backing", closingVmid);
+		}
 		rdna4Step("rtRelease: TLB invalidate");
 		bool contextDisabled = ownedVmidsReleased;
 		bool invalidated = ownedVmidsReleased;
