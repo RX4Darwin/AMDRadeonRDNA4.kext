@@ -1,10 +1,12 @@
-// vtdecode: decode an H.264 Annex B file through VideoToolbox and write the frames as raw NV12, to compare with a CPU
-// decode (docs/vcn-plan.md). With "hw" the session requires the hardware decoder (fails without one); without it VideoToolbox
-// picks, and the log says which it used.
+// vtdecode: decode a video file through VideoToolbox and write the frames as raw NV12, to compare with a CPU decode
+// (docs/vcn-plan.md). An .h264 file is read as Annex B; anything else (an .mp4 with H.264, HEVC or VP9) through AVFoundation,
+// whose compressed samples go to VideoToolbox unchanged. With "hw" the session requires a hardware decoder (fails without one);
+// without it VideoToolbox picks, and the log says which it used.
 //
-//   clang -fobjc-arc -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework CoreFoundation \
-//         -o vtdecode vtdecode.m
-//   vtdecode clip.h264 out.nv12 [hw]
+//   clang -fobjc-arc -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework AVFoundation \
+//         -framework Foundation -o vtdecode vtdecode.m
+//   vtdecode clip.mp4 out.nv12 [hw]
+#import <AVFoundation/AVFoundation.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
 #import <Foundation/Foundation.h>
@@ -22,6 +24,9 @@ static void decoded(void *ref, void *frameRef, OSStatus status, VTDecodeInfoFlag
 	}
 	CVPixelBufferLockBaseAddress(image, kCVPixelBufferLock_ReadOnly);
 	const size_t w = CVPixelBufferGetWidth(image), h = CVPixelBufferGetHeight(image);
+	if (!frames)
+		fprintf(stderr, "vtdecode: frames of %zux%zu, pixel format %.4s\n", w, h,
+		        (char *)&(FourCharCode){ CFSwapInt32HostToBig(CVPixelBufferGetPixelFormatType(image)) });
 	for (size_t plane = 0; plane < 2; plane++) {
 		const uint8_t *base = CVPixelBufferGetBaseAddressOfPlane(image, plane);
 		const size_t stride = CVPixelBufferGetBytesPerRowOfPlane(image, plane), rows = plane ? h / 2 : h;
@@ -32,17 +37,8 @@ static void decoded(void *ref, void *frameRef, OSStatus status, VTDecodeInfoFlag
 	frames++;
 }
 
-int main(int argc, char **argv) {
-	if (argc < 3) {
-		fprintf(stderr, "usage: vtdecode in.h264 out.nv12 [hw]\n");
-		return 2;
-	}
-	NSData *file = [NSData dataWithContentsOfFile:@(argv[1])];
-	const bool hw = argc > 3 && !strcmp(argv[3], "hw");
-	if (!file || !(out = fopen(argv[2], "wb")))
-		return 2;
-
-	// Annex B: NAL units after 00 00 01 start codes.
+// Annex B H.264: the format from the first SPS and PPS, one length-prefixed sample per slice NAL unit.
+static CMVideoFormatDescriptionRef annexB(NSData *file, NSMutableArray *samples) {
 	const uint8_t *p = file.bytes;
 	const size_t n = file.length;
 	NSMutableArray<NSData *> *nals = [NSMutableArray array];
@@ -61,7 +57,6 @@ int main(int argc, char **argv) {
 	}
 	if (start != SIZE_MAX && start < n)
 		[nals addObject:[NSData dataWithBytes:p + start length:n - start]];
-
 	NSData *sps = nil, *pps = nil;
 	for (NSData *nal in nals) {
 		const uint8_t type = ((const uint8_t *)nal.bytes)[0] & 0x1f;
@@ -70,33 +65,13 @@ int main(int argc, char **argv) {
 		if (type == 8 && !pps)
 			pps = nal;
 	}
-	if (!sps || !pps) {
-		fprintf(stderr, "vtdecode: no SPS/PPS\n");
-		return 1;
-	}
+	if (!sps || !pps)
+		return NULL;
 	const uint8_t *sets[2] = { sps.bytes, pps.bytes };
 	const size_t sizes[2] = { sps.length, pps.length };
 	CMVideoFormatDescriptionRef format = NULL;
-	OSStatus st = CMVideoFormatDescriptionCreateFromH264ParameterSets(NULL, 2, sets, sizes, 4, &format);
-	if (st) {
-		fprintf(stderr, "vtdecode: format description: %d\n", (int)st);
-		return 1;
-	}
-	NSDictionary *spec = hw ? @{ (id)kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder : @YES }
-	                        : @{ (id)kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder : @YES };
-	NSDictionary *attrs = @{ (id)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) };
-	VTDecompressionOutputCallbackRecord cb = { decoded, NULL };
-	VTDecompressionSessionRef session = NULL;
-	st = VTDecompressionSessionCreate(NULL, format, (__bridge CFDictionaryRef)spec, (__bridge CFDictionaryRef)attrs, &cb, &session);
-	if (st) {
-		fprintf(stderr, "vtdecode: session (%s): %d\n", hw ? "hardware required" : "any decoder", (int)st);
-		return 1;
-	}
-	CFBooleanRef usingHw = NULL;
-	VTSessionCopyProperty(session, kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder, NULL, &usingHw);
-	fprintf(stderr, "vtdecode: session made, hardware decoder: %s\n", usingHw == kCFBooleanTrue ? "yes" : "no");
-
-	// One sample per coded picture: the slice NAL units (types 1 and 5), each length-prefixed.
+	if (CMVideoFormatDescriptionCreateFromH264ParameterSets(NULL, 2, sets, sizes, 4, &format))
+		return NULL;
 	for (NSData *nal in nals) {
 		const uint8_t type = ((const uint8_t *)nal.bytes)[0] & 0x1f;
 		if (type != 1 && type != 5)
@@ -110,11 +85,68 @@ int main(int argc, char **argv) {
 		CMBlockBufferCreateWithMemoryBlock(NULL, buf, len, kCFAllocatorMalloc, NULL, 0, len, 0, &block);
 		CMSampleBufferRef sample = NULL;
 		CMSampleBufferCreateReady(NULL, block, format, 1, 0, NULL, 1, &len, &sample);
-		st = VTDecompressionSessionDecodeFrame(session, sample, 0, NULL, NULL);
+		[samples addObject:(__bridge_transfer id)sample];
+		CFRelease(block);
+	}
+	return format;
+}
+
+// A container AVFoundation reads: the video track's format and its samples, still compressed.
+static CMVideoFormatDescriptionRef container(NSString *path, NSMutableArray *samples) {
+	AVAsset *asset = [AVAsset assetWithURL:[NSURL fileURLWithPath:path]];
+	AVAssetTrack *track = [asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
+	if (!track)
+		return NULL;
+	NSError *error = nil;
+	AVAssetReader *reader = [AVAssetReader assetReaderWithAsset:asset error:&error];
+	AVAssetReaderTrackOutput *output = [AVAssetReaderTrackOutput assetReaderTrackOutputWithTrack:track outputSettings:nil];
+	[reader addOutput:output];
+	if (![reader startReading])
+		return NULL;
+	for (CMSampleBufferRef s; (s = [output copyNextSampleBuffer]);) {
+		if (CMSampleBufferGetNumSamples(s) && CMSampleBufferGetDataBuffer(s))   // not the reader's markers
+			[samples addObject:(__bridge id)s];
+		CFRelease(s);
+	}
+	return (CMVideoFormatDescriptionRef)CFRetain((__bridge CFTypeRef)track.formatDescriptions.firstObject);
+}
+
+int main(int argc, char **argv) {
+	if (argc < 3) {
+		fprintf(stderr, "usage: vtdecode in.{h264,mp4} out.nv12 [hw]\n");
+		return 2;
+	}
+	const bool hw = argc > 3 && !strcmp(argv[3], "hw");
+	NSString *path = @(argv[1]);
+	NSMutableArray *samples = [NSMutableArray array];
+	CMVideoFormatDescriptionRef format = [path.pathExtension isEqualToString:@"h264"]
+	                                         ? annexB([NSData dataWithContentsOfFile:path], samples)
+	                                         : container(path, samples);
+	if (!format || !(out = fopen(argv[2], "wb"))) {
+		fprintf(stderr, "vtdecode: cannot read %s\n", argv[1]);
+		return 2;
+	}
+	const FourCharCode codec = CMFormatDescriptionGetMediaSubType(format);
+	NSDictionary *spec = hw ? @{ (id)kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder : @YES }
+	                        : @{ (id)kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder : @YES };
+	NSDictionary *attrs = @{ (id)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) };
+	VTDecompressionOutputCallbackRecord cb = { decoded, NULL };
+	VTDecompressionSessionRef session = NULL;
+	OSStatus st = VTDecompressionSessionCreate(NULL, format, (__bridge CFDictionaryRef)spec, (__bridge CFDictionaryRef)attrs, &cb,
+	                                           &session);
+	if (st) {
+		fprintf(stderr, "vtdecode: %.4s session (%s): %d\n", (char *)&(FourCharCode){ CFSwapInt32HostToBig(codec) },
+		        hw ? "hardware required" : "any decoder", (int)st);
+		return 1;
+	}
+	CFBooleanRef usingHw = NULL;
+	VTSessionCopyProperty(session, kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder, NULL, &usingHw);
+	fprintf(stderr, "vtdecode: %.4s, %lu samples, hardware decoder: %s\n", (char *)&(FourCharCode){ CFSwapInt32HostToBig(codec) },
+	        (unsigned long)samples.count, usingHw == kCFBooleanTrue ? "yes" : "no");
+	for (id sample in samples) {
+		st = VTDecompressionSessionDecodeFrame(session, (__bridge CMSampleBufferRef)sample, 0, NULL, NULL);
 		if (st)
 			fprintf(stderr, "vtdecode: decode: %d\n", (int)st), errors++;
-		CFRelease(sample);
-		CFRelease(block);
 	}
 	VTDecompressionSessionWaitForAsynchronousFrames(session);
 	VTDecompressionSessionInvalidate(session);

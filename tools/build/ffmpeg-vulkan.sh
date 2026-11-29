@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Build a small ffmpeg for the card's machines (x86_64, macOS 11 and later) from the lib/FFmpeg submodule: H.264
-# decode, on the CPU or through Vulkan Video (-hwaccel vulkan), and raw output. It is the test tool for the video
-# engine (docs/vcn-plan.md): the same clip decoded both ways must give the same frames. ffmpeg opens the Vulkan
+# Build a small ffmpeg for the card's machines (x86_64, macOS 11 and later) from the lib/FFmpeg submodule: H.264, H.265,
+# VP9 and AV1 decode, on the CPU or through Vulkan Video (-hwaccel vulkan), and raw output. It is the test tool for the
+# video engine (docs/vcn-plan.md): the same clip decoded both ways must give the same frames. ffmpeg opens the Vulkan
 # loader itself when it runs (libvulkan.dylib beside it or on DYLD_LIBRARY_PATH: `make vkcube` builds Khronos's),
 # so only the headers are needed here, from lib/Mesa.
 #
@@ -16,8 +16,9 @@ mkdir -p "$W" && cd "$W"
 	--cc="clang -arch x86_64 -mmacosx-version-min=11.0" --extra-cflags="-I$root/lib/Mesa/include" \
 	--extra-ldflags="-arch x86_64 -mmacosx-version-min=11.0" \
 	--disable-everything --disable-autodetect --disable-doc --disable-ffplay --disable-ffprobe --disable-network \
-	--enable-vulkan --enable-hwaccel=h264_vulkan --enable-decoder=h264 --enable-parser=h264 \
-	--enable-demuxer=h264,mov --enable-muxer=rawvideo --enable-encoder=rawvideo --enable-protocol=file,pipe \
+	--enable-vulkan --enable-hwaccel=h264_vulkan,hevc_vulkan,vp9_vulkan,av1_vulkan --enable-decoder=h264,hevc,vp9,av1 \
+	--enable-parser=h264,hevc,vp9,av1 --enable-bsf=vp9_superframe_split \
+	--enable-demuxer=h264,hevc,mov,matroska,ivf --enable-muxer=rawvideo --enable-encoder=rawvideo --enable-protocol=file,pipe \
 	--enable-filter=scale,format,null,copy,hwdownload
 make -j"$(sysctl -n hw.ncpu)" ffmpeg >/dev/null
 echo "built $W/ffmpeg"
