@@ -92,8 +92,14 @@ H.264, HEVC, VP9 and AV1 decoders, each marked `VTIsParavirtualizationAware` and
 `IOAVDH264DecodeCapabilities` / `IOAVDAV1DecodeCapabilities`. In a macOS VM those keys come from Apple's paravirtual kext and
 the same plug-ins send their sessions through it to the host's VideoToolbox. So a service of ours that answers what that
 plug-in asks of the paravirtual kext would get all four codecs, H.264 and AV1 included, which route 3 cannot. What the plug-in
-sends (it is the host's VideoToolbox that decodes, so probably compressed samples and pictures, not hardware commands) is the
-next thing to read on that side.
+sends is read only so far as this: on x86 the plug-in itself opens an `AppleAVD` service (Apple's decoder hardware, a
+hardware-level user client, `kAVD_USERCLIENT_*`), and the VM case is VideoToolbox's own: it weak-links
+`VideoToolboxParavirtualizationSupport`, whose exports are a guest API (`...SetUpWithHandlers`, `...RegisterGuestUUID`,
+`...SendRawMessageToHost`) that carries VideoToolbox's serialized sessions to the host through the paravirtual driver service. So
+route 2 means impersonating that service and answering VideoToolbox's private message protocol in a daemon, IOSurface sharing
+included: more private surface than route 3, where AppleGVA hands per-frame work to our bundle inside VideoToolbox's decoder
+service and the bundle can decode with RADV in the same process. **Order: route 3 first (HEVC, VP9), route 2 afterwards for
+H.264 and AV1.**
 
 Not a route: MediaExtension (above).
 
