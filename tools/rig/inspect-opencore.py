@@ -59,7 +59,13 @@ def main() -> int:
     print("# OpenCore boot-path audit")
     print("\nGenerated from the supplied config. SMBIOS serial, MLB, board/chassis serial, UUID and ROM values are intentionally omitted.")
 
+    misc = mapping(cfg.get("Misc"))
     section("Boot arguments and platform")
+    boot = mapping(misc.get("Boot"))
+    for key in ("ShowPicker", "PickerMode", "Timeout", "HideAuxiliary", "PollAppleHotKeys", "LauncherOption"):
+        if key in boot:
+            print(f"- Misc.Boot.{key}: {text(boot[key])}")
+
     nvram = mapping(mapping(cfg.get("NVRAM")).get("Add"))
     for guid, values in nvram.items():
         values = mapping(values)
@@ -71,9 +77,10 @@ def main() -> int:
         if key in generic:
             print(f"- PlatformInfo.Generic.{key}: {text(generic[key])}")
 
-    security = mapping(mapping(cfg.get("Misc")).get("Security"))
-    if "SecureBootModel" in security:
-        print(f"- Misc.Security.SecureBootModel: {text(security['SecureBootModel'])}")
+    security = mapping(misc.get("Security"))
+    for key in ("SecureBootModel", "Vault", "ScanPolicy", "DmgLoading", "AllowSetDefault", "ExposeSensitiveData"):
+        if key in security:
+            print(f"- Misc.Security.{key}: {text(security[key])}")
 
     section("ACPI")
     acpi = mapping(cfg.get("ACPI"))
@@ -92,6 +99,11 @@ def main() -> int:
                         detail = text(value)
                         length = f" (length={len(value)})" if isinstance(value, (bytes, bytearray)) else ""
                         print(f"    - {key}: {detail}{length}")
+
+    booter = mapping(cfg.get("Booter"))
+    section("Booter quirks")
+    for key, value in sorted(mapping(booter.get("Quirks")).items()):
+        print(f"- Booter.Quirks.{key}: {text(value)}")
 
     kernel = mapping(cfg.get("Kernel"))
     section("Kernel patches")
@@ -129,14 +141,23 @@ def main() -> int:
     for key in sorted(quirks):
         print(f"- {key}: {text(quirks[key])}")
 
-    section("UEFI and PCI-related settings")
+    section("UEFI drivers and settings")
     uefi = mapping(cfg.get("UEFI"))
+    if "ConnectDrivers" in uefi:
+        print(f"- UEFI.ConnectDrivers: {text(uefi['ConnectDrivers'])}")
+    drivers = list_section("UEFI.Drivers", uefi.get("Drivers", []))
+    for index, driver in enumerate(drivers):
+        if isinstance(driver, dict):
+            print(
+                f"- UEFI.Drivers[{index}]: {text(driver.get('Path', '(no path)'))} | "
+                f"Enabled={text(driver.get('Enabled', '(missing)'))} | "
+                f"LoadEarly={text(driver.get('LoadEarly', '(missing)'))}"
+            )
+
     for group in ("Quirks", "APFS"):
         values = mapping(uefi.get(group))
         for key in sorted(values):
-            key_text = str(key)
-            if any(term in key_text.lower() for term in ("pci", "bar", "memory", "connect", "driver", "protocol")) or group == "APFS":
-                print(f"- UEFI.{group}.{key_text}: {text(values[key])}")
+            print(f"- UEFI.{group}.{key}: {text(values[key])}")
     print("- Above-4G Decoding and Resizable BAR firmware toggles are motherboard BIOS settings, not OpenCore plist keys.")
 
     section("Device properties")
