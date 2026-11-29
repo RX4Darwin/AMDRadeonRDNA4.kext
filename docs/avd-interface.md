@@ -93,6 +93,36 @@ How AppleGVA picks the decode function (stripped code at 0x7ffa0c5ae218 in the e
 the functions for kind 1 and sub-kind 0x400 (its codec 0x20: HEVC, no buddy check), 0x800 (0x40), 0x1000 (0x80), 0x8 or 0x200
 with a kind-0x10 buddy (8), 0x10 with a buddy (0x10), 0x40 or 0x2 with a buddy (2).
 
+### Which entry AppleGVA's HEVC decoder takes
+
+Not 0x400: `createDecoderFunctionInfo` (AppleGVA, after asking `GetDriverParameter` for id 14) passes its codec value 0x40 to the
+function finder, which wants kind 1, sub-kind **0x800** (AMD's entry 5), then that entry's input format `'rawb'` and the output
+format it will ask for (`'NV12'`, or `'420v'` read as `NV12`). With only a 0x400 entry it fails as "Couldn't set the stream
+resolution".
+
+## The session (read 2026-11-29 by answering AppleGVA step by step on the rig)
+
+Order of calls for a hardware HEVC session (VTDecoderXPCService): `AVD_CreateAVDAccelerator`, `CreateDriver`,
+`AllocateBitstreamBufferPool`, `GetDriverParameter` (id 14), `CreateContexts`, then per frame `ScheduleAVDCommands` and
+`QueryAVDCommandStatus`; at the end `FreeBitstreamBufferPool`, `DeleteContexts`, `DeleteDriver`, `AVD_DestroyAVDAccelerator`.
+AppleGVA asks for no pixel buffer pool: it owns the output surfaces.
+
+- **CreateDriver**`(void **driver, AVD_DriverCreate *)`: the driver handle out.
+- **AllocateBitstreamBufferPool**`(driver, info)`: `info` = {`uint32` kind (0 or 0x16: pool 0, 5: pool 1), `uint32` size at 8
+  (24 MiB for 1280x720 HEVC), fourcc `'rawb'` at 0xc, `uint32` count at 0x14 (1 to 32), at 0x18 an array the driver fills with
+  each buffer's CPU address}; AppleGVA writes the bitstream into them (AMD: GPU-visible "AGP" memory).
+- **GetDriverParameter**`(driver, list)`: `list` = {`uint32` count; {`uint32` id; `void *value`} *params}. AMD answers id 1 (two
+  hardware words), 2 and 8 (content-protection key exchange), 9 (`{kind, sub, engine}` in, the function's bandwidth out at 0xc;
+  1 if absent), 13 (`uint32` decoder bandwidth limit: the engine's units x 0x5a000), 14 (`value` = the capability data); others
+  1 (unsupported).
+- **CreateContexts**`(driver, init)`: `init` = {`AVD_DriverContextInfo *info`; out: the capability data}; `info` = {`uint32`
+  count; `AVD_FunctionInfo **functions`; out: `void **contexts`}. An `AVD_FunctionInfo` (1280x720 HEVC): kind 1 at 0, sub-kind
+  0x800 at 8, engine 4 at 0x10, `uint32` 41472000 at 0x18 (width x height x 45: the throughput asked for), width 0x20, height
+  0x24, `{'rawb', 1}` at 0x28, `{'NV12', 1}` at 0x30, pointers at 0x50 and 0x60.
+
+With these answered and the two per-frame calls doing nothing, VideoToolbox reports the session as hardware-accelerated and
+delivers 8 frames for an 8-frame clip (their contents not decoded).
+
 ## Decoding (to be read)
 
 AMD's per-codec decode processors (`AvdAvcDecDataProcessor`, `AvdHevcDecDataProcessor`, `AvdVcn*DecDataProcessor`) take

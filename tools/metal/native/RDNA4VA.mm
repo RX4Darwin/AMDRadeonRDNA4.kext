@@ -5,6 +5,7 @@
 // without doing anything, to see what AppleGVA calls with what.
 #import <Foundation/Foundation.h>
 #include <dlfcn.h>
+#include <execinfo.h>
 #include <mach/mach.h>
 #include <os/log.h>
 
@@ -25,6 +26,20 @@ static void dump(const char *what, uint64_t p, size_t n = 64) {
 		for (size_t i = 0; i < 64 && at + i < n; i++)
 			snprintf(hex + 2 * i, 3, "%02x", b[at + i]);
 		os_log_error(va_log(), "rdna4va: %{public}s +0x%zx -> %{public}s", what, at, hex);
+	}
+}
+
+// Who called: the first few return addresses as image + offset (static addresses in the extracted image = its base + offset).
+static void callers(const char *what) {
+	void *frames[8];
+	const int n = backtrace(frames, 8);
+	for (int i = 1; i < n; i++) {
+		Dl_info info {};
+		if (dladdr(frames[i], &info) && info.dli_fname) {
+			const char *name = strrchr(info.dli_fname, '/');
+			os_log_error(va_log(), "rdna4va: %{public}s caller %d: %{public}s+0x%lx", what, i, name ? name + 1 : info.dli_fname,
+			             static_cast<unsigned long>(reinterpret_cast<uintptr_t>(frames[i]) - reinterpret_cast<uintptr_t>(info.dli_fbase)));
+		}
 	}
 }
 
@@ -52,12 +67,21 @@ struct Function {
 };
 static_assert(sizeof(Function) == 0x438 && __builtin_offsetof(Function, outCount) == 0x22c &&
               __builtin_offsetof(Function, buddy) == 0x430, "Function");
+// AMD's block is AvdCapability + 8 .. + 0x490; AppleGVA reads past the four header fields, so ours has the same size: AMD's
+// accelerator's status record at 0x20 (0x68 bytes), each engine's throughput in units of 0x5a000 at 0x88 (what
+// GetDecoderBandwidthLimit reports, multiplied back), its load in percent at 0xb8 (AMD: AvdCapability::refreshCapabilityList).
 struct Capabilities {
 	uint32_t   engineCount, pad0;
 	Engine   **engines;
 	uint32_t   functionCount, pad1;
 	Function **functions;
+	uint8_t    status[0x68];
+	uint64_t   units[6];
+	uint32_t   loadPercent[6];
+	uint8_t    rest[0x490 - 8 - 0xd0];
 };
+static_assert(__builtin_offsetof(Capabilities, units) == 0x88 && __builtin_offsetof(Capabilities, loadPercent) == 0xb8 &&
+              sizeof(Capabilities) == 0x488, "Capabilities");
 struct Caps {   // AVD_CreateAVDAccelerator's third argument, 0x128 bytes
 	uint32_t      renderer, zero;
 	Capabilities *capabilities;
@@ -82,14 +106,22 @@ void fillCapabilities() {
 	engine.bandwidth = kBandwidth;
 	hevc = Function {};
 	hevc.kind = 1;
-	hevc.sub = 0x400;
+	hevc.sub = 0x800;   // AppleGVA's HEVC decoder looks for this one (createDecoderFunctionInfo passes its codec 0x40): AMD's entry 5
 	hevc.engine = 4;
 	hevc.bandwidth = hevc.bandwidth2 = kBandwidth;
 	hevc.inCount = 1;
 	hevc.in[0] = { fourcc("rawb"), 1 };
-	hevc.outCount = 1;
+	hevc.outCount = 4;   // AMD's for entry 5: 8-bit NV12, its full-range twin, and their 10-bit forms
 	hevc.out[0] = { fourcc("NV12"), 1 };
-	capabilities = { 1, 0, engineList, 1, 0, functionList };
+	hevc.out[1] = { fourcc("x420"), 1 };
+	hevc.out[2] = { fourcc("420f"), 1 };
+	hevc.out[3] = { fourcc("xf20"), 1 };
+	capabilities = Capabilities {};
+	capabilities.engineCount = 1;
+	capabilities.engines = engineList;
+	capabilities.functionCount = 1;
+	capabilities.functions = functionList;
+	capabilities.units[0] = kBandwidth / 0x5a000;
 }
 
 // The accelerator object: the driver's state, then the function table (docs/avd-interface.md).
@@ -113,6 +145,68 @@ struct BitstreamPoolInfo { uint32_t kind, pad0, bytes, fourcc, unknown, count; v
 struct BitstreamPool { uint32_t bytes, count; void *buffers[32]; };
 BitstreamPool bitstreamPools[2];
 
+// AVD_DriverParamList: a count, then an array of {uint32 id; void *value} (AMD: AvdVAInterface::GetDriverParameter). AMD answers
+// 1 (two hardware words), 2 and 8 (content-protection key exchange), 9 (function availability), 13 (decoder bandwidth limit) and
+// 14 (the capability data); any other id is unsupported (1).
+struct DriverParam { uint32_t id, pad; void *value; };
+struct DriverParamList { uint32_t count, pad; DriverParam *params; };
+struct FunctionAvailability { uint32_t kind, sub, engine, bandwidth; };
+
+uint64_t getDriverParameters(uint64_t listAddress) {
+	auto *list = reinterpret_cast<DriverParamList *>(listAddress);
+	if (!list || !list->params)
+		return 5;
+	for (uint32_t i = 0; i < list->count; i++) {
+		DriverParam &p = list->params[i];
+		os_log_error(va_log(), "rdna4va: driver parameter %u (value %p)", p.id, p.value);
+		dump("driver parameter value", reinterpret_cast<uint64_t>(p.value), 32);
+		switch (p.id) {
+		case 9: {
+			auto *a = static_cast<FunctionAvailability *>(p.value);
+			if (a->kind != hevc.kind || a->sub != hevc.sub || a->engine != hevc.engine) {
+				a->bandwidth = 0;
+				return 1;
+			}
+			a->bandwidth = static_cast<uint32_t>(hevc.bandwidth);
+			break;
+		}
+		case 13:
+			*static_cast<uint32_t *>(p.value) = static_cast<uint32_t>(kBandwidth / 0x5a000 * 0x5a000);
+			break;
+		case 14:
+			p.value = &capabilities;
+			break;
+		default:
+			return 1;
+		}
+	}
+	return 0;
+}
+
+// AVD_DriverContextInit: {AVD_DriverContextInfo *info; out: the capability data}; the info: {uint32 count; AVD_FunctionInfo
+// **functions; out: void **contexts}, one context per function (AMD: AvdVAInterface::CreateContexts). An AVD_FunctionInfo gives
+// AMD's CreateDecoder the 32-bit values at 0x20 and 0x24 (the size), 0x18 and 0x10.
+struct ContextInfo { uint32_t count, pad; void **functions; void **contexts; };
+struct ContextInit { ContextInfo *info; void *capabilities; };
+struct Context { uint32_t width, height, at18, at10; };
+
+uint64_t createContexts(uint64_t initAddress) {
+	auto *init = reinterpret_cast<ContextInit *>(initAddress);
+	if (!init || !init->info)
+		return 5;
+	ContextInfo *info = init->info;
+	for (uint32_t i = 0; i < info->count; i++) {
+		auto *f = static_cast<const uint8_t *>(info->functions[i]);
+		dump("function info", reinterpret_cast<uint64_t>(f), 128);
+		auto *c = new Context { *reinterpret_cast<const uint32_t *>(f + 0x20), *reinterpret_cast<const uint32_t *>(f + 0x24),
+		                        *reinterpret_cast<const uint32_t *>(f + 0x18), *reinterpret_cast<const uint32_t *>(f + 0x10) };
+		os_log_error(va_log(), "rdna4va: context %u: %ux%u (0x18 %u, 0x10 %u)", i, c->width, c->height, c->at18, c->at10);
+		info->contexts[i] = c;
+	}
+	init->capabilities = &capabilities;
+	return 0;
+}
+
 uint64_t allocateBitstreamPool(uint64_t infoAddress) {
 	auto *info = reinterpret_cast<BitstreamPoolInfo *>(infoAddress);
 	if (!info || !info->buffers || info->count < 1 || info->count > 32 || (info->kind && info->kind != 0x16 && info->kind != 5))
@@ -133,6 +227,7 @@ uint64_t allocateBitstreamPool(uint64_t infoAddress) {
 
 template <int N> uint64_t entry(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
 	os_log_error(va_log(), "rdna4va: %{public}s(0x%llx, 0x%llx, 0x%llx, 0x%llx)", kNames[N], a0, a1, a2, a3);
+	callers(kNames[N]);
 	char what[48];
 	snprintf(what, sizeof(what), "%s arg1", kNames[N]);
 	dump(what, a1, 128);
@@ -142,6 +237,10 @@ template <int N> uint64_t entry(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t 
 		*reinterpret_cast<void **>(a0) = &driverState;
 	if (N == 5)         // AllocateBitstreamBufferPool(driver, info)
 		return allocateBitstreamPool(a1);
+	if (N == 15)        // GetDriverParameter(driver, list)
+		return getDriverParameters(a1);
+	if (N == 2)         // CreateContexts(driver, init)
+		return createContexts(a1);
 	return 0;
 }
 template <int... I> struct Table { static inline void *const entries[] = { reinterpret_cast<void *>(&entry<I>)... }; };
@@ -164,7 +263,9 @@ extern "C" __attribute__((visibility("default"))) int AVD_CreateAVDAccelerator(v
 		if (!dladdr(reinterpret_cast<void *>(&AVD_CreateAVDAccelerator), &self) || !self.dli_fname)
 			return false;
 		char flag[PATH_MAX];
-		snprintf(flag, sizeof(flag), "%s/../../Resources/rdna4va-enabled", self.dli_fname);
+		snprintf(flag, sizeof(flag), "%s", self.dli_fname);   // .../Contents/MacOS/<binary>
+		if (char *slash = strrchr(flag, '/'))
+			snprintf(slash, sizeof(flag) - static_cast<size_t>(slash - flag), "/../Resources/rdna4va-enabled");
 		return access(flag, F_OK) == 0;
 	}();
 	if (!enabled)
