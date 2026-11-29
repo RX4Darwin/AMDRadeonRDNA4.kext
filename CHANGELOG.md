@@ -12,9 +12,15 @@ otherwise). The newest version is on top. How versions and branches work is in `
 - Hardware H.264, VP9 and AV1 decoding through the driver's own VideoToolbox decoder plug-in (`docs/vcn-plan.md` route
   4), in the Metal driver bundle: it parses each stream's headers itself and decodes on the card through RADV's Vulkan
   Video. Film grain is not applied; frame size changes and superres are declined. On the rig, with the plug-in registered
-  in a test process: 6 H.264, 5 VP9 and 6 AV1 clips (8 and 10 bits, up to 4K) came out as the CPU decode's bytes. Not
-  yet: macOS's own players using it. macOS loads plug-ins from `/Library/Video/Plug-Ins` only when Apple signed them, so
-  the link the package makes there does not bring it in.
+  in a test process: 6 H.264, 5 VP9 and 6 AV1 clips (8 and 10 bits, up to 4K) came out as the CPU decode's bytes. macOS
+  loads plug-ins from `/Library/Video/Plug-Ins` only when Apple signed them, so the driver reaches macOS's players
+  another way:
+  - VP9 goes through AppleGVA, as HEVC does: with `rdna4-gva=1` the kext publishes `IOGVAXDecode` and the VA driver decodes
+    AppleGVA's VP9 frames. On the rig, 7 clips up to 4K 10-bit came out as the CPU decode's bytes, and Safari's VP9 (WebM)
+    played through it.
+  - H.264 and AV1: the Metal driver registers the decoders in each process that makes its Metal device. On the rig,
+    QuickTime Player played a 4K 10-bit AV1 clip through it. Not yet: QuickTime's H.264, which runs in VideoToolbox's
+    decoder service and gets Apple's decoder there (the CPU decodes), and Safari's AV1.
 
 - Hardware HEVC decoding for macOS's own video (VideoToolbox), with `rdna4-vcn=1 rdna4-gva=1`, off by default
   (`docs/vcn-plan.md` route 3): the Metal driver bundle is also AppleGVA's video driver and decodes on the card through RADV's

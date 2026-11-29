@@ -151,6 +151,17 @@ Not a route: MediaExtension (above).
    (`os_variant_has_internal_content`). With the bundle linked there, VP9 and AV1 sessions found no decoder (-12906), and H.264
    went to VideoToolbox's built-in "H.264 (GVA)" decoder, whose AppleGVA call into our VA driver failed (error 7, -12913).
    What still works is registering the decoders in a process (`VTRegisterVideoDecoderWithInfo`, as `vtdecode` does).
+   **Sunneva's decision (2026-11-29): VP9 through AppleGVA, H.264 and AV1 registered by the driver.** Both are done (066fbd6):
+   - VP9: the kext publishes `IOGVAXDecode`, and the VA driver serves AppleGVA's VP9 decoder (`docs/avd-interface.md` "VP9")
+     with the plug-in's VP9 decoding (`RDNA4VP9Decoder.mm`). Bit-exact on the card for 7 clips including 4K and 10-bit; Safari's
+     VP9 WebM decodes through it. QuickTime Player opens no VP9 file at all (it is not compatible, Apple's refusal).
+   - H.264 and AV1: the Metal driver registers the plug-in's decoders when it makes its device in a process, at once when
+     VideoToolbox is loaded, else when it loads. VideoToolbox then picks ours over Apple's GVA H.264 in that process. Card: vtdecode
+     (a Metal device made first) bit-exact for H.264 and AV1 up to 4K 10-bit; QuickTime plays 4K 10-bit AV1 through it.
+   - Open: (1) QuickTime's H.264 session runs out of process, in VideoToolbox's decoder service, which picks Apple's GVA H.264
+     before our driver is loaded there: that fails against our VA driver (error 7) and the CPU decodes. (2) Safari's AV1: WebKit's
+     GPU-process sandbox reads only listed IORegistry properties, so the kext's key is now `IOGVARDNA4VideoDecode` (any `IOGVA` name
+     passes); not card-run yet. Safari's `canPlayType` for AV1 is decided in the web content process, which may need more.
    Seen once: after several decoder-service crashes in a row (since fixed), VideoToolbox stopped offering the hardware HEVC
    decoder (-12906, AppleGVA never loaded) until a reboot.
 3. Encode: H.264 and HEVC (VideoToolbox's hardware encoder, e.g. QuickTime export and screen recording).

@@ -217,3 +217,25 @@ POC, or by LSBs without an MSB). Each is looked up in the remembered pictures; t
 `poc_list[k]` = its POC, and `ref_pic_set_st_curr_before` / `_after` / `lt_curr` = indices k into that list (0xff where unused).
 In Vulkan Video terms: the references are the DPB slots, and `StdVideoDecodeH265PictureInfo`'s `RefPicSetStCurrBefore`, `After`
 and `LtCurr` are the same lists (of slot indices).
+
+## VP9 (read 2026-11-29 by logging AppleGVA's commands on the rig)
+
+VideoToolbox's `AppleGVAVPXDecoder` ("VPX HW Decoder", `vp09`) needs `IOGVAXDecode` on the accelerator. On Macs only Intel's
+accelerators publish it, so Intel's VA driver (`CHAL_VP9Decoder`) is the only other VA driver with VP9 for AppleGVA. AMD's has none.
+
+- **Which function:** AppleGVA's VP9 flow creates its accelerator with codec 0x10, but looks its decode function up with codec 0x80
+  (stripped code before `"[VP9] GVA error: ailed to create context"`). The function finder answers that with kind 1, sub-kind
+  **0x1000**, no buddy. With only a sub-kind-0x10 entry, the session fails before `GetDriverParameter`.
+- **Calls:** `CreateDriver`, `AllocateBitstreamBufferPool` (one 24 MiB buffer), `CreateContexts` (the function info: kind 1, sub-kind
+  0x1000, the size at 0x20/0x24 as HEVC's), then per frame `ScheduleAVDCommands` and `QueryAVDCommandStatus`. AppleGVA asks for no
+  context or driver parameters.
+- **The command** (`AVD_CmdInfo`): kind 1 at 0, sub-kind 0x1000 at 8, engine 4 at 0x10, the context at 0x18, the decode data at
+  0x20. From the second frame on, 0x38..0x50 point at AppleGVA's reference tables, and the frame's index is at 0x58.
+- **The decode data:** at +0 a pointer to the frame's whole bitstream, one frame and not a superframe: the uncompressed header,
+  compressed header and tiles. Its size is at +8 (32 bits). Then AppleGVA's own parse of the header, which the driver can ignore.
+  The **output IOSurface** is at +0x1250 (a new one for each frame, hidden frames included: AppleGVA shows a hidden frame later
+  from it). Further IOSurfaces follow every 0x1258 bytes (+0x24b0, +0x3708, ...), AppleGVA's references.
+
+So a VA driver can decode VP9 from the bitstream alone, with its own header parser and DPB, as ours does (`RDNA4VP9Decoder.mm`).
+Found by matching each pointer's first word against an IOSurface's Objective-C class (the non-pointer isa's class bits,
+`0x00007ffffffffff8`); calling `CFGetTypeID` on a guessed pointer crashed the decoder service.
