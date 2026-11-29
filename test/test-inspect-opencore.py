@@ -43,7 +43,11 @@ def main() -> None:
                 "ChassisSerialNumber": "DO-NOT-PRINT-CHASSIS",
             },
         },
-        "Misc": {"Security": {"SecureBootModel": "Disabled"}},
+        "Misc": {
+            "Boot": {"ShowPicker": True, "Timeout": 5, "PickerMode": "Builtin"},
+            "Security": {"SecureBootModel": "Disabled", "Vault": "Optional", "ScanPolicy": 0},
+        },
+        "Booter": {"Quirks": {"AvoidRuntimeDefrag": True, "DevirtualiseMmio": False}},
         "ACPI": {
             "Add": [{"Path": "SSDT-EC.aml", "Enabled": True}],
             "Patch": [{
@@ -58,7 +62,12 @@ def main() -> None:
             "Add": [{"BundlePath": "Lilu.kext", "Enabled": True}],
             "Quirks": {"DisableIoMapper": True},
         },
-        "UEFI": {"Quirks": {"IgnoreInvalidFlexRatio": True}, "APFS": {"EnableJumpstart": True}},
+        "UEFI": {
+            "ConnectDrivers": True,
+            "Drivers": [{"Path": "OpenRuntime.efi", "Enabled": True, "LoadEarly": True, "Arguments": "DO-NOT-PRINT-DRIVER-ARGS"}],
+            "Quirks": {"IgnoreInvalidFlexRatio": True, "ReleaseUsbOwnership": True},
+            "APFS": {"EnableJumpstart": True},
+        },
         "DeviceProperties": {"Add": {"PciRoot(0x0)/Pci(0x1,0x0)": {"AAPL,slot-name": "Slot-1"}}},
     }
 
@@ -77,6 +86,13 @@ def main() -> None:
             "ccdd",
             "Lilu.kext",
             "DisableIoMapper",
+            "Booter.Quirks.AvoidRuntimeDefrag",
+            "Booter.Quirks.DevirtualiseMmio",
+            "Misc.Boot.ShowPicker",
+            "Misc.Boot.Timeout",
+            "OpenRuntime.efi",
+            "LoadEarly=true",
+            "UEFI.Quirks.ReleaseUsbOwnership",
             "AAPL,slot-name",
         ):
             assert expected in output, f"missing expected output: {expected}"
@@ -88,6 +104,7 @@ def main() -> None:
             "DO-NOT-PRINT-CHASSIS",
             "001122334455",
             "NESTED-SECRET-MUST-NOT-PRINT",
+            "DO-NOT-PRINT-DRIVER-ARGS",
         ):
             assert secret not in output, f"identity leaked: {secret}"
 
