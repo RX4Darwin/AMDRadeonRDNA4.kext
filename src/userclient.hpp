@@ -42,6 +42,8 @@ bool localClientsAllowed();
 extern RDNA4ComputeService *gComputeService;
 // A compute client for `task`, attached to the IOAccelerator `accel` it opened with type RDNA4_NATIVE_UC_TYPE (pvhooks.cpp).
 IOReturn rdna4AcceleratorClient(IOService *accel, task_t task, void *security, IOUserClient **handler);
+// The N48N (RADV) client, attached to `provider`: the compute service, or our accelerator for sandboxed processes (n48nkext.cpp).
+IOReturn n48nClient(IOService *provider, task_t task, void *security, OSDictionary *properties, IOUserClient **handler);
 
 class RDNA4ComputeClient : public IOUserClient {
 	OSDeclareDefaultStructors(RDNA4ComputeClient)

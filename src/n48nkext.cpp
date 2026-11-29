@@ -829,7 +829,7 @@ public:
 OSDefineMetaClassAndStructors(RDNA4VulkanClient, IOUserClient)
 
 bool RDNA4VulkanClient::start(IOService *provider) {
-	auto *svc = OSDynamicCast(RDNA4ComputeService, provider);
+	auto *svc = OSDynamicCast(RDNA4ComputeService, provider) ?: gComputeService;   // (the accelerator: n48nClient)
 	if (!svc || !svc->compute || !IOUserClient::start(provider)) {
 		opened = kIOReturnNotReady;
 		return false;
@@ -879,6 +879,12 @@ IOReturn RDNA4ComputeService::newUserClient(task_t owningTask, void *securityID,
 #endif
 	if (type != N48N_UC_TYPE)
 		return IOService::newUserClient(owningTask, securityID, type, properties, handler);
+	return n48nClient(this, owningTask, securityID, properties, handler);
+}
+
+// The N48N client, on the compute service or on our accelerator: a sandboxed process may open an IOAccelerator's clients only
+// ((iokit-connection "IOAccelerator"); VideoToolbox's decoder service, where the VA driver runs RADV, was refused ours, 2026-11-29).
+IOReturn n48nClient(IOService *provider, task_t owningTask, void *securityID, OSDictionary *properties, IOUserClient **handler) {
 	// Root, or the console user as the runtime's clients (rdna4-client-policy; then only kLocalCalls, in an address space of its own):
 	// Vulkan applications in windows on the accelerated desktop (docs/vulkan-port.md, "What a client may reach").
 	const bool privileged = IOUserClient::clientHasPrivilege(securityID, kIOClientPrivilegeAdministrator) == kIOReturnSuccess;
@@ -888,13 +894,13 @@ IOReturn RDNA4ComputeService::newUserClient(task_t owningTask, void *securityID,
 	if (!client)
 		return kIOReturnNoMemory;
 	client->privileged = privileged;
-	if (!client->initWithTask(owningTask, securityID, type, properties) || !client->attach(this)) {
+	if (!client->initWithTask(owningTask, securityID, N48N_UC_TYPE, properties) || !client->attach(provider)) {
 		client->release();
 		return kIOReturnNoResources;
 	}
-	if (!client->start(this)) {
+	if (!client->start(provider)) {
 		const IOReturn why = client->opened;
-		client->detach(this);
+		client->detach(provider);
 		client->release();
 		return why != kIOReturnSuccess ? why : kIOReturnError;
 	}

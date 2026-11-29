@@ -880,6 +880,8 @@ IOReturn RDNA4Accelerator::newUserClient(task_t task, void *security, UInt32 typ
 {
 	if (type == RDNA4_NATIVE_UC_TYPE)
 		return rdna4AcceleratorClient(this, task, security, handler);
+	if (type == 0x4E34384Eu)   // N48N_UC_TYPE: RADV, in a sandboxed process (n48nkext.cpp n48nClient)
+		return n48nClient(this, task, security, nullptr, handler);
 	const IOReturn r = gFamilyClients ? super::newUserClient(task, security, type, handler) : kIOReturnUnsupported;
 	static uint32_t logged;
 	if (logged++ < 64) {

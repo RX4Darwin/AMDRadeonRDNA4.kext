@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Sunneva N. Mariu" <sunnevanattsol@gmail.com>
+Date: Sun, 29 Nov 2026 02:38:05 +0000
+Subject: [PATCH] darwin: open the kext connection through the accelerator
+ first
+
+Generated-by: LLM
+---
+ src/amd/common/darwin/ac_darwin_iokit.c | 14 +++++++++++---
+ 1 file changed, 11 insertions(+), 3 deletions(-)
+
+diff --git a/src/amd/common/darwin/ac_darwin_iokit.c b/src/amd/common/darwin/ac_darwin_iokit.c
+index 000cb01..05a485e 100644
+--- a/src/amd/common/darwin/ac_darwin_iokit.c
++++ b/src/amd/common/darwin/ac_darwin_iokit.c
+@@ -70,7 +70,16 @@ acd_kext_open_iokit(struct acd_kext **out)
+    /* MACH_PORT_NULL is the default main port on every macOS; kIOMainPortDefault only exists from 12 on. */
+    /* The interface is served by RDNA4FB's compute service (RDNA4ComputeService, type 'N48N') or by the Navi48
+     * kext it comes from (Navi48Bringup); only one of the two kexts can be running. */
+-   io_service_t svc = IOServiceGetMatchingService(MACH_PORT_NULL, IOServiceMatching("RDNA4ComputeService"));
++   io_connect_t conn = 0;
++   kern_return_t kr = KERN_FAILURE;
++   io_service_t svc = IOServiceGetMatchingService(MACH_PORT_NULL, IOServiceNameMatching("RDNA4Accelerator"));
++   if (svc) {
++      kr = IOServiceOpen(svc, mach_task_self(), N48N_UC_TYPE, &conn);
++      IOObjectRelease(svc);
++      if (kr == KERN_SUCCESS)
++         goto opened;
++   }
++   svc = IOServiceGetMatchingService(MACH_PORT_NULL, IOServiceMatching("RDNA4ComputeService"));
+    if (!svc)
+       svc = IOServiceGetMatchingService(MACH_PORT_NULL, IOServiceMatching("Navi48Bringup"));
+    if (!svc) {
+@@ -79,8 +88,6 @@ acd_kext_open_iokit(struct acd_kext **out)
+       return -ENODEV;
+    }
+ 
+-   io_connect_t conn = 0;
+-   kern_return_t kr = KERN_FAILURE;
+    /* A previous client (e.g. RADV's throw-away device used for the physical-device query) may
+     * still be closing: retry ExclusiveAccess for up to 2 s. */
+    for (int tries = 0; tries < 200; tries++) {
+@@ -100,6 +107,7 @@ acd_kext_open_iokit(struct acd_kext **out)
+       return acd_kr_to_errno(ACD_SEL_HELLO, (int)kr);
+    }
+ 
++opened:;
+    struct iokit_ctx *c = calloc(1, sizeof(*c));
+    if (!c) {
+       IOServiceClose(conn);
+-- 
+2.55.0
+
