@@ -1264,10 +1264,13 @@ void RDNA4Compute::gfxPark() {
 // existing 'before draw' fault line reports what happened since the last mark, not what any earlier step left.
 void RDNA4Compute::gfxFaultMark(const char *tag) {
 	const uint32_t status = rdGc(GcL2FaultStatusLo);
-	if (status && status != 0xffffffffu) {
+	if (status == 0xffffffffu) {
+		GLOG("fault after %s: GC hub fault-status MMIO read failed; status is unknown", tag);
+	} else if (status) {
 		GLOG("fault after %s: GC hub fault status 0x%08x (VMID %u, CID 0x%x, %s), VA 0x%llx", tag, status,
 		     (status >> 20) & 0xf, (status >> 9) & 0x1ff, (status >> 18) & 1 ? "write" : "read", gcFaultVa());
-		gcFaultClear();
+		if (!gcFaultClear())
+			GLOG("fault after %s: fault-status clear control read failed", tag);
 	} else {
 		GLOG("no fault after %s", tag);
 	}
