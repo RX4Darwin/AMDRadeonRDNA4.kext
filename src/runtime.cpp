@@ -1472,8 +1472,10 @@ bool RDNA4Compute::vmBootSelfTest() {
 					wr(IpDiscovery::HwGc, CpHqdDequeueReq, 0);
 					grbmSelect(0, 0, 0, 0);
 					if (!idle) {
-						RLOG("vm: E4: scratch queue did not dequeue (pipe 1 is not used again; tests move to pipe 2)");
+						RLOG("vm: E4: scratch queue did not dequeue (pipe 1 is not used again; tests abandoned)");
 						e4QueueInactive = false;
+						invalidationFailed = true;
+						abandon = true;
 						e4Wedged = true;
 					}
 				}
@@ -1649,6 +1651,7 @@ bool RDNA4Compute::vmBootSelfTest() {
 					if (!hqdStop()) {
 						RLOG("vm: variant: HQD dequeue timed out; the rest is abandoned");
 						abandon = true;
+						invalidationFailed = true;
 						hqd = true;    /* still active: the final cleanup retries this slot */
 					} else {
 						hqd = false;
@@ -1656,7 +1659,8 @@ bool RDNA4Compute::vmBootSelfTest() {
 				} else {
 					abandon = true;
 				}
-				trail("vm: variant restore");
+				if (!hqd) {
+					trail("vm: variant restore");
 				if (v == kE2) {
 					for (uint32_t i = 0; i < nMir; i++)
 						if (rdGc(Reg { 0, mir[i].gc }) != savedWin[i])
@@ -1711,6 +1715,7 @@ bool RDNA4Compute::vmBootSelfTest() {
 					vmidUsed[vmid] = true;
 					abandon = true;
 					RLOG("vm: variant restore invalidate failed; remaining diagnostics abandoned");
+				}
 				}
 			}
 			if (diag) {
