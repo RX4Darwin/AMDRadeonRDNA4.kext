@@ -380,6 +380,10 @@ test: $(ATOMDUMP) $(PVSTREAM_TEST) $(PVDRAW_TEST) $(FSR1_TEST) $(DMUBLOAD_TEST) 
 	sh test/test-efi.sh
 	bash test/check-isa.sh
 
+.PHONY: mmio-guard-check
+mmio-guard-check: $(MMIO_GUARD_TEST)
+	$(MMIO_GUARD_TEST)
+
 # --- cleaning ----------------------------------------------------------------
 # `clean` leaves what took a download and a long build: Mesa ($(RADV_DIR)) and the other trees fetched into Build/.
 clean:
