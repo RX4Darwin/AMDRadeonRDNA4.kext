@@ -128,9 +128,21 @@ Not a route: MediaExtension (above).
    logged. Apple's AMD kexts publish no H.264 decode keys, and AppleGVA has a `gvaForceAMDAVCDecode` switch (domain not found;
    `com.apple.coremedia` and the global domain did nothing): AMD H.264 decoding through GVA is off by design. The code is kept
    as a git stash ("experiment: H.264 through VideoToolbox's GVA decoder").
-   **Route 4, the likely way for H.264, AV1 and VP9:** our own VideoToolbox decoder plug-ins (`/Library/Video/Plug-Ins`, as
-   wh0ami7/vcn-video-decoders does for AV1 and VP9 on Navi 21, MIT), decoding with RADV in-process as the VA driver does; the
-   plug-in gets the raw bitstream, so it parses the headers itself (that project's AV1/VP9 parsers are reusable).
+   **Route 4, H.264, VP9 and AV1: decoding in-process (2026-11-29).** Our own VideoToolbox decoder plug-in, the idea from
+   wh0ami7/vcn-video-decoders (AV1 and VP9 on Navi 21, MIT), with none of its code: `RDNA4VideoDecoders.bundle` in the Metal
+   driver bundle's `Contents/PlugIns` (`tools/metal/native/RDNA4VTDecoder.mm`, its interface read from Apple's AV1DecoderSW),
+   decoding with RADV in-process through the shared core `RDNA4VkVideo.mm`. It parses the headers itself, written from the
+   specifications: `RDNA4H264.cpp` (SPS, PPS, slice headers, POC and reference marking), `RDNA4VP9.cpp` (uncompressed header,
+   superframes) and `RDNA4AV1.cpp` (OBUs, sequence and frame headers, tile groups; `test/av1-test.cpp` checks it against
+   ffmpeg's `trace_headers` on the host). Card-verified through `vtdecode` with the plug-in registered in the process
+   (`RDNA4_VT_PLUGIN`): 6 H.264, 5 VP9 and 6 AV1 clips (B-frames, pyramids, CAVLC, Apple's encoder, 4K; superframes,
+   hidden frames, tiles, error resilience; show_existing_frame, 3x2 tiles, loop restoration, 10-bit) bit for bit as the CPU
+   decode (dav1d for AV1). Pictures a stream shows again (VP9's and AV1's show_existing_frame) are kept in an output layer
+   per DPB slot: RADV's distinct-DPB decodes keep each DPB layer's planes together, so the DPB cannot be copied out as a
+   Vulkan image. Not done: film grain (not applied), frame size changes and superres (declined), AV1 global motion (parsed,
+   never met in a test clip). System-wide use needs the bundle linked into `/Library/Video/Plug-Ins` (the package does it;
+   on the rig it waits for a `sudo ln -s`), then VideoToolbox picks it from its `Info.plist` (gated on the kext's
+   `RDNA4VideoDecode` key, published with `rdna4-vcn=1`): untested, as is a by-eye check in Safari and QuickTime.
    Seen once: after several decoder-service crashes in a row (since fixed), VideoToolbox stopped offering the hardware HEVC
    decoder (-12906, AppleGVA never loaded) until a reboot.
 3. Encode: H.264 and HEVC (VideoToolbox's hardware encoder, e.g. QuickTime export and screen recording).

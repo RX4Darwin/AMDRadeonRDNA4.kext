@@ -9,6 +9,12 @@ otherwise). The newest version is on top. How versions and branches work is in `
   not as text: apps that read it as data got no GPU name. On the rig: `ioreg` shows `<"AMD Radeon RX 9070 XT">`, System
   Report the name as before.
 
+- Hardware H.264, VP9 and AV1 decoding through the driver's own VideoToolbox decoder plug-in (`docs/vcn-plan.md` route
+  4), in the Metal driver bundle: it parses each stream's headers itself and decodes on the card through RADV's Vulkan
+  Video. Film grain is not applied; frame size changes and superres are declined. On the rig, with the plug-in registered
+  in a test process: 6 H.264, 5 VP9 and 6 AV1 clips (8 and 10 bits, up to 4K) came out as the CPU decode's bytes. Not
+  yet: macOS's own players using it (the bundle has to be linked into `/Library/Video/Plug-Ins`; the package does it).
+
 - Hardware HEVC decoding for macOS's own video (VideoToolbox), with `rdna4-vcn=1 rdna4-gva=1`, off by default
   (`docs/vcn-plan.md` route 3): the Metal driver bundle is also AppleGVA's video driver and decodes on the card through RADV's
   Vulkan Video in VideoToolbox's decoder service, H.265 Main and Main 10, scaling lists, several slices per picture, and
