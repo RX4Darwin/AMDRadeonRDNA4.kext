@@ -20,6 +20,7 @@
 #include "compute.hpp"
 #include "hdr.hpp"
 #include "audio.hpp"
+#include "mmio_guard.hpp"
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOMessage.h>
@@ -339,7 +340,7 @@ bool RDNA4Device::mapRegisters() {
 	// usable. A failed/empty mapping must leave all register access disabled.
 	const mach_vm_address_t address = rmmioMap->getVirtualAddress();
 	const IOByteCount length = rmmioMap->getLength();
-	if (!address || length < sizeof(uint32_t) || (length & (sizeof(uint32_t) - 1))) {
+	if (!address || !RDNA4::validRegisterAperture(length)) {
 		FBLOG("mmio: rejecting invalid BAR5 mapping (address 0x%llx, length %llu)",
 		      static_cast<uint64_t>(address), static_cast<uint64_t>(length));
 		rmmioMap->release();
@@ -365,9 +366,7 @@ void RDNA4Device::unmapRegisters() {
 uint32_t RDNA4Device::regRead32(uint32_t byteOffset) const {
 	// Subtract only after checking the aperture size: byteOffset + 4 can
 	// wrap at UINT32_MAX and accidentally pass an out-of-range access.
-	if (!rmmio || rmmioSize < sizeof(uint32_t) ||
-	    static_cast<size_t>(byteOffset) > rmmioSize - sizeof(uint32_t) ||
-	    (byteOffset & (sizeof(uint32_t) - 1)))
+	if (!rmmio || !RDNA4::validRegisterRead32(rmmioSize, byteOffset))
 		return 0xFFFFFFFF;
 	return rmmio[byteOffset / sizeof(uint32_t)];
 }
@@ -2318,9 +2317,7 @@ void RDNA4Device::logPciState(const char *when) {
 		uint32_t off = 0;
 		auto ip = [&](uint16_t hw, uint8_t seg, uint32_t dword) {
 			if (!ipDiscovery.regByteOffset(hw, 0, seg, dword, off) ||
-			    !rmmio || rmmioSize < sizeof(uint32_t) ||
-			    (off & (sizeof(uint32_t) - 1)) ||
-			    static_cast<size_t>(off) > rmmioSize - sizeof(uint32_t))
+			    !rmmio || !RDNA4::validRegisterRead32(rmmioSize, off))
 				return 0xdeadbeefu;
 			return rmmio[off / sizeof(uint32_t)];
 		};
