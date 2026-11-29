@@ -928,7 +928,11 @@ bool RDNA4Compute::vmInvalidate(uint32_t vmid, const char *tag) {
 	                         (1u << 23);
 	wr(IpDiscovery::HwGc, req, request);
 	for (uint32_t us = 0; us < 100000; us += 10) {
-		if (rdGc(ack) & (1u << vmid))
+		const uint32_t value = rdGc(ack);
+		// The MMIO failure sentinel is all ones, so it contains every VMID
+		// bit. Never interpret an inaccessible ACK register as a completed
+		// invalidation: callers must quarantine this address space on failure.
+		if (value != 0xffffffffu && (value & (1u << vmid)))
 			return true;
 		IODelay(10);
 	}
