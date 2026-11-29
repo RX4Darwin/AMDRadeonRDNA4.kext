@@ -2540,6 +2540,10 @@ bool RDNA4Compute::gcHubInit() {
 
 void RDNA4Compute::logGcFault(const char *tag) {
 	const uint32_t status = rdGc(GcL2FaultStatusLo);
+	if (status == 0xffffffffu) {
+		CLOG("%s: GC hub fault-status MMIO read failed; VMID/CID/access/VA are unknown", tag);
+		return;
+	}
 	CLOG("%s: GC hub fault status 0x%08x%s (VMID %u, CID 0x%x, %s), VA 0x%llx", tag, status,
 	     status ? "" : " (no fault)", (status >> 20) & 0xf, (status >> 9) & 0x1ff,
 	     (status >> 18) & 1 ? "write" : "read", gcFaultVa());
