@@ -1222,9 +1222,19 @@ bool RDNA4Compute::vmBootSelfTest() {
 		 * engine) would be blamed on the queue below: show it, then clear
 		 * it the way amdgpu does. */
 		const uint32_t stale = rdGc(GcL2FaultStatusLo);
-		if (stale)
+		if (stale == 0xffffffffu) {
+			invalidationFailed = true;
+			RLOG("vm: boot%s: stale fault-status read failed; refusing to clear or launch the test queue", tag);
+			return false;
+		}
+		if (stale) {
 			logGcFault("vm: boot: fault latched before the test");
-		gcFaultClear();
+			if (!gcFaultClear()) {
+				invalidationFailed = true;
+				RLOG("vm: boot%s: stale fault-status clear was not acknowledged; queue launch aborted", tag);
+				return false;
+			}
+		}
 		trail(first ? "vm: context invalidate" : "vm: variant invalidate");
 		if (!vmInvalidate(curVmid, "boot context enable")) {
 			invalidationFailed = true;
@@ -1426,8 +1436,13 @@ bool RDNA4Compute::vmBootSelfTest() {
 				Pm4::Queue eq;
 				const bool mapped = ibDw && vmMap(c, ibVa, poolMc(ibOff), 0x1000, true);
 				const bool queueOk = mapped && eq.init(poolDw(q7 + kVmPq), poolMc(q7 + kVmPq), kPqSize);
-				gcFaultClear();
-				const bool e4Invalidated = vmInvalidate(vmid, "E4");
+				const bool e4FaultCleared = gcFaultClear();
+				if (!e4FaultCleared) {
+					invalidationFailed = true;
+					abandon = true;
+					RLOG("vm: E4: fault-status clear read failed; scratch queue launch skipped");
+				}
+				const bool e4Invalidated = e4FaultCleared && vmInvalidate(vmid, "E4");
 				if (!e4Invalidated) {
 					invalidationFailed = true;
 					abandon = true;
@@ -1485,7 +1500,11 @@ bool RDNA4Compute::vmBootSelfTest() {
 						e4Wedged = true;
 					}
 				}
-				gcFaultClear();
+				if (!gcFaultClear()) {
+					invalidationFailed = true;
+					abandon = true;
+					RLOG("vm: E4 cleanup fault-status clear failed; remaining diagnostics abandoned");
+				}
 				if (!vmInvalidate(vmid, "E4 clean")) {
 					invalidationFailed = true;
 					abandon = true;
@@ -1638,7 +1657,11 @@ bool RDNA4Compute::vmBootSelfTest() {
 					}
 				}
 				if (!invalidationFailed) {
-					gcFaultClear();
+					if (!gcFaultClear()) {
+						invalidationFailed = true;
+						abandon = true;
+						RLOG("vm: variant:%s: fault-status clear failed; submission abandoned", tag);
+					}
 					dumpSetup(tag);
 					if (v == kC || v == kT || v == kD)
 						dumpTables(tag);
@@ -1715,7 +1738,12 @@ bool RDNA4Compute::vmBootSelfTest() {
 						RLOG("vm: variant: table/context restore failed; VMID and backing retained");
 					}
 				}
-				gcFaultClear();
+				if (!gcFaultClear()) {
+					invalidationFailed = true;
+					vmidUsed[vmid] = true;
+					abandon = true;
+					RLOG("vm: variant restore fault-status clear failed; VMID retained");
+				}
 				if (!vmInvalidate(vmid, "variant restore")) {
 					invalidationFailed = true;
 					vmidUsed[vmid] = true;
@@ -1834,43 +1862,37 @@ bool RDNA4Compute::logClientFault(RtClient &c, const char *tag) {
 	const uint32_t status = rdGc(GcL2FaultStatusLo);
 	if (!status)
 		return true;
+	auto retireAddressSpace = [&]() -> bool {
+		if (c.shared && vmShared == 2)
+			return vmReleaseVmids(c);
+		if (c.vmid < Vmid::kFirst || c.vmid > Vmid::kLast)
+			return false;
+		const uint32_t failedVmid = c.vmid;
+		const Reg context { 0, GcCtx1Cntl.dword + failedVmid - 1 };
+		wr(IpDiscovery::HwGc, context, 0);
+		const bool disabled = rdGc(context) == 0;
+		const bool invalidated = disabled && vmInvalidate(failedVmid, "fault retirement after context disable");
+		vmidUsed[failedVmid] = true;
+		RLOG("vmid %u: fault retirement: context %s, invalidate %s",
+		     failedVmid, disabled ? "disabled" : "UNKNOWN", invalidated ? "acked" : "FAILED");
+		return disabled && invalidated;
+	};
 	if (status == 0xffffffffu) {
 		RLOG("vmid %u: %s: GC fault-status MMIO read failed; quarantining client address space", c.vmid, tag);
-		if (c.shared && vmShared == 2) {
-			(void)vmReleaseVmids(c);
-		} else if (c.vmid >= Vmid::kFirst && c.vmid <= Vmid::kLast) {
-			const Reg context { 0, GcCtx1Cntl.dword + c.vmid - 1 };
-			wr(IpDiscovery::HwGc, context, 0);
-			const bool disabled = rdGc(context) == 0;
-			const bool invalidated = disabled && vmInvalidate(c.vmid, "unreadable fault-status cleanup");
-			vmidUsed[c.vmid] = true;
-			RLOG("vmid %u: unreadable fault-status cleanup: context %s, invalidate %s",
-			     c.vmid, disabled ? "disabled" : "UNKNOWN", invalidated ? "acked" : "FAILED");
-		}
+		if (retireAddressSpace())
+			scrubFaultPage();
 		quarantineLocked(c.owner, c);
 		return false;
 	}
 	RLOG("vmid %u: %s: GC hub fault status 0x%08x (fault VMID %u) VA 0x%llx", c.vmid, tag,
 	     status, (status >> 20) & 0xf, gcFaultVa());
-	gcFaultClear();
-	if (!vmInvalidate(c.vmid, "fault clear")) {
-		RLOG("vmid %u: fault-clear invalidate failed; retiring address space before any fault-page scrub", c.vmid);
-		if (c.shared && vmShared == 2) {
-			/* Releasing every pooled VMID makes the fault page safe to scrub, but
-			 * this client no longer owns a usable address space. It must still be
-			 * quarantined and the dispatch/wait must report failure. */
-			if (vmReleaseVmids(c))
-				scrubFaultPage();
-		} else if (c.vmid >= Vmid::kFirst && c.vmid <= Vmid::kLast) {
-			const uint32_t failedVmid = c.vmid;
-			const Reg context { 0, GcCtx1Cntl.dword + failedVmid - 1 };
-			wr(IpDiscovery::HwGc, context, 0);
-			const bool disabled = rdGc(context) == 0;
-			const bool retried = disabled && vmInvalidate(failedVmid, "fault-clear after context disable");
-			vmidUsed[failedVmid] = true;
-			RLOG("vmid %u: fault recovery retirement: context %s, second invalidate %s; client quarantined",
-			     failedVmid, disabled ? "disabled" : "UNKNOWN", retried ? "acked" : "FAILED");
-		}
+	const bool statusCleared = gcFaultClear();
+	const bool invalidated = statusCleared && vmInvalidate(c.vmid, "fault clear");
+	if (!statusCleared || !invalidated) {
+		RLOG("vmid %u: fault recovery not acknowledged (status clear %s, invalidate %s); retiring address space",
+		     c.vmid, statusCleared ? "ok" : "FAILED", invalidated ? "acked" : "FAILED");
+		if (retireAddressSpace())
+			scrubFaultPage();
 		quarantineLocked(c.owner, c);
 		return false;
 	}
@@ -3808,12 +3830,20 @@ bool RDNA4Compute::gfxRingRelease(uint32_t vmid, const volatile uint32_t *fenceW
 
 	// The status keeps the first fault until it is cleared, and the CP's read of VA 0 since the bring-up (gfxFaultMark) holds it: cleared
 	// and read again a moment later, it shows what the hung work retries now, if it waits on a fault.
+	bool faultClearOk = true;
 	for (uint32_t i = 0; i < 3; i++) {
-		gcFaultClear();
+		if (!gcFaultClear()) {
+			faultClearOk = false;
+			RLOG("gfx: %s: fault-control MMIO read failed; cannot safely clear the latched status", why);
+			break;
+		}
 		IODelay(2000);
-
 		const uint32_t st = rdGc(GcL2FaultStatusLo);
-
+		if (st == 0xffffffffu) {
+			faultClearOk = false;
+			RLOG("gfx: %s: fault-status MMIO read failed after clear", why);
+			break;
+		}
 		RLOG("gfx: %s: fault status 2 ms after a clear (%u): 0x%08x (VMID %u, CID 0x%x, %s) at 0x%llx", why, i, st, (st >> 20) & 0xf,
 		     (st >> 9) & 0x1ff, (st >> 18) & 1 ? "write" : "read", gcFaultVa());
 	}
@@ -3830,17 +3860,24 @@ bool RDNA4Compute::gfxRingRelease(uint32_t vmid, const volatile uint32_t *fenceW
 		RLOG("gfx: %s: CP_VMID_RESET 0x%08x, attempt %u: the lost work's fence %s; GRBM 0x%08x, CP_STAT 0x%08x", why, 1u << vmid, attempt,
 		     back ? "came through" : "did not come", rdGc(GrbmStatus), rdGc(CpStat));
 	}
-	const uint32_t faultVmid = (rdGc(GcL2FaultStatusLo) >> 20) & 0xf;
+	const uint32_t faultStatus = rdGc(GcL2FaultStatusLo);
+	if (faultStatus == 0xffffffffu) {
+		faultClearOk = false;
+		RLOG("gfx: %s: final fault-status read failed; VMID attribution is unknown", why);
+	} else {
+		const uint32_t faultVmid = (faultStatus >> 20) & 0xf;
+		// An entry of this client's would end the next compute job in this address space (vmJobFaulted). One of address
+		// space 0's (the ring tests leave one of the CPG's) belongs to no client: as the hub latches the first fault only, it
+		// would hide the next hang's.
+		if ((faultVmid == vmid || !faultVmid) && !gcFaultClear()) {
+			faultClearOk = false;
+			RLOG("gfx: %s: final fault-status clear failed", why);
+		}
+	}
 
-	// An entry of this client's would end the next compute job in this address space (vmJobFaulted). One of address
-	// space 0's (the ring tests leave one of the CPG's) belongs to no client: as the hub latches the first fault only, it
-	// would hide the next hang's.
-	if (faultVmid == vmid || !faultVmid)
-		gcFaultClear();
-
-	if (back)
+	if (back && faultClearOk)
 		RLOG("gfx: %s: the client's work is ended; the graphics ring is back and stays in service", why);
-	return back;
+	return back && faultClearOk;
 }
 
 void RDNA4Compute::gfxClientWedge(const char *why) {
