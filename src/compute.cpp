@@ -2559,7 +2559,11 @@ bool RDNA4Compute::gcHubFlush() {
 	const Reg req { 0, GcInvEng0Req.dword + kGcInvEngGart }, ack { 0, GcInvEng0Ack.dword + kGcInvEngGart };
 	wr(IpDiscovery::HwGc, req, kInvReqVmid0);
 	for (uint32_t us = 0; us < 100000; us += 10) {
-		if (rdGc(ack) & 1)
+		const uint32_t value = rdGc(ack);
+		// rdGc returns kBad (all ones) when the MMIO read fails. Since that
+		// sentinel has bit 0 set, testing the bit alone would mistake an
+		// inaccessible invalidation engine for a completed TLB flush.
+		if (value != kBad && (value & 1))
 			return true;
 		IODelay(10);
 	}
@@ -2571,12 +2575,17 @@ bool RDNA4Compute::gcHubFlush() {
 	// Engine 0, for comparison: a hub that acks nothing, or just engine 17?
 	const Reg req0 { 0, GcInvEng0Req.dword }, ack0 { 0, GcInvEng0Ack.dword };
 	wr(IpDiscovery::HwGc, req0, kInvReqVmid0);
-	uint32_t a0 = 0;
-	for (uint32_t us = 0; us < 10000 && !(a0 & 1); us += 10) {
+	uint32_t a0 = kBad;
+	bool engine0Ack = false;
+	for (uint32_t us = 0; us < 10000; us += 10) {
 		a0 = rdGc(ack0);
+		if (a0 != kBad && (a0 & 1)) {
+			engine0Ack = true;
+			break;
+		}
 		IODelay(10);
 	}
-	CLOG("sdma: engine 0 flush: ACK 0x%08x (%s)", a0, (a0 & 1) ? "acknowledged" : "not acknowledged");
+	CLOG("sdma: engine 0 flush: ACK 0x%08x (%s)", a0, engine0Ack ? "acknowledged" : "not acknowledged");
 	return false;
 }
 
