@@ -2040,19 +2040,62 @@ IOReturn RDNA4Compute::rtOpenInner(const void *owner) {
 	    !vmMap(*c, c->fenceVa, poolMc(qoff + kVmFence), 0x1000, false) ||
 	    !vmMap(*c, c->kernargVa, poolMc(qoff + kVmKernarg), 0x1000, false) ||
 	    !c->pm4.init(poolDw(qoff + kVmPq), qva, kPqSize) || !vmContextInit(*c)) {
-		IOFree(c->tableShadow, kVmTableBytes); devHeap.free(table); *c = RtClient {};
+		const Reg context { 0, GcCtx1Cntl.dword + vmid - 1 };
+		wr(IpDiscovery::HwGc, context, 0);
+		const bool contextDisabled = rdGc(context) == 0;
+		const bool invalidated = contextDisabled && vmInvalidate(vmid, "failed client context setup");
+		if (!contextDisabled || !invalidated) {
+			vmidUsed[vmid] = true;
+			RLOG("vmid %u: failed context setup could not be fully retired; VRAM page table retained until GPU reset", vmid);
+		} else {
+			devHeap.free(table);
+		}
+		IOFree(c->tableShadow, kVmTableBytes); *c = RtClient {};
 		return kIOReturnNoMemory;
 	}
 	c->doorbell = (0x0d + slot) * 2;
-	/* A VMID taken by a new owner is flushed before first use (amdgpu_vmid_grab
-	 * sets needs_flush, amdgpu_vm_flush emits it): no stale translations from
-	 * an earlier client or an earlier boot. A timeout is logged, not fatal. */
-	(void)vmInvalidate(vmid, "client context enable");
+	/* Do not submit into a VMID whose old translations could not be retired. */
+	if (!vmInvalidate(vmid, "client context enable")) {
+		RLOG("vmid %u: initial invalidate failed; attempting context retirement", vmid);
+		const Reg context { 0, GcCtx1Cntl.dword + vmid - 1 };
+		wr(IpDiscovery::HwGc, context, 0);
+		const bool contextDisabled = rdGc(context) == 0;
+		const bool invalidated = contextDisabled && vmInvalidate(vmid, "failed client initial-invalidate cleanup");
+		if (!contextDisabled || !invalidated) {
+			vmidUsed[vmid] = true;
+			RLOG("vmid %u: initial invalidate teardown not acknowledged; VRAM page table retained until GPU reset", vmid);
+		} else {
+			devHeap.free(table);
+		}
+		IOFree(c->tableShadow, kVmTableBytes); *c = RtClient {};
+		return kIOReturnNotResponding;
+	}
 	vmidUsed[vmid] = true; queueUsed[pipe][queue] = true;
 	if (!hqdInitFor(false, pipe, queue, vmid, poolMc(qoff + kVmMqd), eva >> 8, qva >> 8,
 	               rva, wva, c->doorbell)) {
-		vmidUsed[vmid] = false; queueUsed[pipe][queue] = false;
-		IOFree(c->tableShadow, kVmTableBytes); devHeap.free(table); *c = RtClient {};
+		grbmSelect(1, pipe, queue, vmid);
+		wr(IpDiscovery::HwGc, CpHqdDequeueReq, 1);
+		bool inactive = false;
+		for (uint32_t us = 0; us < 100000; us += 10) {
+			if (!(rdGc(CpHqdActive) & 1)) { inactive = true; break; }
+			IODelay(10);
+		}
+		wr(IpDiscovery::HwGc, CpHqdDequeueReq, 0);
+		grbmSelect(0, 0, 0, 0);
+		const Reg context { 0, GcCtx1Cntl.dword + vmid - 1 };
+		wr(IpDiscovery::HwGc, context, 0);
+		const bool contextDisabled = rdGc(context) == 0;
+		const bool invalidated = contextDisabled && vmInvalidate(vmid, "failed HQD initialization cleanup");
+		if (!inactive || !contextDisabled || !invalidated) {
+			vmidUsed[vmid] = true;
+			if (!inactive)
+				queueUsed[pipe][queue] = true;
+			RLOG("vmid %u: failed HQD setup not fully retired; VMID and VRAM page table retained until GPU reset", vmid);
+		} else {
+			vmidUsed[vmid] = false; queueUsed[pipe][queue] = false;
+			devHeap.free(table);
+		}
+		IOFree(c->tableShadow, kVmTableBytes); *c = RtClient {};
 		return kIOReturnNotResponding;
 	}
 	c->active = true;
@@ -2142,12 +2185,36 @@ IOReturn RDNA4Compute::rtOpenShared(const void *owner, uint32_t slot, RtClient *
 	if (!vmMap(*c, c->fenceVa, poolMc(qoff + kVmFence), 0x1000, false) ||
 	    !vmMap(*c, c->kernargVa, poolMc(qoff + kVmKernarg), 0x1000, false) ||
 	    !vmMap(*c, c->ibVa, poolMc(qoff + kVmIb), 0x1000, true) || (rdna4Step("rtOpenShared: VM context"), !vmContextInit(*c))) {
-		IOFree(c->tableShadow, kVmTableBytes); freeTable(); *c = RtClient {};
+		const Reg context { 0, GcCtx1Cntl.dword + vmid - 1 };
+		wr(IpDiscovery::HwGc, context, 0);
+		const bool contextDisabled = rdGc(context) == 0;
+		const bool invalidated = contextDisabled && vmInvalidate(vmid, "failed shared context setup");
+		if (!contextDisabled || !invalidated) {
+			vmidUsed[vmid] = true;
+			RLOG("vmid %u: failed shared-context setup not fully retired; page-table backing retained until GPU reset", vmid);
+		} else {
+			freeTable();
+		}
+		IOFree(c->tableShadow, kVmTableBytes); *c = RtClient {};
 		return kIOReturnNoMemory;
 	}
 	c->doorbell = sharedQ[sq].doorbell;
 	rdna4Step("rtOpenShared: TLB invalidate");
-	(void)vmInvalidate(vmid, "client context enable");
+	if (!vmInvalidate(vmid, "client context enable")) {
+		RLOG("vmid %u: initial shared-context invalidate failed; attempting context retirement", vmid);
+		const Reg context { 0, GcCtx1Cntl.dword + vmid - 1 };
+		wr(IpDiscovery::HwGc, context, 0);
+		const bool contextDisabled = rdGc(context) == 0;
+		const bool invalidated = contextDisabled && vmInvalidate(vmid, "failed shared initial-invalidate cleanup");
+		if (!contextDisabled || !invalidated) {
+			vmidUsed[vmid] = true;
+			RLOG("vmid %u: shared initial-invalidate teardown not acknowledged; page-table backing retained until GPU reset", vmid);
+		} else {
+			freeTable();
+		}
+		IOFree(c->tableShadow, kVmTableBytes); *c = RtClient {};
+		return kIOReturnNotResponding;
+	}
 	rdna4Step("rtOpenShared: TLB invalidate done");
 	vmidUsed[vmid] = true;
 	c->active = true;
