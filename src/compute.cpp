@@ -1400,7 +1400,8 @@ uint32_t RDNA4Compute::gfxOffRestoreRegs() {
 			// amdgpu never writes the gating registers outside RLC safe mode: no acknowledgement, no write.
 			if (!safeTried) {
 				safeTried = true;
-				if (rdGc(RlcCntl) & kRlcEnableF32)
+				const uint32_t rlc = rdGc(RlcCntl);
+				if (rlc != kBad && (rlc & kRlcEnableF32))
 					safe = rlcSafeMode(true);
 				if (!safe)
 					CLOG("gfxoff: RLC safe mode not acknowledged after the wake: clock-gating registers left as found");
@@ -1419,8 +1420,11 @@ uint32_t RDNA4Compute::gfxOffRestoreRegs() {
 		if (back != gcSnapVal[i])
 			stuck++;
 	}
-	if (safeTried && (rdGc(RlcCntl) & kRlcEnableF32))
-		rlcSafeMode(false);                         // the exit is sent even after a missed acknowledgement, as amdgpu does
+	if (safeTried) {
+		const uint32_t rlc = rdGc(RlcCntl);
+		if (rlc != kBad && (rlc & kRlcEnableF32))
+			rlcSafeMode(false);                 // exit even after a missed acknowledgement when RLC is readable and running
+	}
 	CLOG("gfxoff: register check after the wake: %u of %u registers differed, %u did not stick, %u left as found",
 	     lost, kGcSnapCount, stuck, skipped);
 	return lost;
@@ -1767,8 +1771,9 @@ void RDNA4Compute::gfxCgApply(uint32_t mask) {
 	     enable ? "enable clock gating" : "disable clock gating",
 	     (mask & kCgStepCoarse) ? "coarse " : "", (mask & kCgStepMedium) ? "medium " : "",
 	     (mask & kCgStepFine) ? "fine " : "", (mask & kCgStepGuiIdle) ? "gui-idle" : "");
-	if (!(rdGc(RlcCntl) & kRlcEnableF32)) {
-		CLOG("cg: RLC is not running (RLC_CNTL 0x%08x); clock gating skipped", rdGc(RlcCntl));
+	const uint32_t rlc = rdGc(RlcCntl);
+	if (rlc == kBad || !(rlc & kRlcEnableF32)) {
+		CLOG("cg: RLC is not readable/running (RLC_CNTL 0x%08x); clock gating skipped", rlc);
 		return;
 	}
 	gfxPmSurvey("cg before");
