@@ -19,3 +19,13 @@ The report deliberately omits SMBIOS serial numbers, MLB, board/chassis serials,
 Boot arguments and patch byte patterns can still reveal machine-specific configuration. Review the report before sharing it, and do not include unrelated personal information.
 
 This is a structural summary, not an OpenCore validation result. Validate the config separately with `ocvalidate` from the matching OpenCore release. A successful report does not prove that the config is valid or that a boot issue has been diagnosed.
+
+## Regression check
+
+Run the report's standalone regression test from the repository root:
+
+```powershell
+py -3 test/test-inspect-opencore.py
+```
+
+The test uses temporary plists and checks expected report content as well as omission of SMBIOS identity values.
