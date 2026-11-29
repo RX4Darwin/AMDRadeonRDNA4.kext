@@ -298,6 +298,24 @@ uint32_t RDNA4Compute::vmAcquire(RtClient &c) {
 	return g.vmid;
 }
 
+// A shared queue's client on a queue a dead job took out of service goes on the other one: its jobs carry its VMID in their
+// INDIRECT_BUFFER, so either VMID-0 queue runs them. Without this a process open when its queue wedged (WindowServer, 2026-11-29) had
+// every dispatch refused until a reboot, and Liquid Glass drew white. False if neither queue runs. With rtLock.
+bool RDNA4Compute::sharedQueueFor(RtClient &c) {
+	if (!sharedQ[c.sq].wedged && sharedQ[c.sq].up)
+		return true;
+	const uint32_t other = c.sq ^ 1u;
+	if (sharedQ[other].wedged || !sharedQ[other].up)
+		return false;
+	SLOG("client slot %d (PASID %u) moved from shared queue %u (out of service) to shared queue %u", static_cast<int>(&c - clients),
+	     c.pasid, c.sq, other);
+	c.sq = static_cast<uint8_t>(other);
+	c.pipe = sharedQ[other].pipe;
+	c.queue = sharedQ[other].queue;
+	c.doorbell = sharedQ[other].doorbell;
+	return true;
+}
+
 // The client closes: every VMID it owns goes back to the pool with its context switched off, its IH LUT entry cleared and its TLB flushed.
 void RDNA4Compute::vmReleaseVmids(RtClient &c) {
 	const uintptr_t owner = reinterpret_cast<uintptr_t>(&c);

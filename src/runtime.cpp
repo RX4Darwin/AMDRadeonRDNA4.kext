@@ -3246,11 +3246,11 @@ IOReturn RDNA4Compute::rtDispatch(const void *owner, const RDNA4Dispatch &d, uin
 	uint32_t qseq = 0;
 	if (c && c->shared && vmShared == 2) {
 		/* rdna4-vmshared=2: room in the shared ring, then a VMID bound to this client's tables (reused, or an idle one rebound over MMIO). */
-		SharedQueue &sq0 = sharedQ[c->sq];
-		if (sq0.wedged || !sq0.up) {
-			vmOpTrace("dispatch REFUSED: shared queue wedged/down", c->vmid, sq0.pipe, sq0.queue);
+		if (!sharedQueueFor(*c)) {
+			vmOpTrace("dispatch REFUSED: both shared queues wedged/down", c->vmid, c->pipe, c->queue);
 			return kIOReturnNotResponding;
 		}
+		SharedQueue &sq0 = sharedQ[c->sq];
 		if (!sharedReserve(c->sq, 32) || !vmAcquire(*c)) {
 			vmOpTrace("dispatch REFUSED: no ring space or no VMID", c->vmid, sq0.pipe, sq0.queue);
 			return kIOReturnBusy;
@@ -3296,11 +3296,11 @@ IOReturn RDNA4Compute::rtDispatch(const void *owner, const RDNA4Dispatch &d, uin
 	if (c && c->shared) {
 		/* rdna4-vmshared: the job runs on the client's shared VMID-0 queue as INDIRECT_BUFFER(vmid) + a ring-level fence to the client's
 		 * fence word (an MC address). The packets are written into the client's IB page. */
-		SharedQueue &sq = sharedQ[c->sq];
-		if (sq.wedged || !sq.up) {
-			vmOpTrace("dispatch REFUSED: shared queue wedged/down", c->vmid, sq.pipe, sq.queue);
+		if (!sharedQueueFor(*c)) {
+			vmOpTrace("dispatch REFUSED: both shared queues wedged/down", c->vmid, c->pipe, c->queue);
 			return kIOReturnNotResponding;
 		}
+		SharedQueue &sq = sharedQ[c->sq];
 		l.queue = &sq.pm;
 		l.pipe = sq.pipe;
 		l.queueId = sq.queue;
@@ -3388,8 +3388,8 @@ IOReturn RDNA4Compute::rtSubmitIb(const void *owner, uint64_t ibVa, uint64_t dwo
 		vmOpTrace("submitib REFUSED: rtWedged", c->vmid, c->pipe, c->queue);
 		return kIOReturnNotResponding;
 	}
-	if (c->shared && (sharedQ[c->sq].wedged || !sharedQ[c->sq].up)) {
-		vmOpTrace("submitib REFUSED: shared queue wedged/down", c->vmid, c->pipe, c->queue);
+	if (c->shared && !sharedQueueFor(*c)) {
+		vmOpTrace("submitib REFUSED: both shared queues wedged/down", c->vmid, c->pipe, c->queue);
 		return kIOReturnNotResponding;
 	}
 	if (!ibVa || (ibVa & 3) || !dwords || dwords > (1u << 20) || flags)

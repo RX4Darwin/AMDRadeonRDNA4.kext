@@ -1169,6 +1169,7 @@ private:
 	IOReturn rtOpenInner(const void *owner);
 	bool sharedStart(uint32_t k);
 	void sharedStopAll(const char *why);
+	bool sharedQueueFor(RtClient &c);   // the client moved off a wedged shared queue; false if neither runs
 	bool recoverSharedQueue(uint32_t k, uint32_t guiltyVmid, const char *tag);
 	// The VMID a client's next submission runs in. One place: the client's fixed VMID (modes 0 and 1), or, with rdna4-vmshared=2, a VMID the
 	// pool binds to the client's tables for this job (vmAcquire: reused, or an idle one rebound over MMIO). 0 = none available (the caller
