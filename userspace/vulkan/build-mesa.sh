@@ -44,4 +44,8 @@ export PATH=$W/venv/bin:$PATH MACOSX_DEPLOYMENT_TARGET=11.0
 # Video (Vulkan Video on the card's VCN, mesa-patches/0011): every codec by default, H.264, H.265 and VC-1 included (Sunneva's
 # decision, 2026-11-29: Mesa asks distributors to clear their patents first); VIDEO_CODECS=all_free builds AV1 and VP9 only.
 meson configure build -Dvulkan-layers=anti-lag -Dvideo-codecs="${VIDEO_CODECS:-all}"
+# macOS 11 written into the build's own compile and link lines, not only the environment above: `ninja -C build` run by hand
+# otherwise builds for the SDK's macOS (26.0, 2026-11-29) and `make mesa` refuses the result.
+min=-mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET
+meson configure build -Dc_args="$min" -Dcpp_args="$min" -Dobjc_args="$min" -Dc_link_args="$min" -Dcpp_link_args="$min" -Dobjc_link_args="$min"
 ninja -C build
