@@ -188,17 +188,21 @@ bool RDNA4Compute::recoverSharedQueue(uint32_t k, uint32_t guiltyVmid, const cha
 	/* The hung waves fault again as soon as the hub's entry is cleared (the state dump above clears it), until they are reset. What they
 	 * left there would end this address space's next job at its first look (2026-10-07: three SubmitIb tests "faulted" after 8 us). */
 	const uint32_t faultStatus = rdGc(GcL2FaultStatusLo);
-	if (faultStatus != 0xffffffffu && ((faultStatus >> 20) & 0xf) == guiltyVmid) {
-		gcFaultClear();
-	} else if (faultStatus == 0xffffffffu) {
+	bool faultClearOk = true;
+	if (faultStatus == 0xffffffffu) {
+		faultClearOk = false;
 		SLOG("%s: shared queue %u: fault-status MMIO read failed; leaving fault status untouched", tag, k);
+	} else if (faultStatus && ((faultStatus >> 20) & 0xf) == guiltyVmid) {
+		faultClearOk = gcFaultClear();
+		if (!faultClearOk)
+			SLOG("%s: shared queue %u: fault-control MMIO read failed; recovered queue remains unavailable", tag, k);
 	}
 	SLOG("%s: shared queue %u: waves reset %u time(s), the queue left as it was (RLC safe mode %s): %s%s", tag, k, resets,
 	     safe ? "acknowledged" : "NOT acknowledged", proof ? "it runs" : "it does not run",
 	     !proof ? "" : fences ? ", its fences are through" : ", but no fence comes through");
 	if (!fences)
 		logComputeQueueState(tag, s.pipe, s.queue, 0);
-	s.wedged = !fences;
+	s.wedged = !fences || !faultClearOk;
 	/* The proof and the fence ran behind everything that was in the ring, so the jobs that were in it are over. Their queue-fence numbers count as
 	 * reached so the VMIDs they held are idle again (a job that did not run to completion never signals its client's own fence, and
 	 * that wait times out), and the ring is empty. */
@@ -206,7 +210,7 @@ bool RDNA4Compute::recoverSharedQueue(uint32_t k, uint32_t guiltyVmid, const cha
 	s.jobHead = s.jobCount = s.ringUsed = 0;
 	flushHdp();
 	SLOG("%s: shared queue %u %s", tag, k, fences ? "recovered (a packet and a fence went through)" : "NOT recovered: wedged");
-	return fences;
+	return fences && faultClearOk;
 }
 
 /* ---- rdna4-vmshared=2: VMIDs from the pool ---------------------------------------------------------------------- */
