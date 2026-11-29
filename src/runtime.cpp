@@ -1846,8 +1846,11 @@ bool RDNA4Compute::vmBootSelfTest() {
 		devHeap.free(table);
 	}
 	if (context && !clean) {
-		gcFaultClear();
-		scrubFaultPage();   // D15: a faulting write may have left data there
+		if (contextDisabled && flushed && gcFaultClear()) {
+			scrubFaultPage();   // D15: the context is off and the final flush was acknowledged
+		} else {
+			RLOG("vm: boot self-test: fault page scrub skipped; context disable, TLB flush, or fault clear was not acknowledged");
+		}
 	}
 	const bool ok = context && contextDisabled && hqd && fence && data && clean &&
 	                inactive && flushed && !invalidationFailed && e4QueueInactive;
@@ -1931,11 +1934,13 @@ void RDNA4Compute::scrubFaultPage() {
 // needs the hub's fault interrupt.
 bool RDNA4Compute::vmJobFaulted(uint32_t vmid) {
 	const uint32_t status = rdGc(GcL2FaultStatusLo);
-	if (!status || status == 0xffffffffu)
+	if (status == 0xffffffffu)
+		return true;                 // unknown fault state: stop waiting; launch() will refuse to scrub/claim success
+	if (!status)
 		return false;
 	const uint32_t faulted = (status >> 20) & 0xf;
 	if (!faulted)
-		gcFaultClear();
+		return !gcFaultClear();       // a failed clear is a fatal wait condition, not "no fault"
 	return vmid && faulted == vmid;
 }
 
