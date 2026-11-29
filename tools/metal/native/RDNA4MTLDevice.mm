@@ -5372,7 +5372,9 @@ static GLSurface *glSurfaceWithId(uint32_t sid)
 	return nullptr;
 }
 
-// (the caller holds gGLSurfacesLock) the surface's buffers at its size, BGRA8
+// (the caller holds gGLSurfacesLock) the surface's buffers at its size, BGRA8. Rows of a multiple of 256 bytes: the card draws into
+// them in place. At IOSurface's own pitch (a multiple of 64) every other width got a shadow, written back by the CPU before the swap's
+// command buffer counted as scheduled: 5 of Mixxx's swaps a frame (its VU meters and spinnies), 2026-11-29.
 static void glSurfaceBuffers(GLSurface &g)
 {
 	for (IOSurfaceRef &b : g.buffers) {
@@ -5381,7 +5383,8 @@ static void glSurfaceBuffers(GLSurface &g)
 		if (b)
 			CFRelease(b);
 		b = g.width && g.height ? IOSurfaceCreate((__bridge CFDictionaryRef)@{ (id)kIOSurfaceWidth : @(g.width), (id)kIOSurfaceHeight : @(g.height),
-		                                                                         (id)kIOSurfaceBytesPerElement : @4, (id)kIOSurfacePixelFormat : @((uint32_t)'BGRA') })
+		                                                                         (id)kIOSurfaceBytesPerElement : @4, (id)kIOSurfacePixelFormat : @((uint32_t)'BGRA'),
+		                                                                         (id)kIOSurfaceBytesPerRow : @((g.width * 4 + 255) & ~255u) })
 		                        : nullptr;
 	}
 }
