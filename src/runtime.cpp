@@ -2067,7 +2067,12 @@ IOReturn RDNA4Compute::rtOpenShared(const void *owner, uint32_t slot, RtClient *
 IOReturn RDNA4Compute::rtOpenPooled(const void *owner, uint32_t slot, RtClient *c) {
 	if (!vmSharedEnsure())
 		return kIOReturnNotReady;
-	const uint32_t sq = slot & 1;
+	// The slot's own queue, or the other one if a dead job took that out of service, as rtOpenShared does: without this every
+	// process opened on an odd (or even) slot after a wedge was refused the GPU until a reboot (iconservicesagent's own job wedged
+	// queue 1, and VideoToolbox's decoder services then had no Metal device, 2026-11-29).
+	uint32_t sq = slot & 1;
+	if (sharedQ[sq].wedged || !sharedQ[sq].up)
+		sq ^= 1;
 	if (sharedQ[sq].wedged || !sharedQ[sq].up)
 		return kIOReturnNotResponding;
 	uint32_t area = 0;
