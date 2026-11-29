@@ -246,14 +246,21 @@ bool Decoder::decode(const jpeg::Image &image, IOSurfaceRef out) {
 			reopenLocked();
 		return false;
 	}
-	uint64_t wait[3] = { seq, N48N_WAIT_CAP_NS, dev.ctx }, state[3] = { 1, 0, 0 };
-	for (int i = 0; i < 6 && state[0]; i++)   // (past the kext's 10 s, after which it counts the work lost)
+	// Polled, the sleeping done here: a wait with a timeout sleeps in the kext with its runtime lock held (n48nkext.cpp,
+	// N48nBackend::pause), and every other client's call, WindowServer's included, waits behind it (card, 2026-11-29: the
+	// desktop stalled while pictures the kext never saw finish were waited for). Timeout 0 returns at once and still
+	// notices work the kext counts lost (after its 10 s).
+	uint64_t wait[3] = { seq, 0, dev.ctx }, state[3] = { 1, 0, 0 };
+	for (int ms = 0; ms < 12000 && state[0]; ms++) {
 		if (kern_return_t r = call(N48N_SEL_WAITSEQ, wait, 3, nullptr, 0, state, 3)) {
 			LOG("a %ux%u picture not decoded: 0x%x", image.width, image.height, r);
 			if (r == kIOReturnTimeout || r == kIOReturnAborted)
 				reopenLocked();
 			return false;
 		}
+		if (state[0])
+			usleep(1000);
+	}
 	if (state[0]) {
 		LOG("a %ux%u picture not decoded in 12 s", image.width, image.height);
 		return false;

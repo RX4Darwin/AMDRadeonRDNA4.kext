@@ -78,6 +78,12 @@ Results on the card (2026-11-29, Tahoe 26.6.2, six boots):
   processes at once completed (about 360 frames/s), and the 4K still was right, but smaller pictures came back blank.
 - Boot 10:17, that write removed again (otherwise as 09:36 plus the lost-job and reset fixes): mixed, some stills right,
   others blank, movies losing frames.
+- Boot 10:17 also stalled the desktop: N48N's waits sleep with the kext's runtime lock held (`N48nBackend::pause`; true for
+  every queue, unnoticed while work finishes in milliseconds), so each wait for a picture the kext never saw finish held
+  WindowServer's calls back for up to 2 s, and a closing client's for up to 10 s (others waited 40-50 s in all). The parked
+  decoder now polls with timeout 0 and sleeps itself; no JPEG test runs on the rig until that and a reliable completion
+  are in, and only with the session family's OK. The same boot's shared-queue wedge came after two JPEG resets
+  (`jpegReset`); whether they are related is not known.
 - What the variation points at: the job's fence lands before the picture is written, and DECODE_DONE is not a flag the CPU
   can trust to belong to the job just submitted. Next: a completion the decoder itself writes to memory, or the JPEG trap
   interrupt (`VCN_5_0__SRCID__JPEG_DECODE`, which Linux's fence processing runs on), read from Linux and Mesa before
