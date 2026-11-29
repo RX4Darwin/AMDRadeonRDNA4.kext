@@ -158,9 +158,11 @@ Not a route: MediaExtension (above).
    - H.264 and AV1: the Metal driver registers the plug-in's decoders when it makes its device in a process, at once when
      VideoToolbox is loaded, else when it loads. VideoToolbox then picks ours over Apple's GVA H.264 in that process. Card: vtdecode
      (a Metal device made first) bit-exact for H.264 and AV1 up to 4K 10-bit; QuickTime plays 4K 10-bit AV1 through it.
-   - Open: (1) QuickTime's H.264 session runs out of process, in VideoToolbox's decoder service, which picks Apple's GVA H.264
-     before our driver is loaded there: that fails against our VA driver (error 7) and the CPU decodes. (2) Safari's H.264 likewise goes to Apple's GVA H.264
-     (no session of ours in its GPU process). Safari's AV1 works since the kext's key became `IOGVARDNA4VideoDecode`: WebKit's
+   - H.264 in QuickTime and Safari, which run it out of process in VideoToolbox's decoder service and get VideoToolbox's own
+     "H.264 (GVA)" decoder there: done by Sunneva's second decision ("figure it out with h.264 and fix it", 2026-11-29), 5bec0e9.
+     That decoder now reaches our VA driver (the function table it needs and the frame layout: `docs/avd-interface.md` "H.264"),
+     which rebuilds SPS/PPS from AppleGVA's parsed ones and decodes with the plug-in's H.264 code (now RDNA4H264Decoder.mm).
+     Card: 6 clips bit-exact through it, QuickTime's and Safari's H.264 decode on the card. Safari's AV1 works since the kext's key became `IOGVARDNA4VideoDecode`: WebKit's
      GPU-process sandbox reads only listed IORegistry properties, any `IOGVA` name among them (card-verified 2026-11-29, kext
      5d4e190d: `canPlayType` and MSE answer yes for AV1, which plays through our decoder in the GPU process).
    Seen once: after several decoder-service crashes in a row (since fixed), VideoToolbox stopped offering the hardware HEVC

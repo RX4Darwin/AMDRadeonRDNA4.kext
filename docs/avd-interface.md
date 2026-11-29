@@ -240,7 +240,7 @@ So a VA driver can decode VP9 from the bitstream alone, with its own header pars
 Found by matching each pointer's first word against an IOSurface's Objective-C class (the non-pointer isa's class bits,
 `0x00007ffffffffff8`); calling `CFGetTypeID` on a guessed pointer crashed the decoder service.
 
-## H.264 (read 2026-11-29 on the rig; decoding not written yet)
+## H.264 (read 2026-11-29 on the rig; decoded by RDNA4VAH264.mm since 5bec0e9)
 
 VideoToolbox's built-in "H.264 (GVA)" decoder (needs only `IOGVACodec`) reaches a VA driver once its function table has:
 
@@ -264,7 +264,8 @@ its data at +0x60):
 | command +0x30 -> +0x20 -> +0x10 | the output IOSurface (the +0x20 structure starts with the width and height); the buddy's data +0x10 is the same surface |
 | our bitstream buffer (pool 0, the 2 MiB one) from offset 0 | the picture's slice NAL units in Annex B form (`00 00 00 01 65 ...`); SPS, PPS and SEI are not there |
 | decode data +0x04, +0x14, +0x18 | frame_num, then picture order counts (0/0, 2/2 on the second frame) |
-| decode data +0x260 -> | AppleGVA's parsed SPS (`avc_seq_parameter_set_t`): profile_idc at +0x4, level_idc at +0x24, chroma_format_idc +0x2c, log2_max_pic_order_cnt_lsb_minus4 likely +0x40c, max_num_ref_frames +0x820, pic_width_in_mbs_minus1 +0x828, pic_height_in_map_units_minus1 +0x82c, frame_mbs_only +0x830, direct_8x8_inference +0x838 (one 720p High-profile clip; the rest to be read from AMD's AvdAvcDecDataProcessor) |
-| decode data +0x268 -> | the parsed PPS: entropy_coding_mode +0xc, num_ref_idx_l0_default_active_minus1 +0x90, weighted_pred +0x98, weighted_bipred_idc +0x9c, pic_init_qp_minus26 +0xa0, chroma_qp_index_offset +0xa8, deblocking_filter_control_present +0xac, transform_8x8_mode +0xb8, second_chroma_qp_index_offset +0x480 |
-| decode data +0x280 -> | the slice's NAL header: {1, 0, nal_ref_idc, nal_unit_type} |
-| decode data +0x288 -> +0x800 -> | {the slice's size with its 4-byte start code (22848 for a 22844-byte IDR slice), its header's length in bits (68)}; +0x288 -> +0 -> AppleGVA's parsed slice header. Slice entries repeat every 0x2b0 bytes (+0x530, +0x7e0, ...) |
+| decode data +0x260 -> | AppleGVA's parsed SPS (`avc_seq_parameter_set_t`, 32-bit fields), in the order AMD's AvdUveAvcHeaderEncode::encodeSPS writes it: profile_idc +0x4, constraint_set0..3 +0x8..+0x14, 4 bits +0x20, level_idc +0x24, seq_parameter_set_id +0x28, chroma_format_idc +0x2c, separate_colour_plane +0x30, bit depths +0x34/+0x38, qpprime_y_zero_transform_bypass +0x3c, seq_scaling_matrix_present +0x40 (then 8 present flags +0x44 and the lists, our reading), log2_max_frame_num_minus4 +0x404, pic_order_cnt_type +0x408, log2_max_pic_order_cnt_lsb_minus4 +0x40c, delta_pic_order_always_zero +0x410, offset_for_non_ref_pic +0x414, offset_for_top_to_bottom_field +0x418, num_ref_frames_in_pic_order_cnt_cycle +0x41c (offsets from +0x420), max_num_ref_frames +0x820, gaps +0x824, width/height in MBs minus 1 +0x828/+0x82c, frame_mbs_only +0x830, mb_adaptive +0x834, direct_8x8 +0x838, frame_cropping +0x83c (offsets +0x840..+0x84c), vui_present +0x850 |
+| decode data +0x268 -> | the parsed PPS (encodePPS's order): pic_parameter_set_id +0x4, seq_parameter_set_id +0x8, entropy_coding_mode +0xc, bottom_field_pic_order_in_frame_present +0x10, num_slice_groups_minus1 +0x14 (slice groups to +0x88), num_ref_idx_l0/l1_default_active_minus1 +0x90/+0x94, weighted_pred +0x98, weighted_bipred_idc +0x9c, pic_init_qp/qs_minus26 +0xa0/+0xa4, chroma_qp_index_offset +0xa8, deblocking_filter_control_present +0xac, constrained_intra_pred +0xb0, redundant_pic_cnt_present +0xb4; then (read from a dump) transform_8x8_mode +0xb8, the scaling matrix +0xbc.., second_chroma_qp_index_offset +0x480 |
+| decode data +0x278 | the picture's slice count |
+| decode data +0x280 -> | the first slice's NAL header: {1, 0, nal_ref_idc, nal_unit_type} |
+| decode data +0x288 -> | two arrays of pointers, one element per slice: the parsed slice headers from +0, from +0x800 each slice's {size with its 4-byte start code (22848 for a 22844-byte IDR slice), its header's length in bits}. The slices' data lie one after another from the bitstream buffer's start |
