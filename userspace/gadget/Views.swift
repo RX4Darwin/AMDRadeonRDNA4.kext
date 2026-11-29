@@ -3,7 +3,7 @@
 import SwiftUI
 
 struct GadgetView: View {
-    static let size = NSSize(width: 360, height: 600)
+    static let size = NSSize(width: 360, height: 640)   // (the fan tab's custom curve, with the status under Apply and a free line below it)
     @ObservedObject var model: GadgetModel
     @State private var tab = 0
     @State private var confirmUninstall = false
