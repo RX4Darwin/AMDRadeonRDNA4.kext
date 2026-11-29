@@ -311,6 +311,10 @@ private:
 	// pool at kVcnOffset: shared state (4 KiB), ring (4 KiB), the IB test's fence, IB and decoder message,
 	// stack (128 KiB), context (512 KiB), the IB test's encoder session (128 KiB + 4 KiB).
 	void stageVcn();
+	bool vcnVmTest();       // an MM hub address space for VCN (context kVcnTestVmid) mapping the VCN block
+	void logMmhubFault();
+	bool mmHubInit();        // mmhub_v4_1_0_gart_enable for VMID0-physical use: the MM hub's contexts translate after it
+	uint32_t mmHubFlush(uint32_t vmid);
 	static void dmubWrite(void *ctx, uint32_t reg, uint32_t value);
 
 	// Stage 3.
@@ -359,7 +363,8 @@ private:
 	static constexpr uint32_t kFillBytes      = 1u << 20;
 	static constexpr uint32_t kVcnOffset      = 10u << 20;            // video engine (stageVcn), kVcnBytes
 	static constexpr uint32_t kVcnRing        = 0x1000, kVcnFence = 0x2000, kVcnIb = 0x3000, kVcnDecMsg = 0x4000;
-	static constexpr uint32_t kVcnStack       = 0x10000, kVcnContext = 0x30000, kVcnSession = 0xb0000, kVcnBytes = 0xd1000;
+	static constexpr uint32_t kVcnStack       = 0x10000, kVcnContext = 0x30000, kVcnSession = 0xb0000, kVcnPt = 0xd1000, kVcnBytes = 0xd5000;
+	static constexpr uint32_t kVcnTestVmid    = 1;   // the MM hub context vcnVmTest sets up (no MM hub context was in use)
 	static constexpr uint32_t kDmubOffset     = 18u << 20;            // display firmware windows (DmubLoad::kBlockBytes)
 	uint64_t poolMc(uint32_t off) const { return pool.mcAddress + off; }
 	volatile uint32_t *poolDw(uint32_t off) const {

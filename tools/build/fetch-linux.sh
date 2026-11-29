@@ -28,7 +28,7 @@ git -C "$S" sparse-checkout set \
 	'/drivers/gpu/drm/amd/amdgpu/vcn_v5_0_0.*' '/drivers/gpu/drm/amd/amdgpu/vcn_v4_0.*' '/drivers/gpu/drm/amd/amdgpu/vcn_sw_ring.*' \
 	'/drivers/gpu/drm/amd/amdgpu/vcn_v2_0.*' '/drivers/gpu/drm/amd/amdgpu/amdgpu_vcn.*' '/drivers/gpu/drm/amd/amdgpu/jpeg_v5_0_0.*' \
 	'/drivers/gpu/drm/amd/amdgpu/amdgpu_psp.*' /drivers/gpu/drm/amd/amdgpu/psp_gfx_if.h '/drivers/gpu/drm/amd/amdgpu/amdgpu_ucode.*' \
-	/drivers/gpu/drm/amd/amdgpu/soc15_common.h /drivers/gpu/drm/amd/pm/swsmu/smu14/smu_v14_0.c \
+	/drivers/gpu/drm/amd/amdgpu/soc15_common.h '/drivers/gpu/drm/amd/amdgpu/mmhub_v4_1_0.*' '/drivers/gpu/drm/amd/include/asic_reg/mmhub/mmhub_4_1_0_*' /drivers/gpu/drm/amd/pm/swsmu/smu14/smu_v14_0.c \
 	/drivers/gpu/drm/amd/pm/swsmu/smu14/smu_v14_0_2_ppt.c /drivers/gpu/drm/amd/pm/swsmu/inc/pmfw_if/smu_v14_0_2_ppsmc.h \
 	/drivers/gpu/drm/display/drm_dsc_helper.c \
 	/include/drm/display/drm_dp.h /include/drm/display/drm_dsc.h /include/drm/display/drm_dsc_helper.h \
