@@ -65,6 +65,17 @@ there. `/Library/GPUBundles` is where our Metal driver bundle already installs, 
 needs no way into the sealed volume. (Read with `dyld_info -disassemble` and `-section __TEXT __const` on the rig; that
 disassembler names every stub call wrongly, so the `dlsym` names were not found that way.)
 
+**Which codecs can reach AppleGVA at all (read 2026-11-29, Tahoe 26.6.2):** VideoToolbox's hardware decoders are plug-ins in
+`/System/Library/Video/Plug-Ins`, each enabled by a registry key on some service (`CMDependencies.IORegistryRequiredKey`). The
+GVA ones are `AppleGVAHEVCDecoder.bundle` (HEVC, needs `IOGVAHEVCDecode`, capabilities from `IOGVAHEVCDecodeCapabilities`) and
+`AppleGVAVPXDecoder.bundle` (VP9, needs `IOGVAXDecode`); both `dlopen` AppleGVA and call its
+`AVFCODEC_CreateMediaAcceleratorInterface`. H.264 and AV1 have no GVA plug-in on Tahoe: their only hardware decoders are Apple's
+own AVD (`AppleVideoDecoder.bundle`, `IOAVD*` keys), and `VTCopyVideoDecoderList` on the rig lists just the software ones (VCP
+AVC, VCP HEVC, SW AV1). So route 3 brings **HEVC and VP9** decode to VideoToolbox (Safari's YouTube uses VP9; HEVC is what
+Apple's apps prefer); H.264 stays on the CPU, and `userspace/video/vtdecode.m` with `hw` fails on it with -12906
+(kVTCouldNotFindVideoDecoderErr) as it must. H.264 and AV1 in hardware would need Apple's AVD interface instead (a different,
+firmware-message protocol; clee/avd read it for Apple silicon).
+
 Not a route: MediaExtension (above).
 
 ## Steps
