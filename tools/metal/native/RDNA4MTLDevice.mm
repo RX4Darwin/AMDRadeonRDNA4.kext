@@ -2676,6 +2676,15 @@ static void indexBytes(uint32_t kind, const RDNA4IndexJob &j, uint64_t *in, uint
 	*out = (kind == kIndexQuadSeq ? 24 : kind == kIndexTriSeq ? 12 : 6) * j.threads;
 }
 
+// Whether the form writes every primitive of the job: its vertices are all below the count. A job of another shape is not that form's:
+// a strip's kernel (Sequoia's renderer: 2 primitives of 4 vertices) writes its second triangle where a list's leaves the memory alone,
+// which compared equal to anything, and "learned" as a list its triangles after the first kept stale indices: Mixxx's level meters
+// showed half of their quads and its waveforms jumped (2026-11-29).
+static BOOL indexFormCovers(uint32_t kind, const RDNA4IndexJob &j)
+{
+	return (kind == kIndexQuadSeq ? 4 : 3) * j.threads <= (uint64_t)*j.count;
+}
+
 // As the kernel: a primitive whose vertices are not all below the count is left alone. Writes to `to`; NO when the job does not fit its buffers.
 static BOOL fixIndices(uint32_t kind, const RDNA4IndexJob &j, uint8_t *to)
 {
@@ -6242,7 +6251,7 @@ static void padSlot(uint32_t *page, uint32_t n)
 - (BOOL)indicesOnCpu:(RDNA4MTLComputePipeline *)k job:(const RDNA4IndexJob &)j
 {
 	const uint32_t kind = k.indexKinds;
-	if (cpuIndexMode() != 1 || !j.outCpu || k.indexChecks < 16 || __builtin_popcount(kind) != 1)
+	if (cpuIndexMode() != 1 || !j.outCpu || k.indexChecks < 16 || __builtin_popcount(kind) != 1 || !indexFormCovers(kind, j))
 		return NO;
 	uint64_t inBytes, outBytes;
 	indexBytes(kind, j, &inBytes, &outBytes);
@@ -6273,7 +6282,7 @@ static void padSlot(uint32_t *page, uint32_t n)
 		if (!(kinds & kind))
 			continue;
 		memcpy(mine.data(), j.outCpu, bytes);
-		if (!fixIndices(kind, j, mine.data()) || memcmp(mine.data(), j.outCpu, bytes))
+		if (!indexFormCovers(kind, j) || !fixIndices(kind, j, mine.data()) || memcmp(mine.data(), j.outCpu, bytes))
 			kinds &= ~kind;
 	}
 	k.indexKinds = kinds;
