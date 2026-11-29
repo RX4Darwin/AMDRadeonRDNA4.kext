@@ -139,8 +139,52 @@ delivers 8 frames for an 8-frame clip (their contents not decoded).
 
 ## Decoding (to be read)
 
-The parsed SPS and PPS layouts: AMD's `AvdVcnHevcDecDataProcessor::Process` copies their fields into VCN's HEVC decode message,
-whose layout Mesa has (`rvcn_dec_message_hevc_t`, `src/amd/common/ac_vcn_dec.h`), which names each field.
+The parsed SPS and PPS layouts, read from AMD's `AvdVcnHevcDecDataProcessor::SetDecodeMessageFields`, which copies their fields
+into VCN's HEVC decode message (`rvcn_dec_message_hevc_t`, Mesa `src/amd/common/ac_vcn_dec.h`; Mesa's `build_hevc_msg` in
+`ac_vcn_dec.c` names each field from VA-API-style parameters). `sps` = decode data +0x18 (AMD: `hevc_sequence_parameter_set_t`),
+`pps` = +0x20 (`hevc_picture_parameter_set_t`); "b" a byte, "w" a 32-bit word (only its low byte reaches the message).
+
+| Message field (Mesa name) | From |
+|---|---|
+| `sps_info_flags` bit 0 scaling_list_enabled | b sps+0x1154 |
+| bit 1 amp_enabled, 2 sample_adaptive_offset_enabled, 3 pcm_enabled | b sps+0x2a34, +0x2a35, +0x2a36 |
+| bit 4 pcm_loop_filter_disabled | b sps+0x2a48 |
+| bit 5 long_term_ref_pics_present | b sps+0x8dd8 |
+| bit 6 sps_temporal_mvp_enabled, 7 strong_intra_smoothing_enabled | b sps+0x8e80, +0x8e81 |
+| bit 8 separate_colour_plane | b sps+0xe0c |
+| `pps_info_flags` bit 0 dependent_slice_segments_enabled, 1 output_flag_present | b pps+0x8, +0x9 |
+| bit 2 sign_data_hiding_enabled, 3 cabac_init_present | b pps+0x10, +0x11 |
+| bit 4 constrained_intra_pred, 5 transform_skip_enabled, 6 cu_qp_delta_enabled | b pps+0x20, +0x21, +0x22 |
+| bit 7 pps_slice_chroma_qp_offsets_present, 8 weighted_pred, 9 weighted_bipred, 10 transquant_bypass_enabled, 11 tiles_enabled, 12 entropy_coding_sync_enabled | b pps+0x30 .. +0x35 |
+| bit 13 uniform_spacing | b pps+0x40 |
+| bit 14 loop_filter_across_tiles_enabled, 15 pps_loop_filter_across_slices_enabled | b pps+0xec, +0xed |
+| bit 16 deblocking_filter_override_enabled, 17 pps_deblocking_filter_disabled | b pps+0xef, +0xf0 |
+| bit 18 lists_modification_present | b pps+0x19dc |
+| bit 19 slice_segment_header_extension_present | b pps+0x19e4 |
+| chroma_format | b sps+0xe08 |
+| bit_depth_luma_minus8, bit_depth_chroma_minus8, log2_max_pic_order_cnt_lsb_minus4 | w sps+0xe2c, +0xe30, +0xe34 |
+| sps_max_dec_pic_buffering_minus1 | w sps+0xe3c + 4 x (w sps+0x4: the highest temporal layer); AMD also uses it + 1 as the DPB size |
+| log2_min_luma_coding_block_size_minus3, log2_diff_max_min_luma_coding_block_size | w sps+0x113c, +0x1140 |
+| log2_min_transform_block_size_minus2, log2_diff_max_min_transform_block_size | w sps+0x1144, +0x1148 |
+| max_transform_hierarchy_depth_inter, _intra | w sps+0x114c, +0x1150 |
+| pcm_sample_bit_depth_luma_minus1, _chroma_minus1 | w sps+0x2a38, +0x2a3c |
+| log2_min_pcm_luma_coding_block_size_minus3, log2_diff_max_min_pcm_luma_coding_block_size | w sps+0x2a40, +0x2a44 |
+| num_extra_slice_header_bits | w pps+0xc |
+| num_short_term_ref_pic_sets | w sps+0x2a4c (the sets: 0x188 bytes each from sps+0x2b34; byte 0 of each = its num_delta_pocs) |
+| num_long_term_ref_pic_sps | b sps+0x8ddc |
+| num_ref_idx_l0_default_active_minus1, _l1_ | b pps+0x14, +0x18 |
+| pps_cb_qp_offset, pps_cr_qp_offset | b pps+0x28, +0x2c |
+| pps_beta_offset_div2, pps_tc_offset_div2 | b pps+0xf4, +0xf8 |
+| diff_cu_qp_delta_depth | b pps+0x24 |
+| num_tile_columns_minus1, num_tile_rows_minus1 | w pps+0x38, +0x3c |
+| column_width_minus1[i], row_height_minus1[i] | 16-bit from w pps+0x44 + 4i, pps+0x94 + 4i |
+| log2_parallel_merge_level_minus2 | b pps+0x19e0 |
+| init_qp_minus26 (message +0x74) | b pps+0x1c |
+| num_delta_pocs_ref_rps_idx | the short-term set's byte 0 (sps+0x2b34 + 0x188 x index, the index from the picture's slice data) |
+| curr_idx, curr_poc | b decode data +0, w decode data +4 |
+| ref_pic_list, poc_list, ref_pic_set_st_curr_before / _after / lt_curr | AMD's own DPB bookkeeping (`AvdHevcDecDataProcessor::decodeRPS`, from decode data +0x10): to be read |
+| scaling lists | `setupScalingListBuffer(sps, pps)`: to be read |
+| sps+0xe10 (64-bit) | the coded size AMD keeps for the decoder (`DecodePicture`) |
 
 AMD's per-codec decode processors (`AvdAvcDecDataProcessor`, `AvdHevcDecDataProcessor`, `AvdVcn*DecDataProcessor`) take
 AppleGVA's parsed parameter sets (`avc_seq_parameter_set_t`, `avc_pic_parameter_set_t`, ...) through `ScheduleAVDCommands`'
