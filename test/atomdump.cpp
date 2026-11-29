@@ -4987,6 +4987,22 @@ static int testDense4GiB() {
 
 static int testSparseTree() {
 	int f = 0;
+	/* A failed TLB retirement must free only host shadow pages, not return the
+	 * VRAM chunks that stale translations might still reference. The final
+	 * release below models the later GPU reset that makes those chunks reusable. */
+	static TreeEnv retained;
+	retained = TreeEnv {};
+	retained.open(16);
+	const uint32_t retainedChunks = retained.chunksLive;
+	const uint32_t retainedPages = retained.sp.pages();
+	retained.sp.releaseAll(retained.host, false);
+	f += check(retainedChunks != 0 && retained.chunksLive == retainedChunks &&
+	           retained.sp.chunksHeld() == retainedChunks && retained.shadowLive == 0 &&
+	           retained.sp.pages() == retainedPages,
+	           "tree teardown: uncertain translations free host shadows but retain every VRAM chunk");
+	retained.sp.releaseAll(retained.host, true);
+	f += check(retained.chunksLive == 0 && retained.sp.chunksHeld() == 0,
+	           "tree teardown: full release after reset returns the retained VRAM chunks");
 	const uint64_t V = GpuVm::kVaStart, G = 1ull << 30;
 
 	// Creating a page must use the physical address already obtained during allocation.
