@@ -1117,7 +1117,23 @@ int accelTo(int value)
 				gAccel->setProperty("IOGVAHEVCDecodeCapabilities", caps);
 				caps->release();
 			}
-			rdna4Log("AMDRadeonRDNA4: accel: AppleGVA keys published (rdna4-gva=1): HEVC decode through AMDRadeonRDNA4MTLDriver\n");
+			// Encode, as AMD's Navi accelerators publish it: VideoToolbox's H.264 (GVA) encoder reads IOGVAH264EncodeCapabilities,
+			// its HEVC one (AppleGVAHEVCEncoder) needs IOGVAHEVCEncode. Until the driver lists an encode function AppleGVA finds
+			// none and VideoToolbox encodes on the CPU.
+			gAccel->setProperty("IOGVAHEVCEncode", "1");
+			if (OSObject *caps = OSUnserializeXML(
+				"<dict><key>VTQualityRating</key><integer>50</integer><key>VTRating</key><integer>350</integer></dict>")) {
+				gAccel->setProperty("IOGVAH264EncodeCapabilities", caps);
+				caps->release();
+			}
+			if (OSObject *caps = OSUnserializeXML(
+				"<dict><key>VTSupportedProfileArray</key><array><integer>1</integer></array>"
+				"<key>VTPerProfileDetails</key><dict><key>1</key><dict><key>VTMaxEncodeLevel</key><integer>153</integer></dict></dict>"
+				"<key>VTQualityRating</key><integer>50</integer><key>VTRating</key><integer>350</integer></dict>")) {
+				gAccel->setProperty("IOGVAHEVCEncodeCapabilities", caps);
+				caps->release();
+			}
+			rdna4Log("AMDRadeonRDNA4: accel: AppleGVA keys published (rdna4-gva=1): HEVC decode, H.264 + HEVC encode through AMDRadeonRDNA4MTLDriver\n");
 		}
 		// The driver's own VideoToolbox decoders (route 4, tools/metal/native/RDNA4VTDecoder.mm): the Metal driver registers them in a
 		// process only where this key says the video engine was started (rdna4-vcn=1). When VCN did not come up, RADV has no decode
