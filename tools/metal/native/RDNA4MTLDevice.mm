@@ -89,7 +89,7 @@ extern "C" {
 }
 // Where WindowServer's time goes (window drags were slow, 2026-11-20): totals, logged every 5 s while there is work ("RDNA4MTL stats: ...").
 enum RDNA4Stat { kStatBuffers, kStatDraws, kStatDrawUs, kStatDrainUs, kStatShadowBytes, kStatShadowUs, kStatSelfReads, kStatSelfReadBytes,
-	             kStatDispatches, kStatDispatchUs, kStatSlotUs, kStatBuildUs, kStatWriteUs, kStatSubmitUs, kStatBarriers, kStatWaitUs, kStatRunUs, kStatEncodeUs, kStatRecordUs, kStatAllocs, kStatAllocUs, kStatFreeUs, kStatImports, kStatImportBytes, kStatAllocBytes, kStatSteps, kStatStepUs, kStatDrawnSurface, kStatDrawnOwn, kStatHeldIn, kStatHeldOut, kStatFramed, kStatVblMade, kStatVblCommitted, kStatVblDone, kStatMade0, kStatMade1, kStatMade2, kStatMade3, kStatMade4, kStatMade5, kStatIndexCpu, kStatIndexCpuUs, kStatIndexBusy, kStatCount };
+	             kStatDispatches, kStatDispatchUs, kStatSlotUs, kStatBuildUs, kStatWriteUs, kStatSubmitUs, kStatBarriers, kStatWaitUs, kStatRunUs, kStatEncodeUs, kStatRecordUs, kStatAllocs, kStatAllocUs, kStatFreeUs, kStatImports, kStatImportBytes, kStatAllocBytes, kStatSteps, kStatStepUs, kStatDrawnSurface, kStatDrawnOwn, kStatHeldIn, kStatHeldOut, kStatFramed, kStatVblMade, kStatVblCommitted, kStatVblDone, kStatMade0, kStatMade1, kStatMade2, kStatMade3, kStatMade4, kStatMade5, kStatIndexCpu, kStatIndexCpuUs, kStatIndexBusy, kStatCommitEarly, kStatCommitSurface, kStatCommitDrawable, kStatCommitHandler, kStatCommitBacklog, kStatCommitWaitUs, kStatCount };
 static std::atomic<uint64_t> gStats[kStatCount], gLatencyMaxUs, gEncodeMaxUs, gStepMaxUs;   // gLatencyMaxUs: the longest commit to done since the last report
 static std::atomic<int64_t> gHostLive, gHostCount, gOrderWaiting, gShadowLive, gShadowCount, gTexturesLive, gBuffersLive;   // gauges: host memory allocated (bytes, buffers), command buffers held back
 static std::atomic<uint64_t> gLargeMipBytes, gLargeMipCount;
@@ -135,6 +135,10 @@ static void statReport(void)
 	if (v[kStatIndexCpu] || v[kStatIndexBusy])
 		RLOG(@"RDNA4MTL stats: index jobs on the CPU %llu (%.1f ms), %llu left to the card for memory in flight", v[kStatIndexCpu],
 		     v[kStatIndexCpuUs] / 1e3, v[kStatIndexBusy]);
+	if (v[kStatCommitEarly] || v[kStatCommitWaitUs])   // (a GL app's flushes: where its render thread waits for the work queue)
+		RLOG(@"RDNA4MTL stats: commitAndWaitUntilSubmitted: %llu returned early; waited (%.1f ms) for a surface written %llu, drawables %llu, "
+		     @"scheduled handlers %llu, the backlog %llu", v[kStatCommitEarly], v[kStatCommitWaitUs] / 1e3, v[kStatCommitSurface],
+		     v[kStatCommitDrawable], v[kStatCommitHandler], v[kStatCommitBacklog]);
 	if (v[kStatFramed])
 		RLOG(@"RDNA4MTL stats: from display 0's VBL event (%llu command buffers within 20 ms of one): made %.2f ms, committed %.2f, done %.2f; "
 		     @"made under 1, 2, 4, 6, 8 ms and later: %llu/%llu/%llu/%llu/%llu/%llu", v[kStatFramed], v[kStatVblMade] / 1e3 / v[kStatFramed],
@@ -4241,6 +4245,9 @@ RDNA4_ANSWER_MISSING
 			// draw's own target, read as a texture (Core Animation's backdrops), is read from a copy the card makes (the PV host's staged copy);
 			// read in place while drawn, WindowServer's first native frames hung the gfx ring (2026-11-20).
 			RDNA4Draw dd = d;
+			static const BOOL tinyScissor = getenv("RDNA4_TINYSCISSOR") != nullptr;   // (diagnostic) a pixel a draw: what the card's shading costs
+			if (tinyScissor)
+				dd.scissor[2] = dd.scissor[3] = dd.covered[2] = dd.covered[3] = 1;
 			// An indirect draw's arguments, as the PV host's: what wrote them (MoltenVK's culling kernels in vkQuake) ran before this step,
 			// dispatches being waited for. MTLDraw(Indexed)PrimitivesIndirectArguments.
 			if (indirect) {
@@ -4942,9 +4949,14 @@ static int64_t earlyBacklog(void)
 	// command buffers in between held their memory until the client's buffers ran out (resource shortage), and Apple's GL renderer crashed
 	// on the texture it did not get (GLRTextureResource::getGLViewResource, OpenMW, 2026-11-24); with 16 or 32 always it still did (the kext's
 	// buffer table, earlyBacklog). One with scheduled handlers waits as before.
-	if ((env ? atoi(env) == 1 : gGlPrograms.load()) && !_writesSurface && !_drawables.count && !_scheduled.count &&
-	    gUnscheduled.load() <= earlyBacklog())
+	const BOOL on = env ? atoi(env) == 1 : gGlPrograms.load();
+	if (on && !_writesSurface && !_drawables.count && !_scheduled.count && gUnscheduled.load() <= earlyBacklog()) {
+		statAdd(kStatCommitEarly, 1);
 		return;
+	}
+	if (on)
+		statAdd(_writesSurface ? kStatCommitSurface : _drawables.count ? kStatCommitDrawable : _scheduled.count ? kStatCommitHandler : kStatCommitBacklog, 1);
+	const StatTime timed { kStatCommitWaitUs };
 	[self waitUntilScheduled];
 }
 - (void)waitUntilCompleted { if (_status >= MTLCommandBufferStatusCommitted) dispatch_group_wait(_done, DISPATCH_TIME_FOREVER); }
@@ -5718,6 +5730,18 @@ static void abortStack(int sig)
 		_slotName[*slot] = nil;
 		if (kind & kSlotDraw) {
 			const uint64_t ts = *(volatile uint64_t *)(_miscCpu + (uint64_t)*slot * kMiscBytes + 8);
+			// A batch's first: the time before the CP began it (the ring idle or another client's work in it: OpenMW 50-240 us, 2026-11-29)
+			// and from there to its draw's end (18 us)
+			const uint64_t began = *(volatile uint64_t *)(_miscCpu + (uint64_t)*slot * kMiscBytes + 16);
+			if ((kind & kSlotBatchFirst) && began && _drawTimePrev && began >= _drawTimePrev && ts >= began && ts - _drawTimePrev < 100000000) {
+				static uint64_t n, idle, startup;
+				n++, idle += began - _drawTimePrev, startup += ts - began;
+				if (!(n % 1000)) {
+					RLOG(@"RDNA4MTL drawtime: batch starts: %llu, before the CP began them %.1f us each, from there to the first draw's end %.1f us",
+					     n, idle / 100.0 / n, startup / 100.0 / n);
+					n = idle = startup = 0;
+				}
+			}
 			if (_drawTimePrev && ts > _drawTimePrev && ts - _drawTimePrev < 100000000) {
 				drawTimeAdd(kind | (_drawTimeGap ? 0x80 : 0), ts - _drawTimePrev);
 				drawTimeByPipeline(name, ts - _drawTimePrev, verts);
@@ -6489,6 +6513,14 @@ static void padSlot(uint32_t *page, uint32_t n)
 	if (overlap && (total + 16 > RDNA4_TRIRUN_PAGE / 4 || !overlapStream(ib, total, _overlapRun)))   // (the run's end barrier fits behind it)
 		return rdna4Error([NSString stringWithFormat:@"a draw's stream of %u dwords cannot overlap", total], 0);
 	const BOOL timed = drawTimeOn() && total + 8 + 16 <= RDNA4_TRIRUN_PAGE / 4;
+	misc[2] = 0;
+	if (timed && !_batchCount && total + 8 + 6 + 16 <= RDNA4_TRIRUN_PAGE / 4) {   // a batch's first: the clock as the CP starts it, at +16
+		const uint64_t at = miscGpu + 16;   // COPY_DATA: GPU_CLOCK_COUNT (9), 64 bits, to memory, confirmed
+		const uint32_t start[6] = { 0xc0044000u, 9u | 5u << 8 | 1u << 16 | 1u << 20, 0, 0, (uint32_t)at, (uint32_t)(at >> 32) };
+		memmove(ib + 6, ib, total * 4);
+		memcpy(ib, start, sizeof start);
+		total += 6;
+	}
 	if (timed) {   // RELEASE_MEM: BOTTOM_OF_PIPE_TS, EVENT_INDEX 5, DATA_SEL 3 (the 64-bit GPU clock)
 		const uint64_t at = miscGpu + 8;
 		const uint32_t stamp[8] = { Pm4::header(Pm4::OpReleaseMem, 6), 0x528u, 3u << 29, (uint32_t)at, (uint32_t)(at >> 32), 0, 0, 0 };
@@ -6512,7 +6544,10 @@ static void padSlot(uint32_t *page, uint32_t n)
 	if (kr)
 		return rdna4Error([NSString stringWithFormat:@"a draw of %u vertices (%u dwords)", d->count, total], kr);
 	_slotKind[slot] = timed ? (uint8_t)(kSlotDraw | (overlap && _overlapRun ? 0 : kSlotRunFirst)) : 0;
-	_slotName[slot] = timed ? p.names : nil;
+	static const BOOL drawName = getenv("RDNA4_DRAWNAME") != nullptr;   // (RDNA4_DRAWTIME) by shader, place in the batch and target too
+	_slotName[slot] = !timed ? nil : !drawName ? p.names : [NSString stringWithFormat:@"%@ 0x%llx %s %ux%u", p.names, p.code,
+	                                                        !_batchCount ? "batch-first" : overlap && _overlapRun ? "in-run" : "run-first",
+	                                                        (uint32_t)t.width, (uint32_t)t.height];
 	_slotVerts[slot] = (uint64_t)d->count * MAX(d->instances, 1u);
 	[self queueSlot:slot dwords:total];
 	pad.queued = true;
