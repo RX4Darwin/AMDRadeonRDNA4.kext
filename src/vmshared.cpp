@@ -266,11 +266,22 @@ uint32_t RDNA4Compute::vmAcquire(RtClient &c) {
 	if (g.rebind) {
 		/* A fault latched while the VMID was the previous owner's is the previous owner's: say so, and clear it before the VMID is re-targeted. */
 		const uint32_t st = rdGc(GcL2FaultStatusLo);
+		if (st == 0xffffffffu) {
+			SLOG("VMID %u: fault-status read failed before rebind; quarantining rather than attributing the fault to VMID 15", g.vmid);
+			vmPool.quarantine(reinterpret_cast<uintptr_t>(&c), g.vmid);
+			c.vmid = 0;
+			return 0;
+		}
 		if (st && ((st >> 20) & 0xf) == g.vmid) {
 			const RtClient *prev = reinterpret_cast<const RtClient *>(g.prevOwner);
-			SLOG("VMID %u: fault status 0x%08x latched before its rebind belongs to its previous owner (client slot %d), cleared", g.vmid, st,
+			SLOG("VMID %u: fault status 0x%08x latched before its rebind belongs to its previous owner (client slot %d)", g.vmid, st,
 			     prev >= clients && prev < clients + kClientSlots ? static_cast<int>(prev - clients) : -1);
-			gcFaultClear();
+			if (!gcFaultClear()) {
+				SLOG("VMID %u: fault-status clear control read failed; quarantining before rebind", g.vmid);
+				vmPool.quarantine(reinterpret_cast<uintptr_t>(&c), g.vmid);
+				c.vmid = 0;
+				return 0;
+			}
 		}
 		c.vmid = g.vmid;
 		if (!vmContextInit(c)) {
