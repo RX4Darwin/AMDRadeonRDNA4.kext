@@ -556,6 +556,7 @@ static BOOL isTargetFormat(MTLPixelFormat f)
 - (BOOL)writeBack:(NSError **)why;    // (work queue) the drawn bytes into the surface (on the card, not waited for): whether any were
 - (void)present:(BOOL)on;             // the kext presents the surface's frames from the VRAM copy (or from its memory again)
 @property (readonly) uint32_t surfaceID;
+@property (readonly) BOOL drawn;       // (work queue) bytes drawn in VRAM are not written back yet
 - (void)cpuTouched;                   // the CPU may have written the surface: filled again before the next use
 @end
 static RDNA4Held *heldFor(IOSurfaceRef surface, BOOL make, RDNA4MTLDevice *device, RDNA4MTLBuffer *host);
@@ -2840,6 +2841,8 @@ static void deviceIdle(RDNA4MTLDevice *device)
 		rangesAdd(_dirty, &_dirtyCount, lo & ~3ull, hi);
 }
 
+- (BOOL)drawn { return _valid && _dirtyCount; }
+
 - (BOOL)writeBack:(NSError **)why
 {
 	const uint32_t n = _valid ? _dirtyCount : 0;   // nothing drawn, or the CPU wrote the surface since: it counts
@@ -2904,27 +2907,55 @@ static RDNA4Held *heldFor(IOSurfaceRef surface, BOOL make, RDNA4MTLDevice *devic
 
 // (work queue) What the card drew into every held surface written back into it, waited for: the frames are presented from VRAM, and the
 // surfaces' memory (what other processes and the CPU read) kept current when WindowServer goes idle and at least each second.
-// `shownToo` NO: only those no display shows from VRAM (debug.rdna4_pvscanoutsids): their memory is all there is of them outside
-// WindowServer (a screenshot's surface).
-static NSError *heldWriteBackAll(RDNA4MTLDevice *device, BOOL shownToo = YES)
+// `shownToo` NO: only those another process may read at once (heldReadElsewhere: a screenshot's surface).
+// The held surfaces another process may read as soon as a command buffer ends: those no display shows from VRAM
+// (debug.rdna4_pvscanoutsids). Those WindowServer samples itself count too: a screenshot reads the menu bar's, the Dock's and the
+// windows' surfaces, and left out as a frame's intermediates they came out empty or black (Tahoe, 2026-12-02).
+static NSArray<RDNA4Held *> *heldReadElsewhere(void)
 {
 	NSArray<RDNA4Held *> *all;
 	@synchronized([RDNA4Held class]) {
 		all = gHeldAlive.objectEnumerator.allObjects;
 	}
-	uint32_t shown[32];
+	uint32_t shown[256];   // (as many as the kext keeps: kPresentSources)
 	size_t len = sizeof shown;
-	if (shownToo || sysctlbyname("debug.rdna4_pvscanoutsids", shown, &len, NULL, 0))
-		len = 0;   // (an older kext: none known shown, all written back)
-	NSError *why = nil;
-	BOOL any = NO;
+	if (sysctlbyname("debug.rdna4_pvscanoutsids", shown, &len, NULL, 0))
+		len = 0;   // (an older kext: none known shown)
+	NSMutableArray<RDNA4Held *> *out = [NSMutableArray array];
 	for (RDNA4Held *h in all) {
 		BOOL skip = NO;
-		for (size_t i = 0; !shownToo && i < len / 4; i++)
-			skip |= shown[i] == h.surfaceID;
-		if (!why && !skip)
-			any |= [h writeBack:&why];
+		for (size_t i = 0; !skip && i < len / 4; i++)
+			skip = shown[i] == h.surfaceID;
+		if (!skip)
+			[out addObject:h];
 	}
+	return out;
+}
+
+// (work queue) Whether a command buffer's end has a held surface to write back (heldWriteBackAll, `shownToo` NO).
+static BOOL heldDrawnElsewhere(void)
+{
+	for (RDNA4Held *h in heldReadElsewhere())
+		if (h.drawn)
+			return YES;
+	return NO;
+}
+
+static NSError *heldWriteBackAll(RDNA4MTLDevice *device, BOOL shownToo = YES)
+{
+	NSArray<RDNA4Held *> *all;
+	if (shownToo) {
+		@synchronized([RDNA4Held class]) {
+			all = gHeldAlive.objectEnumerator.allObjects;
+		}
+	} else {
+		all = heldReadElsewhere();
+	}
+	NSError *why = nil;
+	BOOL any = NO;
+	for (RDNA4Held *h in all)
+		if (!why)
+			any |= [h writeBack:&why];
 	if (any && !why)
 		why = [device gpuBarrier:NULL count:0];   // the L2 written back (RELEASE_MEM) after the copies
 	return why ?: any ? [device drainGfx] : nil;
@@ -4274,8 +4305,11 @@ RDNA4_ANSWER_MISSING
 					return nil;
 			}
 			NSError *why = [target.held sync];
-			for (NSUInteger i = 0; i < reads.count && !why; i++)
-				why = [((RDNA4MTLTexture *)reads[i][2]).held sync];
+			for (NSUInteger i = 0; i < reads.count && !why; i++) {
+				RDNA4Held *read = ((RDNA4MTLTexture *)reads[i][2]).held;
+
+				why = [read sync];
+			}
 			if (why)
 				return why;
 			BOOL barrier = NO;
@@ -5095,7 +5129,11 @@ static int64_t earlyBacklog(void)
 			scheduledNow();
 		// The rest once its draws are done. A GL app's next command buffer need not wait for that: the ring keeps them in order with its
 		// barriers, and OpenMW's render thread spent half its time in waitUntilScheduled behind each one's wait for the card (2026-11-24).
-		const BOOL canOverlap = !shadowsDrawn && !self->_drawables.count && !heldOn();   // (the held surfaces' copies are made on the work queue)
+		// WindowServer's neither, unless it has a held surface to write back (the copies are made on the work queue): its main thread
+		// waited in waitUntilScheduled behind the command buffer before, 30 % of its time while a window was dragged over two displays,
+		// and the frames of the display beside came late (2026-11-29).
+		const BOOL heldBack = heldOn() && heldDrawnElsewhere();
+		const BOOL canOverlap = !shadowsDrawn && !self->_drawables.count && !heldBack;
 		[device finishAfterDraws:^(NSError *drained) {
 			self->_error = why ?: drained;
 			for (RDNA4MTLTexture *t in self->_drawnShadows)   // the draws done: their pixels into the surfaces
@@ -5103,7 +5141,7 @@ static int64_t earlyBacklog(void)
 			[self->_drawnShadows removeAllObjects];
 			// held surfaces the kext does not present (a screenshot's, read by screencaptureui as soon as this completes): their pixels into
 			// their memory now, not at the idle write-back (screenshots came out all transparent, 2026-11-22)
-			if (!self->_error && heldOn())
+			if (!self->_error && heldBack)
 				self->_error = heldWriteBackAll(device, NO);
 			if (shadowsDrawn)
 				scheduledNow();
@@ -5149,7 +5187,11 @@ static int64_t earlyBacklog(void)
 					h(self);
 				dispatch_group_leave(self->_done);
 			});
-			heldIdle(device);
+			// (on the work queue: an overlapped command buffer ends on the finishing queue, and the write-back writes the gfx ring)
+			if (heldOn())
+				dispatch_async(device.work, ^{
+					heldIdle(device);
+				});
 		} canOverlap:canOverlap];
 	};
 	// through the queue's gate, in order: the events it waits for first, there (its queue's later buffers wait behind it, others do not)
@@ -5801,6 +5843,11 @@ static void abortStack(int sig)
 		return rdna4Error([NSString stringWithFormat:@"waiting for slot %u's earlier draw", *slot], kr);
 	_slotFence[*slot] = 0;
 	memset(_slotUse[*slot], 0, sizeof _slotUse[*slot]);
+	// The last draw's slot taken again: that draw is done, and its stream fence word is the new use's. Command buffers that end without a
+	// drain (finishAfterDraws) come round to it: "the last stream's fence reads 0" at the next drain (WindowServer, 2026-11-29).
+	if (*slot == _lastSlot)
+		_drawsInFlight = NO;
+
 	if (const uint8_t kind = _slotKind[*slot]) {
 		_slotKind[*slot] = 0;
 		NSString *name = _slotName[*slot];
@@ -6295,12 +6342,12 @@ static void padSlot(uint32_t *page, uint32_t n)
 	return nil;
 }
 
-// A command buffer's end. RDNA4_ASYNCDONE=0 or 1 decides for a process; by default a GL app's end on their own queue, in order, while the work
-// queue goes on to the next. One that cannot (it has surfaces to write back or drawables to present) drains, after those before it ended.
+// A command buffer's end. RDNA4_ASYNCDONE=0 or 1 decides for a process; by default a GL app's and WindowServer's end on their own queue, in
+// order, while the work queue goes on to the next. One that cannot (it has surfaces to write back or drawables to present) drains, after those before it ended.
 - (void)finishAfterDraws:(void (^)(NSError *))finish canOverlap:(BOOL)canOverlap
 {
 	static const char *const env = getenv("RDNA4_ASYNCDONE");
-	if (!canOverlap || !(env ? atoi(env) == 1 : gGlPrograms.load())) {
+	if (!canOverlap || !(env ? atoi(env) == 1 : gGlPrograms.load() || heldOn())) {
 		NSError *drained = [self drainGfx];
 		if (_finishing)
 			dispatch_sync(_finishing, ^{});
