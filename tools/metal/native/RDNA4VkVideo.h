@@ -1,0 +1,76 @@
+// RDNA4VkVideo: video decoding on the card's VCN through RADV's Vulkan Video, in this process, for the driver's video front ends
+// (the VA driver's HEVC for AppleGVA, RDNA4VAHevc.mm; the VideoToolbox decoder plug-in's codecs, RDNA4VTDecoder.mm). The codec
+// front end parses its stream and fills Vulkan's codec structures; this part owns the device, the session, its pictures, the
+// submission and the copy into the caller's surface. One Vulkan device per process; decoding is synchronous.
+#pragma once
+
+#include <IOSurface/IOSurface.h>
+#include <vulkan/vulkan.h>
+#include <mutex>
+#include <os/log.h>
+
+namespace vkv {
+
+os_log_t log();
+#define VKV_LOG(...) os_log_error(vkv::log(), "rdna4va: " __VA_ARGS__)
+
+// RADV opened and a device with a video decode queue and a transfer queue made (once per process).
+bool available();
+
+// A codec profile as the session and its images need it: `codec` is the codec's profile structure (VkVideoDecodeH264ProfileInfoKHR,
+// ...), chained by the caller, which keeps it alive as long as the profile.
+struct Profile {
+	VkVideoProfileInfoKHR info {};
+	VkVideoProfileListInfoKHR list {};
+	VkFormat format = VK_FORMAT_UNDEFINED;
+	uint32_t bytes = 1;   // per sample: 1 (8 bits), 2 (10 bits in 16, as P010)
+	VkVideoCapabilitiesKHR caps {};
+	bool ok = false;
+};
+// `codecCaps`: the codec's capabilities structure (VkVideoDecodeH264CapabilitiesKHR, ...), filled too.
+bool queryProfile(Profile &p, const void *codec, VkVideoCodecOperationFlagBitsKHR op, bool tenBits, void *codecCaps);
+
+struct Buffer {
+	VkBuffer buffer = VK_NULL_HANDLE;
+	VkDeviceMemory memory = VK_NULL_HANDLE;
+	void *map = nullptr;
+	VkDeviceSize size = 0;
+};
+
+// A video session: the DPB (one image of `slots` layers), the output image, the bitstream and readback buffers.
+struct Session {
+	const Profile *profile = nullptr;
+	uint32_t width = 0, height = 0, slots = 0;
+	VkVideoSessionKHR session = VK_NULL_HANDLE;
+	VkDeviceMemory sessionMemory[8] {};
+	uint32_t sessionMemoryCount = 0;
+	VkVideoSessionParametersKHR parameters = VK_NULL_HANDLE;
+	VkImage dpb = VK_NULL_HANDLE, out = VK_NULL_HANDLE;
+	VkDeviceMemory dpbMemory = VK_NULL_HANDLE, outMemory = VK_NULL_HANDLE;
+	VkImageView dpbView = VK_NULL_HANDLE, outView = VK_NULL_HANDLE;
+	Buffer bits, staging;
+	VkCommandPool decodePool = VK_NULL_HANDLE, copyPool = VK_NULL_HANDLE;
+	VkCommandBuffer decodeCmd = VK_NULL_HANDLE, copyCmd = VK_NULL_HANDLE;
+	bool started = false;   // reset and the DPB laid out by the first decode
+	std::mutex lock;        // (the caller's: one picture at a time)
+};
+
+bool create(Session &s, const Profile &p, uint32_t width, uint32_t height, uint32_t slots);
+void destroy(Session &s);
+// The session's parameters made again from the codec's create info (VkVideoDecodeH264SessionParametersCreateInfoKHR, ...).
+bool setParameters(Session &s, const void *codecCreateInfo);
+
+// One reference or the picture being set up: its DPB slot and the codec's slot info (VkVideoDecodeH264DpbSlotInfoKHR, ...).
+struct Slot {
+	int32_t index;
+	const void *codecInfo;
+};
+// Decode `size` bytes of bitstream (copied into the session's buffer) into the output image, setting up slot `setup` (index < 0:
+// the picture is not kept) with `refs` as its references; `codecPicture` is the codec's picture info
+// (VkVideoDecodeH264PictureInfoKHR, ...).
+bool decode(Session &s, const uint8_t *bits, size_t size, const void *codecPicture, Slot setup, const Slot *refs, uint32_t refCount);
+// The decoded picture into `surface` (two planes: luma, interleaved chroma; as many bytes a sample as the profile), its top left at
+// (x, y), at most `width` x `height` of it (0: all).
+bool copyOut(Session &s, IOSurfaceRef surface, uint32_t x, uint32_t y, uint32_t width = 0, uint32_t height = 0);
+
+} // namespace vkv
