@@ -3485,14 +3485,25 @@ bool RDNA4Compute::launch(const Launch &l, const char *tag, uint64_t &ns) {
 		if (!vm)
 			logComputeQueueState(tag);
 	}
+	bool faultRecoveryOk = true;
 	if (vm) {
 		const uint32_t status = rdGc(GcL2FaultStatusLo);
-		if (status) {
+		if (status == kBad) {
+			CLOG("vmid %u: %s: GC fault-status MMIO read failed; dispatch cannot be trusted and fault page was not scrubbed",
+			     l.vmid, tag);
+			faultRecoveryOk = false;
+		} else if (status) {
 			CLOG("vmid %u: %s: GC hub fault status 0x%08x (fault VMID %u) VA 0x%llx", l.vmid, tag,
 			     status, (status >> 20) & 0xf, gcFaultVa());
 			gcFaultClear();
-			vmInvalidate(l.vmid, "dispatch fault clear");
-			scrubFaultPage();
+			if (!vmInvalidate(l.vmid, "dispatch fault clear")) {
+				CLOG("vmid %u: %s: fault-clear invalidate was not acknowledged; fault page remains untouched",
+				     l.vmid, tag);
+				faultRecoveryOk = false;
+			} else {
+				scrubFaultPage();
+				faultRecoveryOk = false;       // a faulted dispatch is never reported as a successful job
+			}
 		}
 	}
 	// W13 S1: one engine survey after the first client dispatch, whichever way it ended (Anvil hub-task-323 G4).
@@ -3500,7 +3511,7 @@ bool RDNA4Compute::launch(const Launch &l, const char *tag, uint64_t &ns) {
 		vmSurveyDispatchDone = true;
 		vmSurvey(done ? "after the first client dispatch (done)" : "after the first client dispatch (TIMEOUT)");
 	}
-	return done;
+	return done && faultRecoveryOk;
 }
 
 bool RDNA4Compute::kernelFits(const CodeObj::Kernel &k, const char **why) {
