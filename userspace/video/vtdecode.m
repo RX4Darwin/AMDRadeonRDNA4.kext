@@ -1,11 +1,13 @@
 // vtdecode: decode a video file through VideoToolbox and write the frames as raw NV12 in presentation order, to compare with a CPU decode
-// (docs/vcn-plan.md). An .h264 file is read as Annex B; anything else (an .mp4 with H.264, HEVC or VP9) through AVFoundation,
-// whose compressed samples go to VideoToolbox unchanged. With "hw" the session requires a hardware decoder (fails without one);
-// without it VideoToolbox picks, and the log says which it used.
+// (docs/vcn-plan.md). An .h264 file is read as Annex B, a .jpg as one motion-JPEG sample; anything else (an .mp4 with H.264, HEVC
+// or VP9, a .mov with motion JPEG) through AVFoundation, whose compressed samples go to VideoToolbox unchanged. With "hw" the session
+// requires a hardware decoder (fails without one); without it VideoToolbox picks, and the log says which it used.
 //
 //   clang -fobjc-arc -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework AVFoundation \
-//         -framework Foundation -framework Metal -o vtdecode vtdecode.m
+//         -framework Foundation -framework Metal -framework ImageIO -o vtdecode vtdecode.m
 //   vtdecode clip.mp4 out.nv12 [hw] [x420]      (x420: 10-bit frames, written as P010)
+//   vtdecode image.jpg out.yuv hw native         (native: the decoder's own pixel format, each plane's rows written as they are:
+//                                                 '420f' NV12, 'yuvf' YUYV, '444f' Y then CbCr pairs)
 //   RDNA4_VT_PLUGIN=<plug-in binary> vtdecode ...  the driver's VideoToolbox decoders registered in this process first
 //                                                  (tools/metal/native/RDNA4VTDecoder.mm), without installing them
 //   RDNA4_VT_METAL=1 vtdecode ...  a Metal device made first, as an app that draws with Metal has one before it plays video
@@ -16,6 +18,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <VideoToolbox/VideoToolbox.h>
+#import <ImageIO/ImageIO.h>
 #include <dlfcn.h>
 
 static FILE *out;
@@ -36,11 +39,17 @@ static void decoded(void *ref, void *frameRef, OSStatus status, VTDecodeInfoFlag
 		fprintf(stderr, "vtdecode: frames of %zux%zu, pixel format %.4s\n", w, h,
 		        (char *)&(FourCharCode){ CFSwapInt32HostToBig(CVPixelBufferGetPixelFormatType(image)) });
 	NSMutableData *bytes = [NSMutableData dataWithCapacity:w * h * 3 / 2 * sampleBytes];
-	for (size_t plane = 0; plane < 2; plane++) {
+	if (!CVPixelBufferIsPlanar(image)) {   // ('yuvf': two bytes a pixel)
+		const uint8_t *base = CVPixelBufferGetBaseAddress(image);
+		for (size_t y = 0; y < h; y++)
+			[bytes appendBytes:base + y * CVPixelBufferGetBytesPerRow(image) length:(w + 1) / 2 * 4];
+	}
+	for (size_t plane = 0; plane < CVPixelBufferGetPlaneCount(image); plane++) {   // (luma, then interleaved chroma)
 		const uint8_t *base = CVPixelBufferGetBaseAddressOfPlane(image, plane);
-		const size_t stride = CVPixelBufferGetBytesPerRowOfPlane(image, plane), rows = plane ? h / 2 : h;
+		const size_t stride = CVPixelBufferGetBytesPerRowOfPlane(image, plane), rows = CVPixelBufferGetHeightOfPlane(image, plane);
+		const size_t rowBytes = CVPixelBufferGetWidthOfPlane(image, plane) * (plane ? 2 : 1) * sampleBytes;
 		for (size_t y = 0; y < rows; y++)
-			[bytes appendBytes:base + y * stride length:w * sampleBytes];
+			[bytes appendBytes:base + y * stride length:rowBytes];
 	}
 	CVPixelBufferUnlockBaseAddress(image, kCVPixelBufferLock_ReadOnly);
 	@synchronized(decodedFrames) {
@@ -103,6 +112,29 @@ static CMVideoFormatDescriptionRef annexB(NSData *file, NSMutableArray *samples)
 	return format;
 }
 
+// A JPEG image as one motion-JPEG ('jpeg') sample, its size from ImageIO.
+static CMVideoFormatDescriptionRef stillJpeg(NSString *path, NSMutableArray *samples) {
+	NSData *file = [NSData dataWithContentsOfFile:path];
+	CGImageSourceRef source = file ? CGImageSourceCreateWithData((__bridge CFDataRef)file, NULL) : NULL;
+	NSDictionary *props = source ? CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(source, 0, NULL)) : nil;
+	if (source)
+		CFRelease(source);
+	CMVideoFormatDescriptionRef format = NULL;
+	if (!props || CMVideoFormatDescriptionCreate(NULL, kCMVideoCodecType_JPEG, [props[(id)kCGImagePropertyPixelWidth] intValue],
+	                                             [props[(id)kCGImagePropertyPixelHeight] intValue], NULL, &format))
+		return NULL;
+	CMBlockBufferRef block = NULL;
+	const size_t len = file.length;
+	void *copy = malloc(len);
+	memcpy(copy, file.bytes, len);
+	CMBlockBufferCreateWithMemoryBlock(NULL, copy, len, kCFAllocatorMalloc, NULL, 0, len, 0, &block);
+	CMSampleBufferRef sample = NULL;
+	CMSampleBufferCreateReady(NULL, block, format, 1, 0, NULL, 1, &len, &sample);
+	[samples addObject:(__bridge_transfer id)sample];
+	CFRelease(block);
+	return format;
+}
+
 // A container AVFoundation reads: the video track's format and its samples, still compressed.
 static CMVideoFormatDescriptionRef container(NSString *path, NSMutableArray *samples) {
 	AVAsset *asset = [AVAsset assetWithURL:[NSURL fileURLWithPath:path]];
@@ -125,7 +157,7 @@ static CMVideoFormatDescriptionRef container(NSString *path, NSMutableArray *sam
 
 int main(int argc, char **argv) {
 	if (argc < 3) {
-		fprintf(stderr, "usage: vtdecode in.{h264,mp4} out.nv12 [hw] [x420]\n");
+		fprintf(stderr, "usage: vtdecode in.{h264,mp4,mov,jpg} out.yuv [hw] [x420|native]\n");
 		return 2;
 	}
 	const char *plugin = getenv("RDNA4_VT_PLUGIN");
@@ -137,14 +169,14 @@ int main(int argc, char **argv) {
 	if (getenv("RDNA4_VT_METAL"))
 		fprintf(stderr, "vtdecode: Metal device %s\n", MTLCreateSystemDefaultDevice().name.UTF8String ?: "none");
 	const bool hw = argc > 3 && !strcmp(argv[3], "hw");
-	const bool ten = argc > 4 && !strcmp(argv[4], "x420");
+	const bool ten = argc > 4 && !strcmp(argv[4], "x420"), native = argc > 4 && !strcmp(argv[4], "native");
 	sampleBytes = ten ? 2 : 1;
 	NSString *path = @(argv[1]);
 	NSMutableArray *samples = [NSMutableArray array];
 	decodedFrames = [NSMutableArray array];
-	CMVideoFormatDescriptionRef format = [path.pathExtension isEqualToString:@"h264"]
-	                                         ? annexB([NSData dataWithContentsOfFile:path], samples)
-	                                         : container(path, samples);
+	CMVideoFormatDescriptionRef format = [path.pathExtension isEqualToString:@"h264"] ? annexB([NSData dataWithContentsOfFile:path], samples)
+	                                   : [path.pathExtension isEqualToString:@"jpg"]  ? stillJpeg(path, samples)
+	                                                                                  : container(path, samples);
 	if (!format || !(out = fopen(argv[2], "wb"))) {
 		fprintf(stderr, "vtdecode: cannot read %s\n", argv[1]);
 		return 2;
@@ -154,8 +186,8 @@ int main(int argc, char **argv) {
 		VTRegisterSupplementalVideoDecoderIfAvailable(codec);   // (as Safari does: VideoToolbox decodes them only when asked to)
 	NSDictionary *spec = hw ? @{ (id)kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder : @YES }
 	                        : @{ (id)kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder : @YES };
-	NSDictionary *attrs = @{ (id)kCVPixelBufferPixelFormatTypeKey : @(ten ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
-		                                                                   : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) };
+	NSDictionary *attrs = native ? @{} : @{ (id)kCVPixelBufferPixelFormatTypeKey : @(ten ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+		                                                                              : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) };
 	VTDecompressionOutputCallbackRecord cb = { decoded, NULL };
 	VTDecompressionSessionRef session = NULL;
 	OSStatus st = VTDecompressionSessionCreate(NULL, format, (__bridge CFDictionaryRef)spec, (__bridge CFDictionaryRef)attrs, &cb,

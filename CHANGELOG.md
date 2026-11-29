@@ -5,6 +5,14 @@ otherwise). The newest version is on top. How versions and branches work is in `
 
 ## After 0.4.0 (on `next`, no number yet)
 
+- The card's JPEG decoder (JPEG 5.0.0) starts with the video engine (`rdna4-vcn=1`, `docs/jpeg-plan.md`), and the Vulkan
+  interface has a JPEG queue (ABI 1.11) whose command buffers the kext checks and runs from its own copy. Not yet used by
+  macOS: its VideoToolbox motion-JPEG decoder is kept out of the tree (`docs/notes/jpeg-frontend/`) until the kext can tell
+  reliably when a picture is done. On the rig: the ring and IB tests pass; on one boot 11 still JPEGs (4:2:0, 4:2:2, 4:4:4,
+  greyscale, 4K) came out within ±1 of a CPU decode, on others pictures were read back before they were written. Also fixed:
+  work lost on the video queue was reported to the kext as the graphics queue's, so the graphics ring's recovery ran for it.
+  ImageIO's hardware JPEG path on Intel Macs (AppleVPA) and what a driver would need to serve it are written up there.
+
 - The card's name (`model` in the I/O Registry) is published as bytes, as Apple's drivers and the firmware publish it,
   not as text: apps that read it as data got no GPU name. On the rig: `ioreg` shows `<"AMD Radeon RX 9070 XT">`, System
   Report the name as before.
