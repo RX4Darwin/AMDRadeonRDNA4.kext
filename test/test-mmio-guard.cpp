@@ -18,6 +18,7 @@ static_assert(validRegisterDword32(4, 0));
 static_assert(validRegisterDword32(8, 1));
 static_assert(!validRegisterDword32(8, 2));
 static_assert(!validRegisterDword32(3, 0));
+static_assert(!validRegisterDword32(0x100000000ULL, UINT32_MAX));
 static_assert(!validRegisterAperture(5));
 
 static_assert(validRegisterRead32(4, 0));
