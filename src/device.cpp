@@ -1667,7 +1667,7 @@ void RDNA4Device::dumpPSP() {
 	auto psp = [&](uint32_t dword) -> uint32_t {
 		uint32_t off;
 		if (!ipDiscovery.regByteOffset(IpDiscovery::HwMp0, 0, 0, dword, off) ||
-		    off + 4 > rmmioSize)
+		    !RDNA4::validRegisterRead32(rmmioSize, off))
 			return 0xFFFFFFFF;
 		return rmmio[off / 4];
 	};
@@ -1701,7 +1701,7 @@ void RDNA4Device::dumpIH() {
 	auto ihRead = [&](uint32_t dword) -> uint32_t {
 		uint32_t off;
 		if (!ipDiscovery.regByteOffset(IpDiscovery::HwOsssys, 0, 0, dword, off) ||
-		    off + 4 > rmmioSize)
+		    !RDNA4::validRegisterRead32(rmmioSize, off))
 			return 0xFFFFFFFF;
 		return rmmio[off / 4];
 	};
@@ -1756,7 +1756,9 @@ void RDNA4Device::smuPing() {
 		return;
 	}
 	FBLOG("smu: mailbox msg@0x%x param@0x%x resp@0x%x", regMsg, regParam, regResp);
-	if (regMsg + 4 > rmmioSize || regParam + 4 > rmmioSize || regResp + 4 > rmmioSize) {
+	if (!RDNA4::validRegisterRead32(rmmioSize, regMsg) ||
+	    !RDNA4::validRegisterRead32(rmmioSize, regParam) ||
+	    !RDNA4::validRegisterRead32(rmmioSize, regResp)) {
 		FBLOG("smu: mailbox outside BAR5 aperture");
 		return;
 	}
@@ -2216,7 +2218,7 @@ bool RDNA4Device::regWriteDmu(uint8_t baseIdx, uint32_t dwordOffset, uint32_t va
 	if (!ipDiscovery.isValid() ||
 	    !ipDiscovery.regByteOffset(IpDiscovery::HwDmu, 0, baseIdx, dwordOffset, byteOffset))
 		return false;
-	if (!rmmio || byteOffset + 4 > rmmioSize)
+	if (!rmmio || !RDNA4::validRegisterRead32(rmmioSize, byteOffset))
 		return false;
 	rmmio[byteOffset / 4] = value;
 	return true;
@@ -2319,11 +2321,11 @@ void RDNA4Device::coldProbe() {
 	}
 	auto ip = [&](IpDiscovery::HwId hw, uint32_t seg, uint32_t dword) -> uint32_t {
 		uint32_t off;
-		if (!ipDiscovery.regByteOffset(hw, 0, seg, dword, off) || off + 4 > rmmioSize)
+		if (!ipDiscovery.regByteOffset(hw, 0, seg, dword, off) || !RDNA4::validRegisterRead32(rmmioSize, off))
 			return 0xFFFFFFFF;
 		return rmmio[off / 4];
 	};
-	auto mm = [&](uint32_t dword) { return dword * 4 + 4 <= rmmioSize ? rmmio[dword] : 0xFFFFFFFFu; };
+	auto mm = [&](uint32_t dword) { return RDNA4::validRegisterDword32(rmmioSize, dword) ? rmmio[dword] : 0xFFFFFFFFu; };
 	// MP0 C2PMSG_n at dword 0x40 + n (segment 0): 33 VMBX, 35 bootloader, 64 ring, 81 sOS
 	FBLOG("cold: psp C2PMSG_33 0x%08x (asic_init waits for bit 31), _35 0x%08x (bootloader, bit 31), _64 0x%08x, "
 	      "_81 0x%08x (sOS)", ip(IpDiscovery::HwMp0, 0, 0x61), ip(IpDiscovery::HwMp0, 0, 0x63),
@@ -2459,11 +2461,15 @@ IOReturn RDNA4Device::sleepWakeMessage(void *target, void *, UInt32 type, IOServ
 // REG 0x53 |= 0x200. The GOP runs it at boot; after a mode-1 reset (coldReset) and after a power loss (a system sleep) nothing
 // else does, as amdgpu_device_resume runs amdgpu_device_asic_init for a card that needs posting.
 bool RDNA4Device::asicInit(const char *when) {
-	if (!rmmio || !ipDiscovery.isValid())
+	if (!rmmio || !ipDiscovery.isValid() ||
+	    !RDNA4::validRegisterDword32(rmmioSize, 0x0006) ||
+	    !RDNA4::validRegisterDword32(rmmioSize, 0x0050) ||
+	    !RDNA4::validRegisterDword32(rmmioSize, 0x0053) ||
+	    !RDNA4::validRegisterDword32(rmmioSize, 0x0de3))
 		return false;
 	uint32_t c2p33 = 0, c2p35 = 0;
 	if (!ipDiscovery.regByteOffset(IpDiscovery::HwMp0, 0, 0, 0x61, c2p33) || !ipDiscovery.regByteOffset(IpDiscovery::HwMp0, 0, 0, 0x63, c2p35) ||
-	    c2p33 + 4 > rmmioSize || c2p35 + 4 > rmmioSize)
+	    !RDNA4::validRegisterRead32(rmmioSize, c2p33) || !RDNA4::validRegisterRead32(rmmioSize, c2p35))
 		return false;
 	c2p33 /= 4, c2p35 /= 4;
 	auto waitFor = [&](uint32_t dword, uint32_t mask, uint32_t want, uint32_t ms) {
@@ -2501,15 +2507,16 @@ bool RDNA4Device::coldReset() {
 		return false;
 	auto ipOff = [&](uint16_t hw, uint8_t seg, uint32_t dword) {
 		uint32_t off = 0;
-		return ipDiscovery.regByteOffset(hw, 0, seg, dword, off) && off + 4 <= rmmioSize ? off / 4 : 0u;
+		return ipDiscovery.regByteOffset(hw, 0, seg, dword, off) && RDNA4::validRegisterRead32(rmmioSize, off) ? off / 4 : 0u;
 	};
 	const uint32_t c2p33 = ipOff(IpDiscovery::HwMp0, 0, 0x61), c2p35 = ipOff(IpDiscovery::HwMp0, 0, 0x63),
 	               c2p81 = ipOff(IpDiscovery::HwMp0, 0, 0x91);
 	const uint32_t dbgParam = ipOff(IpDiscovery::HwMp1, 1, 0x75), dbgResp = ipOff(IpDiscovery::HwMp1, 1, 0x76),
 	               dbgMsg = ipOff(IpDiscovery::HwMp1, 1, 0x8b);
 	uint32_t memsizeOff = 0;
-	if (!c2p33 || !c2p35 || !dbgParam || !dbgMsg || !dbgResp ||
-	    !ipDiscovery.regByteOffset(IpDiscovery::HwNbif, 0, 2, 0x00c3, memsizeOff)) {
+	if (!c2p33 || !c2p35 || !c2p81 || !dbgParam || !dbgMsg || !dbgResp ||
+	    !ipDiscovery.regByteOffset(IpDiscovery::HwNbif, 0, 2, 0x00c3, memsizeOff) ||
+	    !RDNA4::validRegisterRead32(rmmioSize, memsizeOff)) {
 		FBLOG("cold: reset not done: a register is not in the discovery table");
 		return false;
 	}
@@ -3385,7 +3392,7 @@ bool RDNA4Device::consoleMcAddress(uint64_t &mc) {
 	uint32_t off = 0;
 	IODeviceMemory *bar0 = pciDevice ? pciDevice->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0) : nullptr;
 	if (!bar0 || !rmmio || !ipDiscovery.regByteOffset(IpDiscovery::HwMmhub, 0, 0, kMmFbLocationBase, off) ||
-	    off + 4 > rmmioSize)
+	    !RDNA4::validRegisterRead32(rmmioSize, off))
 		return false;
 	const uint64_t base = static_cast<uint64_t>(rmmio[off / 4] & 0xffffff) << 24;
 	const uint64_t bar = bar0->getPhysicalAddress();
