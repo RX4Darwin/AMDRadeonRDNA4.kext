@@ -1422,8 +1422,10 @@ uint32_t RDNA4Compute::gfxOffRestoreRegs() {
 	}
 	if (safeTried) {
 		const uint32_t rlc = rdGc(RlcCntl);
-		if (rlc != kBad && (rlc & kRlcEnableF32))
-			rlcSafeMode(false);                 // exit even after a missed acknowledgement when RLC is readable and running
+		// If entry was acknowledged, always attempt the exit even if this later
+		// status read fails. Otherwise only send it when RLC is known to be running.
+		if (safe || (rlc != kBad && (rlc & kRlcEnableF32)))
+			rlcSafeMode(false);
 	}
 	CLOG("gfxoff: register check after the wake: %u of %u registers differed, %u did not stick, %u left as found",
 	     lost, kGcSnapCount, stuck, skipped);
