@@ -9,6 +9,13 @@ otherwise). The newest version is on top. How versions and branches work is in `
   not as text: apps that read it as data got no GPU name. On the rig: `ioreg` shows `<"AMD Radeon RX 9070 XT">`, System
   Report the name as before.
 
+- Hardware HEVC decoding for macOS's own video (VideoToolbox), with `rdna4-vcn=1 rdna4-gva=1`, off by default
+  (`docs/vcn-plan.md` route 3): the Metal driver bundle is also AppleGVA's video driver and decodes on the card through RADV's
+  Vulkan Video in VideoToolbox's decoder service, H.265 Main and Main 10, scaling lists, several slices per picture, and
+  HEIC images (tile decoding). On the rig: 8-bit 720p/1080p/4K clips (x265 with B-frames, custom and default scaling
+  lists, four slices; Apple's encoder) and a 1080p Main 10 clip came out as the CPU decode's bytes, a 4K60 clip at 74
+  frames/s, and the Wallpaper settings' HEIC previews drew. Not yet: long-term references, H.264, VP9.
+
 - Hardware video on the card through Vulkan Video, with `rdna4-vcn=1`, off by default (`docs/vcn-plan.md` step 0): the
   video engine (VCN 5.0.0) starts on the kext's own firmware, the MM hub translates the Vulkan clients' address spaces for
   it, and RADV gets a video queue (Mesa patch 0011, built with every codec). Not yet used by macOS's own video playback. On

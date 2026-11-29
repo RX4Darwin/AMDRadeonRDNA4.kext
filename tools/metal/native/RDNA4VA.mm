@@ -47,6 +47,7 @@ static void callers(const char *what) {
 }
 
 // RDNA4VAHevc.mm: a decoder per context (null without the card's Vulkan), one picture decoded into `surface` per call.
+bool hevcAvailable();   // RADV opened and the card's decode queue found (once per process)
 void *hevcDecoderCreate();
 void hevcDecoderDestroy(void *decoder);
 bool hevcDecode(void *decoder, const uint8_t *data, uint32_t width, uint32_t height, IOSurfaceRef surface);
@@ -375,20 +376,9 @@ extern "C" __attribute__((visibility("default"))) int AVD_CreateAVDAccelerator(v
 	if (!out || !params || !capsOut)
 		return 5;
 	*out = nullptr;
-	// Until it decodes, the driver declines every session (VideoToolbox then decodes on the CPU) unless its bundle carries
-	// Resources/rdna4va-enabled, which only test installs do: an accepted session that never delivers a frame hangs whatever
-	// waits for it (Tahoe's video wallpapers did, 2026-11-29).
-	static const bool enabled = [] {
-		Dl_info self {};
-		if (!dladdr(reinterpret_cast<void *>(&AVD_CreateAVDAccelerator), &self) || !self.dli_fname)
-			return false;
-		char flag[PATH_MAX];
-		snprintf(flag, sizeof(flag), "%s", self.dli_fname);   // .../Contents/MacOS/<binary>
-		if (char *slash = strrchr(flag, '/'))
-			snprintf(slash, sizeof(flag) - static_cast<size_t>(slash - flag), "/../Resources/rdna4va-enabled");
-		return access(flag, F_OK) == 0;
-	}();
-	if (!enabled)
+	// Without the card's Vulkan in this process the driver declines (VideoToolbox then decodes on the CPU): a session accepted but
+	// never given a picture hangs whatever waits for it (Tahoe's video wallpapers did, 2026-11-29).
+	if (!hevcAvailable())
 		return 1;
 	fillCapabilities();
 	auto *caps = static_cast<Caps *>(capsOut);

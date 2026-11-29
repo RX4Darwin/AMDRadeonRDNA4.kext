@@ -672,9 +672,13 @@ bool vkReady;
 
 } // namespace
 
-void *hevcDecoderCreate() {
+bool hevcAvailable() {
 	std::call_once(vkOnce, [] { vkReady = vkInit(); });
-	return vkReady ? new Decoder : nullptr;
+	return vkReady;
+}
+
+void *hevcDecoderCreate() {
+	return hevcAvailable() ? new Decoder : nullptr;
 }
 
 void hevcDecoderDestroy(void *decoder) {

@@ -113,11 +113,19 @@ Not a route: MediaExtension (above).
    it picks one (`IOGVACodec`), then the `AVD_CreateAVDAccelerator` interface from AppleGVA's call sites and the two bundles.
    Then, if route 3 is closed: the VA driver's calls into AMDRadeonX6000 (selectors and submission layout) and the virtio-VT
    message set (guest kext plus host framework). Write the findings here, then decide.
-2. Decode on the chosen route: H.264 and HEVC in QuickTime and Safari; then AV1 and VP9. **Route 3, HEVC 8-bit: decodes on the
-   card (2026-11-29):** VideoToolbox's hardware HEVC session runs through `tools/metal/native/RDNA4VA.mm` and `RDNA4VAHevc.mm`,
-   RADV's Vulkan Video in the decoder service (reached through our accelerator, Mesa patch 0012); a 720p clip came out bit for
-   bit as the CPU decode. Still declined unless the test flag is in the bundle. Left: 10-bit (Main 10), several slices, long-term
-   references, scaling lists, freeing a session's decoder, wallpapers and players by eye; then VP9.
+2. Decode on the chosen route: H.264 and HEVC in QuickTime and Safari; then AV1 and VP9. **Route 3, HEVC: done (2026-11-29)**:
+   VideoToolbox's hardware HEVC session runs through `tools/metal/native/RDNA4VA.mm` and `RDNA4VAHevc.mm`, RADV's Vulkan Video
+   in the decoder service (reached through our accelerator, Mesa patch 0012). Main and Main 10, scaling lists, several slices,
+   B-frame GOPs, 4K, HEIC tile decoding (the Wallpaper settings' previews) all card-verified, frames bit for bit as the CPU
+   decode; 4K60 at 74 frames/s. The driver declines when RADV cannot reach the card. Left: long-term references (logged, not
+   used), the copy into the output surface on the GPU instead of the CPU, a by-eye check in QuickTime and Safari.
+   **H.264 is reachable here too (read 2026-11-29):** VideoToolbox has a built-in "H.264 (GVA)" decoder that needs only
+   `IOGVACodec`; it reaches our Create, asks `GetBitstreamBufferInfo` (AMD answers alignments 64/128), takes a pool and
+   parameter 14, then restarts the session: it wants AMD's entry 0 (kind 1, sub-kind 0x8) with entry 20 (kind 0x10, sub-kind
+   1) as its buddy, both NV12 out, and more not read yet. Work in progress kept as a git stash ("experiment: H.264 through
+   VideoToolbox's built-in GVA decoder"). So route 3 may cover H.264 as well, before route 2. Then VP9.
+   Seen once: after several decoder-service crashes in a row (since fixed), VideoToolbox stopped offering the hardware HEVC
+   decoder (-12906, AppleGVA never loaded) until a reboot.
 3. Encode: H.264 and HEVC (VideoToolbox's hardware encoder, e.g. QuickTime export and screen recording).
 
 Needs the rig for step 0 on: video files to decode and someone to look at the result for step 2.
