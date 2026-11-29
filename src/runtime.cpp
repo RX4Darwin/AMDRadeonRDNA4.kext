@@ -646,6 +646,7 @@ bool RDNA4Compute::sparseOpen(RtClient &c, uint32_t quotaPages) {
 void RDNA4Compute::sparseTeardown(RtClient &c, bool clearVram) {
 	if (!c.sp)
 		return;
+	bool vramCleared = !clearVram;
 	if (clearVram) {
 		for (uint32_t id = 0; id < c.sp->s.idCount(); id++) {
 			uint64_t *shadow = nullptr, heapOffset = 0;
@@ -654,9 +655,11 @@ void RDNA4Compute::sparseTeardown(RtClient &c, bool clearVram) {
 			bzero(shadow, 0x1000);
 			c.sp->s.markDirty(id);
 		}
-		(void)sparseSync(c);
+		vramCleared = sparseSync(c);
+		if (!vramCleared)
+			RLOG("vmid %u: sparse page-table clear failed; retaining VRAM chunks to prevent stale tables being reused", c.vmid);
 	}
-	c.sp->s.releaseAll(sparseHost(), clearVram);
+	c.sp->s.releaseAll(sparseHost(), vramCleared);
 	IOFree(c.sp, sizeof(SparseTables));
 	c.sp = nullptr;
 	c.rootMc = c.rootPhys = 0;
@@ -2038,10 +2041,14 @@ IOReturn RDNA4Compute::rtOpenInner(const void *owner) {
 		return kIOReturnNoMemory;
 	}
 	c->doorbell = (0x0d + slot) * 2;
-	/* A VMID taken by a new owner is flushed before first use (amdgpu_vmid_grab
-	 * sets needs_flush, amdgpu_vm_flush emits it): no stale translations from
-	 * an earlier client or an earlier boot. A timeout is logged, not fatal. */
-	(void)vmInvalidate(vmid, "client context enable");
+	/* Do not submit into a VMID whose old translations could not be retired. */
+	if (!vmInvalidate(vmid, "client context enable")) {
+		RLOG("vmid %u: initial invalidate timed out; VMID quarantined until GPU reset", vmid);
+		wr(IpDiscovery::HwGc, Reg { 0, GcCtx1Cntl.dword + vmid - 1 }, 0);
+		vmidUsed[vmid] = true;
+		IOFree(c->tableShadow, kVmTableBytes); devHeap.free(table); *c = RtClient {};
+		return kIOReturnNotResponding;
+	}
 	vmidUsed[vmid] = true; queueUsed[pipe][queue] = true;
 	if (!hqdInitFor(false, pipe, queue, vmid, poolMc(qoff + kVmMqd), eva >> 8, qva >> 8,
 	               rva, wva, c->doorbell)) {
@@ -2141,7 +2148,13 @@ IOReturn RDNA4Compute::rtOpenShared(const void *owner, uint32_t slot, RtClient *
 	}
 	c->doorbell = sharedQ[sq].doorbell;
 	rdna4Step("rtOpenShared: TLB invalidate");
-	(void)vmInvalidate(vmid, "client context enable");
+	if (!vmInvalidate(vmid, "client context enable")) {
+		RLOG("vmid %u: initial shared-context invalidate timed out; VMID quarantined until GPU reset", vmid);
+		wr(IpDiscovery::HwGc, Reg { 0, GcCtx1Cntl.dword + vmid - 1 }, 0);
+		vmidUsed[vmid] = true;
+		IOFree(c->tableShadow, kVmTableBytes); freeTable(); *c = RtClient {};
+		return kIOReturnNotResponding;
+	}
 	rdna4Step("rtOpenShared: TLB invalidate done");
 	vmidUsed[vmid] = true;
 	c->active = true;
