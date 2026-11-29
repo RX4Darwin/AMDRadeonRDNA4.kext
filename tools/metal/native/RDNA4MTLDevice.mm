@@ -76,6 +76,8 @@
 #import <os/log.h>
 #include <atomic>
 #include <mutex>
+#include <condition_variable>
+#include <chrono>
 #include <sys/sysctl.h>
 #include <vector>
 
@@ -4871,6 +4873,8 @@ static void eventWait(id event, uint64_t value)
 	                                     // for before it runs (its queue's gate)
 	dispatch_group_t _scheduledGroup, _done;
 	BOOL _writesSurface;   // a pass, copy or kernel of it may write an IOSurface's texture (writesTo:)
+	NSMutableSet<RDNA4Held *> *_writtenHeld;   // the held surfaces among them (WindowServer)
+	BOOL _writesUnheld;                       // one of them is not held
 	NSMutableDictionary *_userDictionary;
 	id<MTLBuffer> _chunk;   // set*Bytes data (stage:)
 	NSUInteger _chunkUsed;
@@ -5047,8 +5051,32 @@ static void eventWait(id event, uint64_t value)
 - (void)waitUntilScheduled { if (_status >= MTLCommandBufferStatusCommitted) dispatch_group_wait(_scheduledGroup, DISPATCH_TIME_FOREVER); }
 - (void)writesTo:(id<MTLTexture>)texture
 {
-	if ([(id)texture isKindOfClass:[RDNA4MTLTexture class]] && ((RDNA4MTLTexture *)texture).onSurface)
+	if ([(id)texture isKindOfClass:[RDNA4MTLTexture class]] && ((RDNA4MTLTexture *)texture).onSurface) {
 		_writesSurface = YES;
+
+		if (RDNA4Held *held = ((RDNA4MTLTexture *)texture).held) {
+			_writtenHeld = _writtenHeld ?: [NSMutableSet set];
+			[_writtenHeld addObject:held];
+		} else {
+			_writesUnheld = YES;
+		}
+	}
+}
+// Whether it writes a surface another process may read as soon as WindowServer answers it (a screenshot's): one that is not held, or
+// a held one no display shows from VRAM and WindowServer does not sample itself (heldReadElsewhere).
+- (BOOL)writesReadElsewhere
+{
+	if (_writesUnheld)
+		return YES;
+
+	if (!_writtenHeld.count)
+		return NO;
+
+	for (RDNA4Held *held in heldReadElsewhere())
+		if ([_writtenHeld containsObject:held])
+			return YES;
+
+	return NO;
 }
 // WindowServer's commit (a no-op here before: its frames never ran, the screen stayed black), and Apple's GL renderer's at each flush:
 // glBufferSubData and glBlitFramebuffer of a resource in use (OpenMW's render thread waited there for the work queue to build every draw
@@ -5056,6 +5084,56 @@ static void eventWait(id event, uint64_t value)
 // wait: only another process (WindowServer reading the window's surface) needs its draws on the ring first. RDNA4_EARLYSUBMIT=0 or 1 decides
 // for a process. ponytail: buffers are not looked at (an IOSurface-backed buffer written and handed to another process would need it).
 static std::atomic<int64_t> gUnscheduled;   // command buffers committed and not yet scheduled, in the process
+// WindowServer's commits do not wait either, once its presents do (presentWaits): it flushes a display's frame, draws the next
+// display's and only then presents them, and its main thread stood in waitUntilScheduled behind the work queue's replay of the first
+// frame's draws, a fifth of its time while a window was dragged on one display and Mixxx played on the other (both fell to 45 to 52
+// frames a second, 2026-11-29). What a present needs is the frame's draws on the ring before the kext's copy: the present waits for
+// that now (IOAccelDisplayPipeTransactionEnd, as IOPresentment imports it). rdna4-earlypresent=0 in the boot arguments turns it off.
+static std::mutex gScheduledLock;
+static std::condition_variable gAllScheduled;
+static bool rebindImport(const struct mach_header_64 *image, const char *name, void *to, void **real);
+static kern_return_t (*gRealTransactionEnd)(void *, void *, void *, void *, void *, void *);
+static kern_return_t presentTransactionEnd(void *a, void *b, void *c, void *d, void *e, void *f)
+{
+	{
+		std::unique_lock<std::mutex> hold(gScheduledLock);
+
+		gAllScheduled.wait_for(hold, std::chrono::milliseconds(250), [] { return gUnscheduled.load() <= 0; });
+	}
+
+	return gRealTransactionEnd(a, b, c, d, e, f);
+}
+static BOOL beforeTahoe(void)
+{
+	static const BOOL before = NSProcessInfo.processInfo.operatingSystemVersion.majorVersion < 26;
+
+	return before;
+}
+
+// Before Tahoe only: there WindowServer's commits are what waited (Sequoia 15.8.2); on Tahoe it is not needed.
+static BOOL presentWaits(void)
+{
+	static BOOL on;
+	static dispatch_once_t once;
+
+	dispatch_once(&once, ^{
+		char args[1024] = {};
+		size_t n = sizeof args - 1;
+
+		if (!beforeTahoe() || !heldOn() || (!sysctlbyname("kern.bootargs", args, &n, NULL, 0) && strstr(args, "rdna4-earlypresent=0")))
+			return;
+
+		for (uint32_t i = 0; i < _dyld_image_count() && !on; i++) {
+			if (strstr(_dyld_get_image_name(i), "/IOPresentment.framework/"))
+				on = rebindImport((const struct mach_header_64 *)_dyld_get_image_header(i), "IOAccelDisplayPipeTransactionEnd",
+				                  (void *)presentTransactionEnd, (void **)&gRealTransactionEnd);
+		}
+
+		RLOG(@"RDNA4MTL: WindowServer's presents %@", on ? @"wait for its command buffers; its commits do not" : @"NOT hooked: its commits wait");
+	});
+
+	return on;
+}
 // How many may wait unscheduled: 32 while the process holds under 3000 host buffers, 4 past that. What runs out is the kext's buffer
 // table (16384 slots for all processes, src/compute.hpp kMaxBuffers), not memory: the command buffers in between hold small buffers,
 // and with 32 always OpenMW reached ~4600 buffers (428 MB) and Apple's GL crashed on a refused 4.6 KB one during cell loads (2026-11-25).
@@ -5080,6 +5158,17 @@ static int64_t earlyBacklog(void)
 		statAdd(kStatCommitEarly, 1);
 		return;
 	}
+
+	// (one with scheduled handlers too: its displays' frames have them; the handlers run when it is scheduled, as ever)
+	if (presentWaits() && !_drawables.count && gUnscheduled.load() <= 8) {
+		// One that draws a surface another process reads waits until it is done and written back: answered before, screencapture now
+		// and then read a surface not drawn yet (one display's screenshot white).
+		if ([self writesReadElsewhere])
+			dispatch_group_wait(_done, DISPATCH_TIME_FOREVER);
+
+		return;
+	}
+
 	if (on)
 		statAdd(_writesSurface ? kStatCommitSurface : _drawables.count ? kStatCommitDrawable : _scheduled.count ? kStatCommitHandler : kStatCommitBacklog, 1);
 	const StatTime timed { kStatCommitWaitUs };
@@ -5212,7 +5301,11 @@ static int64_t earlyBacklog(void)
 			RLOG(@"RDNA4MTL timeline: cb %u submitted at +%.2f ms", cbNumber, (nowUs() - started) / 1e3);
 		void (^scheduledNow)(void) = ^{
 			self->_status = MTLCommandBufferStatusScheduled;
-			gUnscheduled--;
+			if (--gUnscheduled <= 0) {
+				std::lock_guard<std::mutex> hold(gScheduledLock);
+
+				gAllScheduled.notify_all();
+			}
 			dispatch_group_leave(self->_scheduledGroup);
 			NSArray<MTLCommandBufferHandler> *scheduled = [self->_scheduled copy];
 			// given up once run, as the completed ones: a handler holding its command buffer (iTerm2's) kept it, its set*Bytes buffers and
