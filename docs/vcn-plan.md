@@ -76,6 +76,15 @@ Apple's apps prefer); H.264 stays on the CPU, and `userspace/video/vtdecode.m` w
 (kVTCouldNotFindVideoDecoderErr) as it must. H.264 and AV1 in hardware would need Apple's AVD interface instead (a different,
 firmware-message protocol; clee/avd read it for Apple silicon).
 
+**The chain runs to our code (2026-11-29, rig):** with `rdna4-gva=1` the accelerator publishes AMD's HEVC keys with
+`IODVDBundleName` = `AMDRadeonRDNA4MTLDriver`, so AppleGVA opens the Metal driver binary, which exports the pair
+(`tools/metal/native/RDNA4VA.mm`). A hardware-required HEVC session (`vtdecode clip-hevc.mp4 out hw`) now goes
+VTDecoderXPCService -> AppleGVAHEVCDecoder -> AppleGVA -> our `AVD_CreateAVDAccelerator`. Its call, from AppleGVA's call site:
+`int Create(void **accelerator, const struct { int flag; void *p; int i; uint8_t zero[16]; } *params, void *caps)` with
+`*accelerator` zeroed before and required non-null after, `caps` 0x128 bytes zeroed before (AppleGVA writes the renderer ID into
+its first word after a success), 0 = success. What goes into `caps` and behind `*accelerator` (AppleGVACore names an
+`AVD_features` member) is to be read from AMD's implementation next.
+
 Not a route: MediaExtension (above).
 
 ## Steps

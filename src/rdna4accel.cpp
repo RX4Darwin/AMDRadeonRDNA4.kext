@@ -18,6 +18,7 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOMessage.h>
+#include <libkern/c++/OSUnserialize.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
 #include <libkern/OSKextLib.h>
 #include <sys/sysctl.h>
@@ -1093,6 +1094,27 @@ int accelTo(int value)
 		uint32_t gl = 0;
 		if (Trial::bootArg("rdna4-accelgl", gl) && gl)
 			gAccel->setProperty("IOGLBundleName", "AppleMetalOpenGLRenderer");
+		// Video (docs/vcn-plan.md route 3), rdna4-gva=1 while the driver side is written: what AMD's Navi accelerators publish for
+		// AppleGVA, HEVC decode, with our driver bundle as the VA driver (AppleGVA opens /Library/GPUBundles/<IODVDBundleName>.bundle/
+		// Contents/MacOS/<IODVDBundleName>: the Metal driver, which exports AVD_CreateAVDAccelerator). VideoToolbox's HEVC plug-in
+		// needs IOGVAHEVCDecode; its capabilities are AMD's (profiles 1-3, level 5.1), within Linux's VCN 5 table (level 6.2).
+		uint32_t gva = 0;
+		if (Trial::bootArg("rdna4-gva", gva) && gva) {
+			gAccel->setProperty("IOVARendererID", 0x01020000ull, 32);
+			gAccel->setProperty("IODVDBundleName", "AMDRadeonRDNA4MTLDriver");
+			gAccel->setProperty("IOGVACodec", "AMDVCN2");
+			gAccel->setProperty("IOGVAHEVCDecode", "1");
+			if (OSObject *caps = OSUnserializeXML(
+				"<dict><key>VTSupportedProfileArray</key><array><integer>1</integer><integer>2</integer><integer>3</integer></array>"
+				"<key>VTPerProfileDetails</key><dict>"
+				"<key>1</key><dict><key>VTMaxDecodeLevel</key><integer>153</integer></dict>"
+				"<key>2</key><dict><key>VTMaxDecodeLevel</key><integer>153</integer></dict>"
+				"<key>3</key><dict><key>VTMaxDecodeLevel</key><integer>153</integer></dict></dict></dict>")) {
+				gAccel->setProperty("IOGVAHEVCDecodeCapabilities", caps);
+				caps->release();
+			}
+			rdna4Log("AMDRadeonRDNA4: accel: AppleGVA keys published (rdna4-gva=1): HEVC decode through AMDRadeonRDNA4MTLDriver\n");
+		}
 		gAccel->setProperty("IOAccelRevision", 2ull, 32);
 		gAccel->setProperty("AccelCaps", 7ull, 32);
 		if (OSDictionary *caps = OSDictionary::withCapacity(2)) {
