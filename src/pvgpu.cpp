@@ -1169,7 +1169,9 @@ RDNA4PvHost *gDisplayHost { nullptr };   // our own accelerator's (RDNA4PvHost::
 // Frames the native device keeps in VRAM (pvPresentSource): surface sid presented from the client's buffer, mapped into the host's GPU
 // address space when it is first presented (on the host's thread), the mapping dropped there too once the source is (dead).
 struct PresentSource { uint32_t sid; const void *client; uint64_t clientHandle, handle, gpu, bytes; bool dead; };
-constexpr uint32_t kPresentSources = 32;
+// (32 were too few for three 3840x2160 displays: WindowServer's frames past them were refused, written back from VRAM and copied from
+// host memory, 2.4 to 3.9 ms a frame and not 0.6: which surfaces got a place differed from boot to boot, 2026-11-29)
+constexpr uint32_t kPresentSources = 256;
 PresentSource gSources[kPresentSources];
 IOLock *gSourceLock { IOLockAlloc() };
 void hostTick(OSObject *owner, IOTimerEventSource *) {
