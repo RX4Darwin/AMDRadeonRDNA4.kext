@@ -145,6 +145,8 @@ int main(int argc, char **argv) {
 		return 2;
 	}
 	const FourCharCode codec = CMFormatDescriptionGetMediaSubType(format);
+	if (codec == kCMVideoCodecType_VP9 || codec == 'av01')
+		VTRegisterSupplementalVideoDecoderIfAvailable(codec);   // (as Safari does: VideoToolbox decodes them only when asked to)
 	NSDictionary *spec = hw ? @{ (id)kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder : @YES }
 	                        : @{ (id)kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder : @YES };
 	NSDictionary *attrs = @{ (id)kCVPixelBufferPixelFormatTypeKey : @(ten ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange

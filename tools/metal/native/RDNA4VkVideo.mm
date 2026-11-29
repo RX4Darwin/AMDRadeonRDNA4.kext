@@ -198,10 +198,10 @@ bool makeCommands(uint32_t family, VkCommandPool &pool, VkCommandBuffer &cmd) {
 }
 
 void barrier(VkCommandBuffer cmd, VkImage image, uint32_t layers, VkImageLayout from, VkImageLayout to, VkPipelineStageFlags2 stage,
-             VkAccessFlags2 access) {
+             VkAccessFlags2 access, uint32_t firstLayer = 0) {
 	VkImageMemoryBarrier2 ib { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2, nullptr, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
 		                       VK_ACCESS_2_MEMORY_WRITE_BIT, stage, access, from, to, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
-		                       image, { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, layers } };
+		                       image, { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, firstLayer, layers } };
 	VkDependencyInfo di { VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0, 0, nullptr, 0, nullptr, 1, &ib };
 	vk.vkCmdPipelineBarrier2(cmd, &di);
 }
@@ -396,16 +396,23 @@ bool decode(Session &s, const uint8_t *bits, size_t size, const void *codecPictu
 	return true;
 }
 
-bool copyOut(Session &s, IOSurfaceRef surface, uint32_t x, uint32_t y, uint32_t width, uint32_t height) {
+bool copyOut(Session &s, IOSurfaceRef surface, uint32_t x, uint32_t y, uint32_t width, uint32_t height, int32_t slot) {
+	// The output image, or a DPB slot's layer (left in the DPB layout afterwards).
+	const bool fromDpb = slot >= 0 && uint32_t(slot) < s.slots;
+	const VkImage image = fromDpb ? s.dpb : s.out;
+	const uint32_t layer = fromDpb ? uint32_t(slot) : 0;
+	const VkImageLayout was = fromDpb ? VK_IMAGE_LAYOUT_VIDEO_DECODE_DPB_KHR : VK_IMAGE_LAYOUT_VIDEO_DECODE_DST_KHR;
 	begin(s.copyCmd);
-	barrier(s.copyCmd, s.out, 1, VK_IMAGE_LAYOUT_VIDEO_DECODE_DST_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT,
-	        VK_ACCESS_2_TRANSFER_READ_BIT);
+	barrier(s.copyCmd, image, 1, was, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT, layer);
 	const uint32_t bytes = s.profile->bytes;
 	const VkBufferImageCopy regions[2] {
-		{ 0, 0, 0, { VK_IMAGE_ASPECT_PLANE_0_BIT, 0, 0, 1 }, {}, { s.width, s.height, 1 } },
-		{ VkDeviceSize(s.width) * s.height * bytes, 0, 0, { VK_IMAGE_ASPECT_PLANE_1_BIT, 0, 0, 1 }, {}, { s.width / 2, s.height / 2, 1 } },
+		{ 0, 0, 0, { VK_IMAGE_ASPECT_PLANE_0_BIT, 0, layer, 1 }, {}, { s.width, s.height, 1 } },
+		{ VkDeviceSize(s.width) * s.height * bytes, 0, 0, { VK_IMAGE_ASPECT_PLANE_1_BIT, 0, layer, 1 }, {}, { s.width / 2, s.height / 2, 1 } },
 	};
-	vk.vkCmdCopyImageToBuffer(s.copyCmd, s.out, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s.staging.buffer, 2, regions);
+	vk.vkCmdCopyImageToBuffer(s.copyCmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s.staging.buffer, 2, regions);
+	if (fromDpb)
+		barrier(s.copyCmd, image, 1, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_VIDEO_DECODE_DPB_KHR,
+		        VK_PIPELINE_STAGE_2_VIDEO_DECODE_BIT_KHR, VK_ACCESS_2_VIDEO_DECODE_READ_BIT_KHR, layer);
 	if (!run(s.copyCmd, vk.copyQueue))
 		return false;
 	if (IOSurfaceGetPlaneCount(surface) != 2 || IOSurfaceGetBytesPerElementOfPlane(surface, 0) != bytes) {

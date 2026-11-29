@@ -39,13 +39,43 @@
 				<string>x86_64</string>
 			</array>
 			<key>CMFactoryFunction</key>
-			<string>RDNA4H264Decoder_CreateInstance</string>
+			<string>RDNA4VideoDecoder_CreateInstance</string>
 			<key>CMManufacturer</key>
 			<string>AMDRadeonRDNA4</string>
 			<key>CMMatchingInfo</key>
 			<dict>
 				<key>VTCodecType</key>
 				<string>avc1</string>
+				<key>VTIsHardwareAccelerated</key>
+				<true/>
+			</dict>
+		</dict>
+		<dict>
+			<key>CMClassID</key>
+			<string>com.apple.videotoolbox.videodecoder</string>
+			<key>CMClassImplementationID</key>
+			<string>org.rdna4.videodecoder.vp9</string>
+			<key>CMClassImplementationName</key>
+			<string>VP9 (AMD Radeon RDNA4, VCN)</string>
+			<key>CMClassImplementationVersion</key>
+			<integer>1</integer>
+			<key>CMDependencies</key>
+			<dict>
+				<key>IORegistryRequiredKey</key>
+				<string>RDNA4VideoDecode</string>
+			</dict>
+			<key>CMExecutableArchitectures</key>
+			<array>
+				<string>x86_64</string>
+			</array>
+			<key>CMFactoryFunction</key>
+			<string>RDNA4VideoDecoder_CreateInstance</string>
+			<key>CMManufacturer</key>
+			<string>AMDRadeonRDNA4</string>
+			<key>CMMatchingInfo</key>
+			<dict>
+				<key>VTCodecType</key>
+				<string>vp09</string>
 				<key>VTIsHardwareAccelerated</key>
 				<true/>
 			</dict>

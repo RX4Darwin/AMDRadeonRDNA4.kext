@@ -1,7 +1,7 @@
 // RDNA4VTDecoder: the driver's VideoToolbox decoder plug-in (route 4 of docs/vcn-plan.md): VideoToolbox loads it from
 // /Library/Video/Plug-Ins (CMClassImplementations in its Info.plist) or registers it in a test process
 // (RDNA4RegisterVideoDecoders), and it decodes on the card's VCN through RADV (RDNA4VkVideo). H.264 so far (RDNA4H264.cpp parses
-// it); AV1 and VP9 to come.
+// it) and VP9 (RDNA4VP9.cpp); AV1 to come.
 //
 // VideoToolbox's decoder interface is not in the SDK: it is read from Apple's own plug-ins (AV1DecoderSW's vtable, 2026-11-29).
 // A decoder is a CMBaseObject made by CMDerivedObjectCreate from {reserved, base class, decoder class}, both classes packed to 4
@@ -14,6 +14,7 @@
 #import <VideoToolbox/VideoToolbox.h>
 
 #include "RDNA4H264.h"
+#include "RDNA4VP9.h"
 #include "RDNA4VkVideo.h"
 
 #include <memory>
@@ -74,6 +75,17 @@ extern const CFStringRef kVTVideoDecoder_IsHardwareAccelerated;
 
 namespace {
 
+// A codec's part of a decoder: its stream's start (from the format description), one sample at a time into a surface.
+class Codec {
+public:
+	virtual ~Codec() = default;
+	virtual bool start(CMVideoFormatDescriptionRef format) = 0;
+	// `shown`: whether the sample had a picture to show (a VP9 sample may hold only a hidden frame).
+	virtual OSStatus decode(const uint8_t *p, size_t n, IOSurfaceRef surface, bool &shown) = 0;
+	virtual void size(uint32_t &w, uint32_t &h) const = 0;
+	virtual OSType pixelFormat() const { return kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange; }
+};
+
 // ---- H.264 -----------------------------------------------------------------------------------------------------------------
 
 constexpr uint32_t kH264Slots = 17;   // 16 references and the picture being decoded
@@ -83,10 +95,10 @@ struct H264Profile {
 	vkv::Profile p;
 };
 
-class H264 {
+class H264 : public Codec {
 public:
 	// The stream's parameter sets, from the avcC of the format description: false if it is not one this decodes.
-	bool start(CMVideoFormatDescriptionRef format) {
+	bool start(CMVideoFormatDescriptionRef format) override {
 		CFDictionaryRef atoms = (CFDictionaryRef)CMFormatDescriptionGetExtension(format, kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms);
 		CFDataRef avcC = atoms ? (CFDataRef)CFDictionaryGetValue(atoms, CFSTR("avcC")) : nullptr;
 		if (!avcC || CFGetTypeID(avcC) != CFDataGetTypeID() || CFDataGetLength(avcC) < 7) {
@@ -119,7 +131,8 @@ public:
 	}
 
 	// One access unit (length-prefixed NAL units) into `surface`.
-	OSStatus decode(const uint8_t *p, size_t n, IOSurfaceRef surface) {
+	OSStatus decode(const uint8_t *p, size_t n, IOSurfaceRef surface, bool &shown) override {
+		shown = true;
 		bits_.clear();
 		offsets_.clear();
 		h264::Slice first;
@@ -219,13 +232,13 @@ public:
 	}
 
 	// The output size VideoToolbox's pixel buffers need (the cropped picture).
-	void size(uint32_t &w, uint32_t &h) const {
+	void size(uint32_t &w, uint32_t &h) const override {
 		w = h = 0;
 		if (const h264::Sps *sps = activeSps())
 			cropped(*sps, w, h);
 	}
 
-	~H264() { vkv::destroy(session_); }
+	~H264() override { vkv::destroy(session_); }
 
 private:
 	// The picture without its frame cropping (4:2:0 frames: in units of 2 samples, 7.4.2.1.1).
@@ -398,11 +411,202 @@ private:
 	std::vector<uint32_t> offsets_;
 };
 
+// ---- VP9 -------------------------------------------------------------------------------------------------------------------
+
+constexpr uint32_t kVP9Slots = 9;   // the eight reference frames and the frame being decoded
+
+class VP9 : public Codec {
+public:
+	// Profile 0 (8 bits) or 2 (10 bits), 4:2:0, from the vpcC (ISO/IEC 14496 VP codec configuration: version and flags, then
+	// profile, level, bitDepth << 4 | chromaSubsampling << 1 | videoFullRangeFlag).
+	bool start(CMVideoFormatDescriptionRef format) override {
+		const CMVideoDimensions d = CMVideoFormatDescriptionGetDimensions(format);
+		width_ = uint32_t(d.width);
+		height_ = uint32_t(d.height);
+		CFDictionaryRef atoms = (CFDictionaryRef)CMFormatDescriptionGetExtension(format, kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms);
+		CFDataRef vpcC = atoms ? (CFDataRef)CFDictionaryGetValue(atoms, CFSTR("vpcC")) : nullptr;
+		uint32_t profile = 0, depth = 8, chroma = 1;
+		if (vpcC && CFGetTypeID(vpcC) == CFDataGetTypeID() && CFDataGetLength(vpcC) >= 7) {
+			const uint8_t *c = CFDataGetBytePtr(vpcC);
+			profile = c[4];
+			depth = c[6] >> 4;
+			chroma = c[6] >> 1 & 7;
+		}
+		if (!(profile == 0 && depth == 8) && !(profile == 2 && depth == 10)) {
+			LOG("vp9: profile %u, %u bits: not decoded here", profile, depth);
+			return false;
+		}
+		if (chroma > 1) {   // (0, 1: 4:2:0)
+			LOG("vp9: chroma subsampling %u: not decoded here", chroma);
+			return false;
+		}
+		tenBits_ = depth == 10;
+		for (int32_t &slot : names_)
+			slot = -1;
+		return width_ && height_;
+	}
+
+	OSStatus decode(const uint8_t *p, size_t n, IOSurfaceRef surface, bool &shown) override {
+		shown = false;
+		const auto frames = vp9::frames(p, n);
+		if (frames.empty())
+			return kVTVideoDecoderBadDataErr;
+		for (auto [at, size] : frames) {
+			vp9::Frame f;
+			if (!parser_.parse(p + at, size, f)) {
+				LOG("vp9: frame header not parsed");
+				return kVTVideoDecoderBadDataErr;
+			}
+			if (f.showExisting) {   // a reference shown again
+				const int32_t slot = names_[f.showIdx];
+				if (slot < 0 || !session_.session || !vkv::copyOut(session_, surface, 0, 0, width_, height_, slot))
+					return kVTVideoDecoderBadDataErr;
+				parser_.decoded(f);
+				shown = true;
+				continue;
+			}
+			if (f.width != width_ || f.height != height_ || (f.bitDepth == 10) != tenBits_) {
+				LOG("vp9: a %ux%u %u-bit frame in a %ux%u session: not decoded", f.width, f.height, f.bitDepth, width_, height_);
+				return kVTVideoDecoderUnsupportedDataFormatErr;
+			}
+			if (!session_.session && !setUp())
+				return kVTVideoDecoderMalfunctionErr;
+			// The frame's slot: one no reference name holds; its references: the slots of LAST, GOLDEN and ALTREF.
+			int32_t slot = -1;
+			for (int32_t i = 0; i < int32_t(kVP9Slots) && slot < 0; i++) {
+				bool held = false;
+				for (int32_t name : names_)
+					held |= name == i;
+				if (!held)
+					slot = i;
+			}
+			const bool inter = !f.keyFrame && !f.intraOnly;
+			VkVideoDecodeVP9PictureInfoKHR info { VK_STRUCTURE_TYPE_VIDEO_DECODE_VP9_PICTURE_INFO_KHR };
+			vkv::Slot refs[3];
+			uint32_t refCount = 0;
+			for (int i = 0; i < 3; i++) {
+				info.referenceNameSlotIndices[i] = inter ? names_[f.refIdx[i]] : -1;
+				if (inter && names_[f.refIdx[i]] < 0) {
+					LOG("vp9: reference %u missing", f.refIdx[i]);
+					return kVTVideoDecoderBadDataErr;
+				}
+				bool seen = false;
+				for (uint32_t j = 0; j < refCount; j++)
+					seen |= refs[j].index == info.referenceNameSlotIndices[i];
+				if (inter && !seen)
+					refs[refCount++] = { info.referenceNameSlotIndices[i], nullptr };
+			}
+			Std std(f);
+			info.pStdPictureInfo = &std.pic;
+			info.uncompressedHeaderOffset = 0;
+			info.compressedHeaderOffset = f.uncompressedSize;
+			info.tilesOffset = f.uncompressedSize + f.compressedSize;
+			if (!vkv::decode(session_, p + at, size, &info, { slot, nullptr }, refs, refCount)) {
+				LOG("vp9: frame not decoded");
+				return kVTVideoDecoderMalfunctionErr;
+			}
+			parser_.decoded(f);
+			for (int i = 0; i < 8; i++)
+				if (f.refreshFrameFlags >> i & 1)
+					names_[i] = slot;
+			if (f.showFrame) {
+				if (!vkv::copyOut(session_, surface, 0, 0, width_, height_))
+					return kVTVideoDecoderMalfunctionErr;
+				shown = true;
+			}
+		}
+		return noErr;
+	}
+
+	void size(uint32_t &w, uint32_t &h) const override {
+		w = width_;
+		h = height_;
+	}
+	OSType pixelFormat() const override {
+		return tenBits_ ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+	}
+	~VP9() override { vkv::destroy(session_); }
+
+private:
+	// A frame's header as Vulkan's VP9 structures (the picture info points at the other three).
+	struct Std {
+		StdVideoVP9ColorConfig color {};
+		StdVideoVP9LoopFilter lf {};
+		StdVideoVP9Segmentation seg {};
+		StdVideoDecodeVP9PictureInfo pic {};
+		explicit Std(const vp9::Frame &f) {
+			color.flags.color_range = f.colorRange;
+			color.BitDepth = f.bitDepth;
+			color.subsampling_x = color.subsampling_y = 1;
+			color.color_space = StdVideoVP9ColorSpace(f.colorSpace);
+			lf.flags.loop_filter_delta_enabled = f.loopFilter.deltaEnabled;
+			lf.flags.loop_filter_delta_update = f.loopFilter.deltaUpdate;
+			lf.loop_filter_level = f.loopFilter.level;
+			lf.loop_filter_sharpness = f.loopFilter.sharpness;
+			lf.update_ref_delta = f.loopFilter.updateRefDelta;
+			lf.update_mode_delta = f.loopFilter.updateModeDelta;
+			memcpy(lf.loop_filter_ref_deltas, f.loopFilter.refDeltas, sizeof(lf.loop_filter_ref_deltas));
+			memcpy(lf.loop_filter_mode_deltas, f.loopFilter.modeDeltas, sizeof(lf.loop_filter_mode_deltas));
+			seg.flags.segmentation_update_map = f.segmentation.updateMap;
+			seg.flags.segmentation_temporal_update = f.segmentation.temporalUpdate;
+			seg.flags.segmentation_update_data = f.segmentation.updateData;
+			seg.flags.segmentation_abs_or_delta_update = f.segmentation.absOrDeltaUpdate;
+			memcpy(seg.segmentation_tree_probs, f.segmentation.treeProbs, sizeof(seg.segmentation_tree_probs));
+			memcpy(seg.segmentation_pred_prob, f.segmentation.predProbs, sizeof(seg.segmentation_pred_prob));
+			memcpy(seg.FeatureEnabled, f.segmentation.featureEnabled, sizeof(seg.FeatureEnabled));
+			memcpy(seg.FeatureData, f.segmentation.featureData, sizeof(seg.FeatureData));
+			pic.flags.error_resilient_mode = f.errorResilient;
+			pic.flags.intra_only = f.intraOnly;
+			pic.flags.allow_high_precision_mv = f.allowHighPrecisionMv;
+			pic.flags.refresh_frame_context = f.refreshFrameContext;
+			pic.flags.frame_parallel_decoding_mode = f.frameParallel;
+			pic.flags.segmentation_enabled = f.segmentation.enabled;
+			pic.flags.show_frame = f.showFrame;
+			pic.flags.UsePrevFrameMvs = f.usePrevFrameMvs;
+			pic.profile = StdVideoVP9Profile(f.profile);
+			pic.frame_type = f.keyFrame ? STD_VIDEO_VP9_FRAME_TYPE_KEY : STD_VIDEO_VP9_FRAME_TYPE_NON_KEY;
+			pic.frame_context_idx = f.frameContextIdx;
+			pic.reset_frame_context = f.resetFrameContext;
+			pic.refresh_frame_flags = f.refreshFrameFlags;
+			pic.ref_frame_sign_bias_mask = f.signBiasMask;
+			pic.interpolation_filter = StdVideoVP9InterpolationFilter(f.interpolationFilter);
+			pic.base_q_idx = f.baseQIdx;
+			pic.delta_q_y_dc = f.deltaQYDc;
+			pic.delta_q_uv_dc = f.deltaQUvDc;
+			pic.delta_q_uv_ac = f.deltaQUvAc;
+			pic.tile_cols_log2 = f.tileColsLog2;
+			pic.tile_rows_log2 = f.tileRowsLog2;
+			pic.pColorConfig = &color;
+			pic.pLoopFilter = &lf;
+			pic.pSegmentation = &seg;
+		}
+		Std(const Std &) = delete;
+	};
+
+	bool setUp() {
+		profile_.vp9 = { VK_STRUCTURE_TYPE_VIDEO_DECODE_VP9_PROFILE_INFO_KHR, nullptr, tenBits_ ? STD_VIDEO_VP9_PROFILE_2 : STD_VIDEO_VP9_PROFILE_0 };
+		VkVideoDecodeVP9CapabilitiesKHR caps { VK_STRUCTURE_TYPE_VIDEO_DECODE_VP9_CAPABILITIES_KHR };
+		return vkv::queryProfile(profile_.p, &profile_.vp9, VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR, tenBits_, &caps) &&
+		       vkv::create(session_, profile_.p, width_, height_, kVP9Slots);
+	}
+
+	struct {
+		VkVideoDecodeVP9ProfileInfoKHR vp9 {};
+		vkv::Profile p;
+	} profile_;
+	vkv::Session session_;
+	vp9::Parser parser_;
+	int32_t names_[8];   // the eight reference frames' DPB slots (-1: none yet)
+	uint32_t width_ = 0, height_ = 0;
+	bool tenBits_ = false;
+};
+
 // ---- The VideoToolbox decoder object ----------------------------------------------------------------------------------------
 
 struct Decoder {
+	FourCharCode codecType = 0;
 	VTVideoDecoderSession session = nullptr;
-	std::unique_ptr<H264> h264;
+	std::unique_ptr<Codec> codec;
 };
 
 Decoder *state(CMBaseObjectRef o) { return *static_cast<Decoder **>(CMBaseObjectGetDerivedStorage(o)); }
@@ -410,7 +614,7 @@ Decoder *state(VTVideoDecoderRef d) { return state(VTVideoDecoderGetCMBaseObject
 
 OSStatus invalidate(CMBaseObjectRef o) {
 	if (Decoder *d = state(o))
-		d->h264.reset();
+		d->codec.reset();
 	return noErr;
 }
 
@@ -420,7 +624,7 @@ void finalize(CMBaseObjectRef o) {
 	*storage = nullptr;
 }
 
-CFStringRef copyDebugDesc(CMBaseObjectRef) { return CFSTR("<RDNA4 H.264 decoder (VCN, RADV)>"); }
+CFStringRef copyDebugDesc(CMBaseObjectRef) { return CFSTR("<RDNA4 video decoder (VCN, RADV)>"); }
 
 OSStatus copyProperty(CMBaseObjectRef, CFStringRef key, CFAllocatorRef, void *value) {
 	if (CFEqual(key, kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder)) {
@@ -435,20 +639,23 @@ OSStatus startSession(VTVideoDecoderRef decoder, VTVideoDecoderSession session, 
 	if (!d || !vkv::available())
 		return kVTVideoDecoderNotAvailableNowErr;
 	d->session = session;
-	d->h264 = std::make_unique<H264>();
-	if (!d->h264->start(format)) {
-		d->h264.reset();
+	if (d->codecType == kCMVideoCodecType_H264)
+		d->codec = std::make_unique<H264>();
+	else if (d->codecType == kCMVideoCodecType_VP9)
+		d->codec = std::make_unique<VP9>();
+	if (!d->codec || !d->codec->start(format)) {
+		d->codec.reset();
 		return kVTVideoDecoderUnsupportedDataFormatErr;
 	}
 	uint32_t w, h;
-	d->h264->size(w, h);
+	d->codec->size(w, h);
 	NSDictionary *attributes = @{
-		(id)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
+		(id)kCVPixelBufferPixelFormatTypeKey : @(d->codec->pixelFormat()),
 		(id)kCVPixelBufferWidthKey : @(w),
 		(id)kCVPixelBufferHeightKey : @(h),
 		(id)kCVPixelBufferIOSurfacePropertiesKey : @{},
 	};
-	LOG("h264: session %ux%u", w, h);
+	LOG("session %c%c%c%c %ux%u", char(d->codecType >> 24), char(d->codecType >> 16), char(d->codecType >> 8), char(d->codecType), w, h);
 	return VTDecoderSessionSetPixelBufferAttributes(session, (__bridge CFDictionaryRef)attributes);
 }
 
@@ -457,9 +664,10 @@ OSStatus decodeFrame(VTVideoDecoderRef decoder, VTVideoDecoderFrame frame, CMSam
 	Decoder *d = state(decoder);
 	if (info)
 		*info = 0;   // (synchronous: the picture is emitted before this returns)
-	if (!d || !d->h264)
+	if (!d || !d->codec)
 		return kVTInvalidSessionErr;
 	OSStatus status = kVTVideoDecoderBadDataErr;
+	bool shown = false;
 	CVPixelBufferRef out = nullptr;
 	CMBlockBufferRef block = CMSampleBufferGetDataBuffer(sample);
 	const size_t n = block ? CMBlockBufferGetDataLength(block) : 0;
@@ -468,18 +676,19 @@ OSStatus decodeFrame(VTVideoDecoderRef decoder, VTVideoDecoderFrame frame, CMSam
 		if (CMBlockBufferCopyDataBytes(block, 0, n, bytes.data()) == noErr) {
 			CVPixelBufferPoolRef pool = VTDecoderSessionGetPixelBufferPool(d->session);
 			if (pool && CVPixelBufferPoolCreatePixelBuffer(nullptr, pool, &out) == kCVReturnSuccess && CVPixelBufferGetIOSurface(out))
-				status = d->h264->decode(bytes.data(), n, CVPixelBufferGetIOSurface(out));
+				status = d->codec->decode(bytes.data(), n, CVPixelBufferGetIOSurface(out), shown);
 			else
 				status = kVTAllocationFailedErr;
 		}
 	}
-	if (status) {
-		LOG("h264: frame not decoded (%d)", int(status));
+	if (status)
+		LOG("frame not decoded (%d)", int(status));
+	if (status || !shown) {   // (nothing to show: a hidden VP9 frame alone, reported as dropped)
 		if (out)
 			CFRelease(out);
 		out = nullptr;
 	}
-	VTDecoderSessionEmitDecodedFrame(d->session, frame, status, 0, out);
+	VTDecoderSessionEmitDecodedFrame(d->session, frame, status, status || shown ? 0 : kVTDecodeInfo_FrameDropped, out);
 	if (out)
 		CFRelease(out);
 	return noErr;
@@ -522,12 +731,14 @@ const CMBaseVTable kVTable = { nullptr, &kClasses.base, &kClasses.decoder };
 } // namespace
 
 // The factory VideoToolbox calls (CMFactoryFunction in the Info.plist).
-extern "C" __attribute__((visibility("default"))) OSStatus RDNA4H264Decoder_CreateInstance(FourCharCode, CFAllocatorRef allocator,
-                                                                                           VTVideoDecoderRef *out) {
+extern "C" __attribute__((visibility("default"))) OSStatus RDNA4VideoDecoder_CreateInstance(FourCharCode codecType, CFAllocatorRef allocator,
+                                                                                            VTVideoDecoderRef *out) {
 	CMBaseObjectRef object = nullptr;
 	if (OSStatus r = CMDerivedObjectCreate(allocator, &kVTable, VTVideoDecoderGetClassID(), &object))
 		return r;
-	*static_cast<Decoder **>(CMBaseObjectGetDerivedStorage(object)) = new Decoder;
+	Decoder *d = new Decoder;
+	d->codecType = codecType;
+	*static_cast<Decoder **>(CMBaseObjectGetDerivedStorage(object)) = d;
 	*out = reinterpret_cast<VTVideoDecoderRef>(object);
 	return noErr;
 }
@@ -535,5 +746,6 @@ extern "C" __attribute__((visibility("default"))) OSStatus RDNA4H264Decoder_Crea
 // For a test process: the decoders registered in it, as hardware decoders (as the Info.plist does system-wide).
 extern "C" __attribute__((visibility("default"))) OSStatus RDNA4RegisterVideoDecoders(void) {
 	NSDictionary *info = @{ (__bridge id)kVTVideoDecoder_IsHardwareAccelerated : @YES };
-	return VTRegisterVideoDecoderWithInfo(kCMVideoCodecType_H264, (__bridge CFDictionaryRef)info, RDNA4H264Decoder_CreateInstance);
+	OSStatus r = VTRegisterVideoDecoderWithInfo(kCMVideoCodecType_H264, (__bridge CFDictionaryRef)info, RDNA4VideoDecoder_CreateInstance);
+	return r ? r : VTRegisterVideoDecoderWithInfo(kCMVideoCodecType_VP9, (__bridge CFDictionaryRef)info, RDNA4VideoDecoder_CreateInstance);
 }

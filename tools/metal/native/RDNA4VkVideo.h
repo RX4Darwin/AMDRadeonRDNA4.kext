@@ -70,7 +70,8 @@ struct Slot {
 // (VkVideoDecodeH264PictureInfoKHR, ...).
 bool decode(Session &s, const uint8_t *bits, size_t size, const void *codecPicture, Slot setup, const Slot *refs, uint32_t refCount);
 // The decoded picture into `surface` (two planes: luma, interleaved chroma; as many bytes a sample as the profile), its top left at
-// (x, y), at most `width` x `height` of it (0: all).
-bool copyOut(Session &s, IOSurfaceRef surface, uint32_t x, uint32_t y, uint32_t width = 0, uint32_t height = 0);
+// (x, y), at most `width` x `height` of it (0: all). With `slot` >= 0: the picture in that DPB slot instead (VP9's
+// show_existing_frame shows a reference again).
+bool copyOut(Session &s, IOSurfaceRef surface, uint32_t x, uint32_t y, uint32_t width = 0, uint32_t height = 0, int32_t slot = -1);
 
 } // namespace vkv
