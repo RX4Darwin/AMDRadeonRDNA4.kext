@@ -6,7 +6,7 @@
 #       Frameworks/AMDRadeonRDNA4.framework  librdna4, the kext's runtime client, linked by the driver (@rpath), with the user-space
 #                                         headers and its Info.plist (version, the kext ABI it was built for)
 #       Frameworks/libvulkan_radeon.dylib RADV, when `make mesa` built it; Resources/radeon_icd.json names it where it is installed
-#       PlugIns/RDNA4VideoDecoders.bundle the VideoToolbox decoder plug-in (H.264 on the VCN)
+#       PlugIns/RDNA4VideoDecoders.bundle the VideoToolbox decoder plug-in (H.264, VP9, AV1 on the VCN)
 #       Helpers/                          air2amdgpu (when `make metal-helper` built it), rdna4-run, rdna4-iop, rdna4-logd
 #       Resources/rdna4.metallib          the driver's own functions (rdna4.metal)
 #       Resources/fsr3.metallib           AMD FSR 3.1's upscaler for MetalFX's temporal scaler (tools/gen/build-fsr3.sh)
