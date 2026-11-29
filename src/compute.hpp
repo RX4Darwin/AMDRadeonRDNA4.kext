@@ -344,8 +344,12 @@ private:
 	// gmc_v12_0_process_interrupt: WREG32_P(vm_l2_pro_fault_cntl, 1, ~1), i.e.
 	// GCVM_L2_PROTECTION_FAULT_CNTL.CLEAR_PROTECTION_FAULT_STATUS_ADDR (bit 0)
 	// clears the latched status and address.
-	void gcFaultClear() {
-		wr(IpDiscovery::HwGc, GfxReg::GcL2FaultCntl, rdGc(GfxReg::GcL2FaultCntl) | 1);
+	bool gcFaultClear() {
+		const uint32_t control = rdGc(GfxReg::GcL2FaultCntl);
+		if (control == 0xffffffffu)
+			return false;
+		wr(IpDiscovery::HwGc, GfxReg::GcL2FaultCntl, control | 1);
+		return true;
 	}
 	bool sdmaStartMcus();               // sdma_v7_0_enable: unhalt before queue setup
 	bool sdmaQueueInit();
