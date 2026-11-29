@@ -46,6 +46,10 @@ static void callers(const char *what) {
 	}
 }
 
+// RDNA4VAHevc.mm: a decoder per context (null without the card's Vulkan), one picture decoded into `surface` per call.
+void *hevcDecoderCreate();
+bool hevcDecode(void *decoder, const uint8_t *data, uint32_t width, uint32_t height, IOSurfaceRef surface);
+
 namespace {
 // docs/avd-interface.md "The capability data".
 struct Format { uint32_t fourcc, flag; };
@@ -191,7 +195,7 @@ uint64_t getDriverParameters(uint64_t listAddress) {
 // AMD's CreateDecoder the 32-bit values at 0x20 and 0x24 (the size), 0x18 and 0x10.
 struct ContextInfo { uint32_t count, pad; void **functions; void **contexts; };
 struct ContextInit { ContextInfo *info; void *capabilities; };
-struct Context { uint32_t width, height, at18, at10; };
+struct Context { uint32_t width, height, at18, at10; void *decoder; };
 
 uint64_t createContexts(uint64_t initAddress) {
 	auto *init = reinterpret_cast<ContextInit *>(initAddress);
@@ -202,7 +206,8 @@ uint64_t createContexts(uint64_t initAddress) {
 		auto *f = static_cast<const uint8_t *>(info->functions[i]);
 		dump("function info", reinterpret_cast<uint64_t>(f), 128);
 		auto *c = new Context { *reinterpret_cast<const uint32_t *>(f + 0x20), *reinterpret_cast<const uint32_t *>(f + 0x24),
-		                        *reinterpret_cast<const uint32_t *>(f + 0x18), *reinterpret_cast<const uint32_t *>(f + 0x10) };
+		                        *reinterpret_cast<const uint32_t *>(f + 0x18), *reinterpret_cast<const uint32_t *>(f + 0x10),
+		                        hevcDecoderCreate() };
 		os_log_error(va_log(), "rdna4va: context %u: %ux%u (0x18 %u, 0x10 %u)", i, c->width, c->height, c->at18, c->at10);
 		info->contexts[i] = c;
 	}
@@ -218,19 +223,7 @@ struct CmdList { uint32_t count, pad; uint8_t **commands; };
 struct RefConList { uint32_t count, pad; void **refcons; };
 uint32_t refconSerial;
 
-// Where in 0x4000 readable bytes at `p` an HEVC parameter-set NAL header (VPS 40 01, SPS 42 01, PPS 44 01) appears, and its first
-// 256 bytes.
-void scan(const char *what, uint64_t p) {
-	static uint8_t b[0x4000];
-	vm_size_t got = 0;
-	if (p < 0x1000 || vm_read_overwrite(mach_task_self(), p, sizeof(b), reinterpret_cast<vm_address_t>(b), &got) != KERN_SUCCESS)
-		return;
-	dump(what, p, 256);
-	for (size_t i = 0; i + 3 < got; i++)
-		if ((b[i] == 0x40 || b[i] == 0x42 || b[i] == 0x44) && b[i + 1] == 0x01 && (i < 3 || (b[i - 1] == 1 && b[i - 2] == 0)))
-			os_log_error(va_log(), "rdna4va: %{public}s: NAL header %02x 01 at +0x%zx", what, b[i], i);
-}
-
+// Each command decoded before this returns: its refcon then says done (1) to QueryAVDCommandStatus.
 uint64_t scheduleCommands(uint64_t listAddress, uint64_t refconsAddress) {
 	auto *list = reinterpret_cast<CmdList *>(listAddress);
 	auto *refcons = reinterpret_cast<RefConList *>(refconsAddress);
@@ -238,36 +231,33 @@ uint64_t scheduleCommands(uint64_t listAddress, uint64_t refconsAddress) {
 		return 5;
 	for (uint32_t i = 0; i < list->count; i++) {
 		uint8_t *cmd = list->commands[i];
-		dump("command", reinterpret_cast<uint64_t>(cmd), 64);
-		const uint64_t data = *reinterpret_cast<uint64_t *>(cmd + 0x20);
-		dump("decode data", data, 256);
-		if (refconSerial < 2)
-			for (int at = 0x10; at <= 0x20; at += 8)
-				scan(at == 0x10 ? "data+0x10" : at == 0x18 ? "data+0x18" : "data+0x20", *reinterpret_cast<uint64_t *>(data + at));
-		if (refconSerial < 3) {
-			const uint64_t slices = *reinterpret_cast<uint64_t *>(data + 0x30);
-			os_log_error(va_log(), "rdna4va: slices %u at 0x%llx", *reinterpret_cast<uint32_t *>(data + 0x28), slices);
-			dump("slice entry", slices, 0x40);
-		}
-		const uint64_t out = *reinterpret_cast<uint64_t *>(cmd + 0x30);
-		dump("output", out, 64);
-		if (out) {
-			const uint64_t at20 = *reinterpret_cast<uint64_t *>(out + 0x20);
-			dump("output +0x20", at20, 32);
-			if (at20) {
-				auto surface = *reinterpret_cast<IOSurfaceRef *>(at20 + 0x10);
-				const uint32_t format = surface ? __builtin_bswap32(IOSurfaceGetPixelFormat(surface)) : 0;
-				char name[5] = {};
-				memcpy(name, &format, 4);
-				os_log_error(va_log(), "rdna4va: output surface %p: id %u, %zux%zu %{public}s", surface,
-				             surface ? IOSurfaceGetID(surface) : 0, surface ? IOSurfaceGetWidth(surface) : 0,
-				             surface ? IOSurfaceGetHeight(surface) : 0, name);
-			}
-		}
-		for (const BitstreamPool &pool : bitstreamPools)
-			for (uint32_t b = 0; b < pool.count; b++)
-				dump("bitstream buffer", reinterpret_cast<uint64_t>(pool.buffers[b]), 64);
+		auto *context = *reinterpret_cast<Context **>(cmd + 0x18);
+		const auto *data = *reinterpret_cast<const uint8_t **>(cmd + 0x20);
+		// The output: decode data +0x10 (AMD's DecodePicture hands it to getIOSurfaceBuffer).
+		IOSurfaceRef surface = data ? *reinterpret_cast<IOSurfaceRef const *>(data + 0x10) : nullptr;
+		if (surface && CFGetTypeID(surface) != IOSurfaceGetTypeID())
+			surface = nullptr;
+		const bool ok = context && hevcDecode(context->decoder, data, context->width, context->height, surface);
+		if (!ok || refconSerial < 2)
+			os_log_error(va_log(), "rdna4va: command %u: context %p, surface %p (id %u): %{public}s", refconSerial, context, surface,
+			             surface ? IOSurfaceGetID(surface) : 0, ok ? "decoded" : "not decoded");
 		refcons->refcons[i] = reinterpret_cast<void *>(static_cast<uintptr_t>(++refconSerial));
+	}
+	return 0;
+}
+
+// AVD_QueryList {uint32 count; entries}, 0x18 bytes each: the refcon at 0, a wait flag at 0xc, out: status at 0x10 (1 done, 2 not
+// yet, 3 timed out) and an error at 0x14 (AMD: AvdVAContext::QueryCommandStatus).
+struct QueryEntry { void *refcon; uint32_t at8, wait, status, error; };
+struct QueryList { uint32_t count, pad; QueryEntry *entries; };
+
+uint64_t queryStatus(uint64_t listAddress) {
+	auto *list = reinterpret_cast<QueryList *>(listAddress);
+	if (!list || !list->entries)
+		return 5;
+	for (uint32_t i = 0; i < list->count; i++) {
+		list->entries[i].status = 1;
+		list->entries[i].error = 0;
 	}
 	return 0;
 }
@@ -291,13 +281,16 @@ uint64_t allocateBitstreamPool(uint64_t infoAddress) {
 }
 
 template <int N> uint64_t entry(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
-	os_log_error(va_log(), "rdna4va: %{public}s(0x%llx, 0x%llx, 0x%llx, 0x%llx)", kNames[N], a0, a1, a2, a3);
-	callers(kNames[N]);
-	char what[48];
-	snprintf(what, sizeof(what), "%s arg1", kNames[N]);
-	dump(what, a1, 128);
-	snprintf(what, sizeof(what), "%s arg2", kNames[N]);
-	dump(what, a2, 64);
+	static int calls;
+	if (calls++ < 4) {   // the first few of each: per-frame calls would flood the log
+		os_log_error(va_log(), "rdna4va: %{public}s(0x%llx, 0x%llx, 0x%llx, 0x%llx)", kNames[N], a0, a1, a2, a3);
+		callers(kNames[N]);
+		char what[48];
+		snprintf(what, sizeof(what), "%s arg1", kNames[N]);
+		dump(what, a1, 128);
+		snprintf(what, sizeof(what), "%s arg2", kNames[N]);
+		dump(what, a2, 64);
+	}
 	if (N == 0 && a0)   // CreateDriver(void **driver, AVD_DriverCreate *)
 		*reinterpret_cast<void **>(a0) = &driverState;
 	if (N == 5)         // AllocateBitstreamBufferPool(driver, info)
@@ -308,6 +301,8 @@ template <int N> uint64_t entry(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t 
 		return createContexts(a1);
 	if (N == 10)        // ScheduleAVDCommands(driver, commands, refcons)
 		return scheduleCommands(a1, a2);
+	if (N == 11)        // QueryAVDCommandStatus(driver, list)
+		return queryStatus(a1);
 	return 0;
 }
 template <int... I> struct Table { static inline void *const entries[] = { reinterpret_cast<void *>(&entry<I>)... }; };
@@ -315,52 +310,6 @@ using Entries = Table<0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15>;
 
 Accelerator accelerator;
 } // namespace
-
-// Probe: whether this process (VideoToolbox's sandboxed decoder service) reaches RADV and the card: the driver bundle's own copy,
-// its devices and their video queues.
-static void probeVulkan() {
-	Dl_info self {};
-	if (!dladdr(reinterpret_cast<void *>(&probeVulkan), &self) || !self.dli_fname)
-		return;
-	char path[PATH_MAX];
-	snprintf(path, sizeof(path), "%s", self.dli_fname);
-	if (char *slash = strrchr(path, '/'))
-		snprintf(slash, sizeof(path) - static_cast<size_t>(slash - path), "/../Frameworks/libvulkan_radeon.dylib");
-	void *lib = dlopen(path, RTLD_LAZY | RTLD_LOCAL);   // lazily, as Vulkan loaders do: RADV refers to libelf functions it never calls
-	os_log_error(va_log(), "rdna4va: vulkan: dlopen %{public}s: %{public}s", path, lib ? "ok" : dlerror());
-	if (!lib)
-		return;
-	auto gip = reinterpret_cast<PFN_vkGetInstanceProcAddr>(dlsym(lib, "vk_icdGetInstanceProcAddr"));
-	auto create = reinterpret_cast<PFN_vkCreateInstance>(gip(nullptr, "vkCreateInstance"));
-	VkApplicationInfo app { VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr, "rdna4va", 1, "rdna4va", 1, VK_API_VERSION_1_3 };
-	VkInstanceCreateInfo ici { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, nullptr, 0, &app, 0, nullptr, 0, nullptr };
-	VkInstance instance = VK_NULL_HANDLE;
-	const VkResult r = create(&ici, nullptr, &instance);
-	os_log_error(va_log(), "rdna4va: vulkan: vkCreateInstance %d", r);
-	if (r != VK_SUCCESS)
-		return;
-	auto enumerate = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(gip(instance, "vkEnumeratePhysicalDevices"));
-	auto families = reinterpret_cast<PFN_vkGetPhysicalDeviceQueueFamilyProperties2>(gip(instance, "vkGetPhysicalDeviceQueueFamilyProperties2"));
-	uint32_t n = 1;
-	VkPhysicalDevice gpu = VK_NULL_HANDLE;
-	const VkResult e = enumerate(instance, &n, &gpu);
-	os_log_error(va_log(), "rdna4va: vulkan: %u devices (%d)", n, e);
-	if (!n)
-		return;
-	uint32_t count = 0;
-	families(gpu, &count, nullptr);
-	VkQueueFamilyProperties2 props[8] {};
-	VkQueueFamilyVideoPropertiesKHR video[8] {};
-	count = count > 8 ? 8 : count;
-	for (uint32_t i = 0; i < count; i++) {
-		video[i].sType = VK_STRUCTURE_TYPE_QUEUE_FAMILY_VIDEO_PROPERTIES_KHR;
-		props[i] = { VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2, &video[i], {} };
-	}
-	families(gpu, &count, props);
-	for (uint32_t i = 0; i < count; i++)
-		os_log_error(va_log(), "rdna4va: vulkan: queue family %u: flags 0x%x, codecs 0x%x", i, props[i].queueFamilyProperties.queueFlags,
-		             video[i].videoCodecOperations);
-}
 
 extern "C" __attribute__((visibility("default"))) int AVD_CreateAVDAccelerator(void **out, const void *params, void *capsOut) {
 	os_log_error(va_log(), "rdna4va: AVD_CreateAVDAccelerator(%p, %p, %p) from %{public}s", out, params, capsOut, getprogname());
@@ -383,7 +332,6 @@ extern "C" __attribute__((visibility("default"))) int AVD_CreateAVDAccelerator(v
 	}();
 	if (!enabled)
 		return 1;
-	probeVulkan();
 	fillCapabilities();
 	auto *caps = static_cast<Caps *>(capsOut);
 	caps->renderer = 0x1020002;

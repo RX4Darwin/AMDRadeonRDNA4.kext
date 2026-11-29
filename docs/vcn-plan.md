@@ -113,7 +113,11 @@ Not a route: MediaExtension (above).
    it picks one (`IOGVACodec`), then the `AVD_CreateAVDAccelerator` interface from AppleGVA's call sites and the two bundles.
    Then, if route 3 is closed: the VA driver's calls into AMDRadeonX6000 (selectors and submission layout) and the virtio-VT
    message set (guest kext plus host framework). Write the findings here, then decide.
-2. Decode on the chosen route: H.264 and HEVC in QuickTime and Safari; then AV1 and VP9.
+2. Decode on the chosen route: H.264 and HEVC in QuickTime and Safari; then AV1 and VP9. **Route 3, HEVC 8-bit: decodes on the
+   card (2026-11-29):** VideoToolbox's hardware HEVC session runs through `tools/metal/native/RDNA4VA.mm` and `RDNA4VAHevc.mm`,
+   RADV's Vulkan Video in the decoder service (reached through our accelerator, Mesa patch 0012); a 720p clip came out bit for
+   bit as the CPU decode. Still declined unless the test flag is in the bundle. Left: 10-bit (Main 10), several slices, long-term
+   references, scaling lists, freeing a session's decoder, wallpapers and players by eye; then VP9.
 3. Encode: H.264 and HEVC (VideoToolbox's hardware encoder, e.g. QuickTime export and screen recording).
 
 Needs the rig for step 0 on: video files to decode and someone to look at the result for step 2.
