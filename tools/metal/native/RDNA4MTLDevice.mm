@@ -68,6 +68,7 @@
 #include <mach-o/getsect.h>
 #include <dlfcn.h>
 #include <unordered_map>
+#include <algorithm>
 #include <map>
 #include <spawn.h>
 #include <sys/wait.h>
@@ -406,8 +407,79 @@ bool poolPurge(rdna4_t *gpu)
 	return !freed.empty();
 }
 
+// Buffers of up to kSlabMax bytes out of 1 MiB slabs: a piece is no buffer of its own to the kext (handle 0), so it takes none of the
+// client's 8192 buffer slots. Apple's GL renderer flushes its command buffer every 2048 draws when nothing else makes it (a GL app
+// that draws without swapping: Mixxx behind the lock screen), and holds three or four buffers a draw until then, most of them 4096-byte
+// index buffers: the 8192nd allocation was refused and the renderer aborted, 8 s after the screen was locked (2026-11-29). Slabs are
+// kept for the process's life; a piece is handed out zeroed, as new memory is.
+struct SlabPiece { rdna4_t *gpu; uint64_t at; void *cpu; };
+constexpr uint64_t kSlabBytes = 1ull << 20, kSlabMax = 16384;
+std::mutex gSlabLock;
+std::map<uint64_t, std::vector<SlabPiece>> gSlabFree;   // by the pieces' size
+
+bool slabTake(rdna4_t *gpu, uint64_t bytes, rdna4_buffer_t *buf, void **cpu)
+{
+	SlabPiece piece {};
+	{
+		std::lock_guard<std::mutex> hold(gSlabLock);
+		std::vector<SlabPiece> &free = gSlabFree[bytes];
+
+		for (size_t i = free.size(); i-- > 0 && !piece.cpu;) {
+			if (free[i].gpu == gpu) {
+				piece = free[i];
+				free[i] = free.back();
+				free.pop_back();
+			}
+		}
+	}
+
+	if (!piece.cpu) {
+		rdna4_buffer_t slab;
+		void *base = nullptr;
+
+		if (rdna4_alloc_host(gpu, kSlabBytes, &slab, &base))
+			return false;
+
+		std::lock_guard<std::mutex> hold(gSlabLock);
+		std::vector<SlabPiece> &free = gSlabFree[bytes];
+
+		for (uint64_t at = bytes; at + bytes <= kSlabBytes; at += bytes)
+			free.push_back({ gpu, slab.gpu + at, static_cast<uint8_t *>(base) + at });
+
+		piece = { gpu, slab.gpu, base };
+	}
+
+	*buf = { 0, piece.at, bytes };
+	*cpu = piece.cpu;
+	memset(*cpu, 0, bytes);
+
+	return true;
+}
+
+// A device going away: its pieces must not be handed to another device made at its address (the client's close frees the slabs).
+void slabForget(rdna4_t *gpu)
+{
+	std::lock_guard<std::mutex> hold(gSlabLock);
+
+	for (auto &sized : gSlabFree) {
+		std::vector<SlabPiece> &free = sized.second;
+
+		free.erase(std::remove_if(free.begin(), free.end(), [gpu](const SlabPiece &p) { return p.gpu == gpu; }), free.end());
+	}
+}
+
+void slabPut(rdna4_t *gpu, rdna4_buffer_t buf, void *cpu)
+{
+	std::lock_guard<std::mutex> hold(gSlabLock);
+
+	gSlabFree[buf.bytes].push_back({ gpu, buf.gpu, cpu });
+}
+
 kern_return_t allocHostBuffer(rdna4_t *gpu, uint64_t bytes, rdna4_buffer_t *buf, void **cpu)
 {
+	if (bytes <= kSlabMax && slabTake(gpu, bytes, buf, cpu))
+		return KERN_SUCCESS;
+
 	if (poolTake(gpu, bytes, buf, cpu))
 		return KERN_SUCCESS;
 	kern_return_t kr = rdna4_alloc_host(gpu, bytes, buf, cpu);
@@ -495,7 +567,9 @@ static void deviceIdle(RDNA4MTLDevice *device);   // (below: the device's work q
 {
 	if (_cpu) {
 		const StatTime timed { kStatFreeUs };
-		if (_allocated)
+		if (_allocated && !_buf.handle)
+			slabPut(_device.gpu, _buf, _cpu);
+		else if (_allocated)
 			poolPut(_device.gpu, _buf, _cpu, _allocated);
 		else
 			rdna4_free(_device.gpu, &_buf);   // an imported range unmapped and unwired, not freed
@@ -5958,6 +6032,7 @@ static void abortStack(int sig)
 	for (int i = 0; i < 4; i++)
 		if (gfx[i]->handle)
 			rdna4_free(&_gpu, gfx[i]);
+	slabForget(&_gpu);
 	if (_open)
 		rdna4_close(&_gpu);
 	IOObjectRelease(_service);
