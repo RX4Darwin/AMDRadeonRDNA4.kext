@@ -59,10 +59,12 @@ struct Memory {
 struct Pools { uint64_t visibleTotal, visibleFree, highTotal, highFree; };
 
 // The queues a submission goes to, by its IBs' ip_type.
-constexpr uint32_t kQueueGfx = 0, kQueueVcn = 1, kQueues = 2;
+constexpr uint32_t kQueueGfx = 0, kQueueVcn = 1, kQueueJpeg = 2, kQueues = 3;
+// The longest command buffer the JPEG queue takes (Mesa's JPEG decode command is at most 128 dwords).
+constexpr uint32_t kJpegMaxIbDwords = 256;
 
-// One command buffer of a submission, at the client's own address.
-struct Ib { uint64_t va; uint32_t dwords; };
+// One command buffer of a submission, at the client's own address. JPEG: `words`, the checked copy the kext runs instead.
+struct Ib { uint64_t va; uint32_t dwords; const uint32_t *words; };
 
 struct Backend {
 	void *context;
@@ -76,7 +78,7 @@ struct Backend {
 	bool     (*readRegs)(void *context, uint32_t dword, uint32_t count, uint32_t *out);
 	void     (*pools)(void *context, Pools &out);
 
-	// Work, on one of the queues (kQueueGfx, kQueueVcn). The command buffers run in the client's address space, in
+	// Work, on one of the queues (kQueueGfx, kQueueVcn, kQueueJpeg). The command buffers run in the client's address space, in
 	// order; when the card is through with them it reports `sequence` for that queue. kSuccess; kBusy if the queue
 	// has no room until what is on it has finished; or why the queue cannot take work at all.
 	uint32_t (*submit)(void *context, uint32_t queue, const Ib *ibs, uint32_t count, uint32_t sequence);
@@ -84,6 +86,9 @@ struct Backend {
 	void     (*lost)(void *context, uint32_t queue);         // work did not finish: the backend gets the queue back, or shuts it
 	// Whether the video queue takes work, and its firmware and IP versions (n48n_info). May be null: no video queue.
 	bool     (*video)(void *context, uint32_t &firmware, uint32_t &ipVersion);
+	// Whether the JPEG queue takes work, and `bytes` of a buffer the CPU reaches (a JPEG command buffer to check). May be null.
+	bool     (*jpeg)(void *context);
+	bool     (*load)(void *context, const Memory &m, uint64_t offset, void *out, uint64_t bytes);
 	uint64_t (*now)(void *context);          // nanoseconds, monotonic
 	void     (*pause)(void *context);        // a short sleep between two looks at `finished`
 	// Eight bytes into a buffer the CPU reaches (the fence a submission asked for).
@@ -144,6 +149,7 @@ private:
 	bool     lost { false };
 	Job      jobs[N48N_FENCE_SLOTS] {};
 	uint32_t jobCount { 0 };
+	uint32_t jpegWords[kJpegMaxIbDwords] {};   // the JPEG command buffer being submitted, as checked
 	// The display: taken or not, the plane's shape when it was taken, and the buffers registered to be shown.
 	struct Slot { uint64_t address, latchedFrame; uint32_t handle, presents; bool used; };
 	bool     scanAcquired { false };
@@ -158,6 +164,7 @@ private:
 	void     info(n48n_info &out);
 	uint32_t submit(const void *structIn, size_t structInSize, uint64_t *out);
 	bool     covered(uint64_t va, uint64_t bytes) const;
+	bool     readVa(uint64_t va, void *out, uint64_t bytes) const;   // from one mapping of a buffer the CPU reaches
 	void     retire();
 	uint32_t waitFor(uint64_t sequence, uint64_t timeoutNs);
 	uint32_t scan(uint32_t selector, const uint64_t *in, const void *structIn, uint64_t *out, void *structOut);

@@ -2755,6 +2755,49 @@ static int testN48N() {
 		                  held, through);
 	}
 
+	// The JPEG queue: refused while the backend has none; then a command buffer read through the CPU and copied (a pitch write
+	// and a no-op), and the ones refused: what amdgpu_jpeg_dec_parse_cs refuses (a register outside the decoder, a write with a
+	// condition, the atomic range, a reserved bit), the decoder's address-space, IB, fence, ring-status and memory-interface
+	// registers, two command buffers, an odd length, a range that leaves the mapping.
+	{
+		uint32_t *ib = reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(host.bytesOf(c.buffer(1)->memory)) + 0x100);
+		auto put = [&](std::initializer_list<uint32_t> w) { std::copy(w.begin(), w.end(), ib); };
+		Cs jpeg = good;
+		jpeg.h.flags = 0, jpeg.h.fence_handle = 0, jpeg.h.fence_offset = 0;
+		jpeg.ib[0] = { 0, 0, code + 0x100, 16, N48N_HW_IP_VCN_JPEG, 0, 0 };
+		put({ 0x4043, 0xdeadbeef, 0x60000000, 0, 0x33004003, 0x2, 0x60000000, 0 });
+		host.jpegOn = false;
+		const bool refused = submit(jpeg) == N48N::kUnsupported;
+		host.jpegOn = true;
+		n48n_info ji {};
+		size_t jiSize = sizeof(ji);
+		uint32_t jiN = 0;
+		const bool reported = c.call(N48N_SEL_QUERYINFO, nullptr, 0, nullptr, 0, nullptr, &jiN, &ji, &jiSize) == N48N::kSuccess &&
+		                      (ji.flags & N48N_INFO_JPEG);
+		jpeg.ib[0].ib_bytes = 32;
+		const bool copied = submit(jpeg) == N48N::kSuccess && host.lastQueue == N48N::kQueueJpeg && host.lastIbs[0].dwords == 8 &&
+		                    host.lastWords[1] == 0xdeadbeef && host.lastWords[4] == 0x33004003;
+		bool checks = true;
+		for (uint32_t bad : { 0x1bfffu, 0x01004043u, 0x00004120u, 0x00044043u, 0x30004043u, 0x00003fffu, 0x000041c3u, 0x000040a6u, 0x000040a4u,
+		                      0x000040abu, 0x000040b6u, 0x00004089u, 0x0000410eu }) {
+			put({ 0x4043, 1, bad, 0 });
+			jpeg.ib[0].ib_bytes = 16;
+			checks &= submit(jpeg) == N48N::kBadArgument;
+		}
+		put({ 0x4043, 1, 0x60000000, 0 });
+		Cs two = jpeg;
+		two.h.num_ibs = 2, two.ib[1] = jpeg.ib[0];
+		Cs odd = jpeg, beyond = jpeg, flagged = jpeg;
+		odd.ib[0].ib_bytes = 12;
+		beyond.ib[0].va_start = code + 0xff8;   // (into the next mapping: one mapping only)
+		flagged.ib[0].flags = N48N_IB_FLAG_PREAMBLE;
+		checks &= submit(two) == N48N::kBadArgument && submit(odd) == N48N::kBadArgument && submit(beyond) == N48N::kBadArgument &&
+		          submit(flagged) == N48N::kBadArgument && submit(jpeg) == N48N::kSuccess;
+		host.jpegOn = false;
+		failures += check(refused && reported && copied && checks, "n48n: the JPEG queue (refused %d, reported %d, copied %d, checks %d)",
+		                  refused, reported, copied, checks);
+	}
+
 	// The display. Handle 3 is 168 MiB of VRAM past the BAR: room for three pictures of 2560x1440.
 	const uint64_t picture = 2560ull * 1440 * 4, zero1[1] = { 0 }, one1[1] = { 1 };
 	n48n_scan_query sq {};
@@ -2828,17 +2871,22 @@ static int testN48N() {
 	                  call(N48N_SEL_SCAN_ACQUIRE, zero1, 1, nullptr, 0, 2, nullptr, 0) == N48N::kSuccess && show(3, 0) == N48N::kSuccess &&
 	                  present(0) == N48N::kSuccess && host.displayTaken, "n48n: release, and the display taken again for the close");
 
-	// Work that never finishes: ten seconds without progress and it is lost, for good.
+	// Work that never finishes: ten seconds without progress and it is lost, for good; the backend is told which queue
+	// (a JPEG job here: until 2026-11-29 every loss was reported as the graphics queue's).
 	Cs plainCs = good;
 	plainCs.h.flags = plainCs.h.fence_handle = plainCs.h.fence_offset = 0;
+	plainCs.ib[0] = { 0, 0, code + 0x100, 16, N48N_HW_IP_VCN_JPEG, 0, 0 };
+	host.jpegOn = host.jpegHold = true;
 	host.finishAt = ~0ull;
 	const uint64_t two[3] = { N48N_SEQ_LAST, ~0ull, 0 };
 	uint32_t waits = 0, r = submit(plainCs);
 	const uint64_t lostFrom = host.clockNs;
 	while (r == N48N::kSuccess && waits++ < 10)
 		r = call(N48N_SEL_WAITSEQ, two, 3, nullptr, 0, 3, nullptr, 0);
-	failures += check(r == N48N::kTimeout && waits == 5 && host.clockNs - lostFrom == N48N::kLostAfterNs && host.lostCalls == 1,
-	                  "n48n: lost work noticed after %llu ms, in wait %u", (unsigned long long)((host.clockNs - lostFrom) / 1000000), waits);
+	failures += check(r == N48N::kTimeout && waits == 5 && host.clockNs - lostFrom == N48N::kLostAfterNs && host.lostCalls == 1 &&
+	                  host.lostQueue == N48N::kQueueJpeg,
+	                  "n48n: lost work noticed after %llu ms, in wait %u, on queue %u", (unsigned long long)((host.clockNs - lostFrom) / 1000000),
+	                  waits, host.lostQueue);
 	const uint64_t free1b[1] = { 1 };
 	failures += check(submit(plainCs) == N48N::kAborted && call(N48N_SEL_WAITSEQ, two, 3, nullptr, 0, 3, nullptr, 0) == N48N::kAborted &&
 	                  call(N48N_SEL_QUERYINFO, nullptr, 0, nullptr, 0, 0, &info, sizeof(info)) == N48N::kSuccess &&

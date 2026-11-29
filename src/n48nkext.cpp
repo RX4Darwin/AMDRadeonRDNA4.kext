@@ -139,6 +139,7 @@ struct RDNA4Compute::N48nState {
 	uint32_t     ringDwords;     // what this client has on the graphics ring (part of n48nRingDwords) since its work last all finished
 	uint32_t     ringSequence;   // the last sequence it put there
 	uint32_t     vcnSequence;    // the last sequence it put on the video queue (reported at fencePage + 8)
+	uint32_t     jpegSequence;   // the last sequence it put on the JPEG queue (reported at fencePage + 16)
 	bool         scanTaken;      // the client has the display's plane; scanSurface is what it showed before
 	Flip::Surface scanSurface;
 	N48N::Client client;         // a few hundred KiB
@@ -271,6 +272,12 @@ struct N48nBackend {
 				s.vcnSequence = sequence;
 			return r;
 		}
+		if (queue == N48N::kQueueJpeg) {   // the JPEG queue (src/jpeg.cpp): one checked command buffer, its fence at fencePage + 16
+			const uint32_t r = c.jpegSubmit(s.vmid, ibs[0].words, ibs[0].dwords, c.poolMc(static_cast<uint32_t>(s.fencePage) + 16), sequence);
+			if (r == N48N::kSuccess)
+				s.jpegSequence = sequence;
+			return r;
+		}
 		(void)c.gcEnsureAwake(0xfffffff4u);   // GFXOFF: the wake rebuilds the gfx ring, so before this writes to it
 		const IOReturn ready = c.gfxClientReady();
 		if (ready != kIOReturnSuccess)   // no graphics ring this boot (rdna4-gfx=2), not up yet, or halted after lost work
@@ -307,7 +314,27 @@ struct N48nBackend {
 		return N48N::kSuccess;
 	}
 	static uint32_t finished(void *context, uint32_t queue) {
-		return *of(context).poolDw(static_cast<uint32_t>(me(context).fencePage) + (queue == N48N::kQueueVcn ? 8 : 0));
+		const uint32_t f = *of(context).poolDw(static_cast<uint32_t>(me(context).fencePage) + 8 * queue);   // (gfx +0, video +8, JPEG +16)
+		// JPEG: the fence lands before the picture is written (jpegIdle); the client's last job counts once the decoder is done.
+		if (queue == N48N::kQueueJpeg && f == me(context).jpegSequence && !of(context).jpegIdle())
+			return f - 1;
+		return f;
+	}
+	static bool jpeg(void *context) { return of(context).jpegReady; }
+	static bool load(void *context, const N48N::Memory &m, uint64_t offset, void *out, uint64_t bytes) {
+		if (m.system) {
+			auto *s = reinterpret_cast<SystemMemory *>(m.token);
+			const void *p = s->memory ? s->memory->getBytesNoCopy() : nullptr;
+			if (!p)
+				return false;
+			memcpy(out, static_cast<const uint8_t *>(p) + offset, bytes);
+			return true;
+		}
+		if (!m.cpuVisible)
+			return false;
+		for (uint64_t i = 0; i < bytes; i += 4)   // (uncached BAR reads, a dword at a time)
+			*reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(out) + i) = *of(context).poolDw(static_cast<uint32_t>(m.token + offset + i));
+		return true;
 	}
 	static bool video(void *context, uint32_t &firmware, uint32_t &ipVersion) {
 		const RDNA4Compute &c = of(context);
@@ -329,6 +356,13 @@ struct N48nBackend {
 		if (queue == N48N::kQueueVcn) {
 			VLOG("video work of address space %u did not finish (fence %u of %u)", s.vmid,
 			     *c.poolDw(static_cast<uint32_t>(s.fencePage) + 8), s.vcnSequence);
+			return;
+		}
+		if (queue == N48N::kQueueJpeg) {   // the block stopped and started again (jpeg_v5_0_0_ring_reset): the queue is everyone's again
+			VLOG("JPEG work of address space %u did not finish (fence %u of %u)", s.vmid,
+			     *c.poolDw(static_cast<uint32_t>(s.fencePage) + 16), s.jpegSequence);
+			if (!c.jpegIdle())   // (else a reset already took the job away; another client's picture may be decoding now)
+				c.jpegReset("a job did not finish");
 			return;
 		}
 		if (!c.gfxRingRelease(s.vmid, c.poolDw(static_cast<uint32_t>(s.fencePage)), s.ringSequence, "vulkan client"))
@@ -457,6 +491,8 @@ struct N48nBackend {
 		b.finished = finished;
 		b.lost = lost;
 		b.video = video;
+		b.jpeg = jpeg;
+		b.load = load;
 		b.now = now;
 		b.pause = pause;
 		b.store = store;
@@ -675,6 +711,7 @@ void RDNA4Compute::n48nResume() {
 		}
 		*poolDw(static_cast<uint32_t>(s->fencePage)) = s->ringSequence;
 		*poolDw(static_cast<uint32_t>(s->fencePage) + 8) = s->vcnSequence;
+		*poolDw(static_cast<uint32_t>(s->fencePage) + 16) = s->jpegSequence;
 		if (vcnReady)
 			(void)mmHubContextSet(s->vmid, s->client.root());
 		N48nBackend::flush(s);

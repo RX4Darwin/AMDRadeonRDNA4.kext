@@ -38,6 +38,26 @@ template <typename T> T read(const void *p) {
 	return v;
 }
 
+// A JPEG command buffer the kext may run: pairs of a packet and its value, each a write (type 0, no condition) or a
+// register wait (type 3, condition 3), or a no-op, as amdgpu_jpeg_dec_parse_cs allows. Its register range (0x4000..0x41c2
+// outside the atomic 0x4120..0x412a) also holds the decoder's address-space and ring registers (UVD_LMI_JPEG_VMID 0x40a6,
+// the IB, ring and fence addresses), with which a command buffer could reach another client's memory or physical memory;
+// so only the registers Mesa's decode command writes are taken: the decoder's own 0x4000..0x405f, the IB's wait timer and
+// reference 0x408e..0x408f, the bitstream and picture addresses 0x40b2..0x40b5 (in the client's address space) and the
+// plane bases 0x41c0..0x41c2.
+bool jpegPacketsValid(const uint32_t *w, uint32_t dwords) {
+	for (uint32_t i = 0; i < dwords; i += 2) {
+		const uint32_t reg = w[i] & 0x3ffff, res = w[i] >> 18 & 0x3f, cond = w[i] >> 24 & 0xf, type = w[i] >> 28 & 0xf;
+		const bool allowed = (reg >= 0x4000 && reg <= 0x405f) || reg == 0x408e || reg == 0x408f || (reg >= 0x40b2 && reg <= 0x40b5) ||
+		                     (reg >= 0x41c0 && reg <= 0x41c2);
+		if (w[i] == 0x60000000)   // type 6: a no-op
+			continue;
+		if (res || !allowed || !((type == 0 && cond == 0) || (type == 3 && cond == 3)))
+			return false;
+	}
+	return true;
+}
+
 } // namespace
 
 bool Client::open(const Backend &backend, uint32_t id, uint32_t kextBuild, uint32_t gc) {
@@ -251,6 +271,8 @@ void Client::info(n48n_info &out) {
 		out.reserved[3] = vcnFirmware;
 		out.reserved[4] = vcnIp;
 	}
+	if (be.jpeg && be.jpeg(be.context))
+		out.flags |= N48N_INFO_JPEG;
 	out.seq_emitted = emitted;
 	out.seq_retired = retired;
 	out.abi_version = N48N_ABI_VERSION;
@@ -292,6 +314,15 @@ bool Client::covered(uint64_t va, uint64_t bytes) const {
 	return true;
 }
 
+bool Client::readVa(uint64_t va, void *out, uint64_t bytes) const {
+	for (const Map &m : maps)
+		if (m.bytes && va >= m.va && va + bytes <= m.va + m.bytes) {
+			const Buffer *b = buffer(m.handle);
+			return b && b->memory.cpuVisible && be.load(be.context, b->memory, m.offset + (va - m.va), out, bytes);
+		}
+	return false;
+}
+
 // Take note of what the card has finished, and write the fences those submissions asked for.
 void Client::retire() {
 	if (retired == emitted)
@@ -327,8 +358,9 @@ uint32_t Client::waitFor(uint64_t sequence, uint64_t timeoutNs) {
 		const uint64_t now = be.now(be.context);
 		if (now - progressAt >= kLostAfterNs) {
 			lost = true;
+			const uint32_t queue = jobCount ? jobs[0].queue : kQueueGfx;   // (the oldest job's: the one that did not finish)
 			jobCount = 0;          // their fences are never written
-			be.lost(be.context, jobCount ? jobs[0].queue : kQueueGfx);
+			be.lost(be.context, queue);
 			return kTimeout;
 		}
 		if (now - start >= timeoutNs)
@@ -358,15 +390,19 @@ uint32_t Client::submit(const void *structIn, size_t structInSize, uint64_t *out
 			read<n48n_cs_ib>(static_cast<const uint8_t *>(structIn) + sizeof(h) + i * sizeof(n48n_cs_ib));
 		if (i == 0) {
 			ipType = ib.ip_type;
-			queue = ipType == N48N_HW_IP_VCN_ENC ? kQueueVcn : kQueueGfx;
+			queue = ipType == N48N_HW_IP_VCN_ENC ? kQueueVcn : ipType == N48N_HW_IP_VCN_JPEG ? kQueueJpeg : kQueueGfx;
 			uint32_t vcnFirmware = 0, vcnIp = 0;
 			if (queue == kQueueVcn && (!be.video || !be.video(be.context, vcnFirmware, vcnIp)))
 				return kUnsupported;
+			if (queue == kQueueJpeg && (!be.jpeg || !be.load || !be.jpeg(be.context)))
+				return kUnsupported;
 		}
 		if (ib._pad || ib.ip_type != ipType || ib.ip_instance || ib.ring ||
-		    (ipType != N48N_HW_IP_GFX && ipType != N48N_HW_IP_VCN_ENC))
+		    (ipType != N48N_HW_IP_GFX && ipType != N48N_HW_IP_VCN_ENC && ipType != N48N_HW_IP_VCN_JPEG))
 			return kBadArgument;
-		if (queue == kQueueVcn && ib.flags)
+		if (queue != kQueueGfx && ib.flags)
+			return kBadArgument;
+		if (queue == kQueueJpeg && (h.num_ibs != 1 || ib.ib_bytes > kJpegMaxIbDwords * 4 || (ib.ib_bytes & 7)))
 			return kBadArgument;
 		if (!ib.ib_bytes || (ib.ib_bytes & 3) || ib.ib_bytes > 0xfffffu * 4)   // the packet's length field is 20 bits of dwords
 			return kBadArgument;
@@ -378,7 +414,12 @@ uint32_t Client::submit(const void *structIn, size_t structInSize, uint64_t *out
 			return kBadArgument;
 		if (!covered(ib.va_start & kVaMask, ib.ib_bytes))
 			return kBadArgument;
-		ibs[i] = Ib { ib.va_start, ib.ib_bytes / 4 };
+		ibs[i] = Ib { ib.va_start, ib.ib_bytes / 4, nullptr };
+		if (queue == kQueueJpeg) {   // read and checked here, run from the kext's copy (amdgpu_jpeg_dec_parse_cs)
+			if (!readVa(ib.va_start & kVaMask, jpegWords, ib.ib_bytes) || !jpegPacketsValid(jpegWords, ib.ib_bytes / 4))
+				return kBadArgument;
+			ibs[i].words = jpegWords;
+		}
 	}
 
 	if (h.flags & N48N_CS_HAS_FENCE) {

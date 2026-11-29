@@ -467,6 +467,8 @@ void RDNA4Compute::stageVcn() {
 	vcnFirmware = hdr.ucodeVersion;
 	vcnIpVersion = static_cast<uint32_t>(ip.major) << 16 | static_cast<uint32_t>(ip.minor) << 8 | ip.revision;
 	vcnReady = vmOk;
+	if (vmOk)
+		stageJpeg();
 	trail("vcn: done");
 #endif
 }

@@ -27,10 +27,14 @@ struct HostBackend {
 	// The queue: nothing runs. Work is reported finished at once (`finishAt` 0), or once `pause` has been called
 	// `finishAt` times since the last submission, or never (~0). The clock moves a millisecond with every pause.
 	uint64_t finishAt = 0, pauses = 0, clockNs = 1, lostCalls = 0;
+	uint32_t lostQueue = ~0u;   // the queue the last Backend::lost named
 	uint32_t finishedSequence = 0, lastSequence = 0, lastCount = 0, busyReplies = 0, submitReply = N48N::kSuccess;
 	// The video queue: off unless `videoOn`; its work finishes only when a test sets `vcnFinished`.
 	bool videoOn = false;
 	uint32_t vcnFinished = 0, lastQueue = 0;
+	// The JPEG queue: off unless `jpegOn`; what it was handed is kept (the checked copy), its work finishes at once.
+	bool jpegOn = false, jpegHold = false;   // (jpegHold: its work never finishes)
+	uint32_t jpegFinished = 0, lastWords[N48N::kJpegMaxIbDwords] {};
 	N48N::Ib lastIbs[N48N_MAX_IBS] {};
 
 	// The display: 2560x1440 showing the console; a buffer shown appears one frame later.
@@ -106,6 +110,13 @@ struct HostBackend {
 			h->lastQueue = queue;
 			if (queue == N48N::kQueueVcn)
 				return N48N::kSuccess;
+			if (queue == N48N::kQueueJpeg) {
+				memcpy(h->lastWords, ibs[0].words, ibs[0].dwords * 4);
+				h->lastIbs[0] = ibs[0];
+				if (!h->jpegHold)
+					h->jpegFinished = sequence;
+				return N48N::kSuccess;
+			}
 			if (h->submitReply != N48N::kSuccess)
 				return h->submitReply;
 			if (h->busyReplies) {
@@ -122,13 +133,22 @@ struct HostBackend {
 		};
 		b.finished = [](void *c, uint32_t queue) {
 			auto *h = static_cast<HostBackend *>(c);
-			return queue == N48N::kQueueVcn ? h->vcnFinished : h->finishedSequence;
+			return queue == N48N::kQueueVcn ? h->vcnFinished : queue == N48N::kQueueJpeg ? h->jpegFinished : h->finishedSequence;
 		};
 		b.video = [](void *c, uint32_t &firmware, uint32_t &ip) {
 			firmware = 0x0910c01a, ip = 5u << 16;
 			return static_cast<HostBackend *>(c)->videoOn;
 		};
-		b.lost = [](void *c, uint32_t) { static_cast<HostBackend *>(c)->lostCalls++; };
+		b.jpeg = [](void *c) { return static_cast<HostBackend *>(c)->jpegOn; };
+		b.load = [](void *c, const N48N::Memory &m, uint64_t offset, void *out, uint64_t bytes) {
+			const void *p = static_cast<HostBackend *>(c)->bytesOf(m);
+			return p && memcpy(out, static_cast<const uint8_t *>(p) + offset, bytes) != nullptr;
+		};
+		b.lost = [](void *c, uint32_t queue) {
+			auto *h = static_cast<HostBackend *>(c);
+			h->lostCalls++;
+			h->lostQueue = queue;
+		};
 		b.now = [](void *c) { return static_cast<HostBackend *>(c)->clockNs; };
 		b.pause = [](void *c) {
 			auto *h = static_cast<HostBackend *>(c);

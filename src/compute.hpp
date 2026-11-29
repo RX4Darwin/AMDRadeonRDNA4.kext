@@ -321,6 +321,17 @@ private:
 	bool     vcnReady { false };
 	uint32_t vcnWp { 0 }, vcnFirmware { 0 }, vcnIpVersion { 0 };
 	uint32_t vcnSubmit(uint32_t vmid, const N48N::Ib *ibs, uint32_t count, uint64_t fenceMc, uint32_t sequence);
+	// The JPEG decoder beside VCN (src/jpeg.cpp), started at the end of stageVcn: its ring and IB test. jpegSubmit puts one checked
+	// command buffer (N48N kQueueJpeg) on it, copied into the kext's memory and decoding in `vmid`'s address space.
+	void stageJpeg();
+	bool jpegStart();
+	void jpegReset(const char *why);   // a job that did not finish: the block stopped and started again
+	bool     jpegReady { false };
+	uint32_t jpegWp { 0 }, jpegSerial { 0 }, jpegLogged { 0 }, jpegTierLogged { 0 };
+	uint64_t jpegSubmitNs { 0 };      // when the last job went on the ring
+	bool     jpegDecoding { false };   // the last job is a client's, its picture not known to be done
+	bool     jpegIdle();
+	uint32_t jpegSubmit(uint32_t vmid, const uint32_t *words, uint32_t dwords, uint64_t fenceMc, uint32_t sequence);
 	static void dmubWrite(void *ctx, uint32_t reg, uint32_t value);
 
 	// Stage 3.
@@ -370,6 +381,9 @@ private:
 	static constexpr uint32_t kVcnOffset      = 10u << 20;            // video engine (stageVcn), kVcnBytes
 	static constexpr uint32_t kVcnRing        = 0x1000, kVcnFence = 0x2000, kVcnIb = 0x3000, kVcnDecMsg = 0x4000;
 	static constexpr uint32_t kVcnStack       = 0x10000, kVcnContext = 0x30000, kVcnSession = 0xb0000, kVcnPt = 0xd1000, kVcnBytes = 0xd5000;
+	// JPEG (stageJpeg): ring (4 KiB), the kext's fence, the copy of the command buffer on the ring (one job at a time, jpegIdle).
+	static constexpr uint32_t kJpegOffset     = kVcnOffset + 0xd8000, kJpegRing = 0, kJpegFence = 0x1000, kJpegIb = 0x2000;
+	static constexpr uint32_t kJpegIbMaxDw    = 256, kJpegBytes = kJpegIb + kJpegIbMaxDw * 4;
 	static constexpr uint32_t kVcnTestVmid    = 1;   // the MM hub context vcnVmTest sets up (no MM hub context was in use)
 	static constexpr uint32_t kDmubOffset     = 18u << 20;            // display firmware windows (DmubLoad::kBlockBytes)
 	uint64_t poolMc(uint32_t off) const { return pool.mcAddress + off; }
