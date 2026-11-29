@@ -1830,15 +1830,51 @@ bool RDNA4Compute::vmBootSelfTest() {
 	return ok;
 }
 
-void RDNA4Compute::logClientFault(RtClient &c, const char *tag) {
+bool RDNA4Compute::logClientFault(RtClient &c, const char *tag) {
 	const uint32_t status = rdGc(GcL2FaultStatusLo);
 	if (!status)
-		return;
+		return true;
+	if (status == 0xffffffffu) {
+		RLOG("vmid %u: %s: GC fault-status MMIO read failed; quarantining client address space", c.vmid, tag);
+		if (c.shared && vmShared == 2) {
+			(void)vmReleaseVmids(c);
+		} else if (c.vmid >= Vmid::kFirst && c.vmid <= Vmid::kLast) {
+			const Reg context { 0, GcCtx1Cntl.dword + c.vmid - 1 };
+			wr(IpDiscovery::HwGc, context, 0);
+			const bool disabled = rdGc(context) == 0;
+			const bool invalidated = disabled && vmInvalidate(c.vmid, "unreadable fault-status cleanup");
+			vmidUsed[c.vmid] = true;
+			RLOG("vmid %u: unreadable fault-status cleanup: context %s, invalidate %s",
+			     c.vmid, disabled ? "disabled" : "UNKNOWN", invalidated ? "acked" : "FAILED");
+		}
+		quarantineLocked(c.owner, c);
+		return false;
+	}
 	RLOG("vmid %u: %s: GC hub fault status 0x%08x (fault VMID %u) VA 0x%llx", c.vmid, tag,
 	     status, (status >> 20) & 0xf, gcFaultVa());
 	gcFaultClear();
-	vmInvalidate(c.vmid, "fault clear");
+	if (!vmInvalidate(c.vmid, "fault clear")) {
+		RLOG("vmid %u: fault-clear invalidate failed; retiring address space before any fault-page scrub", c.vmid);
+		if (c.shared && vmShared == 2) {
+			if (vmReleaseVmids(c)) {
+				scrubFaultPage();
+				return true;
+			}
+		} else if (c.vmid >= Vmid::kFirst && c.vmid <= Vmid::kLast) {
+			const uint32_t failedVmid = c.vmid;
+			const Reg context { 0, GcCtx1Cntl.dword + failedVmid - 1 };
+			wr(IpDiscovery::HwGc, context, 0);
+			const bool disabled = rdGc(context) == 0;
+			const bool retried = disabled && vmInvalidate(failedVmid, "fault-clear after context disable");
+			vmidUsed[failedVmid] = true;
+			RLOG("vmid %u: fault recovery retirement: context %s, second invalidate %s; client quarantined",
+			     failedVmid, disabled ? "disabled" : "UNKNOWN", retried ? "acked" : "FAILED");
+		}
+		quarantineLocked(c.owner, c);
+		return false;
+	}
 	scrubFaultPage();
+	return true;
 }
 
 // A faulting access is redirected to the one L2 fault-default page, for every
@@ -3473,7 +3509,8 @@ IOReturn RDNA4Compute::rtDispatch(const void *owner, const RDNA4Dispatch &d, uin
 	}
 	if (c) {
 		retireIbFences(*c);
-		logClientFault(*c, "dispatch");
+		if (!logClientFault(*c, "dispatch"))
+			return kIOReturnNotResponding;
 	}
 	return kIOReturnSuccess;
 }
@@ -3627,7 +3664,8 @@ IOReturn RDNA4Compute::rtWaitFence(const void *owner, uint32_t fence, uint32_t t
 	}
 	if (done) {
 		retireIbFences(*c);
-		logClientFault(*c, "IB wait");
+		if (!logClientFault(*c, "IB wait"))
+			return kIOReturnNotResponding;
 		return kIOReturnSuccess;
 	}
 	if (waitAborted) {
@@ -4098,7 +4136,8 @@ bool RDNA4Compute::gfxClientSelfTest() {
 				     pass ? "PASS" : "FAIL");
 				snprintf(result, sizeof(result), "%s client gfx IB in VMID %u: WRITE_DATA through the client's tables, two per-client fences (%llu / %llu us)",
 				         pass ? "PASS" : "FAIL", c->vmid, ns1 / 1000, ns2 / 1000);
-				logClientFault(*c, "gfx client self-test");
+				if (!logClientFault(*c, "gfx client self-test"))
+					pass = false;
 			}
 		}
 	}
