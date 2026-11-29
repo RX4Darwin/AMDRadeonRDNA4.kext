@@ -2537,6 +2537,7 @@ enum RDNA4IndexKind { kIndexTriSeq = 1, kIndexQuadSeq = 2, kIndexTri16 = 4 };
 @property (readonly) rdna4_program_t program;
 @property (readonly) uint32_t buffers;   // the kernargs' buffer addresses: indices 0 .. buffers - 1
 @property (readonly) BOOL indicesOnly;   // Apple's GL renderer's fixIndexBuffer: it touches nothing but index memory
+@property (readonly) NSString *functionName;   // for the log when a dispatch fails
 @property uint32_t indexKinds, indexChecks;   // which RDNA4IndexKind its results still match, after how many jobs (learnIndices)
 @end
 
@@ -2551,6 +2552,7 @@ enum RDNA4IndexKind { kIndexTriSeq = 1, kIndexQuadSeq = 2, kIndexTri16 = 4 };
 		return nil;
 	_device = device;
 	_indicesOnly = [function.name isEqualToString:@"fixIndexBuffer"];
+	_functionName = function.name;
 	_indexKinds = kIndexTriSeq | kIndexQuadSeq | kIndexTri16;
 	NSError *why = [self loadFunction:function];
 	if (why && error)
@@ -3657,6 +3659,23 @@ typedef NSError * (^RDNA4Op)(void);   // a recorded step: the work queue runs th
 			}
 			statAdd(kStatDispatches, 1);
 			statAdd(kStatDispatchUs, nowUs() - t0);
+			if (kr && kr != kIOReturnNotResponding) {   // which kernel did not finish, over what (once a queue is wedged, every later one fails)
+				NSMutableString *what = [NSMutableString string];
+				for (RDNA4MTLTexture *t in kernelTextures)
+				{
+					char fourcc[5] = {};
+					if (t.iosurface) {
+						const uint32_t f = CFSwapInt32HostToBig(IOSurfaceGetPixelFormat(t.iosurface));
+						memcpy(fourcc, &f, 4);
+					}
+					[what appendFormat:@" %lux%lu fmt %lu", (unsigned long)t.width, (unsigned long)t.height, (unsigned long)t.pixelFormat];
+					if (t.iosurface)
+						[what appendFormat:@" (IOSurface %s plane %lu, %zu bytes a row)", fourcc, (unsigned long)t.iosurfacePlane,
+						                   IOSurfaceGetBytesPerRowOfPlane(t.iosurface, t.iosurfacePlane)];
+				}
+				RLOG(@"RDNA4MTL: dispatch of %@ failed after %.0f ms (0x%x): %u x %u x %u groups of %u x %u x %u; textures:%@", pipeline.functionName,
+				     (nowUs() - t0) / 1000.0, kr, g[0], g[1], g[2], s[0], s[1], s[2], what);
+			}
 			return kr ? rdna4Error(@"a dispatch", kr) : nil;
 		}];
 	}
