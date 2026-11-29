@@ -118,6 +118,9 @@ public:
 	bool open(const Backend &backend, uint32_t vmid, uint32_t build, uint32_t gcVersion);
 	// Waits for the client's work on the queue (until it finished or counts as lost). False if it is lost.
 	bool quiesce();
+	// One look at the client's work, for a caller that waits with its own lock released between looks: kSuccess when all of it
+	// has finished, kBusy while some is still running, kTimeout or kAborted once it counts as lost.
+	uint32_t settle();
 	// Everything the client still holds goes back: mappings, buffers, the table. Quiesces first.
 	void close();
 

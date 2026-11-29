@@ -371,6 +371,13 @@ uint32_t Client::waitFor(uint64_t sequence, uint64_t timeoutNs) {
 
 bool Client::quiesce() { return opened && waitFor(emitted, ~0ull) == kSuccess; }
 
+uint32_t Client::settle() {
+	if (!opened)
+		return kSuccess;
+	const uint32_t r = waitFor(emitted, 0);
+	return r != kSuccess ? r : retired >= emitted ? kSuccess : kBusy;
+}
+
 uint32_t Client::submit(const void *structIn, size_t structInSize, uint64_t *out) {
 	if (lost)
 		return kAborted;

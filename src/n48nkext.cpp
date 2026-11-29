@@ -373,8 +373,9 @@ struct N48nBackend {
 		absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
 		return ns;
 	}
-	// ponytail: rtLock stays held while a client waits, as in the runtime's own waits, so a second thread's call
-	// waits behind it (at most N48N_WAIT_CAP_NS at a time); drop the lock around the sleep if that shows.
+	// The waits that can last (WAITSEQ, a closing client's work) sleep with rtLock released (n48nCall, n48nClose); this one is left
+	// for a submission waiting for a free fence slot, with rtLock held. ponytail: a slot frees within a job's time, unless the job is
+	// lost (up to N48N's 10 s): release it there too if that shows.
 	static void pause(void *) { IOSleep(1); }
 	static void store(void *context, const N48N::Memory &m, uint64_t offset, uint64_t value) {
 		if (m.system) {
@@ -658,8 +659,24 @@ void RDNA4Compute::n48nClose(const void *owner) {
 		n48nDrop(s);       // the card is off: nothing to write to
 		return;
 	}
-	if (!s->client.quiesce())          // its work first: that still needs the address space
-		VLOG("client closes with work on the graphics queue that did not finish");
+	// Its work first: that still needs the address space. Waited for with rtLock released between looks, as WAITSEQ is (n48nCall): a
+	// job that never ends kept every other client's submission, WindowServer's too, waiting for up to N48N's 10 s (2026-11-29). The
+	// session is out of the table already, so no other thread reaches it meanwhile.
+	const uint32_t gen = bringupGen;
+	uint32_t left;
+	while ((left = s->client.settle()) == N48N::kBusy && !powerSleeping) {
+		IOLockUnlock(rtLock);
+		IOSleep(1);
+		IOLockLock(rtLock);
+		if (bringupGen != gen)
+			break;
+	}
+	if (powerSleeping || bringupGen != gen) {
+		n48nDrop(s);       // the card went to sleep (or slept and woke, its memory made anew) meanwhile: nothing to write to
+		return;
+	}
+	if (left != N48N::kSuccess)
+		VLOG("client closes with work that did not finish");
 	n48nRingDwords -= s->ringDwords;
 	wr(IpDiscovery::HwGc, Reg { 0, static_cast<uint16_t>(GcCtx1Cntl.dword + s->vmid - 1) }, 0);   // the context goes off before its table does
 	if (vcnReady)
@@ -743,6 +760,34 @@ IOReturn RDNA4Compute::n48nCall(const void *owner, uint32_t selector, IOExternal
 	} else if (selector == RDNA4_VULKAN_SEL_COPY_TEST) {
 		r = a->scalarInputCount == 3 && !a->scalarOutputCount && !a->structureInputSize && !a->structureOutputSize
 			? n48nCopyTest(*s, a->scalarInput[0], a->scalarInput[1], a->scalarInput[2]) : kIOReturnBadArgument;
+	} else if (selector == N48N_SEL_WAITSEQ && a->scalarInputCount == 3) {
+		// Asked again and again with no time to wait, rtLock released between looks: a wait held the lock for up to its 2 s, and every
+		// submission of every client, WindowServer's too, waited behind it (a JPEG job that never ended stalled the desktop, 2026-11-29).
+		// Lost work is still found (N48N counts from the last progress, not from the call). The session is looked up again after each
+		// sleep; once it is gone or the card is going to sleep, the last answer (busy) stands.
+		const uint64_t limit = a->scalarInput[1] < N48N_WAIT_CAP_NS ? a->scalarInput[1] : N48N_WAIT_CAP_NS;
+		uint64_t look[3] = { a->scalarInput[0], 0, a->scalarInput[2] };
+		uint64_t start = 0, now = 0;
+		absolutetime_to_nanoseconds(mach_absolute_time(), &start);
+		for (;;) {
+			uint32_t scalars = a->scalarOutputCount;
+			size_t bytes = a->structureOutputSize;
+			r = static_cast<IOReturn>(s->client.call(selector, look, 3, a->structureInput, a->structureInputSize, a->scalarOutput,
+			                                         &scalars, a->structureOutput, &bytes));
+			absolutetime_to_nanoseconds(mach_absolute_time(), &now);
+			if (r != kIOReturnSuccess || scalars < 1 || !a->scalarOutput[0] || now - start >= limit)
+				break;
+			if (look[0] == N48N_SEQ_LAST && scalars >= 3)
+				look[0] = a->scalarOutput[2];   // "the last emitted at entry", not work another thread submits meanwhile
+			const uint32_t gen = bringupGen;
+			IOLockUnlock(rtLock);
+			IOSleep(1);
+			IOLockLock(rtLock);
+			if (n48nOf(owner) != s || !rtReady || powerSleeping || bringupGen != gen)
+				break;
+		}
+		if (n48nOf(owner) == s)
+			n48nSweep();
 	} else {
 		uint32_t scalars = a->scalarOutputCount;
 		size_t bytes = a->structureOutputSize;
