@@ -482,6 +482,7 @@ struct Head2 {
 	IOService       *nub { nullptr };
 	RDNA4Device     *dev { nullptr };       // once the second pipe is lit: display power goes to it
 	bool             ready { false };       // fillHead2 set the mode, surface and EDID
+	bool             blanked { false };     // its surface was cleared before the first light (head2BlankSurface)
 	Ndrv::Translator ndrv;
 	Ndrv::Surface    surface {};
 	IODeviceMemory  *vram { nullptr };      // the surface, for getVRAMRange (wrapGetVRAMRange)
@@ -708,6 +709,27 @@ const Modes::Mode *head2BuildTable(Head2 *h, RDNA4Device &dev, size_t &n) {
 constexpr uint64_t kHeadSurfaceMaxBytes = 3840ull * 4 * 2160;
 static_assert(kHeadSurfaceMaxBytes + (2ull << 20) <= kHeadSlotBytes, "a 3840x2160 surface fits a head's slot");
 
+// A head's scanout black before it is lit the first time. It shows the surface until WindowServer's first frame, and the card's memory
+// survives a restart: the desktop of the session before came up after the boot log, then the loading screen (2026-11-29).
+void head2BlankSurface(Head2 *h) {
+	const uint64_t bytes = static_cast<uint64_t>(h->surface.rowBytes) * h->surface.height;
+
+	if (h->blanked || !h->range || !bytes || h->surface.physBase < h->rangeBase || h->surface.physBase - h->rangeBase + bytes > h->rangeLen)
+		return;
+
+	IODeviceMemory *memory = IODeviceMemory::withSubRange(h->range, h->surface.physBase - h->rangeBase, bytes);
+	IOMemoryMap *map = memory ? memory->map(kIOMapWriteCombineCache) : nullptr;
+
+	if (map) {
+		bzero(reinterpret_cast<void *>(map->getVirtualAddress()), bytes);
+		h->blanked = true;
+		HLOG(h, "the surface cleared before the head is lit (%llu bytes)", bytes);
+	}
+
+	OSSafeReleaseNULL(map);
+	OSSafeReleaseNULL(memory);
+}
+
 void head2MapSurface(Head2 *h) {
 	const uint64_t bytes = static_cast<uint64_t>(h->surface.rowBytes) * h->surface.height;
 	IODeviceMemory *old = h->vram;
@@ -847,8 +869,10 @@ void fillHead(Head2 *h, RDNA4Device &dev) {
 	// After the cold-boot reset nothing can light a pipe before the SMU and DMUB run: coldStartHeads does.
 	const bool lights = !offline && head2Level >= 2 && dev.isAmd;
 	h->coldPending = lights && dev.coldBoot;
-	if (lights && !dev.coldBoot)
+	if (lights && !dev.coldBoot) {
+		head2BlankSurface(h);
 		dev.lightSecondPipe(head2Level, h->surface.physBase);
+	}
 	head2Init(h, dev, mode, n);
 	h->connected = !offline;
 	tellConnected(h, h->connected);
@@ -945,6 +969,7 @@ void coldStartHeads(RDNA4Device &dev) {
 		snprintf(step, sizeof(step), "cold start: head %zu lit again", h->slot + 2);
 		dev.breadcrumb(step);
 		dev.extraAuxPadsAfterPowerLoss();
+		head2BlankSurface(h);
 		dev.lightSecondPipe(head2Level, h->surface.physBase);
 		if (!pending && dev.xp().lit)
 			inMacOsMode(h->ndrv, &dev.xp().target.now);
@@ -1039,6 +1064,7 @@ void head2Plugged(Head2 *h, uint8_t hpd) {
 		return;
 	}
 	if (!dev.xp().lit) {
+		head2BlankSurface(h);
 		dev.lightSecondPipe(head2Level, h->surface.physBase);
 	} else {
 		dev.secondPipeTo(hpd);
