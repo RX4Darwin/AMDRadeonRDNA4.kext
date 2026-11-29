@@ -1136,7 +1136,7 @@ private:
 	bool vmContextInit(RtClient &client);
 	bool vmInvalidate(uint32_t vmid, const char *tag);
 	bool vmInvalidateOwned(RtClient &c, const char *tag);
-	void logClientFault(RtClient &client, const char *tag);
+	bool logClientFault(RtClient &client, const char *tag);
 	void scrubFaultPage();
 	IOReturn hostChecks(const void *owner, uint64_t bytes, uint64_t flags, bool counted = true);   // counted: against the host quotas
 	IOReturn mapHostLocked(const void *owner, IOMemoryDescriptor *memory, IOMemoryMap *map, uint64_t userAddress, bool imported, uint64_t bytes,
