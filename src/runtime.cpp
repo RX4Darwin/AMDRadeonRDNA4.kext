@@ -4993,7 +4993,7 @@ bool RDNA4Compute::dmaInit() {
 	if (!env.pci || !poolCpu || !sdmaRing.sizeBytes() || !sv.fbMcTop) {
 		RLOG("dma: not set up: %s", !sdmaRing.sizeBytes() ? "no SDMA queue" : "no compute pool");
 		return false;
-	}}
+	}
 	// Save the prior PCI command state and keep bus mastering disabled while
 	// constructing and flushing the AGP aperture. It is enabled only below,
 	// after the GPU has acknowledged the aperture configuration.
