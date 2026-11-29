@@ -19,8 +19,8 @@ otherwise). The newest version is on top. How versions and branches work is in `
     AppleGVA's VP9 frames. On the rig, 7 clips up to 4K 10-bit came out as the CPU decode's bytes, and Safari's VP9 (WebM)
     played through it.
   - H.264 and AV1: the Metal driver registers the decoders in each process that makes its Metal device. On the rig,
-    QuickTime Player played a 4K 10-bit AV1 clip through it. Not yet: QuickTime's H.264, which runs in VideoToolbox's
-    decoder service and gets Apple's decoder there (the CPU decodes), and Safari's AV1.
+    QuickTime Player played a 4K 10-bit AV1 clip through it, and Safari offers and plays AV1. Not yet: H.264 in QuickTime
+    and Safari, which goes to Apple's GVA decoder and is decoded on the CPU.
 
 - Hardware HEVC decoding for macOS's own video (VideoToolbox), with `rdna4-vcn=1 rdna4-gva=1`, off by default
   (`docs/vcn-plan.md` route 3): the Metal driver bundle is also AppleGVA's video driver and decodes on the card through RADV's
