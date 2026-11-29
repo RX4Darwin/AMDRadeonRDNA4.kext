@@ -932,7 +932,7 @@ bool RDNA4Compute::vmInvalidate(uint32_t vmid, const char *tag) {
 		// The MMIO failure sentinel is all ones, so it contains every VMID
 		// bit. Never interpret an inaccessible ACK register as a completed
 		// invalidation: callers must quarantine this address space on failure.
-		if (value != 0xffffffffu && (value & (1u << vmid)))
+		if (GpuVm::invalidateAcknowledged(value, 1u << vmid))
 			return true;
 		IODelay(10);
 	}
