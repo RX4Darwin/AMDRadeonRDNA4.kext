@@ -9,8 +9,10 @@ otherwise). The newest version is on top. How versions and branches work is in `
   encode keys, and VideoToolbox's own H.264 hardware encoder ("Apple H.264 (HW)") runs through AppleGVA into the VA driver,
   which encodes on the card with RADV's Vulkan Video at the QP AppleGVA's rate control picks. On the rig: 720p to 4K and odd
   sizes decode back cleanly (44-52 dB PSNR), requested bitrates and key-frame intervals are kept, and an AVFoundation export
-  (`avconvert`) re-encodes through it. HEVC encoding is listed as hardware but still runs on the CPU (it needs an alias
-  bundle the installer does not make yet). Also fixed: processes that only asked AppleGVA what the card can do (avconferenced,
+  (`avconvert`) re-encodes through it. HEVC too, through VideoToolbox's own HEVC plug-in ("Apple HEVC (HW)"): the kext's
+  accelerator also answers to AMD's Navi 21 name, and the installer links the plug-in's fixed AMD driver path
+  (`/Library/GPUBundles/AMDRadeonVADriver2.bundle`) to ours; on the rig 720p to 4K decode back cleanly (44-52 dB PSNR) and
+  `avconvert` exports HEVC through it. Also fixed: processes that only asked AppleGVA what the card can do (avconferenced,
   mediaanalysisd) each held one of the kext's three Vulkan sessions, so new Vulkan users were refused; and a crash in the
   decoder service when AppleGVA left an invalid slice pointer behind.
 

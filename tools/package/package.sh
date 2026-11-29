@@ -68,6 +68,9 @@ daemon "$r/Library/LaunchDaemons/org.rdna4.fan.plist" org.rdna4.fan "$helpers/rd
 daemon "$r/Library/LaunchDaemons/org.rdna4.iop.plist" org.rdna4.iop "$helpers/rdna4-iop" -- \
 	'<key>StandardOutPath</key><string>/var/log/rdna4-iop.log</string>' '<key>StandardErrorPath</key><string>/var/log/rdna4-iop.log</string>'
 ln -s "$helpers/rdna4-run" "$r/usr/local/bin/rdna4-run"
+# VideoToolbox's HEVC encoder loads an AMD accelerator's driver from this fixed path (tools/metal/native/install.sh)
+mkdir -p "$r/Library/GPUBundles/AMDRadeonVADriver2.bundle/Contents/MacOS"
+ln -s "$installed/Contents/MacOS/AMDRadeonRDNA4MTLDriver" "$r/Library/GPUBundles/AMDRadeonVADriver2.bundle/Contents/MacOS/AMDRadeonVADriver2"
 # (No /Library/Video/Plug-Ins link for the VideoToolbox decoder plug-in: macOS loads plug-ins from there only when Apple signed
 # them; the Metal driver registers the plug-in's decoders itself, docs/vcn-plan.md route 4.)
 

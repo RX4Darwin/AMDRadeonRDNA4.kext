@@ -177,12 +177,11 @@ Not a route: MediaExtension (above).
      streams decode cleanly: 720p 50.5 dB (constant QP), 1080p 47.2 dB at 8 Mbit/s (7.5 kept), 4K 45.1 dB at 20 Mbit/s,
      1366x766 51.6 dB, real-time 720p at 3 Mbit/s 44.4 dB (3.19 kept); `avconvert` (AVFoundation export) re-encodes a 4K HEVC
      clip to 1080p H.264 through it. Test tool: `userspace/video/vtencode.m`; the encoder alone: `test/vkencode.mm`.
-   - HEVC: VideoToolbox lists "Apple HEVC (HW)" (AppleGVAHEVCEncoder) since the kext publishes a nub named
-     `AMDRadeonX6000_AMDNavi21GraphicsAccelerator` (the plug-in finds its accelerator by that name only), but the plug-in
-     does not use AppleGVA's loader: it dlopens `/Library/GPUBundles/AMDRadeonVADriver2.bundle/Contents/MacOS/AMDRadeonVADriver2`
-     (then the same under /System/Library/Extensions) for an `IOGVACodec` starting with "AMD", and fails ("Encoder failed for
-     all vendors"), so VideoToolbox encodes HEVC on the CPU. Next: an alias bundle of that name whose binary is a symlink to
-     ours (needs root; the installer), then that plug-in's own encode flow. RDNA4Encoder.mm's HEVC half encodes on the card
-     already (`vkencode`: 720p 48.3 dB at QP 25).
+   - HEVC: done 2026-11-29. VideoToolbox's "Apple HEVC (HW)" (AppleGVAHEVCEncoder, its own plug-in with its own rate
+     control) finds our accelerator by AMD's Navi 21 name (the kext's `compareName`) and dlopens our driver through
+     `/Library/GPUBundles/AMDRadeonVADriver2.bundle`, a link the installer makes. Card (kext 27541358): 720p 44.1 dB at
+     4 Mbit/s (3.7 kept), 1080p 44.5 dB at 8 Mbit/s, 4K 49.6 dB at 20 Mbit/s, 1366x766 44.6 dB, 480 pictures at 80 Mbit/s
+     (13 MB through the 7.4 MB ring, so it wraps) 52.1 dB; IDR pictures where the plug-in marks sync samples (every 30 and on
+     scene changes; it ignores `MaxKeyFrameInterval`); `avconvert` exports 1080p HEVC through it.
 
 Needs the rig for step 0 on: video files to decode and someone to look at the result for step 2.

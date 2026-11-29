@@ -116,9 +116,9 @@ constexpr uint32_t fourcc(const char *s) { return uint32_t(s[0]) << 24 | uint32_
 constexpr uint64_t kBandwidth = 7680ull * 4320 * 60;   // ponytail: AMD's per-chip number; 8K60 in pixels a second until its unit is read
 
 Engine engine, engine0;
-Function hevc, vp9, h264, h264Buddy, h264Conversion, h264Post, encH264, encHevc, encHevc10;
+Function hevc, vp9, h264, h264Buddy, h264Conversion, h264Post, enc20, encH264, encHevc;
 Engine *engineList[2] = { &engine, &engine0 };
-Function *functionList[9] = { &hevc, &vp9, &h264, &h264Buddy, &h264Conversion, &h264Post, &encH264, &encHevc, &encHevc10 };
+Function *functionList[9] = { &hevc, &vp9, &h264, &h264Buddy, &h264Conversion, &h264Post, &enc20, &encH264, &encHevc };
 Capabilities capabilities;
 
 // A function on the VCN engine: `in` in (the bitstream, 'rawb', for a decoder), the given surface formats out, each with the word
@@ -169,10 +169,11 @@ void fillCapabilities() {
 	// "ctx_info.error = d" (2026-11-29).
 	h264Post = decodeFunction(2, 0x10, { "NV12", "420v", "420f", "2vuy" }, "NV12", 5);
 	// Encoders: kind 0x20 (AMD's ScheduleCommand sends it to EncodePicture), sub-kinds 0x20, 0x800 and 0x1000 (AMD's entries 24 to
-	// 26: NV12 in, 'rawb' out, no buddy). VideoToolbox's H.264 (GVA) encoder takes 0x800.
-	encH264 = decodeFunction(0x20, 0x20, { "rawb" }, "NV12");
-	encHevc = decodeFunction(0x20, 0x800, { "rawb" }, "NV12");
-	encHevc10 = decodeFunction(0x20, 0x1000, { "rawb" }, "NV12");
+	// 26: NV12 in, 'rawb' out, no buddy). VideoToolbox's H.264 (GVA) encoder takes 0x800, its HEVC one (AppleGVAHEVCEncoder) 0x1000;
+	// 0x20 is AMD's too, its user not seen.
+	enc20 = decodeFunction(0x20, 0x20, { "rawb" }, "NV12");
+	encH264 = decodeFunction(0x20, 0x800, { "rawb" }, "NV12");
+	encHevc = decodeFunction(0x20, 0x1000, { "rawb" }, "NV12");
 	capabilities = Capabilities {};
 	capabilities.engineCount = 2;
 	capabilities.engines = engineList;
@@ -256,7 +257,9 @@ struct ContextInfo { uint32_t count, pad; void **functions; void **contexts; };
 struct ContextInit { ContextInfo *info; void *capabilities; };
 // sub: the function's sub-kind (codec); decoder: HEVC's (RDNA4VAHevc.mm), vp9: VP9's.
 struct Context { uint32_t width, height, at18, at10; void *decoder; uint64_t sub; std::unique_ptr<vp9::Decoder> vp9; void *h264 = nullptr;
-                 bool encode = false; std::unique_ptr<enc::Encoder> encoder; };
+                 bool encode = false; std::unique_ptr<enc::Encoder> encoder;
+                 uint32_t ringAt = 0;   // encode (AppleGVAHEVCEncoder): where the next picture goes in the bitstream buffer
+};
 
 uint64_t createContexts(uint64_t initAddress) {
 	auto *init = reinterpret_cast<ContextInit *>(initAddress);
@@ -401,20 +404,29 @@ bool isSurface(uint64_t p) {
 	return surfaceClass && (readWord(p) & 0x00007ffffffffff8ull) == surfaceClass;
 }
 
-// One encode command (kind 0x20, docs/avd-interface.md "Encode"): the source picture at data +0x20, its POC at +0x18 (0: an IDR
-// picture). The output is a ring (AppleGVA's Branch_Encoder1_AMD2::outputFrame): data +0 {kind, +4 the bitstream buffer's index,
-// +8 its size, +0xc the read offset, +0x10 the write offset the driver moves past the picture}, and the picture's size in bits at
-// +0x6c of the status block data +0x330 points to.
+// One encode command (kind 0x20, docs/avd-interface.md "Encode"). Two callers lay the picture out differently, both as AMD's driver
+// reads it; either way the access unit goes into the bitstream buffer as a ring, and the picture's size in bits into a status block:
+// - AppleGVA's H.264 encoder (sub-kind 0x800; AppleGVA's Branch_Encoder1_AMD2::outputFrame): the source at data +0x20, its POC at
+//   +0x18 (0: an IDR picture), the QP its rate control chose at +0x10 of the block +0x328 points to; the ring data +0 {kind, +4 the
+//   buffer's index, +8 its size, +0xc the read offset, +0x10 the write offset the driver moves past the picture}; the bits at +0x6c
+//   of the block +0x330 points to.
+// - AppleGVAHEVCEncoder (sub-kind 0x1000; AMD's AVDHevcEncDataProcessor::ProcessEncodeStatus): the source at data +0x10, the
+//   parameter sets' fields at +0x318/+0x320/+0x328 (VPS, SPS, PPS: set on the first picture), the slice's at +0x350, the QP at
+//   +0x10 of the block +0x3b0 points to, the buffer's index at +0x398; the ring runs on from picture to picture (the driver keeps
+//   where it is), the write offset after the picture goes to +0x3a8, the bits to +0x68 of the block +0x3b8 points to.
 void encodePicture(Driver *driver, Context *c, uint8_t *data) {
-	// (a picture not encoded reports 0 bits: AppleGVA then fails the frame, "byte_count = 0", instead of sending stale bytes)
-	const uint64_t status = data ? readWord(reinterpret_cast<uint64_t>(data) + 0x330) : 0;
+	const uint64_t d = reinterpret_cast<uint64_t>(data);
+	const bool hevcPlugin = c->sub == 0x1000;
+	// (a picture not encoded reports 0 bits: the encoder then fails the frame instead of sending stale bytes)
+	const uint64_t status = data ? readWord(d + (hevcPlugin ? 0x3b8 : 0x330)) : 0;
+	const uint32_t bitsAt = hevcPlugin ? 0x68 : 0x6c;
 	if (status)
-		*reinterpret_cast<uint32_t *>(status + 0x6c) = 0;
-	const uint64_t source = data ? readWord(reinterpret_cast<uint64_t>(data) + 0x20) : 0;
+		*reinterpret_cast<uint32_t *>(status + bitsAt) = 0;
+	const uint64_t source = data ? readWord(d + (hevcPlugin ? 0x10 : 0x20)) : 0;
 	IOSurfaceRef surface = isSurface(source) ? reinterpret_cast<IOSurfaceRef>(source) : nullptr;
 	BitstreamPool *pool = driver ? &driver->pools[0] : nullptr;
-	if (!surface || !pool || !pool->count) {
-		os_log_error(va_log(), "rdna4va: encode: no source surface (0x%llx) or bitstream buffer", source);
+	if (!surface || !pool || !pool->count || !status) {
+		os_log_error(va_log(), "rdna4va: encode: no source surface (0x%llx), bitstream buffer or status block", source);
 		return;
 	}
 	if (!c->encoder) {   // (the source's size: the context's is rounded up to whole macroblocks, 1920x1088 for 1080p)
@@ -422,36 +434,47 @@ void encodePicture(Driver *driver, Context *c, uint8_t *data) {
 		config.hevc = c->sub != 0x800;
 		config.width = static_cast<uint32_t>(IOSurfaceGetWidth(surface));
 		config.height = static_cast<uint32_t>(IOSurfaceGetHeight(surface));
-		config.keyInterval = 0;   // (AppleGVA's own choice: POC 0)
+		config.keyInterval = 0;   // (the caller's own choice of IDR pictures)
 		c->encoder = std::make_unique<enc::Encoder>(config);
 	}
-	const bool key = *reinterpret_cast<const uint32_t *>(data + 0x18) == 0;
+	// HEVC: an I picture (slice type 2 at +0x14 of the slice fields +0x350 points to; it sends one on a scene change without
+	// parameter sets, and marks it a sync sample) is made an IDR one: only IDR pictures are encoded without a reference here.
+	bool key = word32(data, 0x18) == 0;
+	if (hevcPlugin) {
+		const uint64_t slice = readWord(d + 0x350);
+		const bool intra = slice && (readWord(slice + 0x10) >> 32) == 2;   // (the 32 bits at +0x14)
+		key = readWord(d + 0x318) || intra;
+	}
+	// The QP the caller's rate control chose for the picture (H.264: 20 without a bitrate, 39 at 1 Mbit/s for 720p)
+	const uint64_t rate = readWord(d + (hevcPlugin ? 0x3b0 : 0x328));
+	const int qp = rate ? static_cast<int>(readWord(rate + 0x10) & 0xffffffff) : -1;
 	std::vector<uint8_t> out;
 	bool wasKey = false;
-	// The QP AppleGVA's own rate control chose for the picture (+0x10 of the block data +0x328 points to: 20 without a bitrate, 39
-	// at 1 Mbit/s for 720p; Branch_Encoder1_AMD2 reads it there too).
-	const uint64_t rate = readWord(reinterpret_cast<uint64_t>(data) + 0x328);
-	const int qp = rate ? static_cast<int>(readWord(rate + 0x10) & 0xffffffff) : -1;
 	if (!c->encoder->ready() || !c->encoder->encode(surface, key, out, wasKey, qp)) {
 		os_log_error(va_log(), "rdna4va: encode: picture not encoded (%zu bytes)", out.size());
 		return;
 	}
-	const uint32_t index = word32(data, 4), ring = word32(data, 8), read = word32(data, 0xc);
-	if (index >= pool->count || !ring || ring > pool->bytes || read >= ring || out.size() >= ring || !status) {
-		os_log_error(va_log(), "rdna4va: encode: ring %u of %u bytes, read at %u, status %llx: %zu bytes not placed", index, ring, read,
-		             status, out.size());
+	const uint32_t index = word32(data, hevcPlugin ? 0x398 : 4), ring = hevcPlugin ? pool->bytes : word32(data, 8),
+	               read = hevcPlugin ? c->ringAt : word32(data, 0xc);
+	if (index >= pool->count || !ring || ring > pool->bytes || read >= ring || out.size() >= ring) {
+		os_log_error(va_log(), "rdna4va: encode: ring %u of %u bytes, read at %u: %zu bytes not placed", index, ring, read, out.size());
 		return;
 	}
 	auto *buffer = static_cast<uint8_t *>(pool->buffers[index]);
 	const size_t first = std::min<size_t>(out.size(), ring - read);
 	memcpy(buffer + read, out.data(), first);
 	memcpy(buffer, out.data() + first, out.size() - first);
-	*reinterpret_cast<uint32_t *>(data + 0x10) = static_cast<uint32_t>((read + out.size()) % ring);
-	*reinterpret_cast<uint32_t *>(status + 0x6c) = static_cast<uint32_t>(out.size() * 8);
+	const uint32_t end = static_cast<uint32_t>((read + out.size()) % ring);
+	if (hevcPlugin) {
+		c->ringAt = end;
+		*reinterpret_cast<uint64_t *>(data + 0x3a8) = end;
+	} else {
+		*reinterpret_cast<uint32_t *>(data + 0x10) = end;
+	}
+	*reinterpret_cast<uint32_t *>(status + bitsAt) = static_cast<uint32_t>(out.size() * 8);
 	if (refconSerial < 6)
-		os_log_error(va_log(), "rdna4va: encode: surface %u (%zux%zu), POC %u, QP %d: %zu bytes%{public}s", IOSurfaceGetID(surface),
-		             IOSurfaceGetWidth(surface), IOSurfaceGetHeight(surface), *reinterpret_cast<const uint32_t *>(data + 0x18), qp,
-		             out.size(), wasKey ? ", IDR" : "");
+		os_log_error(va_log(), "rdna4va: encode: surface %u (%zux%zu), QP %d: %zu bytes at %u%{public}s", IOSurfaceGetID(surface),
+		             IOSurfaceGetWidth(surface), IOSurfaceGetHeight(surface), qp, out.size(), read, wasKey ? ", IDR" : "");
 }
 
 // Each command decoded before this returns: its refcon then says done (1) to QueryAVDCommandStatus.

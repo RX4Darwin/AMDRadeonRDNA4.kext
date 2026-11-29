@@ -275,12 +275,15 @@ its data at +0x60):
 VideoToolbox's own H.264 encoder (`com.apple.videotoolbox.videoencoder.h264.gva`, inside VideoToolbox, run in VTEncoderXPCService)
 is listed as a hardware encoder when the accelerator carries `IOGVAH264EncodeCapabilities`; Apple's HEVC one
 (AppleGVAHEVCEncoder.bundle) wants `IOGVAHEVCEncode` and, separately, an IORegistry entry *named* one of AMD's or Intel's
-accelerator classes (Baffin to Navi 23, `IntelAccelerator`) carrying `IOGVACodec`, `IOGVAHEVCEncode` and `IOVARendererID`
-("[AppleGVAHEVC] Error: matching IOService failed" without one). Both run AppleGVA's encoder framework, whose AMD branch
-(`Branch_Encoder1_AMD2`) keeps its own reference handling and rate control: the driver encodes each picture as it is told.
+accelerator classes (Baffin to Navi 23, `IntelAccelerator`; `IOServiceNameMatching`) carrying `IOGVACodec`, `IOGVAHEVCEncode` and
+`IOVARendererID` on that entry itself ("[AppleGVAHEVC] Error: matching IOService failed" without one). The H.264 one runs
+AppleGVA's encoder framework, whose AMD branch (`Branch_Encoder1_AMD2`) keeps its own reference handling and rate control; the
+HEVC plug-in has its own (HevcEncodeController, its own rate control and scene-change detection). Either way the driver encodes
+each picture as it is told.
 
 **Functions.** Kind 0x20 is encode (AMD's `AvdVAContext::ScheduleCommand` sends it to `EncodePicture`); AMD lists sub-kinds 0x20,
-0x800 and 0x1000 (entries 24 to 26 of its 41; NV12 in, `rawb` out, no buddy, engine 2 or 4). The H.264 encoder takes 0x800. Kind 2
+0x800 and 0x1000 (entries 24 to 26 of its 41; NV12 in, `rawb` out, no buddy, engine 2 or 4). The H.264 encoder takes 0x800, the
+HEVC plug-in 0x1000 (its session is the same: contexts, a kind-0x1b pixel pool, one bitstream buffer of width x height x 8). Kind 2
 is video processing (AMD: deinterlace 0x20, dither 0x10, ...), not encode.
 
 **Session.** `CreateContexts` (kind 0x20, sub-kind, the size rounded up to whole macroblocks: 1920x1088 for 1080p; the source
@@ -309,4 +312,27 @@ sets in the IDR picture's access unit. `QueryAVDCommandStatus` only reports done
 **HEVC.** AppleGVAHEVCEncoder does not load the VA driver through AppleGVA's `IODVDBundleName`: by the entry's `IOGVACodec` (a
 "Gen7" to "Gen95" Intel name, or one containing "AMD") it dlopens a fixed driver, `/Library/GPUBundles/<name>` before
 `/System/Library/Extensions/<name>` with `<name>` = `AMDRadeonVADriver2.bundle/Contents/MacOS/AMDRadeonVADriver2` for AMD,
-and looks up the AVD entry points there ("Encoder failed for all vendors" when that is AMD's own driver, which finds no AMD card).
+and looks up `AVD_CreateAVDAccelerator`/`AVD_DestroyAVDAccelerator` there. The installer makes that path a link to our driver
+(`tools/metal/native/install.sh`, the package). VideoToolbox gives the plug-in a `MetalRegistryID`; it then takes only a named
+entry that is that Metal device's own accelerator (`-[MTLDevice acceleratorPort]` equal to the entry it found): a separate nub of
+the right name is found and refused ("Encoder failed for all vendors"), so our accelerator answers to
+`AMDRadeonX6000_AMDNavi21GraphicsAccelerator` in `compareName` and carries the keys itself (`src/rdna4accel.cpp`).
+
+Its per-picture data (sub-kind 0x1000; read on the card, and as AMD's `AVDHevcEncDataProcessor` reads it):
+
+| HEVC encode data | What |
+|---|---|
+| +0x04 | the picture's number |
+| +0x10 | the source `IOSurfaceRef` |
+| +0x20, +0x28 | the number of references (1 for a P picture), the reference's reconstructed `IOSurfaceRef` |
+| +0x318, +0x320, +0x328, +0x330 | the VPS's, SPS's, PPS's and SEI's fields (AMD's driver writes the NAL units from them), set on the first picture only |
+| +0x350 -> +0x14 | the slice type (2: I, 1: P). It sends I pictures on scene changes and every 30 pictures, without parameter sets, and marks them sync samples: we encode them as IDR pictures |
+| +0x390 | the reconstructed picture's `IOSurfaceRef` (not written by us) |
+| +0x398 | the bitstream buffer's index |
+| +0x3a8 | `uint64` the ring's write offset after the picture (the driver's) |
+| +0x3b0 -> +0x10 | `uint32` the QP the plug-in's rate control chose (QpMod 3 at +4) |
+| +0x3b8 -> | the status block: +0x68 the access unit's size in **bits** (parameter sets included) |
+
+The output is a ring over the whole bitstream buffer whose write offset the driver keeps from picture to picture (AMD's
+`copyParamSetNaluToExtRing`, `copyBitstreamToExtRing`): each access unit goes where the last one ended, wrapping at the end, and
+the plug-in takes the parameter sets out of the first one for the format description.
