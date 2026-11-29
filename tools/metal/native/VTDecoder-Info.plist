@@ -80,6 +80,36 @@
 				<true/>
 			</dict>
 		</dict>
+		<dict>
+			<key>CMClassID</key>
+			<string>com.apple.videotoolbox.videodecoder</string>
+			<key>CMClassImplementationID</key>
+			<string>org.rdna4.videodecoder.av1</string>
+			<key>CMClassImplementationName</key>
+			<string>AV1 (AMD Radeon RDNA4, VCN)</string>
+			<key>CMClassImplementationVersion</key>
+			<integer>1</integer>
+			<key>CMDependencies</key>
+			<dict>
+				<key>IORegistryRequiredKey</key>
+				<string>RDNA4VideoDecode</string>
+			</dict>
+			<key>CMExecutableArchitectures</key>
+			<array>
+				<string>x86_64</string>
+			</array>
+			<key>CMFactoryFunction</key>
+			<string>RDNA4VideoDecoder_CreateInstance</string>
+			<key>CMManufacturer</key>
+			<string>AMDRadeonRDNA4</string>
+			<key>CMMatchingInfo</key>
+			<dict>
+				<key>VTCodecType</key>
+				<string>av01</string>
+				<key>VTIsHardwareAccelerated</key>
+				<true/>
+			</dict>
+		</dict>
 	</array>
 </dict>
 </plist>

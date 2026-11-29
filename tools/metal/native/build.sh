@@ -52,7 +52,7 @@ p=$c/PlugIns/RDNA4VideoDecoders.bundle/Contents
 mkdir -p "$p/MacOS"
 sed "s/@VERSION@/$version/" tools/metal/native/VTDecoder-Info.plist > "$p/Info.plist"
 clang++ -std=c++17 -arch x86_64 -mmacosx-version-min=13.0 -fobjc-arc -Wall -bundle -undefined dynamic_lookup -Ilib/Mesa/include \
-	tools/metal/native/RDNA4VTDecoder.mm tools/metal/native/RDNA4H264.cpp tools/metal/native/RDNA4VP9.cpp tools/metal/native/RDNA4VkVideo.mm \
+	tools/metal/native/RDNA4VTDecoder.mm tools/metal/native/RDNA4H264.cpp tools/metal/native/RDNA4VP9.cpp tools/metal/native/RDNA4AV1.cpp tools/metal/native/RDNA4VkVideo.mm \
 	-framework Foundation -framework CoreMedia -framework CoreVideo -framework VideoToolbox -framework IOSurface -o "$p/MacOS/RDNA4VideoDecoders"
 
 for p in "$dir/bin/rdna4-run" "$dir/bin/rdna4-iop" "$dir/bin/rdna4-logd" Build/m3/x86_64/air2amdgpu; do

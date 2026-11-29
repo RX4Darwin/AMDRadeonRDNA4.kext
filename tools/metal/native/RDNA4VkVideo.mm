@@ -250,7 +250,7 @@ bool queryProfile(Profile &p, const void *codec, VkVideoCodecOperationFlagBitsKH
 	return p.ok;
 }
 
-bool create(Session &s, const Profile &p, uint32_t width, uint32_t height, uint32_t slots) {
+bool create(Session &s, const Profile &p, uint32_t width, uint32_t height, uint32_t slots, bool keepPictures) {
 	s.profile = &p;
 	s.width = width;
 	s.height = height;
@@ -281,7 +281,9 @@ bool create(Session &s, const Profile &p, uint32_t width, uint32_t height, uint3
 	const uint32_t gw = p.caps.pictureAccessGranularity.width ?: 1, gh = p.caps.pictureAccessGranularity.height ?: 1;
 	const uint32_t iw = (width + gw - 1) / gw * gw, ih = (height + gh - 1) / gh * gh;
 	s.dpb = makeImage(p, iw, ih, s.slots, VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR, s.dpbMemory, s.dpbView);
-	s.out = makeImage(p, iw, ih, 1, VK_IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, s.outMemory, s.outView);
+	s.outLayers = keepPictures ? s.slots : 1;
+	s.out = makeImage(p, iw, ih, s.outLayers, VK_IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, s.outMemory,
+	                  s.outView);
 	if (!s.dpb || !s.out || !makeBuffer(s.staging, VkDeviceSize(width) * height * 3 / 2 * p.bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, nullptr) ||
 	    !makeCommands(vk.decodeFamily, s.decodePool, s.decodeCmd) || !makeCommands(vk.copyFamily, s.copyPool, s.copyCmd)) {
 		VKV_LOG("video: images, buffers or command buffers for %ux%u failed", width, height);
@@ -373,8 +375,9 @@ bool decode(Session &s, const uint8_t *bits, size_t size, const void *codecPictu
 	if (!s.started)
 		barrier(s.decodeCmd, s.dpb, s.slots, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_VIDEO_DECODE_DPB_KHR,
 		        VK_PIPELINE_STAGE_2_VIDEO_DECODE_BIT_KHR, VK_ACCESS_2_VIDEO_DECODE_READ_BIT_KHR | VK_ACCESS_2_VIDEO_DECODE_WRITE_BIT_KHR);
+	const uint32_t layer = s.outLayers > 1 && keep ? uint32_t(setup.index) : 0;   // (kept pictures: the slot's own layer)
 	barrier(s.decodeCmd, s.out, 1, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_VIDEO_DECODE_DST_KHR, VK_PIPELINE_STAGE_2_VIDEO_DECODE_BIT_KHR,
-	        VK_ACCESS_2_VIDEO_DECODE_WRITE_BIT_KHR);
+	        VK_ACCESS_2_VIDEO_DECODE_WRITE_BIT_KHR, layer);
 	VkVideoBeginCodingInfoKHR bci { VK_STRUCTURE_TYPE_VIDEO_BEGIN_CODING_INFO_KHR, nullptr, 0, s.session, s.parameters,
 		                            refCount + (keep ? 1 : 0), slots };
 	vk.vkCmdBeginVideoCodingKHR(s.decodeCmd, &bci);
@@ -382,7 +385,8 @@ bool decode(Session &s, const uint8_t *bits, size_t size, const void *codecPictu
 		VkVideoCodingControlInfoKHR reset { VK_STRUCTURE_TYPE_VIDEO_CODING_CONTROL_INFO_KHR, nullptr, VK_VIDEO_CODING_CONTROL_RESET_BIT_KHR };
 		vk.vkCmdControlVideoCodingKHR(s.decodeCmd, &reset);
 	}
-	VkVideoPictureResourceInfoKHR dst { VK_STRUCTURE_TYPE_VIDEO_PICTURE_RESOURCE_INFO_KHR, nullptr, {}, { s.width, s.height }, 0, s.outView };
+	VkVideoPictureResourceInfoKHR dst { VK_STRUCTURE_TYPE_VIDEO_PICTURE_RESOURCE_INFO_KHR, nullptr, {}, { s.width, s.height }, layer,
+		                                s.outView };
 	VkVideoDecodeInfoKHR info { VK_STRUCTURE_TYPE_VIDEO_DECODE_INFO_KHR, codecPicture, 0, s.bits.buffer, 0, padded, dst,
 		                        keep ? &setupSlot : nullptr, refCount, slots };
 	vk.vkCmdDecodeVideoKHR(s.decodeCmd, &info);
@@ -393,26 +397,28 @@ bool decode(Session &s, const uint8_t *bits, size_t size, const void *codecPictu
 		return false;
 	}
 	s.started = true;
+	s.lastLayer = layer;
 	return true;
 }
 
 bool copyOut(Session &s, IOSurfaceRef surface, uint32_t x, uint32_t y, uint32_t width, uint32_t height, int32_t slot) {
-	// The output image, or a DPB slot's layer (left in the DPB layout afterwards).
-	const bool fromDpb = slot >= 0 && uint32_t(slot) < s.slots;
-	const VkImage image = fromDpb ? s.dpb : s.out;
-	const uint32_t layer = fromDpb ? uint32_t(slot) : 0;
-	const VkImageLayout was = fromDpb ? VK_IMAGE_LAYOUT_VIDEO_DECODE_DPB_KHR : VK_IMAGE_LAYOUT_VIDEO_DECODE_DST_KHR;
+	// The last picture decoded, or the one a slot holds (its own layer of the output image: left in the decode layout afterwards, to
+	// be copied again). Not from the DPB: RADV's distinct-DPB decodes (its tier 2) keep each layer's planes together, not as Vulkan
+	// lays them out, so a copy from a DPB layer reads the wrong bytes (AV1 show_existing_frame on the card, 2026-11-29).
+	if (slot >= 0 && (s.outLayers == 1 || uint32_t(slot) >= s.outLayers))
+		return false;
+	const uint32_t layer = slot >= 0 ? uint32_t(slot) : s.lastLayer;
 	begin(s.copyCmd);
-	barrier(s.copyCmd, image, 1, was, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT, layer);
+	barrier(s.copyCmd, s.out, 1, VK_IMAGE_LAYOUT_VIDEO_DECODE_DST_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT,
+	        VK_ACCESS_2_TRANSFER_READ_BIT, layer);
 	const uint32_t bytes = s.profile->bytes;
 	const VkBufferImageCopy regions[2] {
 		{ 0, 0, 0, { VK_IMAGE_ASPECT_PLANE_0_BIT, 0, layer, 1 }, {}, { s.width, s.height, 1 } },
 		{ VkDeviceSize(s.width) * s.height * bytes, 0, 0, { VK_IMAGE_ASPECT_PLANE_1_BIT, 0, layer, 1 }, {}, { s.width / 2, s.height / 2, 1 } },
 	};
-	vk.vkCmdCopyImageToBuffer(s.copyCmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s.staging.buffer, 2, regions);
-	if (fromDpb)
-		barrier(s.copyCmd, image, 1, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_VIDEO_DECODE_DPB_KHR,
-		        VK_PIPELINE_STAGE_2_VIDEO_DECODE_BIT_KHR, VK_ACCESS_2_VIDEO_DECODE_READ_BIT_KHR, layer);
+	vk.vkCmdCopyImageToBuffer(s.copyCmd, s.out, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s.staging.buffer, 2, regions);
+	barrier(s.copyCmd, s.out, 1, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_VIDEO_DECODE_DST_KHR, VK_PIPELINE_STAGE_2_VIDEO_DECODE_BIT_KHR,
+	        VK_ACCESS_2_VIDEO_DECODE_WRITE_BIT_KHR, layer);
 	if (!run(s.copyCmd, vk.copyQueue))
 		return false;
 	if (IOSurfaceGetPlaneCount(surface) != 2 || IOSurfaceGetBytesPerElementOfPlane(surface, 0) != bytes) {

@@ -1,7 +1,7 @@
 // RDNA4VTDecoder: the driver's VideoToolbox decoder plug-in (route 4 of docs/vcn-plan.md): VideoToolbox loads it from
 // /Library/Video/Plug-Ins (CMClassImplementations in its Info.plist) or registers it in a test process
 // (RDNA4RegisterVideoDecoders), and it decodes on the card's VCN through RADV (RDNA4VkVideo). H.264 so far (RDNA4H264.cpp parses
-// it) and VP9 (RDNA4VP9.cpp); AV1 to come.
+// it), VP9 (RDNA4VP9.cpp) and AV1 (RDNA4AV1.cpp).
 //
 // VideoToolbox's decoder interface is not in the SDK: it is read from Apple's own plug-ins (AV1DecoderSW's vtable, 2026-11-29).
 // A decoder is a CMBaseObject made by CMDerivedObjectCreate from {reserved, base class, decoder class}, both classes packed to 4
@@ -13,6 +13,7 @@
 #import <Foundation/Foundation.h>
 #import <VideoToolbox/VideoToolbox.h>
 
+#include "RDNA4AV1.h"
 #include "RDNA4H264.h"
 #include "RDNA4VP9.h"
 #include "RDNA4VkVideo.h"
@@ -587,7 +588,7 @@ private:
 		profile_.vp9 = { VK_STRUCTURE_TYPE_VIDEO_DECODE_VP9_PROFILE_INFO_KHR, nullptr, tenBits_ ? STD_VIDEO_VP9_PROFILE_2 : STD_VIDEO_VP9_PROFILE_0 };
 		VkVideoDecodeVP9CapabilitiesKHR caps { VK_STRUCTURE_TYPE_VIDEO_DECODE_VP9_CAPABILITIES_KHR };
 		return vkv::queryProfile(profile_.p, &profile_.vp9, VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR, tenBits_, &caps) &&
-		       vkv::create(session_, profile_.p, width_, height_, kVP9Slots);
+		       vkv::create(session_, profile_.p, width_, height_, kVP9Slots, true);
 	}
 
 	struct {
@@ -596,6 +597,192 @@ private:
 	} profile_;
 	vkv::Session session_;
 	vp9::Parser parser_;
+	int32_t names_[8];   // the eight reference frames' DPB slots (-1: none yet)
+	uint32_t width_ = 0, height_ = 0;
+	bool tenBits_ = false;
+};
+
+// ---- AV1 -------------------------------------------------------------------------------------------------------------------
+
+constexpr uint32_t kAV1Slots = 9;   // the eight reference frames and the frame being decoded
+
+class AV1 : public Codec {
+public:
+	// Main profile (4:2:0, 8 or 10 bits), from the av1C (AV1 codec configuration: marker and version, seq_profile and level,
+	// tier | high_bitdepth | twelve_bit | monochrome | subsampling_x | subsampling_y | chroma_sample_position, then the sequence
+	// header OBU).
+	bool start(CMVideoFormatDescriptionRef format) override {
+		const CMVideoDimensions d = CMVideoFormatDescriptionGetDimensions(format);
+		width_ = uint32_t(d.width);
+		height_ = uint32_t(d.height);
+		CFDictionaryRef atoms = (CFDictionaryRef)CMFormatDescriptionGetExtension(format, kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms);
+		CFDataRef av1C = atoms ? (CFDataRef)CFDictionaryGetValue(atoms, CFSTR("av1C")) : nullptr;
+		if (!av1C || CFGetTypeID(av1C) != CFDataGetTypeID() || CFDataGetLength(av1C) < 4) {
+			LOG("av1: no av1C");
+			return false;
+		}
+		const uint8_t *c = CFDataGetBytePtr(av1C);
+		const uint32_t profile = c[1] >> 5;
+		const bool high = c[2] >> 6 & 1, mono = c[2] >> 4 & 1, subX = c[2] >> 3 & 1, subY = c[2] >> 2 & 1;
+		if (profile != 0 || mono || !subX || !subY) {
+			LOG("av1: profile %u%s: not decoded here", profile, mono ? ", monochrome" : "");
+			return false;
+		}
+		tenBits_ = high;
+		std::vector<av1::Frame> none;
+		if (CFDataGetLength(av1C) > 4 && !parser_.parse(c + 4, size_t(CFDataGetLength(av1C)) - 4, none))
+			LOG("av1: the av1C's sequence header not parsed");
+		for (int32_t &slot : names_)
+			slot = -1;
+		return width_ && height_;
+	}
+
+	OSStatus decode(const uint8_t *p, size_t n, IOSurfaceRef surface, bool &shown) override {
+		shown = false;
+		std::vector<av1::Frame> frames;
+		if (!parser_.parse(p, n, frames)) {
+			LOG("av1: temporal unit not parsed");
+			return kVTVideoDecoderBadDataErr;
+		}
+		const av1::Sequence &seq = parser_.sequence();
+		if (parser_.sequenceChanged() && session_.session && !setParameters())
+			return kVTVideoDecoderMalfunctionErr;
+		for (const av1::Frame &f : frames) {
+			if (f.showExisting) {   // a reference shown again (a key frame shown so refreshes them all)
+				const int32_t slot = names_[f.showIdx];
+				if (slot < 0 || !session_.session || !vkv::copyOut(session_, surface, 0, 0, width_, height_, slot))
+					return kVTVideoDecoderBadDataErr;
+				if (f.pic.refresh_frame_flags)
+					for (int32_t &name : names_)
+						name = slot;
+				shown = true;
+				continue;
+			}
+			if (f.width != width_ || f.height != height_ || (seq.color.BitDepth == 10) != tenBits_ || f.pic.flags.use_superres) {
+				LOG("av1: a %ux%u %u-bit frame%s in a %ux%u session: not decoded", f.width, f.height, seq.color.BitDepth,
+				    f.pic.flags.use_superres ? " (superres)" : "", width_, height_);
+				return kVTVideoDecoderUnsupportedDataFormatErr;
+			}
+			if (!session_.session && !setUp())
+				return kVTVideoDecoderMalfunctionErr;
+			int32_t slot = -1;   // one no reference name holds
+			for (int32_t i = 0; i < int32_t(kAV1Slots) && slot < 0; i++) {
+				bool held = false;
+				for (int32_t name : names_)
+					held |= name == i;
+				if (!held)
+					slot = i;
+			}
+			VkVideoDecodeAV1PictureInfoKHR info { VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_PICTURE_INFO_KHR };
+			vkv::Slot refs[7];
+			uint32_t refCount = 0;
+			for (int i = 0; i < 7; i++) {
+				info.referenceNameSlotIndices[i] = f.intra ? -1 : names_[f.refFrameIdx[i]];
+				if (f.intra)
+					continue;
+				if (info.referenceNameSlotIndices[i] < 0) {
+					LOG("av1: reference %d missing", f.refFrameIdx[i]);
+					return kVTVideoDecoderBadDataErr;
+				}
+				bool seen = false;
+				for (uint32_t j = 0; j < refCount; j++)
+					seen |= refs[j].index == info.referenceNameSlotIndices[i];
+				if (!seen) {
+					refs[refCount] = { info.referenceNameSlotIndices[i], &slotInfo_[info.referenceNameSlotIndices[i]].vk };
+					refCount++;
+				}
+			}
+			// The frame's header as Vulkan's structures: copies, pointing at each other.
+			StdVideoDecodeAV1PictureInfo pic = f.pic;
+			StdVideoAV1TileInfo tiles = f.tileInfo;
+			StdVideoAV1Quantization quantization = f.quantization;
+			StdVideoAV1Segmentation segmentation = f.segmentation;
+			StdVideoAV1LoopFilter loopFilter = f.loopFilter;
+			StdVideoAV1CDEF cdef = f.cdef;
+			StdVideoAV1LoopRestoration restoration = f.loopRestoration;
+			StdVideoAV1GlobalMotion motion = f.globalMotion;
+			tiles.pMiColStarts = f.miColStarts;
+			tiles.pMiRowStarts = f.miRowStarts;
+			tiles.pWidthInSbsMinus1 = f.widthInSbsMinus1;
+			tiles.pHeightInSbsMinus1 = f.heightInSbsMinus1;
+			pic.flags.apply_grain = 0;   // ponytail: no film grain (the profile's filmGrainSupport is off); VCN can apply it
+			pic.pTileInfo = &tiles;
+			pic.pQuantization = &quantization;
+			pic.pSegmentation = &segmentation;
+			pic.pLoopFilter = &loopFilter;
+			pic.pCDEF = &cdef;
+			pic.pLoopRestoration = &restoration;
+			pic.pGlobalMotion = &motion;
+			pic.pFilmGrain = nullptr;
+			info.pStdPictureInfo = &pic;
+			info.frameHeaderOffset = f.headerOffset;
+			info.tileCount = uint32_t(f.tileOffsets.size());
+			info.pTileOffsets = f.tileOffsets.data();
+			info.pTileSizes = f.tileSizes.data();
+			SlotInfo &setup = slotInfo_[slot];
+			setup.std = {};
+			setup.std.flags.disable_frame_end_update_cdf = f.pic.flags.disable_frame_end_update_cdf;
+			setup.std.flags.segmentation_enabled = f.pic.flags.segmentation_enabled;
+			setup.std.frame_type = f.pic.frame_type;
+			setup.std.RefFrameSignBias = f.signBiasMask;
+			setup.std.OrderHint = f.pic.OrderHint;
+			memcpy(setup.std.SavedOrderHints, f.pic.OrderHints, sizeof(setup.std.SavedOrderHints));
+			if (!vkv::decode(session_, p, n, &info, { slot, &setup.vk }, refs, refCount)) {
+				LOG("av1: frame not decoded");
+				return kVTVideoDecoderMalfunctionErr;
+			}
+			for (int i = 0; i < 8; i++)
+				if (f.pic.refresh_frame_flags >> i & 1)
+					names_[i] = slot;
+			if (f.showFrame) {
+				if (!vkv::copyOut(session_, surface, 0, 0, width_, height_))
+					return kVTVideoDecoderMalfunctionErr;
+				shown = true;
+			}
+		}
+		return noErr;
+	}
+
+	void size(uint32_t &w, uint32_t &h) const override {
+		w = width_;
+		h = height_;
+	}
+	OSType pixelFormat() const override {
+		return tenBits_ ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+	}
+	~AV1() override { vkv::destroy(session_); }
+
+private:
+	struct SlotInfo {   // a DPB slot's picture, as its references see it
+		StdVideoDecodeAV1ReferenceInfo std {};
+		VkVideoDecodeAV1DpbSlotInfoKHR vk { VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_DPB_SLOT_INFO_KHR, nullptr, &std };
+		SlotInfo() = default;
+		SlotInfo(const SlotInfo &) = delete;
+	};
+
+	bool setUp() {
+		profile_.av1 = { VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_PROFILE_INFO_KHR, nullptr, STD_VIDEO_AV1_PROFILE_MAIN, VK_FALSE };
+		VkVideoDecodeAV1CapabilitiesKHR caps { VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_CAPABILITIES_KHR };
+		return vkv::queryProfile(profile_.p, &profile_.av1, VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR, tenBits_, &caps) &&
+		       vkv::create(session_, profile_.p, width_, height_, kAV1Slots, true) && setParameters();
+	}
+	bool setParameters() {
+		if (!parser_.sequence().valid) {
+			LOG("av1: no sequence header");
+			return false;
+		}
+		VkVideoDecodeAV1SessionParametersCreateInfoKHR ci { VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_SESSION_PARAMETERS_CREATE_INFO_KHR, nullptr,
+			                                                &parser_.sequence().std };
+		return vkv::setParameters(session_, &ci);
+	}
+
+	struct {
+		VkVideoDecodeAV1ProfileInfoKHR av1 {};
+		vkv::Profile p;
+	} profile_;
+	vkv::Session session_;
+	av1::Parser parser_;
+	SlotInfo slotInfo_[kAV1Slots];
 	int32_t names_[8];   // the eight reference frames' DPB slots (-1: none yet)
 	uint32_t width_ = 0, height_ = 0;
 	bool tenBits_ = false;
@@ -643,6 +830,8 @@ OSStatus startSession(VTVideoDecoderRef decoder, VTVideoDecoderSession session, 
 		d->codec = std::make_unique<H264>();
 	else if (d->codecType == kCMVideoCodecType_VP9)
 		d->codec = std::make_unique<VP9>();
+	else if (d->codecType == kCMVideoCodecType_AV1)
+		d->codec = std::make_unique<AV1>();
 	if (!d->codec || !d->codec->start(format)) {
 		d->codec.reset();
 		return kVTVideoDecoderUnsupportedDataFormatErr;
@@ -683,7 +872,7 @@ OSStatus decodeFrame(VTVideoDecoderRef decoder, VTVideoDecoderFrame frame, CMSam
 	}
 	if (status)
 		LOG("frame not decoded (%d)", int(status));
-	if (status || !shown) {   // (nothing to show: a hidden VP9 frame alone, reported as dropped)
+	if (status || !shown) {   // (nothing to show: a hidden VP9 or AV1 frame alone, reported as dropped)
 		if (out)
 			CFRelease(out);
 		out = nullptr;
@@ -746,6 +935,8 @@ extern "C" __attribute__((visibility("default"))) OSStatus RDNA4VideoDecoder_Cre
 // For a test process: the decoders registered in it, as hardware decoders (as the Info.plist does system-wide).
 extern "C" __attribute__((visibility("default"))) OSStatus RDNA4RegisterVideoDecoders(void) {
 	NSDictionary *info = @{ (__bridge id)kVTVideoDecoder_IsHardwareAccelerated : @YES };
-	OSStatus r = VTRegisterVideoDecoderWithInfo(kCMVideoCodecType_H264, (__bridge CFDictionaryRef)info, RDNA4VideoDecoder_CreateInstance);
-	return r ? r : VTRegisterVideoDecoderWithInfo(kCMVideoCodecType_VP9, (__bridge CFDictionaryRef)info, RDNA4VideoDecoder_CreateInstance);
+	for (CMVideoCodecType codec : { kCMVideoCodecType_H264, kCMVideoCodecType_VP9, kCMVideoCodecType_AV1 })
+		if (OSStatus r = VTRegisterVideoDecoderWithInfo(codec, (__bridge CFDictionaryRef)info, RDNA4VideoDecoder_CreateInstance))
+			return r;
+	return noErr;
 }

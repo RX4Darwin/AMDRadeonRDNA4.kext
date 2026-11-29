@@ -41,6 +41,7 @@ struct Buffer {
 struct Session {
 	const Profile *profile = nullptr;
 	uint32_t width = 0, height = 0, slots = 0;
+	uint32_t outLayers = 1, lastLayer = 0;   // the output image's layers (one a slot when pictures are kept), the last one written
 	VkVideoSessionKHR session = VK_NULL_HANDLE;
 	VkDeviceMemory sessionMemory[8] {};
 	uint32_t sessionMemoryCount = 0;
@@ -55,7 +56,9 @@ struct Session {
 	std::mutex lock;        // (the caller's: one picture at a time)
 };
 
-bool create(Session &s, const Profile &p, uint32_t width, uint32_t height, uint32_t slots);
+// `keepPictures`: each decoded picture kept, beside its DPB slot, in an output layer of its own, for copyOut from a slot (VP9's and
+// AV1's show_existing_frame).
+bool create(Session &s, const Profile &p, uint32_t width, uint32_t height, uint32_t slots, bool keepPictures = false);
 void destroy(Session &s);
 // The session's parameters made again from the codec's create info (VkVideoDecodeH264SessionParametersCreateInfoKHR, ...).
 bool setParameters(Session &s, const void *codecCreateInfo);
@@ -70,8 +73,8 @@ struct Slot {
 // (VkVideoDecodeH264PictureInfoKHR, ...).
 bool decode(Session &s, const uint8_t *bits, size_t size, const void *codecPicture, Slot setup, const Slot *refs, uint32_t refCount);
 // The decoded picture into `surface` (two planes: luma, interleaved chroma; as many bytes a sample as the profile), its top left at
-// (x, y), at most `width` x `height` of it (0: all). With `slot` >= 0: the picture in that DPB slot instead (VP9's
-// show_existing_frame shows a reference again).
+// (x, y), at most `width` x `height` of it (0: all). With `slot` >= 0: the picture that slot holds instead (VP9's and AV1's
+// show_existing_frame show a reference again; the session must keep its pictures).
 bool copyOut(Session &s, IOSurfaceRef surface, uint32_t x, uint32_t y, uint32_t width = 0, uint32_t height = 0, int32_t slot = -1);
 
 } // namespace vkv
