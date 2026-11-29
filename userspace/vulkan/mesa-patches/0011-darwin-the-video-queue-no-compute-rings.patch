@@ -1,0 +1,164 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Sunneva N. Mariu" <sunnevanattsol@gmail.com>
+Date: Sun, 29 Nov 2026 00:21:22 +0000
+Subject: [PATCH] darwin: the video queue, no compute rings
+
+Generated-by: LLM
+---
+ include/darwin/navi48_native_abi.h     |  8 ++--
+ src/amd/common/darwin/ac_darwin_drm.c  | 51 +++++++++++++++++++++++++-
+ src/amd/common/darwin/ac_darwin_kext.c |  5 +++
+ 3 files changed, 60 insertions(+), 4 deletions(-)
+
+diff --git a/include/darwin/navi48_native_abi.h b/include/darwin/navi48_native_abi.h
+index fb4f636..327ee60 100644
+--- a/include/darwin/navi48_native_abi.h
++++ b/include/darwin/navi48_native_abi.h
+@@ -26,7 +26,7 @@
+ 
+ #define N48N_UC_TYPE       0x4E34384Eu      /* 'N48N' */
+ #define N48N_ABI_VERSION   1u            /* the MAJOR: unchanged, so every v1.0 client (Mesa, n48native, s1d-replay) still handshakes */
+-#define N48N_ABI_MINOR     9u            /* 1.9 (kext 0.0.612): selector 21 N48N_SEL_BO_IMPORT_HOST (milestone #11 step 11c: import a page-aligned range of the CALLER's address space as a SYSTEM-memory BO; limits 64 MiB per BO, 256 MiB per client), the class of the N48N user client is renamed IOAccelNavi48NativeClient (WindowServer's sandbox admits iokit-open only for IOAccel* classes; the service name and type 'N48N' are unchanged), and a uid-88 caller is admitted behind the boot-arg navi48-metal-ws=1; 1.8 (kext 0.0.610): selectors 19 N48N_SEL_METAL_NUB_PUBLISH and 20 N48N_SEL_METAL_NUB_WITHDRAW (milestone #9 route A: the software Navi48MetalNub the aux accelerator kext matches; published only on demand, only with the boot-arg navi48-metal=1); 1.7 (kext 0.0.609): HELD mode for row 120: selector 17 N48N_SEL_MODE_HOLD (enter row 120 and RETURN with the mode up, a scanout client may then Acquire and present at 120 Hz) and selector 18 N48N_SEL_MODE_RELEASE (end it, wait, return the final result); verdict 16 HELD, deny 25 / 26, N48N_HOLD_* words; the result's former reserved0 / reserved1 (offsets 204 / 252) are hold_end / hold_flags (the size stays 512 B); 1.6 (kext 0.0.608): row 120's blanked-transition underflow reads, DIO attribution and lock-hold witness code in the result's former reserved[8] (the size stays 512 B); 1.5 (kext 0.0.607): row 120 (the 1440p 120 Hz trial) runs behind the boot-arg navi48-row120=1 with the clock hold (P4); the result's ext.reserved words carry the hold report (its size is unchanged); new deny reasons 22 / 23, verdict 15, flags 22..24; 1.4 (kext 0.0.606): selector 16's result grows from 256 to 512 B (underflow / resync / OTG-lock report) and it accepts the rows 1 (DP1 resync) and 2 (V_TOTAL under the OTG lock) and a flags word; 1.3 (kext 0.0.605): the timed mode-trial selector 16, native-S2d; 1.2 (kext 0.0.604): the DAL experiment selector 15, native-S2-DISPCLK; 1.1 (kext 0.0.603): the scanout selectors 9..14, native-S2a. Reported when Hello asks (below) and in n48n_info.reserved[2]. */
++#define N48N_ABI_MINOR     10u           /* 1.10 (AMDRadeonRDNA4 0.5): the video queue: an IB of ip_type N48N_HW_IP_VCN_ENC runs on VCN's unified queue (all IBs of a submission share one ip_type); n48n_info.flags N48N_INFO_VCN when the kext runs VCN, reserved[3] its firmware version (AMDGPU_INFO_FW_VCN), reserved[4] its IP version ((maj<<16)|(min<<8)|rev); 1.9 (kext 0.0.612): selector 21 N48N_SEL_BO_IMPORT_HOST (milestone #11 step 11c: import a page-aligned range of the CALLER's address space as a SYSTEM-memory BO; limits 64 MiB per BO, 256 MiB per client), the class of the N48N user client is renamed IOAccelNavi48NativeClient (WindowServer's sandbox admits iokit-open only for IOAccel* classes; the service name and type 'N48N' are unchanged), and a uid-88 caller is admitted behind the boot-arg navi48-metal-ws=1; 1.8 (kext 0.0.610): selectors 19 N48N_SEL_METAL_NUB_PUBLISH and 20 N48N_SEL_METAL_NUB_WITHDRAW (milestone #9 route A: the software Navi48MetalNub the aux accelerator kext matches; published only on demand, only with the boot-arg navi48-metal=1); 1.7 (kext 0.0.609): HELD mode for row 120: selector 17 N48N_SEL_MODE_HOLD (enter row 120 and RETURN with the mode up, a scanout client may then Acquire and present at 120 Hz) and selector 18 N48N_SEL_MODE_RELEASE (end it, wait, return the final result); verdict 16 HELD, deny 25 / 26, N48N_HOLD_* words; the result's former reserved0 / reserved1 (offsets 204 / 252) are hold_end / hold_flags (the size stays 512 B); 1.6 (kext 0.0.608): row 120's blanked-transition underflow reads, DIO attribution and lock-hold witness code in the result's former reserved[8] (the size stays 512 B); 1.5 (kext 0.0.607): row 120 (the 1440p 120 Hz trial) runs behind the boot-arg navi48-row120=1 with the clock hold (P4); the result's ext.reserved words carry the hold report (its size is unchanged); new deny reasons 22 / 23, verdict 15, flags 22..24; 1.4 (kext 0.0.606): selector 16's result grows from 256 to 512 B (underflow / resync / OTG-lock report) and it accepts the rows 1 (DP1 resync) and 2 (V_TOTAL under the OTG lock) and a flags word; 1.3 (kext 0.0.605): the timed mode-trial selector 16, native-S2d; 1.2 (kext 0.0.604): the DAL experiment selector 15, native-S2-DISPCLK; 1.1 (kext 0.0.603): the scanout selectors 9..14, native-S2a. Reported when Hello asks (below) and in n48n_info.reserved[2]. */
+ #define N48N_HELLO_F_MINOR (1u << 8)     /* Hello flags bit 8: "report the minor": out[0] = ABI | (MINOR << 16). Without it out[0] is exactly the major, as in v1.0. Bit 8, not 0: flags = 1, which T1 leg 1 sends and expects refused, still is. */
+ #define N48N_MAX_IBS       64u
+ #define N48N_MAX_BOS       4096u            /* handles 1..4095; 0 is never valid */
+@@ -69,7 +69,7 @@ enum {
+     N48N_SEL_COUNT_1_8     = 21,
+     /* ---- ABI 1.9 (kext 0.0.612): host-memory import, milestone #11 step 11c. Needs Hello first. ---- */
+     N48N_SEL_BO_IMPORT_HOST = 21, /* in: [0] host VA (4 KiB aligned, in the CALLER's address space) [1] size (4 KiB multiple, 1 page .. 64 MiB) [2] flags (0, or with [3] != 0 the GemVa vm flags R/W/X/MTYPE of the mapping) [3] GPU VA to map at (0 = do not map: map later with GemVa MAP on the handle, as RADV does)
+-                                     out: [0] BO handle [1] size [2] GPU VA mapped at import (canonical; 0 when [3] was 0) [3] placed bits (N48N_PLACED_HOST_IMPORT). Wires the pages (IOMemoryDescriptor::withAddressRange(task) + prepare()) and records their physical addresses; a mapping (here or by GemVa MAP) is SYSTEM|SNOOPED, per page. Total imported <= 256 MiB per client (separate from the GTT cap).
++                                     out: [0] BO handle [1] size [2] GPU VA mapped at import (canonical; 0 when [3] was 0) [3] placed bits (N48N_PLACED_HOST_IMPORT). Wires the pages (IOMemoryDescriptor::withAddressRange(task) + prepare()) and records their physical addresses; a mapping (here or by GemVa MAP) is SYSTEM|SNOOPED, per page. Total imported <= 2 GiB per client (0.0.620; 256 MiB before; separate from the GTT cap).
+                                      BoFree, and the close of the client, unmap the PTEs, flush the TLB, then complete() and release the pages (under the HUNG latch they are leaked, never released). A host BO cannot be a scanout slot, a user-fence target or CPU-mapped by clientMemoryForType (NotPermitted). Errors: BadArgument (alignment, size 0, > 64 MiB, user range, flags), NoMemory (the per-client cap, no descriptor, no page table space), NotReady (no Hello), Aborted / Timeout (HUNG). */
+     N48N_SEL_COUNT_1_9     = 22
+ };
+@@ -124,6 +124,7 @@ enum {
+ #define N48N_CTX_QUERY2_GUILTY    (1ull << 2)
+ 
+ #define N48N_HW_IP_GFX            0u
++#define N48N_HW_IP_VCN_ENC        7u   /* ABI 1.10: VCN's unified queue (AMDGPU_HW_IP_VCN_ENC); IB flags 0 */
+ #define N48N_IB_FLAG_CE                  (1u << 0)   /* Unsupported */
+ #define N48N_IB_FLAG_PREAMBLE            (1u << 1)   /* accepted, ignored: a preamble is always executed */
+ #define N48N_IB_FLAG_PREEMPT             (1u << 2)   /* accepted, ignored */
+@@ -183,13 +184,14 @@ struct n48n_info {                 /* 192 B */
+ #define N48N_INFO_HUNG          (1u << 0)
+ #define N48N_INFO_S1B_POSITIVE  (1u << 1)
+ #define N48N_INFO_NATIVE_BOOT   (1u << 2)
++#define N48N_INFO_VCN           (1u << 3)   /* ABI 1.10: the video queue takes work; reserved[3] VCN firmware, reserved[4] VCN IP version */
+ /* BoCreate scalar out [3] */
+ #define N48N_PLACED_CPU_MAPPABLE (1u << 0)
+ #define N48N_PLACED_ZEROED       (1u << 1)
+ #define N48N_PLACED_HI_POOL      (1u << 2)
+ #define N48N_PLACED_HOST_IMPORT  (1u << 3)   /* ABI 1.9: the BO is an import of caller memory (SYSTEM pages) */
+ #define N48N_IMPORT_MAX_BO       (64ull << 20)   /* ABI 1.9: per BoImportHost call */
+-#define N48N_IMPORT_CAP          (256ull << 20)  /* ABI 1.9: per client, separate from the 512 MiB GTT cap */
++#define N48N_IMPORT_CAP          (2048ull << 20) /* ABI 1.9: per client, 2 GiB since kext 0.0.620 (256 MiB before), separate from the 512 MiB GTT cap */
+ 
+ /* ---- ABI 1.1: native scanout (kext 0.0.603) ------------------------------------------------------------------------------------ */
+ #define N48N_SCAN_MAX_SLOTS   3u
+diff --git a/src/amd/common/darwin/ac_darwin_drm.c b/src/amd/common/darwin/ac_darwin_drm.c
+index ea10051..aaa4fac 100644
+--- a/src/amd/common/darwin/ac_darwin_drm.c
++++ b/src/amd/common/darwin/ac_darwin_drm.c
+@@ -429,9 +429,43 @@ acd_info_memory(struct acd_device *dev, const struct drm_amdgpu_info *info, void
+    return 0;
+ }
+ 
++static bool
++acd_vcn(struct acd_device *dev, struct n48n_info *k)
++{
++   return dev->core->kext && !acd_kext_query_info(dev->core->kext, k) && (k->flags & N48N_INFO_VCN);
++}
++
++static void
++acd_video_caps(uint32_t cap_type, struct drm_amdgpu_info_video_caps *caps)
++{
++   static const struct { uint32_t idx, w, h, level; } dec[] = {
++      {AMDGPU_INFO_VIDEO_CAPS_CODEC_IDX_MPEG4_AVC, 4096, 4096, 52},
++      {AMDGPU_INFO_VIDEO_CAPS_CODEC_IDX_HEVC, 8192, 4352, 186},
++      {AMDGPU_INFO_VIDEO_CAPS_CODEC_IDX_JPEG, 16384, 16384, 0},
++      {AMDGPU_INFO_VIDEO_CAPS_CODEC_IDX_VP9, 8192, 4352, 0},
++      {AMDGPU_INFO_VIDEO_CAPS_CODEC_IDX_AV1, 8192, 4352, 0},
++   }, enc[] = {
++      {AMDGPU_INFO_VIDEO_CAPS_CODEC_IDX_MPEG4_AVC, 4096, 4096, 0},
++      {AMDGPU_INFO_VIDEO_CAPS_CODEC_IDX_HEVC, 8192, 4352, 0},
++      {AMDGPU_INFO_VIDEO_CAPS_CODEC_IDX_AV1, 8192, 4352, 0},
++   };
++   const bool decode = cap_type == AMDGPU_INFO_VIDEO_CAPS_DECODE;
++   const unsigned n = decode ? ARRAY_SIZE(dec) : ARRAY_SIZE(enc);
++   memset(caps, 0, sizeof(*caps));
++   for (unsigned i = 0; i < n; i++) {
++      const uint32_t idx = decode ? dec[i].idx : enc[i].idx;
++      caps->codec_info[idx].valid = 1;
++      caps->codec_info[idx].max_width = decode ? dec[i].w : enc[i].w;
++      caps->codec_info[idx].max_height = decode ? dec[i].h : enc[i].h;
++      caps->codec_info[idx].max_pixels_per_frame = caps->codec_info[idx].max_width * caps->codec_info[idx].max_height;
++      caps->codec_info[idx].max_level = decode ? dec[i].level : enc[i].level;
++   }
++}
++
+ static int
+ acd_info(struct acd_device *dev, const struct drm_amdgpu_info *info)
+ {
++   struct n48n_info k;
+    const struct amdgpu_device *d = dev->canned;
+    void *out = (void *)(uintptr_t)info->return_pointer;
+ 
+@@ -442,8 +476,19 @@ acd_info(struct acd_device *dev, const struct drm_amdgpu_info *info)
+    case AMDGPU_INFO_HW_IP_INFO:
+       if (info->query_hw_ip.type == AMDGPU_HW_IP_GFX)
+          *(struct drm_amdgpu_info_hw_ip *)out = d->hw_ip_gfx;
+-      else if (info->query_hw_ip.type == AMDGPU_HW_IP_COMPUTE)
++      else if (info->query_hw_ip.type == AMDGPU_HW_IP_COMPUTE) {
+          *(struct drm_amdgpu_info_hw_ip *)out = d->hw_ip_compute;
++         ((struct drm_amdgpu_info_hw_ip *)out)->available_rings = 0;
++      }
++      else if (info->query_hw_ip.type == AMDGPU_HW_IP_VCN_ENC && acd_vcn(dev, &k))
++         *(struct drm_amdgpu_info_hw_ip *)out = (struct drm_amdgpu_info_hw_ip){
++            .hw_ip_version_major = k.reserved[4] >> 16,
++            .hw_ip_version_minor = (k.reserved[4] >> 8) & 0xff,
++            .ib_start_alignment = 256,
++            .ib_size_alignment = 4,
++            .available_rings = 1,
++            .ip_discovery_version = k.reserved[4],
++         };
+       return 0;
+    case AMDGPU_INFO_HW_IP_COUNT:
+       *(uint32_t *)out = 1;
+@@ -455,6 +500,8 @@ acd_info(struct acd_device *dev, const struct drm_amdgpu_info *info)
+          *(struct drm_amdgpu_info_firmware *)out = d->fw_gfx_pfp;
+       else if (info->query_fw.fw_type == AMDGPU_INFO_FW_GFX_MEC)
+          *(struct drm_amdgpu_info_firmware *)out = d->fw_gfx_mec;
++      else if (info->query_fw.fw_type == AMDGPU_INFO_FW_VCN && acd_vcn(dev, &k))
++         *(struct drm_amdgpu_info_firmware *)out = (struct drm_amdgpu_info_firmware){.ver = k.reserved[3]};
+       return 0;
+    case AMDGPU_INFO_READ_MMR_REG:
+       info_read_mmr_reg(d, info->read_mmr_reg.dword_offset, info->read_mmr_reg.count,
+@@ -488,6 +535,8 @@ acd_info(struct acd_device *dev, const struct drm_amdgpu_info *info)
+          return acd_info_memory(dev, info, out);
+       return -EINVAL;
+    case AMDGPU_INFO_VIDEO_CAPS:
++      if (acd_vcn(dev, &k))
++         acd_video_caps(info->video_cap.type, out);
+       return 0;
+    default:
+       /* the drm-shim also answers -EINVAL here */
+diff --git a/src/amd/common/darwin/ac_darwin_kext.c b/src/amd/common/darwin/ac_darwin_kext.c
+index 45cc36f..3778f3f 100644
+--- a/src/amd/common/darwin/ac_darwin_kext.c
++++ b/src/amd/common/darwin/ac_darwin_kext.c
+@@ -521,6 +521,11 @@ acd_kext_submit(struct acd_kext *k, const struct acd_cs_plan *plan, uint64_t *la
+       }
+       memcpy(buf, &hdr, sizeof(hdr));
+       memcpy(buf + sizeof(hdr), plan->ibs + off, n * sizeof(struct n48n_cs_ib));
++      if (trace_enabled())
++         for (uint32_t t = 0; t < n; t++)
++            fprintf(stderr, "radv-darwin: trace ib %u: va 0x%llx bytes %u ip %u inst %u ring %u flags 0x%x\n", t,
++                    (unsigned long long)plan->ibs[off + t].va_start, plan->ibs[off + t].ib_bytes, plan->ibs[off + t].ip_type,
++                    plan->ibs[off + t].ip_instance, plan->ibs[off + t].ring, plan->ibs[off + t].flags);
+ 
+       uint64_t sout[1] = {0};
+       uint32_t nout = 1;
+-- 
+2.55.0
+

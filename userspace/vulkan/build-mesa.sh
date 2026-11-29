@@ -38,8 +38,10 @@ export PATH=$W/venv/bin:$PATH MACOSX_DEPLOYMENT_TARGET=11.0
 # Homebrew's libraries on an Apple-silicon Mac are arm64 only: keep pkg-config away from them.
 [ -d build ] || PKG_CONFIG_LIBDIR=/nonexistent meson setup build mesa --cross-file mesa/cross-x86_64.ini \
 	-Dvulkan-drivers=amd -Dgallium-drivers= -Dplatforms=macos -Dglx=disabled -Degl=disabled -Dopengl=false \
-	-Dgles1=disabled -Dgles2=disabled -Dllvm=disabled -Dvideo-codecs= -Dzstd=disabled -Dexpat=disabled \
+	-Dgles1=disabled -Dgles2=disabled -Dllvm=disabled -Dzstd=disabled -Dexpat=disabled \
 	-Dxmlconfig=disabled -Dbuild-tests=false -Dbuildtype=debugoptimized
-# Mesa's Anti-Lag layer (VK_AMD_anti_lag, AMD's Anti-Lag 2 for Vulkan games that mark their frames); also set on trees set up before it
-meson configure build -Dvulkan-layers=anti-lag
+# Mesa's Anti-Lag layer (VK_AMD_anti_lag, AMD's Anti-Lag 2 for Vulkan games that mark their frames); also set on trees set up before it.
+# Video (Vulkan Video on the card's VCN, mesa-patches/0011): the royalty-free codecs (AV1, VP9) by default; VIDEO_CODECS=all adds
+# H.264, H.265 and VC-1, whose patents Mesa asks distributors to clear with a lawyer first.
+meson configure build -Dvulkan-layers=anti-lag -Dvideo-codecs="${VIDEO_CODECS:-all_free}"
 ninja -C build

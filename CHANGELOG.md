@@ -9,10 +9,11 @@ otherwise). The newest version is on top. How versions and branches work is in `
   not as text: apps that read it as data got no GPU name. On the rig: `ioreg` shows `<"AMD Radeon RX 9070 XT">`, System
   Report the name as before.
 
-- The first step toward hardware video decode and encode (`docs/vcn-plan.md`), with `rdna4-vcn=1`, off by default: the
-  video engine (VCN 5.0.0) starts on the kext's own firmware (`vcn_5_0_0.bin` through the PSP, dynamic power gating as Linux
-  does it) and its queue answers a test command. Nothing decodes yet. On the rig (Tahoe 26.6.2): the ring test passed in
-  two boots.
+- Hardware video decode on the card through Vulkan Video, with `rdna4-vcn=1`, off by default (`docs/vcn-plan.md` step 0):
+  the video engine (VCN 5.0.0) starts on the kext's own firmware, the MM hub translates the Vulkan clients' address spaces
+  for it, and RADV gets a video queue (Mesa patch 0011; H.264 and H.265 need `VIDEO_CODECS=all` when building Mesa). Not
+  yet used by macOS's own video playback. On the rig (Tahoe 26.6.2): `ffmpeg -hwaccel vulkan` decoded an H.264 clip to the
+  same bytes as the CPU; the displays unaffected.
 
 - A restart or shutdown in the first two minutes after a boot no longer turns acceleration off for good: the boot guard was
   left "pending" as after a hang, so every boot after it skipped the accelerator until `debug.rdna4_accel=0` (reported in
