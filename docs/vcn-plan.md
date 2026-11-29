@@ -119,11 +119,18 @@ Not a route: MediaExtension (above).
    B-frame GOPs, 4K, HEIC tile decoding (the Wallpaper settings' previews) all card-verified, frames bit for bit as the CPU
    decode; 4K60 at 74 frames/s. The driver declines when RADV cannot reach the card. Left: long-term references (logged, not
    used), the copy into the output surface on the GPU instead of the CPU, a by-eye check in QuickTime and Safari.
-   **H.264 is reachable here too (read 2026-11-29):** VideoToolbox has a built-in "H.264 (GVA)" decoder that needs only
-   `IOGVACodec`; it reaches our Create, asks `GetBitstreamBufferInfo` (AMD answers alignments 64/128), takes a pool and
-   parameter 14, then restarts the session: it wants AMD's entry 0 (kind 1, sub-kind 0x8) with entry 20 (kind 0x10, sub-kind
-   1) as its buddy, both NV12 out, and more not read yet. Work in progress kept as a git stash ("experiment: H.264 through
-   VideoToolbox's built-in GVA decoder"). So route 3 may cover H.264 as well, before route 2. Then VP9.
+   **H.264 through AppleGVA: blocked (read 2026-11-29).** VideoToolbox's built-in "H.264 (GVA)" decoder needs only
+   `IOGVACodec` and does reach our Create. With AMD's entries 0 (decoder, sub-kind 0x8), 20 (its kind-0x10 buddy, NV12 in and
+   out) and 9 (a kind-0x80 "conversion" function whose buddy is the decoder; AppleGVA's `m_conv_cap`), a type-0 engine (its
+   createDecoderInstance compares the name of the engine of an encoder function, type 0 without one: NULL crashed) and
+   `GetBitstreamBufferInfo` answered as AMD does (64/128 at 0x1c, 0/128 at 0x2c), AppleGVA builds its decoder instance without
+   error. VideoToolbox's decoder selection then rejects it before any context or picture (-12906, then -12913), with no reason
+   logged. Apple's AMD kexts publish no H.264 decode keys, and AppleGVA has a `gvaForceAMDAVCDecode` switch (domain not found;
+   `com.apple.coremedia` and the global domain did nothing): AMD H.264 decoding through GVA is off by design. The code is kept
+   as a git stash ("experiment: H.264 through VideoToolbox's GVA decoder").
+   **Route 4, the likely way for H.264, AV1 and VP9:** our own VideoToolbox decoder plug-ins (`/Library/Video/Plug-Ins`, as
+   wh0ami7/vcn-video-decoders does for AV1 and VP9 on Navi 21, MIT), decoding with RADV in-process as the VA driver does; the
+   plug-in gets the raw bitstream, so it parses the headers itself (that project's AV1/VP9 parsers are reusable).
    Seen once: after several decoder-service crashes in a row (since fixed), VideoToolbox stopped offering the hardware HEVC
    decoder (-12906, AppleGVA never loaded) until a reboot.
 3. Encode: H.264 and HEVC (VideoToolbox's hardware encoder, e.g. QuickTime export and screen recording).
