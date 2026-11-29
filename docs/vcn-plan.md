@@ -167,6 +167,22 @@ Not a route: MediaExtension (above).
      5d4e190d: `canPlayType` and MSE answer yes for AV1, which plays through our decoder in the GPU process).
    Seen once: after several decoder-service crashes in a row (since fixed), VideoToolbox stopped offering the hardware HEVC
    decoder (-12906, AppleGVA never loaded) until a reboot.
-3. Encode: H.264 and HEVC (VideoToolbox's hardware encoder, e.g. QuickTime export and screen recording).
+3. Encode: H.264 and HEVC (VideoToolbox's hardware encoder, e.g. QuickTime export and screen recording). Through AppleGVA, like
+   decode, so it reaches every process (hardware encoders run in VTEncoderXPCService); the interface is in
+   `docs/avd-interface.md` "Encode". The kext publishes AMD's encode keys (`IOGVAH264EncodeCapabilities`, `IOGVAHEVCEncode`,
+   `IOGVAHEVCEncodeCapabilities`, with `rdna4-gva=1`); the VA driver encodes each picture with RDNA4Encoder.mm (Vulkan Video
+   encode on RADV: I and P pictures, one reference, constant QP per picture) at the QP AppleGVA's own rate control chose, so
+   bitrates and key-frame intervals asked of VideoToolbox are kept by AppleGVA.
+   - H.264: done 2026-11-29. Card: VTCompressionSession reports VideoToolbox's "Apple H.264 (HW)" (`h264.gva`), and the
+     streams decode cleanly: 720p 50.5 dB (constant QP), 1080p 47.2 dB at 8 Mbit/s (7.5 kept), 4K 45.1 dB at 20 Mbit/s,
+     1366x766 51.6 dB, real-time 720p at 3 Mbit/s 44.4 dB (3.19 kept); `avconvert` (AVFoundation export) re-encodes a 4K HEVC
+     clip to 1080p H.264 through it. Test tool: `userspace/video/vtencode.m`; the encoder alone: `test/vkencode.mm`.
+   - HEVC: VideoToolbox lists "Apple HEVC (HW)" (AppleGVAHEVCEncoder) since the kext publishes a nub named
+     `AMDRadeonX6000_AMDNavi21GraphicsAccelerator` (the plug-in finds its accelerator by that name only), but the plug-in
+     does not use AppleGVA's loader: it dlopens `/Library/GPUBundles/AMDRadeonVADriver2.bundle/Contents/MacOS/AMDRadeonVADriver2`
+     (then the same under /System/Library/Extensions) for an `IOGVACodec` starting with "AMD", and fails ("Encoder failed for
+     all vendors"), so VideoToolbox encodes HEVC on the CPU. Next: an alias bundle of that name whose binary is a symlink to
+     ours (needs root; the installer), then that plug-in's own encode flow. RDNA4Encoder.mm's HEVC half encodes on the card
+     already (`vkencode`: 720p 48.3 dB at QP 25).
 
 Needs the rig for step 0 on: video files to decode and someone to look at the result for step 2.

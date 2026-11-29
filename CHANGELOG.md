@@ -5,6 +5,15 @@ otherwise). The newest version is on top. How versions and branches work is in `
 
 ## After 0.4.0 (on `next`, no number yet)
 
+- Hardware H.264 encoding through VideoToolbox (`docs/vcn-plan.md` step 3): with `rdna4-gva=1` the kext publishes AMD's
+  encode keys, and VideoToolbox's own H.264 hardware encoder ("Apple H.264 (HW)") runs through AppleGVA into the VA driver,
+  which encodes on the card with RADV's Vulkan Video at the QP AppleGVA's rate control picks. On the rig: 720p to 4K and odd
+  sizes decode back cleanly (44-52 dB PSNR), requested bitrates and key-frame intervals are kept, and an AVFoundation export
+  (`avconvert`) re-encodes through it. HEVC encoding is listed as hardware but still runs on the CPU (it needs an alias
+  bundle the installer does not make yet). Also fixed: processes that only asked AppleGVA what the card can do (avconferenced,
+  mediaanalysisd) each held one of the kext's three Vulkan sessions, so new Vulkan users were refused; and a crash in the
+  decoder service when AppleGVA left an invalid slice pointer behind.
+
 - The card's JPEG decoder (JPEG 5.0.0) starts with the video engine (`rdna4-vcn=1`, `docs/jpeg-plan.md`), and the Vulkan
   interface has a JPEG queue (ABI 1.11) whose command buffers the kext checks and runs from its own copy. Not yet used by
   macOS: its VideoToolbox motion-JPEG decoder is kept out of the tree (`docs/notes/jpeg-frontend/`) until the kext can tell

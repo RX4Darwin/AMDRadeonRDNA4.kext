@@ -8,6 +8,7 @@
 #include <vulkan/vulkan.h>
 #include <mutex>
 #include <os/log.h>
+#include <vector>
 
 namespace vkv {
 
@@ -25,6 +26,7 @@ struct Profile {
 	VkFormat format = VK_FORMAT_UNDEFINED;
 	uint32_t bytes = 1;   // per sample: 1 (8 bits), 2 (10 bits in 16, as P010)
 	VkVideoCapabilitiesKHR caps {};
+	VkVideoEncodeCapabilitiesKHR encodeCaps {};   // (encode profiles)
 	bool ok = false;
 };
 // `codecCaps`: the codec's capabilities structure (VkVideoDecodeH264CapabilitiesKHR, ...), filled too.
@@ -76,5 +78,45 @@ bool decode(Session &s, const uint8_t *bits, size_t size, const void *codecPictu
 // (x, y), at most `width` x `height` of it (0: all). With `slot` >= 0: the picture that slot holds instead (VP9's and AV1's
 // show_existing_frame show a reference again; the session must keep its pictures).
 bool copyOut(Session &s, IOSurfaceRef surface, uint32_t x, uint32_t y, uint32_t width = 0, uint32_t height = 0, int32_t slot = -1);
+
+// Encoding: the same device's video encode queue (VCN's encoder), with the copy queue uploading each source picture.
+bool encodeAvailable();
+// An encode profile (`op` an encode operation; `codecCaps` VkVideoEncodeH264CapabilitiesKHR, ...): p.encodeCaps filled too.
+bool queryEncodeProfile(Profile &p, const void *codec, VkVideoCodecOperationFlagBitsKHR op, void *codecCaps);
+
+// An encode session: the DPB (one image of `slots` layers), the source picture, the bitstream and upload buffers, the feedback
+// query. Its size is the coded size (the caller's picture size rounded up to the encoder's granularity: `width`, `height` after
+// create; the codec front end crops in its sequence header). `rateControl`: the caller's VkVideoEncodeRateControlInfoKHR chain,
+// kept alive as long as the session, set with the first picture and named in every later one.
+struct Encoder {
+	const Profile *profile = nullptr;
+	uint32_t width = 0, height = 0, slots = 0;
+	VkVideoSessionKHR session = VK_NULL_HANDLE;
+	VkDeviceMemory sessionMemory[8] {};
+	uint32_t sessionMemoryCount = 0;
+	VkVideoSessionParametersKHR parameters = VK_NULL_HANDLE;
+	VkImage dpb = VK_NULL_HANDLE, src = VK_NULL_HANDLE;
+	VkDeviceMemory dpbMemory = VK_NULL_HANDLE, srcMemory = VK_NULL_HANDLE;
+	VkImageView dpbView = VK_NULL_HANDLE, srcView = VK_NULL_HANDLE;
+	Buffer bits, upload;
+	VkQueryPool feedback = VK_NULL_HANDLE;
+	VkCommandPool encodePool = VK_NULL_HANDLE, copyPool = VK_NULL_HANDLE;
+	VkCommandBuffer encodeCmd = VK_NULL_HANDLE, copyCmd = VK_NULL_HANDLE;
+	const void *rateControl = nullptr;
+	uint32_t qualityLevel = 0;
+	bool started = false;
+};
+
+bool create(Encoder &e, const Profile &p, uint32_t width, uint32_t height, uint32_t slots, const void *rateControl);
+void destroy(Encoder &e);
+// The session's parameters from the codec's create info (VkVideoEncodeH264SessionParametersCreateInfoKHR, ...).
+bool setParameters(Encoder &e, const void *codecCreateInfo);
+// The parameter sets as the encoder writes them (`codecGetInfo`: VkVideoEncodeH264SessionParametersGetInfoKHR, ...): NAL units
+// with start codes.
+bool parameterBytes(Encoder &e, const void *codecGetInfo, std::vector<uint8_t> &out);
+// One picture from `surface` (two planes, NV12), its slots as decode()'s; `codecPicture` the codec's picture info
+// (VkVideoEncodeH264PictureInfoKHR, ...). `out`: the bitstream the encoder wrote (the picture's NAL units, with start codes).
+bool encode(Encoder &e, IOSurfaceRef surface, const void *codecPicture, Slot setup, const Slot *refs, uint32_t refCount,
+            std::vector<uint8_t> &out);
 
 } // namespace vkv

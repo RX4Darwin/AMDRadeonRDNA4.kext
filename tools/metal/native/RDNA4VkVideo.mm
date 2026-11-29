@@ -29,14 +29,16 @@ namespace {
 	X(vkCreateBuffer) X(vkDestroyBuffer) X(vkGetBufferMemoryRequirements) X(vkBindBufferMemory) X(vkAllocateMemory) X(vkFreeMemory) \
 	X(vkMapMemory) X(vkCreateCommandPool) X(vkDestroyCommandPool) X(vkAllocateCommandBuffers) X(vkBeginCommandBuffer)                \
 	X(vkEndCommandBuffer) X(vkCmdBeginVideoCodingKHR) X(vkCmdEndVideoCodingKHR) X(vkCmdControlVideoCodingKHR) X(vkCmdDecodeVideoKHR)  \
-	X(vkCmdPipelineBarrier2) X(vkCmdCopyImageToBuffer) X(vkQueueSubmit) X(vkQueueWaitIdle)
+	X(vkCmdPipelineBarrier2) X(vkCmdCopyImageToBuffer) X(vkQueueSubmit) X(vkQueueWaitIdle) X(vkCmdEncodeVideoKHR)                 \
+	X(vkGetEncodedVideoSessionParametersKHR) X(vkCreateQueryPool) X(vkDestroyQueryPool) X(vkGetQueryPoolResults)                  \
+	X(vkCmdBeginQuery) X(vkCmdEndQuery) X(vkCmdResetQueryPool) X(vkCmdCopyBufferToImage)
 
 struct Vk {
 	VkInstance instance = VK_NULL_HANDLE;
 	VkPhysicalDevice gpu = VK_NULL_HANDLE;
 	VkDevice device = VK_NULL_HANDLE;
-	uint32_t decodeFamily = UINT32_MAX, copyFamily = UINT32_MAX;
-	VkQueue decodeQueue = VK_NULL_HANDLE, copyQueue = VK_NULL_HANDLE;
+	uint32_t decodeFamily = UINT32_MAX, copyFamily = UINT32_MAX, encodeFamily = UINT32_MAX;
+	VkQueue decodeQueue = VK_NULL_HANDLE, copyQueue = VK_NULL_HANDLE, encodeQueue = VK_NULL_HANDLE;
 	VkPhysicalDeviceMemoryProperties memory {};
 #define DECLARE(f) PFN_##f f = nullptr;
 	INSTANCE_FUNCS(DECLARE) DEVICE_FUNCS(DECLARE)
@@ -95,32 +97,38 @@ bool init() {
 			vk.decodeFamily = i;
 		if (vk.copyFamily == UINT32_MAX && flags & VK_QUEUE_TRANSFER_BIT)
 			vk.copyFamily = i;
+		if (vk.encodeFamily == UINT32_MAX && flags & VK_QUEUE_VIDEO_ENCODE_BIT_KHR)
+			vk.encodeFamily = i;
 	}
 	if (vk.decodeFamily == UINT32_MAX || vk.copyFamily == UINT32_MAX) {
 		VKV_LOG("no decode queue (%u) or transfer queue (%u)", vk.decodeFamily, vk.copyFamily);
 		return false;
 	}
-	// Every decode extension the device has (the codecs' front ends ask for their profiles later).
+	// Every decode and encode extension the device has (the codecs' front ends ask for their profiles later).
 	VkExtensionProperties have[256];
 	uint32_t haveCount = 256;
 	vk.vkEnumerateDeviceExtensionProperties(vk.gpu, nullptr, &haveCount, have);
 	const char *wanted[] = { VK_KHR_VIDEO_QUEUE_EXTENSION_NAME, VK_KHR_VIDEO_DECODE_QUEUE_EXTENSION_NAME,
 		                     VK_KHR_VIDEO_DECODE_H264_EXTENSION_NAME, VK_KHR_VIDEO_DECODE_H265_EXTENSION_NAME,
-		                     VK_KHR_VIDEO_DECODE_AV1_EXTENSION_NAME, "VK_KHR_video_decode_vp9" };
-	const char *extensions[6];
+		                     VK_KHR_VIDEO_DECODE_AV1_EXTENSION_NAME, "VK_KHR_video_decode_vp9", VK_KHR_VIDEO_ENCODE_QUEUE_EXTENSION_NAME,
+		                     VK_KHR_VIDEO_ENCODE_H264_EXTENSION_NAME, VK_KHR_VIDEO_ENCODE_H265_EXTENSION_NAME };
+	const char *extensions[9];
 	uint32_t extensionCount = 0;
 	for (const char *e : wanted)
 		for (uint32_t i = 0; i < haveCount; i++)
 			if (!strcmp(have[i].extensionName, e))
 				extensions[extensionCount++] = e;
 	const float priority = 1;
-	VkDeviceQueueCreateInfo queues[2] {
+	VkDeviceQueueCreateInfo queues[3] {
 		{ VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr, 0, vk.decodeFamily, 1, &priority },
 		{ VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr, 0, vk.copyFamily, 1, &priority },
+		{ VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr, 0, vk.encodeFamily, 1, &priority },
 	};
+	const uint32_t queueCount = vk.encodeFamily != UINT32_MAX && vk.encodeFamily != vk.decodeFamily && vk.encodeFamily != vk.copyFamily ? 3 : 2;
 	VkPhysicalDeviceVulkan13Features v13 { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES };
 	v13.synchronization2 = VK_TRUE;
-	VkDeviceCreateInfo dci { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &v13, 0, 2, queues, 0, nullptr, extensionCount, extensions, nullptr };
+	VkDeviceCreateInfo dci { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &v13, 0, queueCount, queues, 0, nullptr, extensionCount, extensions,
+		                     nullptr };
 	if (VkResult r = vk.vkCreateDevice(vk.gpu, &dci, nullptr, &vk.device); r != VK_SUCCESS) {
 		VKV_LOG("vkCreateDevice: %d", r);
 		return false;
@@ -130,7 +138,10 @@ bool init() {
 #undef LOAD_DEVICE
 	vk.vkGetDeviceQueue(vk.device, vk.decodeFamily, 0, &vk.decodeQueue);
 	vk.vkGetDeviceQueue(vk.device, vk.copyFamily, 0, &vk.copyQueue);
-	VKV_LOG("video: device ready, decode family %u, copy family %u, %u video extensions", vk.decodeFamily, vk.copyFamily, extensionCount);
+	if (vk.encodeFamily != UINT32_MAX)
+		vk.vkGetDeviceQueue(vk.device, vk.encodeFamily, 0, &vk.encodeQueue);
+	VKV_LOG("video: device ready, decode family %u, copy family %u, encode family %d, %u video extensions", vk.decodeFamily,
+	        vk.copyFamily, int(vk.encodeFamily), extensionCount);
 	return true;
 }
 
@@ -166,10 +177,11 @@ void freeBuffer(Buffer &b) {
 	b = {};
 }
 
+// An image of the profile's format; one the copy queue also reads or writes is shared with the video queue (`family`).
 VkImage makeImage(const Profile &p, uint32_t width, uint32_t height, uint32_t layers, VkImageUsageFlags usage, VkDeviceMemory &memory,
-                  VkImageView &view) {
-	const uint32_t families[2] = { vk.decodeFamily, vk.copyFamily };
-	const bool shared = usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT && vk.decodeFamily != vk.copyFamily;
+                  VkImageView &view, uint32_t family = vk.decodeFamily) {
+	const uint32_t families[2] = { family, vk.copyFamily };
+	const bool shared = usage & (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT) && family != vk.copyFamily;
 	VkImageCreateInfo info { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, &p.list, 0, VK_IMAGE_TYPE_2D, p.format, { width, height, 1 }, 1,
 		                     layers, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL, usage,
 		                     shared ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE, shared ? 2u : 0u, families,
@@ -221,6 +233,31 @@ void begin(VkCommandBuffer cmd) {
 	vk.vkBeginCommandBuffer(cmd, &bi);
 }
 
+// The session's memory allocated and bound (`memory` keeps the allocations, at most 8): how many, 0 when it failed.
+uint32_t bindMemory(VkVideoSessionKHR session, VkDeviceMemory (&memory)[8]) {
+	VkVideoSessionMemoryRequirementsKHR reqs[8];
+	uint32_t n = 8;
+	for (auto &r : reqs)
+		r = { VK_STRUCTURE_TYPE_VIDEO_SESSION_MEMORY_REQUIREMENTS_KHR };
+	vk.vkGetVideoSessionMemoryRequirementsKHR(vk.device, session, &n, reqs);
+	VkBindVideoSessionMemoryInfoKHR binds[8];
+	uint32_t made = 0;
+	for (; made < n; made++) {
+		memory[made] = allocate(reqs[made].memoryRequirements, 0);
+		if (!memory[made])
+			break;
+		binds[made] = { VK_STRUCTURE_TYPE_BIND_VIDEO_SESSION_MEMORY_INFO_KHR, nullptr, reqs[made].memoryBindIndex, memory[made], 0,
+			            reqs[made].memoryRequirements.size };
+	}
+	if (made == n && vk.vkBindVideoSessionMemoryKHR(vk.device, session, n, binds) == VK_SUCCESS)
+		return n;
+	for (uint32_t i = 0; i < made; i++) {   // (none kept on failure)
+		vk.vkFreeMemory(vk.device, memory[i], nullptr);
+		memory[i] = VK_NULL_HANDLE;
+	}
+	return 0;
+}
+
 std::once_flag once;
 bool ready;
 
@@ -262,21 +299,9 @@ bool create(Session &s, const Profile &p, uint32_t width, uint32_t height, uint3
 		VKV_LOG("video: session %ux%u: %d", width, height, r);
 		return false;
 	}
-	VkVideoSessionMemoryRequirementsKHR reqs[8];
-	uint32_t n = 8;
-	for (auto &r : reqs)
-		r = { VK_STRUCTURE_TYPE_VIDEO_SESSION_MEMORY_REQUIREMENTS_KHR };
-	vk.vkGetVideoSessionMemoryRequirementsKHR(vk.device, s.session, &n, reqs);
-	VkBindVideoSessionMemoryInfoKHR binds[8];
-	for (uint32_t i = 0; i < n; i++) {
-		s.sessionMemory[i] = allocate(reqs[i].memoryRequirements, 0);
-		if (!s.sessionMemory[i])
-			return false;
-		binds[i] = { VK_STRUCTURE_TYPE_BIND_VIDEO_SESSION_MEMORY_INFO_KHR, nullptr, reqs[i].memoryBindIndex, s.sessionMemory[i], 0,
-			         reqs[i].memoryRequirements.size };
-	}
+	const uint32_t n = bindMemory(s.session, s.sessionMemory);
 	s.sessionMemoryCount = n;
-	if (vk.vkBindVideoSessionMemoryKHR(vk.device, s.session, n, binds) != VK_SUCCESS)
+	if (!n)
 		return false;
 	const uint32_t gw = p.caps.pictureAccessGranularity.width ?: 1, gh = p.caps.pictureAccessGranularity.height ?: 1;
 	const uint32_t iw = (width + gw - 1) / gw * gw, ih = (height + gh - 1) / gh * gh;
@@ -444,6 +469,226 @@ bool copyOut(Session &s, IOSurfaceRef surface, uint32_t x, uint32_t y, uint32_t 
 		src += row * s.height;
 	}
 	IOSurfaceUnlock(surface, 0, nullptr);
+	return true;
+}
+
+bool encodeAvailable() { return available() && vk.encodeQueue; }
+
+bool queryEncodeProfile(Profile &p, const void *codec, VkVideoCodecOperationFlagBitsKHR op, void *codecCaps) {
+	if (!encodeAvailable())
+		return false;
+	const VkVideoComponentBitDepthFlagBitsKHR depth = VK_VIDEO_COMPONENT_BIT_DEPTH_8_BIT_KHR;
+	p.info = { VK_STRUCTURE_TYPE_VIDEO_PROFILE_INFO_KHR, codec, op, VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR, depth, depth };
+	p.list = { VK_STRUCTURE_TYPE_VIDEO_PROFILE_LIST_INFO_KHR, nullptr, 1, &p.info };
+	p.format = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
+	p.bytes = 1;
+	p.encodeCaps = { VK_STRUCTURE_TYPE_VIDEO_ENCODE_CAPABILITIES_KHR, codecCaps };
+	p.caps = { VK_STRUCTURE_TYPE_VIDEO_CAPABILITIES_KHR, &p.encodeCaps };
+	const VkResult r = vk.vkGetPhysicalDeviceVideoCapabilitiesKHR(vk.gpu, &p.info, &p.caps);
+	p.caps.pNext = nullptr;
+	p.encodeCaps.pNext = nullptr;
+	p.ok = r == VK_SUCCESS;
+	VKV_LOG("video: encode codec 0x%x: %d: max %ux%u, %u DPB slots, %u references, granularity %ux%u, rate control modes 0x%x, "
+	        "%u quality levels, feedback 0x%x", op, r, p.caps.maxCodedExtent.width, p.caps.maxCodedExtent.height, p.caps.maxDpbSlots,
+	        p.caps.maxActiveReferencePictures, p.encodeCaps.encodeInputPictureGranularity.width,
+	        p.encodeCaps.encodeInputPictureGranularity.height, p.encodeCaps.rateControlModes, p.encodeCaps.maxQualityLevels,
+	        p.encodeCaps.supportedEncodeFeedbackFlags);
+	return p.ok;
+}
+
+bool create(Encoder &e, const Profile &p, uint32_t width, uint32_t height, uint32_t slots, const void *rateControl) {
+	e.profile = &p;
+	e.rateControl = rateControl;
+	const VkExtent2D g = p.encodeCaps.encodeInputPictureGranularity, a = p.caps.pictureAccessGranularity;
+	const uint32_t gw = std::max({ g.width, a.width, 1u }), gh = std::max({ g.height, a.height, 1u });
+	e.width = (width + gw - 1) / gw * gw;
+	e.height = (height + gh - 1) / gh * gh;
+	e.slots = std::min(slots, p.caps.maxDpbSlots);
+	VkVideoSessionCreateInfoKHR si { VK_STRUCTURE_TYPE_VIDEO_SESSION_CREATE_INFO_KHR, nullptr, vk.encodeFamily, 0, &p.info, p.format,
+		                             { e.width, e.height }, p.format, e.slots, std::min(p.caps.maxActiveReferencePictures, e.slots - 1),
+		                             &p.caps.stdHeaderVersion };
+	if (VkResult r = vk.vkCreateVideoSessionKHR(vk.device, &si, nullptr, &e.session); r != VK_SUCCESS) {
+		VKV_LOG("video: encode session %ux%u: %d", e.width, e.height, r);
+		return false;
+	}
+	const uint32_t n = bindMemory(e.session, e.sessionMemory);
+	e.sessionMemoryCount = n;
+	if (!n)
+		return false;
+	VkQueryPoolVideoEncodeFeedbackCreateInfoKHR fb { VK_STRUCTURE_TYPE_QUERY_POOL_VIDEO_ENCODE_FEEDBACK_CREATE_INFO_KHR, &p.info,
+		VK_VIDEO_ENCODE_FEEDBACK_BITSTREAM_BUFFER_OFFSET_BIT_KHR | VK_VIDEO_ENCODE_FEEDBACK_BITSTREAM_BYTES_WRITTEN_BIT_KHR };
+	VkQueryPoolCreateInfo qi { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, &fb, 0, VK_QUERY_TYPE_VIDEO_ENCODE_FEEDBACK_KHR, 1, 0 };
+	const VkDeviceSize frame = VkDeviceSize(e.width) * e.height * 3 / 2;
+	e.dpb = makeImage(p, e.width, e.height, e.slots, VK_IMAGE_USAGE_VIDEO_ENCODE_DPB_BIT_KHR, e.dpbMemory, e.dpbView, vk.encodeFamily);
+	e.src = makeImage(p, e.width, e.height, 1, VK_IMAGE_USAGE_VIDEO_ENCODE_SRC_BIT_KHR | VK_IMAGE_USAGE_TRANSFER_DST_BIT, e.srcMemory,
+	                  e.srcView, vk.encodeFamily);
+	if (!e.dpb || !e.src || vk.vkCreateQueryPool(vk.device, &qi, nullptr, &e.feedback) != VK_SUCCESS ||
+	    !makeBuffer(e.bits, std::max<VkDeviceSize>(frame * 2, 4 << 20), VK_BUFFER_USAGE_VIDEO_ENCODE_DST_BIT_KHR, &p.list) ||
+	    !makeBuffer(e.upload, frame, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, nullptr) ||
+	    !makeCommands(vk.encodeFamily, e.encodePool, e.encodeCmd) || !makeCommands(vk.copyFamily, e.copyPool, e.copyCmd)) {
+		VKV_LOG("video: encode images, buffers, query or command buffers for %ux%u failed", e.width, e.height);
+		return false;
+	}
+	VKV_LOG("video: encode session %ux%u (coded %ux%u), %u slots, %u memory bindings", width, height, e.width, e.height, e.slots, n);
+	return true;
+}
+
+void destroy(Encoder &e) {
+	if (!vk.device)
+		return;
+	if (e.parameters)
+		vk.vkDestroyVideoSessionParametersKHR(vk.device, e.parameters, nullptr);
+	if (e.session)
+		vk.vkDestroyVideoSessionKHR(vk.device, e.session, nullptr);
+	for (uint32_t i = 0; i < e.sessionMemoryCount; i++)
+		vk.vkFreeMemory(vk.device, e.sessionMemory[i], nullptr);
+	for (VkImageView v : { e.dpbView, e.srcView })
+		if (v)
+			vk.vkDestroyImageView(vk.device, v, nullptr);
+	for (VkImage i : { e.dpb, e.src })
+		if (i)
+			vk.vkDestroyImage(vk.device, i, nullptr);
+	for (VkDeviceMemory m : { e.dpbMemory, e.srcMemory })
+		if (m)
+			vk.vkFreeMemory(vk.device, m, nullptr);
+	if (e.feedback)
+		vk.vkDestroyQueryPool(vk.device, e.feedback, nullptr);
+	freeBuffer(e.bits);
+	freeBuffer(e.upload);
+	for (VkCommandPool pool : { e.encodePool, e.copyPool })
+		if (pool)
+			vk.vkDestroyCommandPool(vk.device, pool, nullptr);
+	e = Encoder {};
+}
+
+bool setParameters(Encoder &e, const void *codecCreateInfo) {
+	VkVideoSessionParametersCreateInfoKHR ci { VK_STRUCTURE_TYPE_VIDEO_SESSION_PARAMETERS_CREATE_INFO_KHR, codecCreateInfo, 0,
+		                                       VK_NULL_HANDLE, e.session };
+	if (e.parameters)
+		vk.vkDestroyVideoSessionParametersKHR(vk.device, e.parameters, nullptr);
+	e.parameters = VK_NULL_HANDLE;
+	if (VkResult r = vk.vkCreateVideoSessionParametersKHR(vk.device, &ci, nullptr, &e.parameters); r != VK_SUCCESS) {
+		VKV_LOG("video: encode session parameters: %d", r);
+		return false;
+	}
+	return true;
+}
+
+bool parameterBytes(Encoder &e, const void *codecGetInfo, std::vector<uint8_t> &out) {
+	VkVideoEncodeSessionParametersGetInfoKHR gi { VK_STRUCTURE_TYPE_VIDEO_ENCODE_SESSION_PARAMETERS_GET_INFO_KHR, codecGetInfo, e.parameters };
+	size_t size = 0;
+	if (vk.vkGetEncodedVideoSessionParametersKHR(vk.device, &gi, nullptr, &size, nullptr) != VK_SUCCESS || !size)
+		return false;
+	out.resize(size);
+	if (VkResult r = vk.vkGetEncodedVideoSessionParametersKHR(vk.device, &gi, nullptr, &size, out.data()); r != VK_SUCCESS) {
+		VKV_LOG("video: encoded parameters: %d", r);
+		return false;
+	}
+	out.resize(size);
+	return true;
+}
+
+bool encode(Encoder &e, IOSurfaceRef surface, const void *codecPicture, Slot setup, const Slot *refs, uint32_t refCount,
+            std::vector<uint8_t> &out) {
+	// The source into the upload buffer, tightly (luma rows, then the interleaved chroma rows), the coded size's padding repeated from
+	// the picture's last row and column; then into the source image on the copy queue.
+	if (IOSurfaceGetPlaneCount(surface) != 2 || IOSurfaceGetBytesPerElementOfPlane(surface, 0) != 1) {
+		VKV_LOG("video: encode source: %zu planes, %zu bytes a sample", IOSurfaceGetPlaneCount(surface),
+		        IOSurfaceGetBytesPerElementOfPlane(surface, 0));
+		return false;
+	}
+	IOSurfaceLock(surface, kIOSurfaceLockReadOnly, nullptr);
+	auto *dst = static_cast<uint8_t *>(e.upload.map);
+	for (size_t plane = 0; plane < 2; plane++) {
+		const auto *base = static_cast<const uint8_t *>(IOSurfaceGetBaseAddressOfPlane(surface, plane));
+		const size_t stride = IOSurfaceGetBytesPerRowOfPlane(surface, plane), rows = IOSurfaceGetHeightOfPlane(surface, plane);
+		const size_t rowBytes = std::min(IOSurfaceGetWidthOfPlane(surface, plane) * (plane ? 2 : 1), size_t(e.width));
+		const size_t codedRows = plane ? e.height / 2 : e.height;
+		for (size_t r = 0; r < codedRows; r++) {
+			uint8_t *row = dst + r * e.width;
+			if (r < rows) {
+				memcpy(row, base + r * stride, rowBytes);
+				for (size_t x = rowBytes; x < e.width; x++)
+					row[x] = row[x - (plane ? 2 : 1)];
+			} else {
+				memcpy(row, row - e.width, e.width);
+			}
+		}
+		dst += size_t(e.width) * codedRows;
+	}
+	IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, nullptr);
+	begin(e.copyCmd);
+	barrier(e.copyCmd, e.src, 1, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT,
+	        VK_ACCESS_2_TRANSFER_WRITE_BIT);
+	const VkBufferImageCopy regions[2] {
+		{ 0, 0, 0, { VK_IMAGE_ASPECT_PLANE_0_BIT, 0, 0, 1 }, {}, { e.width, e.height, 1 } },
+		{ VkDeviceSize(e.width) * e.height, 0, 0, { VK_IMAGE_ASPECT_PLANE_1_BIT, 0, 0, 1 }, {}, { e.width / 2, e.height / 2, 1 } },
+	};
+	vk.vkCmdCopyBufferToImage(e.copyCmd, e.upload.buffer, e.src, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 2, regions);
+	barrier(e.copyCmd, e.src, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_VIDEO_ENCODE_SRC_KHR,
+	        VK_PIPELINE_STAGE_2_VIDEO_ENCODE_BIT_KHR, VK_ACCESS_2_VIDEO_ENCODE_READ_BIT_KHR);
+	if (!run(e.copyCmd, vk.copyQueue)) {
+		VKV_LOG("video: encode upload failed");
+		return false;
+	}
+
+	constexpr uint32_t kMax = 32;
+	if (refCount + 1 > kMax || setup.index >= int32_t(e.slots))
+		return false;
+	VkVideoPictureResourceInfoKHR resources[kMax] {};
+	VkVideoReferenceSlotInfoKHR slots[kMax] {};
+	for (uint32_t i = 0; i < refCount; i++) {
+		resources[i] = { VK_STRUCTURE_TYPE_VIDEO_PICTURE_RESOURCE_INFO_KHR, nullptr, {}, { e.width, e.height }, uint32_t(refs[i].index),
+			             e.dpbView };
+		slots[i] = { VK_STRUCTURE_TYPE_VIDEO_REFERENCE_SLOT_INFO_KHR, refs[i].codecInfo, refs[i].index, &resources[i] };
+	}
+	VkVideoReferenceSlotInfoKHR setupSlot {};
+	const bool keep = setup.index >= 0;
+	if (keep) {
+		resources[refCount] = { VK_STRUCTURE_TYPE_VIDEO_PICTURE_RESOURCE_INFO_KHR, nullptr, {}, { e.width, e.height }, uint32_t(setup.index),
+			                    e.dpbView };
+		setupSlot = { VK_STRUCTURE_TYPE_VIDEO_REFERENCE_SLOT_INFO_KHR, setup.codecInfo, setup.index, &resources[refCount] };
+		slots[refCount] = setupSlot;
+		slots[refCount].slotIndex = -1;
+	}
+	begin(e.encodeCmd);
+	if (!e.started)
+		barrier(e.encodeCmd, e.dpb, e.slots, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_VIDEO_ENCODE_DPB_KHR,
+		        VK_PIPELINE_STAGE_2_VIDEO_ENCODE_BIT_KHR, VK_ACCESS_2_VIDEO_ENCODE_READ_BIT_KHR | VK_ACCESS_2_VIDEO_ENCODE_WRITE_BIT_KHR);
+	vk.vkCmdResetQueryPool(e.encodeCmd, e.feedback, 0, 1);
+	// The rate control state: set with the first picture (after the reset that starts the session), named in every later one.
+	VkVideoBeginCodingInfoKHR bci { VK_STRUCTURE_TYPE_VIDEO_BEGIN_CODING_INFO_KHR, e.started ? e.rateControl : nullptr, 0, e.session,
+		                            e.parameters, refCount + (keep ? 1 : 0), slots };
+	vk.vkCmdBeginVideoCodingKHR(e.encodeCmd, &bci);
+	if (!e.started) {
+		VkVideoEncodeQualityLevelInfoKHR quality { VK_STRUCTURE_TYPE_VIDEO_ENCODE_QUALITY_LEVEL_INFO_KHR, e.rateControl, e.qualityLevel };
+		VkVideoCodingControlInfoKHR control { VK_STRUCTURE_TYPE_VIDEO_CODING_CONTROL_INFO_KHR, &quality,
+			VK_VIDEO_CODING_CONTROL_RESET_BIT_KHR | VK_VIDEO_CODING_CONTROL_ENCODE_QUALITY_LEVEL_BIT_KHR |
+			(e.rateControl ? VK_VIDEO_CODING_CONTROL_ENCODE_RATE_CONTROL_BIT_KHR : 0u) };
+		vk.vkCmdControlVideoCodingKHR(e.encodeCmd, &control);
+	}
+	vk.vkCmdBeginQuery(e.encodeCmd, e.feedback, 0, 0);
+	VkVideoEncodeInfoKHR info { VK_STRUCTURE_TYPE_VIDEO_ENCODE_INFO_KHR, codecPicture, 0, e.bits.buffer, 0, e.bits.size,
+		                        { VK_STRUCTURE_TYPE_VIDEO_PICTURE_RESOURCE_INFO_KHR, nullptr, {}, { e.width, e.height }, 0, e.srcView },
+		                        keep ? &setupSlot : nullptr, refCount, slots, 0 };
+	vk.vkCmdEncodeVideoKHR(e.encodeCmd, &info);
+	vk.vkCmdEndQuery(e.encodeCmd, e.feedback, 0);
+	VkVideoEndCodingInfoKHR eci { VK_STRUCTURE_TYPE_VIDEO_END_CODING_INFO_KHR };
+	vk.vkCmdEndVideoCodingKHR(e.encodeCmd, &eci);
+	if (!run(e.encodeCmd, vk.encodeQueue)) {
+		VKV_LOG("video: encode submission failed");
+		return false;
+	}
+	e.started = true;
+	struct { uint32_t offset, bytes; int32_t status; } result {};
+	if (VkResult r = vk.vkGetQueryPoolResults(vk.device, e.feedback, 0, 1, sizeof(result), &result, sizeof(result),
+	                                          VK_QUERY_RESULT_WAIT_BIT | VK_QUERY_RESULT_WITH_STATUS_BIT_KHR);
+	    r != VK_SUCCESS || result.status <= 0 || uint64_t(result.offset) + result.bytes > e.bits.size) {
+		VKV_LOG("video: encode feedback %d: offset %u, %u bytes, status %d", r, result.offset, result.bytes, result.status);
+		return false;
+	}
+	const auto *bits = static_cast<const uint8_t *>(e.bits.map) + result.offset;
+	out.assign(bits, bits + result.bytes);
 	return true;
 }
 

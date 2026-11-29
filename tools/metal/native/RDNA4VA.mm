@@ -1,16 +1,18 @@
 // The VA driver half of the driver bundle (docs/vcn-plan.md route 3, docs/avd-interface.md): AppleGVA opens this binary as the
 // accelerator's IODVDBundleName and calls its AVD_CreateAVDAccelerator / AVD_DestroyAVDAccelerator, the pair AMD's and Intel's VA
-// drivers export. Stage 2 of reading the interface: Create answers as AMD's does (the accelerator's function table, a capability
-// list with one VCN engine and HEVC decode); every function of the table logs its arguments (os_log "rdna4va") and succeeds
-// without doing anything, to see what AppleGVA calls with what.
+// drivers export. Create answers as AMD's does (the accelerator's function table, a capability list with the VCN engine and its
+// functions); the driver decodes HEVC, VP9 and H.264 and encodes H.264 on the card through RADV (RDNA4VAHevc.mm, RDNA4VP9Decoder.mm,
+// RDNA4VAH264.mm, RDNA4Encoder.mm). The first calls of each table function are logged (os_log "rdna4va").
 #import <Foundation/Foundation.h>
 #import <IOSurface/IOSurface.h>
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
+#include "RDNA4Encoder.h"
 #include "RDNA4VP9Decoder.h"
 
 #include <IOKit/IOKitLib.h>
 #include <dlfcn.h>
+#include <algorithm>
 #include <atomic>
 #include <initializer_list>
 #include <memory>
@@ -114,9 +116,9 @@ constexpr uint32_t fourcc(const char *s) { return uint32_t(s[0]) << 24 | uint32_
 constexpr uint64_t kBandwidth = 7680ull * 4320 * 60;   // ponytail: AMD's per-chip number; 8K60 in pixels a second until its unit is read
 
 Engine engine, engine0;
-Function hevc, vp9, h264, h264Buddy, h264Conversion, h264Post;
+Function hevc, vp9, h264, h264Buddy, h264Conversion, h264Post, encH264, encHevc, encHevc10;
 Engine *engineList[2] = { &engine, &engine0 };
-Function *functionList[6] = { &hevc, &vp9, &h264, &h264Buddy, &h264Conversion, &h264Post };
+Function *functionList[9] = { &hevc, &vp9, &h264, &h264Buddy, &h264Conversion, &h264Post, &encH264, &encHevc, &encHevc10 };
 Capabilities capabilities;
 
 // A function on the VCN engine: `in` in (the bitstream, 'rawb', for a decoder), the given surface formats out, each with the word
@@ -166,10 +168,15 @@ void fillCapabilities() {
 	// output and whose outputs give the format asked for (stripped code at 0x7ffa0c5b3488 and 0x7ffa0c5b385c), else
 	// "ctx_info.error = d" (2026-11-29).
 	h264Post = decodeFunction(2, 0x10, { "NV12", "420v", "420f", "2vuy" }, "NV12", 5);
+	// Encoders: kind 0x20 (AMD's ScheduleCommand sends it to EncodePicture), sub-kinds 0x20, 0x800 and 0x1000 (AMD's entries 24 to
+	// 26: NV12 in, 'rawb' out, no buddy). VideoToolbox's H.264 (GVA) encoder takes 0x800.
+	encH264 = decodeFunction(0x20, 0x20, { "rawb" }, "NV12");
+	encHevc = decodeFunction(0x20, 0x800, { "rawb" }, "NV12");
+	encHevc10 = decodeFunction(0x20, 0x1000, { "rawb" }, "NV12");
 	capabilities = Capabilities {};
 	capabilities.engineCount = 2;
 	capabilities.engines = engineList;
-	capabilities.functionCount = 6;
+	capabilities.functionCount = 9;
 	capabilities.functions = functionList;
 	capabilities.units[0] = kBandwidth / 0x5a000;
 }
@@ -194,7 +201,7 @@ struct BitstreamPoolInfo { uint32_t kind, pad0, bytes, fourcc, unknown, count; v
 struct BitstreamPool { uint32_t bytes, count; void *buffers[32]; };
 // A driver, as CreateDriver hands it out: one per AppleGVA session, each with its own bitstream pools (CMPhoto's HEIC tiles open many
 // sessions at once: with pools shared, a new session freed the buffers another was writing into, 2026-11-29).
-struct Driver { BitstreamPool pools[2]; };
+struct Driver { BitstreamPool pools[2], pixelPool; };
 
 void freePool(BitstreamPool &pool) {
 	for (uint32_t i = 0; i < pool.count; i++)
@@ -248,7 +255,8 @@ uint64_t getDriverParameters(uint64_t listAddress) {
 struct ContextInfo { uint32_t count, pad; void **functions; void **contexts; };
 struct ContextInit { ContextInfo *info; void *capabilities; };
 // sub: the function's sub-kind (codec); decoder: HEVC's (RDNA4VAHevc.mm), vp9: VP9's.
-struct Context { uint32_t width, height, at18, at10; void *decoder; uint64_t sub; std::unique_ptr<vp9::Decoder> vp9; void *h264 = nullptr; };
+struct Context { uint32_t width, height, at18, at10; void *decoder; uint64_t sub; std::unique_ptr<vp9::Decoder> vp9; void *h264 = nullptr;
+                 bool encode = false; std::unique_ptr<enc::Encoder> encoder; };
 
 uint64_t createContexts(uint64_t initAddress) {
 	auto *init = reinterpret_cast<ContextInit *>(initAddress);
@@ -268,12 +276,14 @@ uint64_t createContexts(uint64_t initAddress) {
 		auto *c = new Context { *reinterpret_cast<const uint32_t *>(f + 0x20), *reinterpret_cast<const uint32_t *>(f + 0x24),
 		                        *reinterpret_cast<const uint32_t *>(f + 0x18), *reinterpret_cast<const uint32_t *>(f + 0x10),
 		                        nullptr, *reinterpret_cast<const uint64_t *>(f + 8) };
-		if (c->sub == hevc.sub)
+		const uint32_t kind = *reinterpret_cast<const uint32_t *>(f);
+		if (kind == 1 && c->sub == hevc.sub)
 			c->decoder = hevcDecoderCreate();
-		if (c->sub == vp9.sub)
+		if (kind == 1 && c->sub == vp9.sub)
 			c->vp9 = std::make_unique<vp9::Decoder>(c->width, c->height);
-		if (c->sub == h264.sub)
+		if (kind == 1 && c->sub == h264.sub)
 			c->h264 = h264VaCreate();
+		c->encode = kind == 0x20;
 		os_log_error(va_log(), "rdna4va: context %u: sub-kind 0x%llx, %ux%u (0x18 %u, 0x10 %u)", i, c->sub, c->width, c->height,
 		             c->at18, c->at10);
 		info->contexts[i] = c;
@@ -305,6 +315,21 @@ uint64_t getContextParameters(uint64_t address) {
 	return 0;
 }
 
+// Encode configuration (kind 0x20; AMD hands each to its encoder's configure(id, value)): ids 4 and 5 at the start of a session,
+// not read yet. What the encoder needs comes with each picture (encodePicture).
+uint64_t setContextParameters(uint64_t address) {
+	auto *list = reinterpret_cast<ContextParamList *>(address);
+	if (!list || !list->params)
+		return 5;
+	for (uint32_t i = 0; i < list->count; i++) {
+		const ContextParam &p = list->params[i];
+		if (p.kind != 0x20)
+			continue;
+		os_log_error(va_log(), "rdna4va: encode parameter %u (sub-kind 0x%llx)", p.id, p.sub);
+	}
+	return 0;
+}
+
 // AVD_DriverBitstreamBufferRequirementInfo (AMD: AvdVAInterface::GetBitstreamBufferInfo): the function's kind at 0 (its sub-kind
 // at 4, engine at 8), a flag at 0xc AMD refuses (1), the buffer's size at 0x10 and fourcc at 0x14; out: AMD's alignments, 64 and
 // 128 at 0x1c, 0 and 128 at 0x2c for decode and encode. HEVC does not ask.
@@ -312,7 +337,7 @@ uint64_t getBitstreamBufferInfo(uint64_t address) {
 	auto *r = reinterpret_cast<uint32_t *>(address);
 	if (!r)
 		return 5;
-	if ((r[0] != 1 && r[0] != 2 && r[0] != 0x80) || r[3] == 1)
+	if ((r[0] != 1 && r[0] != 2 && r[0] != 0x80 && r[0] != 0x20) || r[3] == 1)
 		return 1;
 	r[0x1c / 4] = 64;
 	r[0x20 / 4] = 128;
@@ -340,6 +365,12 @@ uint64_t deleteContexts(uint64_t address) {
 	return 0;
 }
 
+uint32_t word32(const uint8_t *p, uint32_t at) {
+	uint32_t v;
+	memcpy(&v, p + at, 4);
+	return v;
+}
+
 // A word at `p`, or 0 where nothing is mapped (for walking AppleGVA's structures).
 uint64_t readWord(uint64_t p) {
 	uint64_t v = 0;
@@ -357,6 +388,72 @@ struct CmdList { uint32_t count, pad; uint8_t **commands; };
 struct RefConList { uint32_t count, pad; void **refcons; };
 uint32_t refconSerial;
 
+// Whether `p` is an IOSurface object: its class (the isa, without the pointer-authentication and tag bits) that of one made here.
+bool isSurface(uint64_t p) {
+	static const uint64_t surfaceClass = [] {
+		NSDictionary *props = @{ (id)kIOSurfaceWidth: @16, (id)kIOSurfaceHeight: @16, (id)kIOSurfaceBytesPerElement: @4 };
+		IOSurfaceRef s = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+		const uint64_t c = s ? *reinterpret_cast<const uint64_t *>(s) & 0x00007ffffffffff8ull : 0;
+		if (s)
+			CFRelease(s);
+		return c;
+	}();
+	return surfaceClass && (readWord(p) & 0x00007ffffffffff8ull) == surfaceClass;
+}
+
+// One encode command (kind 0x20, docs/avd-interface.md "Encode"): the source picture at data +0x20, its POC at +0x18 (0: an IDR
+// picture). The output is a ring (AppleGVA's Branch_Encoder1_AMD2::outputFrame): data +0 {kind, +4 the bitstream buffer's index,
+// +8 its size, +0xc the read offset, +0x10 the write offset the driver moves past the picture}, and the picture's size in bits at
+// +0x6c of the status block data +0x330 points to.
+void encodePicture(Driver *driver, Context *c, uint8_t *data) {
+	// (a picture not encoded reports 0 bits: AppleGVA then fails the frame, "byte_count = 0", instead of sending stale bytes)
+	const uint64_t status = data ? readWord(reinterpret_cast<uint64_t>(data) + 0x330) : 0;
+	if (status)
+		*reinterpret_cast<uint32_t *>(status + 0x6c) = 0;
+	const uint64_t source = data ? readWord(reinterpret_cast<uint64_t>(data) + 0x20) : 0;
+	IOSurfaceRef surface = isSurface(source) ? reinterpret_cast<IOSurfaceRef>(source) : nullptr;
+	BitstreamPool *pool = driver ? &driver->pools[0] : nullptr;
+	if (!surface || !pool || !pool->count) {
+		os_log_error(va_log(), "rdna4va: encode: no source surface (0x%llx) or bitstream buffer", source);
+		return;
+	}
+	if (!c->encoder) {   // (the source's size: the context's is rounded up to whole macroblocks, 1920x1088 for 1080p)
+		enc::Config config;
+		config.hevc = c->sub != 0x800;
+		config.width = static_cast<uint32_t>(IOSurfaceGetWidth(surface));
+		config.height = static_cast<uint32_t>(IOSurfaceGetHeight(surface));
+		config.keyInterval = 0;   // (AppleGVA's own choice: POC 0)
+		c->encoder = std::make_unique<enc::Encoder>(config);
+	}
+	const bool key = *reinterpret_cast<const uint32_t *>(data + 0x18) == 0;
+	std::vector<uint8_t> out;
+	bool wasKey = false;
+	// The QP AppleGVA's own rate control chose for the picture (+0x10 of the block data +0x328 points to: 20 without a bitrate, 39
+	// at 1 Mbit/s for 720p; Branch_Encoder1_AMD2 reads it there too).
+	const uint64_t rate = readWord(reinterpret_cast<uint64_t>(data) + 0x328);
+	const int qp = rate ? static_cast<int>(readWord(rate + 0x10) & 0xffffffff) : -1;
+	if (!c->encoder->ready() || !c->encoder->encode(surface, key, out, wasKey, qp)) {
+		os_log_error(va_log(), "rdna4va: encode: picture not encoded (%zu bytes)", out.size());
+		return;
+	}
+	const uint32_t index = word32(data, 4), ring = word32(data, 8), read = word32(data, 0xc);
+	if (index >= pool->count || !ring || ring > pool->bytes || read >= ring || out.size() >= ring || !status) {
+		os_log_error(va_log(), "rdna4va: encode: ring %u of %u bytes, read at %u, status %llx: %zu bytes not placed", index, ring, read,
+		             status, out.size());
+		return;
+	}
+	auto *buffer = static_cast<uint8_t *>(pool->buffers[index]);
+	const size_t first = std::min<size_t>(out.size(), ring - read);
+	memcpy(buffer + read, out.data(), first);
+	memcpy(buffer, out.data() + first, out.size() - first);
+	*reinterpret_cast<uint32_t *>(data + 0x10) = static_cast<uint32_t>((read + out.size()) % ring);
+	*reinterpret_cast<uint32_t *>(status + 0x6c) = static_cast<uint32_t>(out.size() * 8);
+	if (refconSerial < 6)
+		os_log_error(va_log(), "rdna4va: encode: surface %u (%zux%zu), POC %u, QP %d: %zu bytes%{public}s", IOSurfaceGetID(surface),
+		             IOSurfaceGetWidth(surface), IOSurfaceGetHeight(surface), *reinterpret_cast<const uint32_t *>(data + 0x18), qp,
+		             out.size(), wasKey ? ", IDR" : "");
+}
+
 // Each command decoded before this returns: its refcon then says done (1) to QueryAVDCommandStatus.
 uint64_t scheduleCommands(Driver *driver, uint64_t listAddress, uint64_t refconsAddress) {
 	auto *list = reinterpret_cast<CmdList *>(listAddress);
@@ -367,6 +464,11 @@ uint64_t scheduleCommands(Driver *driver, uint64_t listAddress, uint64_t refcons
 		uint8_t *cmd = list->commands[i];
 		auto *context = *reinterpret_cast<Context **>(cmd + 0x18);
 		const auto *data = *reinterpret_cast<const uint8_t **>(cmd + 0x20);
+		if (context && context->encode) {
+			encodePicture(driver, context, const_cast<uint8_t *>(data));
+			refcons->refcons[i] = reinterpret_cast<void *>(static_cast<uintptr_t>(++refconSerial));
+			continue;
+		}
 		// H.264 (VideoToolbox's GVA decoder): each picture comes as the decoder's command (kind 1) and its buddy's (kind 0x10, the same
 		// output surface): the first decodes, the second has nothing left to do. The output: command +0x30 -> +0x20 -> +0x10; the
 		// slices: the driver's bitstream buffer (docs/avd-interface.md "H.264").
@@ -431,6 +533,32 @@ uint64_t queryStatus(uint64_t listAddress) {
 	return 0;
 }
 
+// AVD_DriverBufferPoolInfo (AMD: AvdVAContext::AllocatePixelBufferPool): the kind at 0 (AMD fills 0xe and 0x1b), width and height
+// at 8 and 0xc, the count at 0x10 (1 to 32), at 0x18 the entries, 0x38 bytes each, whose word at 0x30 points to where the driver
+// writes the buffer's CPU address; each buffer width x height bytes. VideoToolbox's H.264 (GVA) encoder asks for kind 0xe (its
+// per-macroblock QP maps, which AppleGVA writes) and crashed writing into a buffer never given (2026-11-29).
+uint64_t allocatePixelPool(Driver *driver, uint64_t infoAddress) {
+	auto *info = reinterpret_cast<const uint8_t *>(infoAddress);
+	if (!driver || !info)
+		return 5;
+	const uint32_t kind = word32(info, 0), width = word32(info, 8), height = word32(info, 0xc), count = word32(info, 0x10);
+	auto *entries = *reinterpret_cast<uint8_t *const *>(info + 0x18);
+	if (!entries || count < 1 || count > 32 || (kind != 0xe && kind != 0x1b))
+		return 5;
+	BitstreamPool &pool = driver->pixelPool;
+	freePool(pool);
+	pool = BitstreamPool { width * height, count, {} };
+	for (uint32_t i = 0; i < count; i++) {
+		void **where = *reinterpret_cast<void **const *>(entries + 0x38 * i + 0x30);
+		vm_address_t at = 0;
+		if (!where || vm_allocate(mach_task_self(), &at, pool.bytes, VM_FLAGS_ANYWHERE) != KERN_SUCCESS)
+			return 7;
+		pool.buffers[i] = *where = reinterpret_cast<void *>(at);
+	}
+	os_log_error(va_log(), "rdna4va: pixel pool (kind 0x%x): %u buffers of %ux%u", kind, count, width, height);
+	return 0;
+}
+
 uint64_t allocateBitstreamPool(Driver *driver, uint64_t infoAddress) {
 	auto *info = reinterpret_cast<BitstreamPoolInfo *>(infoAddress);
 	if (!driver || !info || !info->buffers || info->count < 1 || info->count > 32 || (info->kind && info->kind != 0x16 && info->kind != 5))
@@ -465,8 +593,13 @@ template <int N> uint64_t entry(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t 
 	if (N == 1 && driver) {   // DeleteDriver(driver)
 		for (BitstreamPool &pool : driver->pools)
 			freePool(pool);
+		freePool(driver->pixelPool);
 		delete driver;
 	}
+	if (N == 8)         // AllocatePixelBufferPool(driver, info)
+		return allocatePixelPool(driver, a1);
+	if (N == 9 && driver)   // FreePixelBufferPool(driver, kind)
+		freePool(driver->pixelPool);
 	if (N == 5)         // AllocateBitstreamBufferPool(driver, info)
 		return allocateBitstreamPool(driver, a1);
 	if (N == 6 && driver)   // FreeBitstreamBufferPool(driver, kind)
@@ -477,6 +610,8 @@ template <int N> uint64_t entry(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t 
 		return createContexts(a1);
 	if (N == 4)         // GetBitstreamBufferInfo(driver, requirements)
 		return getBitstreamBufferInfo(a1);
+	if (N == 12)        // SetContextParameter(driver, list)
+		return setContextParameters(a1);
 	if (N == 13)        // GetContextParameter(driver, list)
 		return getContextParameters(a1);
 	if (N == 3)         // DeleteContexts(driver, list)

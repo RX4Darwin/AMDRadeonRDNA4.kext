@@ -81,7 +81,7 @@ same as the functions' bandwidth), `uint32` 0 at 0x90.
 
 | Offset | What |
 |---|---|
-| 0x000 | `uint32` kind: 1 decode, 2 encode, 0x80 pixel processing, 0x10, 0x20, 0x200, 0x400 |
+| 0x000 | `uint32` kind: 1 decode, 0x20 encode, 2 video processing (deinterlace, dither, ...), 0x80 conversion, 0x10, 0x200, 0x400 |
 | 0x008 | `uint64` codec / sub-kind (decode: 0x2, 0x8 H.264, 0x10, 0x40, 0x200, 0x400 HEVC, 0x800 the 10-bit capable one, 0x1000000) |
 | 0x010 | `uint32` the engine type it runs on (VCN decode: 4) |
 | 0x018, 0x020 | `uint64` bandwidth, twice |
@@ -269,3 +269,44 @@ its data at +0x60):
 | decode data +0x278 | the picture's slice count |
 | decode data +0x280 -> | the first slice's NAL header: {1, 0, nal_ref_idc, nal_unit_type} |
 | decode data +0x288 -> | two arrays of pointers, one element per slice: the parsed slice headers from +0, from +0x800 each slice's {size with its 4-byte start code (22848 for a 22844-byte IDR slice), its header's length in bits}. The slices' data lie one after another from the bitstream buffer's start |
+
+## Encode (read 2026-11-29 on the rig; encoded by RDNA4Encoder.mm through RDNA4VA.mm)
+
+VideoToolbox's own H.264 encoder (`com.apple.videotoolbox.videoencoder.h264.gva`, inside VideoToolbox, run in VTEncoderXPCService)
+is listed as a hardware encoder when the accelerator carries `IOGVAH264EncodeCapabilities`; Apple's HEVC one
+(AppleGVAHEVCEncoder.bundle) wants `IOGVAHEVCEncode` and, separately, an IORegistry entry *named* one of AMD's or Intel's
+accelerator classes (Baffin to Navi 23, `IntelAccelerator`) carrying `IOGVACodec`, `IOGVAHEVCEncode` and `IOVARendererID`
+("[AppleGVAHEVC] Error: matching IOService failed" without one). Both run AppleGVA's encoder framework, whose AMD branch
+(`Branch_Encoder1_AMD2`) keeps its own reference handling and rate control: the driver encodes each picture as it is told.
+
+**Functions.** Kind 0x20 is encode (AMD's `AvdVAContext::ScheduleCommand` sends it to `EncodePicture`); AMD lists sub-kinds 0x20,
+0x800 and 0x1000 (entries 24 to 26 of its 41; NV12 in, `rawb` out, no buddy, engine 2 or 4). The H.264 encoder takes 0x800. Kind 2
+is video processing (AMD: deinterlace 0x20, dither 0x10, ...), not encode.
+
+**Session.** `CreateContexts` (kind 0x20, sub-kind, the size rounded up to whole macroblocks: 1920x1088 for 1080p; the source
+surface has the real size), then `AllocatePixelBufferPool` kind 0xe (three width x height byte
+buffers: AppleGVA's per-macroblock QP maps, which it writes; the info: kind 0, width 8, height 0xc, count 0x10, at 0x18 entries of
+0x38 bytes whose word at 0x30 points to where the driver puts each buffer's CPU address, as AMD's `AllocatePixelBufferPool` does;
+AppleGVA crashed writing a QP map into a pool never given), `SetContextParameter` ids 4 and 5 (not read yet), and one bitstream
+pool (kind 0x16, one buffer of width x height x 1.5 bytes). `GetDriverParameter` id 12 is asked; unanswered is fine.
+
+**Per picture** one command, kind 0x20, context at 0x18, the encode data at 0x20 (0x488 bytes, AppleGVA's per-frame record):
+
+| Encode data | What |
+|---|---|
+| +0x00 | the output ring: `uint32` pool kind (0x16), +4 the buffer's index in the pool, +8 the ring's size, +0xc the read offset (AppleGVA's), +0x10 the write offset (the driver's: past the picture) |
+| +0x18, +0x1c | the picture's POC (H.264: 2 x frames since the IDR picture; 0 for an IDR picture) |
+| +0x20 | the source `IOSurfaceRef` (NV12; AMD: `ProcessSrcBuff` reads it there) |
+| +0x2c | the source's index (0 to 2, AppleGVA's pool) |
+| +0x328 -> +0x10 | `uint32` the QP AppleGVA's rate control chose (20 without a bitrate; 39 at 1 Mbit/s for 720p) |
+| +0x330 -> | the status block: +0 flags (0x4004), +0x6c the picture's size in **bits** (the driver's), +0x3c read too (not set) |
+
+`Branch_Encoder1_AMD2::outputFrame` (stripped code at 0x7ffa0c609052 in the extracted AppleGVA) takes the picture from the ring
+between the read and the write offset (wrapping at its size), the size from the status block (`byte_count = 0` and `write_offset =
+read_offset` are its errors), and hands Annex B NAL units to VideoToolbox, which builds the format description from the parameter
+sets in the IDR picture's access unit. `QueryAVDCommandStatus` only reports done (AMD writes status and error there, nothing else).
+
+**HEVC.** AppleGVAHEVCEncoder does not load the VA driver through AppleGVA's `IODVDBundleName`: by the entry's `IOGVACodec` (a
+"Gen7" to "Gen95" Intel name, or one containing "AMD") it dlopens a fixed driver, `/Library/GPUBundles/<name>` before
+`/System/Library/Extensions/<name>` with `<name>` = `AMDRadeonVADriver2.bundle/Contents/MacOS/AMDRadeonVADriver2` for AMD,
+and looks up the AVD entry points there ("Encoder failed for all vendors" when that is AMD's own driver, which finds no AMD card).
