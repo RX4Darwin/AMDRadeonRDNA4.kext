@@ -702,6 +702,22 @@ public:
 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
 	void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
 	IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler) APPLE_KEXT_OVERRIDE;
+	// AppleGVAHEVCEncoder finds its accelerator by name (IOServiceNameMatching, one of AMD's and Intel's class names) and takes only
+	// the one that is the Metal device's own (acceleratorPort, for the MetalRegistryID VideoToolbox gives it): ours answers to Navi
+	// 21's too, keeping its own name. No kext matches that name (checked on the rig, Tahoe 26.6.2).
+	static constexpr const char *kGVAName = "AMDRadeonX6000_AMDNavi21GraphicsAccelerator";
+	bool compareName(OSString *name, OSString **matched = nullptr) const APPLE_KEXT_OVERRIDE
+	{
+		if (gvaName && name && name->isEqualTo(kGVAName)) {
+			if (matched) {
+				name->retain();
+				*matched = name;
+			}
+			return true;
+		}
+		return super::compareName(name, matched);
+	}
+	bool gvaName = false;   // rdna4-gva=1
 
 	// what every accelerator must have (IOGraphicsAccelerator2's pure virtuals). The family's start needs the device configured (the
 	// kext's own: nothing to do), the config (the family's defaults), an event machine (its init by the family), a display machine
@@ -1133,20 +1149,11 @@ int accelTo(int value)
 				gAccel->setProperty("IOGVAHEVCEncodeCapabilities", caps);
 				caps->release();
 			}
-			// AppleGVAHEVCEncoder looks for its accelerator by NAME, one of AMD's and Intel's accelerator classes (Baffin to Navi 23),
-			// and reads IOGVACodec, IOGVAHEVCEncode and IOVARendererID off that entry ("matching IOService failed" without one): a nub
-			// of Navi 21's name under ours carries them. No kext matches the name (checked on the rig, Tahoe 26.6.2).
-			if (IOService *nub = OSTypeAlloc(IOService)) {
-				if (nub->init()) {
-					nub->setName("AMDRadeonX6000_AMDNavi21GraphicsAccelerator");
-					nub->setProperty("IOGVACodec", "AMDVCN2");
-					nub->setProperty("IOGVAHEVCEncode", "1");
-					nub->setProperty("IOVARendererID", 0x01020000ull, 32);
-					if (nub->attach(gAccel))
-						nub->registerService();
-				}
-				nub->release();
-			}
+			// AppleGVAHEVCEncoder: the accelerator it finds by name (compareName) must carry IOGVACodec (with "AMD": it loads
+			// AMDRadeonVADriver2, an alias of our driver) and IOVARendererID itself; it reads them off that entry alone.
+			gAccel->gvaName = true;
+			gAccel->setProperty("IOGVACodec", "AMDVCN2");
+			gAccel->setProperty("IOVARendererID", 0x01020000ull, 32);
 			rdna4Log("AMDRadeonRDNA4: accel: AppleGVA keys published (rdna4-gva=1): HEVC decode, H.264 + HEVC encode through AMDRadeonRDNA4MTLDriver\n");
 		}
 		// The driver's own VideoToolbox decoders (route 4, tools/metal/native/RDNA4VTDecoder.mm): the Metal driver registers them in a
