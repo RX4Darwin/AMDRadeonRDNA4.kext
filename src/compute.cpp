@@ -1684,6 +1684,10 @@ bool RDNA4Compute::rlcSafeMode(bool enter) {
 // def = RREG32; data = (def & ~clear) | set; if (def != data) WREG32.
 void RDNA4Compute::gfxCgRmw(const GfxReg::Reg &r, const char *name, uint32_t clear, uint32_t set) {
 	const uint32_t def = rdGc(r);
+	if (def == kBad) {
+		CLOG("cg: %s read failed; leaving register unchanged", name);
+		return;
+	}
 	const uint32_t data = (def & ~clear) | set;
 	if (def != data)
 		wr(IpDiscovery::HwGc, r, data);
