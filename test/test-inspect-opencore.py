@@ -24,7 +24,12 @@ def run(path: Path) -> subprocess.CompletedProcess[str]:
 
 def main() -> None:
     sample = {
-        "NVRAM": {"Add": {"test-guid": {"boot-args": "-v keepsyms=1"}}},
+        "NVRAM": {
+            "Add": {
+                "test-guid": {"boot-args": "-v keepsyms=1"},
+                "malformed-guid": {"boot-args": {"private-token": "NESTED-SECRET-MUST-NOT-PRINT"}},
+            }
+        },
         "PlatformInfo": {
             "Generic": {
                 "SystemProductName": "MacPro7,1",
@@ -82,6 +87,7 @@ def main() -> None:
             "DO-NOT-PRINT-BOARD",
             "DO-NOT-PRINT-CHASSIS",
             "001122334455",
+            "NESTED-SECRET-MUST-NOT-PRINT",
         ):
             assert secret not in output, f"identity leaked: {secret}"
 
