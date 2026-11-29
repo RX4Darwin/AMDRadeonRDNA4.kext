@@ -223,6 +223,7 @@ struct Decoder {
 	StdVideoH265PictureParameterSet pps {};
 	StdVideoH265DecPicBufMgr dpbManager {};
 	StdVideoH265ProfileTierLevel tierLevel {};
+	StdVideoH265ScalingLists scalingLists {};
 	VkImage dpb = VK_NULL_HANDLE, out = VK_NULL_HANDLE;
 	VkDeviceMemory dpbMemory = VK_NULL_HANDLE, outMemory = VK_NULL_HANDLE;
 	VkImageView dpbView = VK_NULL_HANDLE, outView = VK_NULL_HANDLE;
@@ -308,6 +309,33 @@ bool setUp(Decoder &d, const Profile &p, uint32_t width, uint32_t height) {
 	return true;
 }
 
+// The scaling lists AppleGVA parsed (the PPS's at +0x100 when its +0xfc says it has them, else the SPS's at +0x1158; AMD's
+// setupScalingListBuffer): 32-bit values in raster order, 4x4 at +0xac, 8x8 at +0x6ac, 16x16 at +0xcac (six lists of 0x100 bytes
+// each), 32x32 at +0x12ac (two), the DC values at +0x18ac (six) and +0x18c4 (two). Vulkan, as VCN, wants each list in up-right
+// diagonal order (the order AMD's tables give). False when the lists are all zero (none parsed).
+bool readScalingLists(const uint8_t *l, StdVideoH265ScalingLists &out) {
+	static const uint8_t diag4[16] = { 0, 4, 1, 8, 5, 2, 12, 9, 6, 3, 13, 10, 7, 14, 11, 15 };
+	static const uint8_t diag8[64] = { 0, 8, 1, 16, 9, 2, 24, 17, 10, 3, 32, 25, 18, 11, 4, 40, 33, 26, 19, 12, 5, 48, 41, 34, 27, 20,
+		                               13, 6, 56, 49, 42, 35, 28, 21, 14, 7, 57, 50, 43, 36, 29, 22, 15, 58, 51, 44, 37, 30, 23, 59, 52,
+		                               45, 38, 31, 60, 53, 46, 39, 61, 54, 47, 62, 55, 63 };
+	uint32_t any = 0;
+	for (int m = 0; m < 6; m++) {
+		for (int k = 0; k < 16; k++)
+			any |= out.ScalingList4x4[m][k] = uint8_t(w(l, 0xac + 0x100 * m + 4 * diag4[k]));
+		for (int k = 0; k < 64; k++) {
+			any |= out.ScalingList8x8[m][k] = uint8_t(w(l, 0x6ac + 0x100 * m + 4 * diag8[k]));
+			any |= out.ScalingList16x16[m][k] = uint8_t(w(l, 0xcac + 0x100 * m + 4 * diag8[k]));
+		}
+		out.ScalingListDCCoef16x16[m] = uint8_t(w(l, 0x18ac + 4 * m));
+	}
+	for (int m = 0; m < 2; m++) {
+		for (int k = 0; k < 64; k++)
+			any |= out.ScalingList32x32[m][k] = uint8_t(w(l, 0x12ac + 0x100 * m + 4 * diag8[k]));
+		out.ScalingListDCCoef32x32[m] = uint8_t(w(l, 0x18c4 + 4 * m));
+	}
+	return any != 0;
+}
+
 // AppleGVA's parsed SPS and PPS as Vulkan's (one of each, id 0); the session's parameters made again when they change.
 bool updateParameters(Decoder &d, const uint8_t *s, const uint8_t *p) {
 	StdVideoH265SequenceParameterSet sps {};
@@ -385,12 +413,17 @@ bool updateParameters(Decoder &d, const uint8_t *s, const uint8_t *p) {
 
 	sps.pProfileTierLevel = &d.tierLevel;   // (as d.sps has them, for the comparison)
 	sps.pDecPicBufMgr = &d.dpbManager;
-	if (d.parameters && !memcmp(&sps, &d.sps, sizeof(sps)) && !memcmp(&pps, &d.pps, sizeof(pps)) &&
+	StdVideoH265ScalingLists lists {};
+	if (sps.flags.scaling_list_enabled_flag && readScalingLists(b(p, 0xfc) ? p + 0x100 : s + 0x1158, lists)) {
+		pps.flags.pps_scaling_list_data_present_flag = 1;   // (Vulkan takes the PPS's lists before anything else)
+		pps.pScalingLists = &d.scalingLists;
+	}
+	if (d.parameters && !memcmp(&lists, &d.scalingLists, sizeof(lists)) && !memcmp(&sps, &d.sps, sizeof(sps)) && !memcmp(&pps, &d.pps, sizeof(pps)) &&
 	    !memcmp(&dpbManager, &d.dpbManager, sizeof(dpbManager)))
 		return true;
-	// ponytail: scaling lists not read from AppleGVA (setupScalingListBuffer unread): a stream with its own lists gets H.265's defaults.
-	if (sps.flags.scaling_list_enabled_flag)
-		LOG("the stream uses scaling lists: decoded with the default ones");
+	if (sps.flags.scaling_list_enabled_flag && !pps.pScalingLists)
+		LOG("the stream uses scaling lists, AppleGVA gave none: decoded with H.265's default ones");
+	d.scalingLists = lists;
 	d.sps = sps;
 	d.pps = pps;
 	d.dpbManager = dpbManager;
