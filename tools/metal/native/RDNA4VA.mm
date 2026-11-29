@@ -4,6 +4,7 @@
 // list with one VCN engine and HEVC decode); every function of the table logs its arguments (os_log "rdna4va") and succeeds
 // without doing anything, to see what AppleGVA calls with what.
 #import <Foundation/Foundation.h>
+#import <IOSurface/IOSurface.h>
 #include <dlfcn.h>
 #include <execinfo.h>
 #include <mach/mach.h>
@@ -207,6 +208,63 @@ uint64_t createContexts(uint64_t initAddress) {
 	return 0;
 }
 
+// AVD_CmdList {uint32 count; AVD_CmdInfo **commands} and AVD_RefConList {uint32 count (the same); out: void **refcons}; each command
+// gets a handle QueryAVDCommandStatus is later asked about (AMD: AvdVAContext::ScheduleCommandList, ScheduleCommand). An
+// AVD_CmdInfo: kind 0 and sub-kind 8 (as the function entries; decode: 1 or 0x80), the context at 0x18, the decode data at 0x20,
+// a dependency at 0x28, at 0x30 the output (its +0x20 -> +0x10: the IOSurface; AMD: DecodePicture).
+struct CmdList { uint32_t count, pad; uint8_t **commands; };
+struct RefConList { uint32_t count, pad; void **refcons; };
+uint32_t refconSerial;
+
+// Where in 0x4000 readable bytes at `p` an HEVC parameter-set NAL header (VPS 40 01, SPS 42 01, PPS 44 01) appears, and its first
+// 256 bytes.
+void scan(const char *what, uint64_t p) {
+	static uint8_t b[0x4000];
+	vm_size_t got = 0;
+	if (p < 0x1000 || vm_read_overwrite(mach_task_self(), p, sizeof(b), reinterpret_cast<vm_address_t>(b), &got) != KERN_SUCCESS)
+		return;
+	dump(what, p, 256);
+	for (size_t i = 0; i + 3 < got; i++)
+		if ((b[i] == 0x40 || b[i] == 0x42 || b[i] == 0x44) && b[i + 1] == 0x01 && (i < 3 || (b[i - 1] == 1 && b[i - 2] == 0)))
+			os_log_error(va_log(), "rdna4va: %{public}s: NAL header %02x 01 at +0x%zx", what, b[i], i);
+}
+
+uint64_t scheduleCommands(uint64_t listAddress, uint64_t refconsAddress) {
+	auto *list = reinterpret_cast<CmdList *>(listAddress);
+	auto *refcons = reinterpret_cast<RefConList *>(refconsAddress);
+	if (!list || !refcons || list->count != refcons->count)
+		return 5;
+	for (uint32_t i = 0; i < list->count; i++) {
+		uint8_t *cmd = list->commands[i];
+		dump("command", reinterpret_cast<uint64_t>(cmd), 64);
+		const uint64_t data = *reinterpret_cast<uint64_t *>(cmd + 0x20);
+		dump("decode data", data, 256);
+		if (refconSerial < 2)
+			for (int at = 0x10; at <= 0x20; at += 8)
+				scan(at == 0x10 ? "data+0x10" : at == 0x18 ? "data+0x18" : "data+0x20", *reinterpret_cast<uint64_t *>(data + at));
+		const uint64_t out = *reinterpret_cast<uint64_t *>(cmd + 0x30);
+		dump("output", out, 64);
+		if (out) {
+			const uint64_t at20 = *reinterpret_cast<uint64_t *>(out + 0x20);
+			dump("output +0x20", at20, 32);
+			if (at20) {
+				auto surface = *reinterpret_cast<IOSurfaceRef *>(at20 + 0x10);
+				const uint32_t format = surface ? __builtin_bswap32(IOSurfaceGetPixelFormat(surface)) : 0;
+				char name[5] = {};
+				memcpy(name, &format, 4);
+				os_log_error(va_log(), "rdna4va: output surface %p: id %u, %zux%zu %{public}s", surface,
+				             surface ? IOSurfaceGetID(surface) : 0, surface ? IOSurfaceGetWidth(surface) : 0,
+				             surface ? IOSurfaceGetHeight(surface) : 0, name);
+			}
+		}
+		for (const BitstreamPool &pool : bitstreamPools)
+			for (uint32_t b = 0; b < pool.count; b++)
+				dump("bitstream buffer", reinterpret_cast<uint64_t>(pool.buffers[b]), 64);
+		refcons->refcons[i] = reinterpret_cast<void *>(static_cast<uintptr_t>(++refconSerial));
+	}
+	return 0;
+}
+
 uint64_t allocateBitstreamPool(uint64_t infoAddress) {
 	auto *info = reinterpret_cast<BitstreamPoolInfo *>(infoAddress);
 	if (!info || !info->buffers || info->count < 1 || info->count > 32 || (info->kind && info->kind != 0x16 && info->kind != 5))
@@ -241,6 +299,8 @@ template <int N> uint64_t entry(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t 
 		return getDriverParameters(a1);
 	if (N == 2)         // CreateContexts(driver, init)
 		return createContexts(a1);
+	if (N == 10)        // ScheduleAVDCommands(driver, commands, refcons)
+		return scheduleCommands(a1, a2);
 	return 0;
 }
 template <int... I> struct Table { static inline void *const entries[] = { reinterpret_cast<void *>(&entry<I>)... }; };

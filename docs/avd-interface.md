@@ -123,7 +123,24 @@ AppleGVA asks for no pixel buffer pool: it owns the output surfaces.
 With these answered and the two per-frame calls doing nothing, VideoToolbox reports the session as hardware-accelerated and
 delivers 8 frames for an 8-frame clip (their contents not decoded).
 
+## The decode commands (read 2026-11-29)
+
+- **ScheduleAVDCommands**`(driver, AVD_CmdList *, AVD_RefConList *)`: the list `{uint32 count; AVD_CmdInfo **commands}`, the
+  refcons `{uint32 count (the same); void **refcons}`, one driver handle written per command (AMD: a `_CommandRefCon` from
+  `VAContext::getRefCon`); `QueryAVDCommandStatus(driver, AVD_QueryList *)` is then asked about them.
+- **AVD_CmdInfo**: kind at 0 and sub-kind at 8 as in the function entries (decode: kind 1, HEVC 0x800; AMD also takes kind 0x80),
+  the context (from `CreateContexts`) at 0x18, the decode data at 0x20, a dependency at 0x28, the output at 0x30, whose +0x20 ->
+  +0x10 is the output `IOSurfaceRef` (AMD: `DecodePicture`, `VAContext::getIOSurfaceBuffer`).
+- **The decode data (HEVC)**: `uint32` frame counters at 0 and 4, pointers at 0x10 (per picture), 0x18 (AppleGVA's parsed SPS: 93,
+  the clip's level, at 0x40; AMD's HEVC branch reads +0xe10 of it), 0x20 (the parsed PPS), `uint32` 1 at 0x28, the bitstream
+  buffer at 0x30, values at 0x38, 0x3c, 0x40 and 16 bytes at 0x44 (zero here).
+- **The bitstream buffer** holds the picture's slice NAL units only, Annex B (`00 00 00 01` + slice header and data); no VPS, SPS or
+  PPS bytes appear in it or behind the decode data's pointers: the parameter sets come parsed.
+
 ## Decoding (to be read)
+
+The parsed SPS and PPS layouts: AMD's `AvdVcnHevcDecDataProcessor::Process` copies their fields into VCN's HEVC decode message,
+whose layout Mesa has (`rvcn_dec_message_hevc_t`, `src/amd/common/ac_vcn_dec.h`), which names each field.
 
 AMD's per-codec decode processors (`AvdAvcDecDataProcessor`, `AvdHevcDecDataProcessor`, `AvdVcn*DecDataProcessor`) take
 AppleGVA's parsed parameter sets (`avc_seq_parameter_set_t`, `avc_pic_parameter_set_t`, ...) through `ScheduleAVDCommands`'
