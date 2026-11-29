@@ -1555,6 +1555,18 @@ bool wranglerHasUs()
 
 namespace {
 // An IODisplayConnect under framebuffer `fb`: IOFramebuffer's display, made when it found a monitor
+// Whether a lit framebuffer is a head with a display (its port known), not only shown
+bool hasDisplay(IOService *fb)
+{
+#ifdef AMDRadeonRDNA4_PVGPU
+	return PvScanout::portOf(fb) >= 0;
+#else
+	(void)fb;
+
+	return true;
+#endif
+}
+
 bool hasDisplayConnect(IORegistryEntry *fb)
 {
 	bool has = false;
@@ -1631,12 +1643,16 @@ void RDNA4Accel::waitForWindowServer()
 	// and each lit framebuffer's IODisplayConnect (its monitor as IOFramebuffer knows it): IOFramebuffer::open makes them. One that
 	// WindowServer opened first got mode 0 and no display for half a minute (the Samsung, runs 19 and 29 of 2026-11-21: the boot
 	// framebuffer opened ahead, pvhooks.cpp, is the oldest IONDRV one, there a monitorless display nub's): opened here first.
-	uint32_t connectMs = 0, missing = 0;
+	// Not waited for on a shown framebuffer without a display (the boot framebuffer whose monitor a head took over): it never gets
+	// one, and WindowServer was let go 15 s late, the displays black meanwhile (2026-11-29).
+	// Given up after 2 s when none has come by then: with the boot display taken over by a head, the heads' come only once
+	// WindowServer has them, and the full 15 s went by on every boot.
+	uint32_t connectMs = 0, missing = 0, first = 0;
 	for (; gFamilyClients && connectMs <= 15000; connectMs += 100) {
 		missing = 0;
 		eachFramebuffer([&](IORegistryEntry *e) {
 			auto *fb = OSDynamicCast(IOService, e);
-			if (fb && isLit(fb) && !hasDisplayConnect(e)) {
+			if (fb && isLit(fb) && hasDisplay(fb) && !hasDisplayConnect(e)) {
 				missing++;
 #ifdef AMDRadeonRDNA4_PVGPU
 				if (!connectMs)
@@ -1646,8 +1662,12 @@ void RDNA4Accel::waitForWindowServer()
 			}
 			return true;
 		});
-		if (!missing)
+		if (!connectMs)
+			first = missing;
+
+		if (!missing || (connectMs >= 2000 && missing == first))
 			break;
+
 		IOSleep(100);
 	}
 	if (gFamilyClients)
