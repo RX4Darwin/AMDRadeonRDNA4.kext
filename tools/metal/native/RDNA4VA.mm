@@ -254,6 +254,13 @@ uint64_t createContexts(uint64_t initAddress) {
 	auto *init = reinterpret_cast<ContextInit *>(initAddress);
 	if (!init || !init->info)
 		return 5;
+	// The card's Vulkan, opened by the first session that decodes or encodes in this process: without it the session fails here
+	// (VideoToolbox then uses the CPU), not later (a session accepted but never given a picture hangs whatever waits for it: Tahoe's
+	// video wallpapers did, 2026-11-29).
+	if (!hevcAvailable()) {
+		os_log_error(va_log(), "rdna4va: no contexts in %{public}s: the card's Vulkan did not open", getprogname());
+		return 1;
+	}
 	ContextInfo *info = init->info;
 	for (uint32_t i = 0; i < info->count; i++) {
 		auto *f = static_cast<const uint8_t *>(info->functions[i]);
@@ -486,15 +493,29 @@ using Entries = Table<0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15>;
 Accelerator accelerator;
 } // namespace
 
+// The accelerator carrying the kext's video key.
+static bool videoEngineUp() {
+	CFMutableDictionaryRef match = IOServiceMatching("IOAccelerator");
+	if (!match)
+		return false;
+	NSDictionary *property = @{ @"IOGVARDNA4VideoDecode": @"1" };
+	CFDictionarySetValue(match, CFSTR(kIOPropertyMatchKey), (__bridge CFDictionaryRef)property);
+	const io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, match);
+	if (service)
+		IOObjectRelease(service);
+	return service != IO_OBJECT_NULL;
+}
+
 extern "C" __attribute__((visibility("default"))) int AVD_CreateAVDAccelerator(void **out, const void *params, void *capsOut) {
 	os_log_error(va_log(), "rdna4va: AVD_CreateAVDAccelerator(%p, %p, %p) from %{public}s", out, params, capsOut, getprogname());
 	dump("Create params", reinterpret_cast<uint64_t>(params), 64);
 	if (!out || !params || !capsOut)
 		return 5;
 	*out = nullptr;
-	// Without the card's Vulkan in this process the driver declines (VideoToolbox then decodes on the CPU): a session accepted but
-	// never given a picture hangs whatever waits for it (Tahoe's video wallpapers did, 2026-11-29).
-	if (!hevcAvailable())
+	// Only when the kext started the card's video engine (rdna4-vcn=1: its IOGVARDNA4VideoDecode key), read without opening RADV:
+	// processes that only ask AppleGVA what the hardware can do (avconferenced and mediaanalysisd at login) held their Vulkan session
+	// for good, and the kext's three were gone (2026-11-29). RADV opens with the first context (createContexts).
+	if (!videoEngineUp())
 		return 1;
 	fillCapabilities();
 	auto *caps = static_cast<Caps *>(capsOut);
