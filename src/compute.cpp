@@ -3495,8 +3495,10 @@ bool RDNA4Compute::launch(const Launch &l, const char *tag, uint64_t &ns) {
 		} else if (status) {
 			CLOG("vmid %u: %s: GC hub fault status 0x%08x (fault VMID %u) VA 0x%llx", l.vmid, tag,
 			     status, (status >> 20) & 0xf, gcFaultVa());
-			gcFaultClear();
-			if (!vmInvalidate(l.vmid, "dispatch fault clear")) {
+			if (!gcFaultClear()) {
+				CLOG("vmid %u: %s: fault-status clear failed; fault page remains untouched", l.vmid, tag);
+				faultRecoveryOk = false;
+			} else if (!vmInvalidate(l.vmid, "dispatch fault clear")) {
 				CLOG("vmid %u: %s: fault-clear invalidate was not acknowledged; fault page remains untouched",
 				     l.vmid, tag);
 				faultRecoveryOk = false;
