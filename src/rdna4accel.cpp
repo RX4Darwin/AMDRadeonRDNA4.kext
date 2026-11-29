@@ -1099,13 +1099,15 @@ int accelTo(int value)
 		// Video (docs/vcn-plan.md route 3), rdna4-gva=1 while the driver side is written: what AMD's Navi accelerators publish for
 		// AppleGVA, HEVC decode, with our driver bundle as the VA driver (AppleGVA opens /Library/GPUBundles/<IODVDBundleName>.bundle/
 		// Contents/MacOS/<IODVDBundleName>: the Metal driver, which exports AVD_CreateAVDAccelerator). VideoToolbox's HEVC plug-in
-		// needs IOGVAHEVCDecode; its capabilities are AMD's (profiles 1-3, level 5.1), within Linux's VCN 5 table (level 6.2).
+		// needs IOGVAHEVCDecode; its capabilities are AMD's (profiles 1-3, level 5.1), within Linux's VCN 5 table (level 6.2). The VP9
+		// one (AppleGVAVPXDecoder) needs IOGVAXDecode, as Intel's accelerators publish it: the driver decodes VP9 for AppleGVA too.
 		uint32_t gva = 0;
 		if (Trial::bootArg("rdna4-gva", gva) && gva) {
 			gAccel->setProperty("IOVARendererID", 0x01020000ull, 32);
 			gAccel->setProperty("IODVDBundleName", "AMDRadeonRDNA4MTLDriver");
 			gAccel->setProperty("IOGVACodec", "AMDVCN2");
 			gAccel->setProperty("IOGVAHEVCDecode", "1");
+			gAccel->setProperty("IOGVAXDecode", "1");
 			if (OSObject *caps = OSUnserializeXML(
 				"<dict><key>VTSupportedProfileArray</key><array><integer>1</integer><integer>2</integer><integer>3</integer></array>"
 				"<key>VTPerProfileDetails</key><dict>"
@@ -1117,12 +1119,14 @@ int accelTo(int value)
 			}
 			rdna4Log("AMDRadeonRDNA4: accel: AppleGVA keys published (rdna4-gva=1): HEVC decode through AMDRadeonRDNA4MTLDriver\n");
 		}
-		// The driver's own VideoToolbox decoders (route 4, tools/metal/native/RDNA4VTDecoder.mm): their Info.plist names this key
-		// (IORegistryRequiredKey), so VideoToolbox offers them only where the video engine was started (rdna4-vcn=1). When VCN did not
-		// come up, RADV has no decode queue and the plug-in declines its sessions: VideoToolbox decodes on the CPU instead.
+		// The driver's own VideoToolbox decoders (route 4, tools/metal/native/RDNA4VTDecoder.mm): the Metal driver registers them in a
+		// process only where this key says the video engine was started (rdna4-vcn=1). When VCN did not come up, RADV has no decode
+		// queue and the plug-in declines its sessions: VideoToolbox decodes on the CPU instead. Named with AppleGVA's prefix: WebKit's
+		// GPU process may read only properties on its sandbox's list, which takes any "IOGVA" one (a plain RDNA4VideoDecode read
+		// failed there, 2026-11-29).
 		uint32_t vcn = 0;
 		if (Trial::bootArg("rdna4-vcn", vcn) && vcn)
-			gAccel->setProperty("RDNA4VideoDecode", "1");
+			gAccel->setProperty("IOGVARDNA4VideoDecode", "1");
 		gAccel->setProperty("IOAccelRevision", 2ull, 32);
 		gAccel->setProperty("AccelCaps", 7ull, 32);
 		if (OSDictionary *caps = OSDictionary::withCapacity(2)) {

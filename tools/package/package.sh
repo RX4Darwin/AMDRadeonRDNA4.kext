@@ -68,9 +68,8 @@ daemon "$r/Library/LaunchDaemons/org.rdna4.fan.plist" org.rdna4.fan "$helpers/rd
 daemon "$r/Library/LaunchDaemons/org.rdna4.iop.plist" org.rdna4.iop "$helpers/rdna4-iop" -- \
 	'<key>StandardOutPath</key><string>/var/log/rdna4-iop.log</string>' '<key>StandardErrorPath</key><string>/var/log/rdna4-iop.log</string>'
 ln -s "$helpers/rdna4-run" "$r/usr/local/bin/rdna4-run"
-# The VideoToolbox decoder plug-in stays inside the driver bundle; VideoToolbox looks in /Library/Video/Plug-Ins
-mkdir -p "$r/Library/Video/Plug-Ins"
-ln -s "$installed/Contents/PlugIns/RDNA4VideoDecoders.bundle" "$r/Library/Video/Plug-Ins/RDNA4VideoDecoders.bundle"
+# (No /Library/Video/Plug-Ins link for the VideoToolbox decoder plug-in: macOS loads plug-ins from there only when Apple signed
+# them; the Metal driver registers the plug-in's decoders itself, docs/vcn-plan.md route 4.)
 
 # logd
 r=$w/logd-root

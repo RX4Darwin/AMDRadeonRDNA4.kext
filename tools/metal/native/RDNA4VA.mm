@@ -7,7 +7,15 @@
 #import <IOSurface/IOSurface.h>
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
+#include "RDNA4VP9Decoder.h"
+
+#include <IOKit/IOKitLib.h>
 #include <dlfcn.h>
+#include <atomic>
+#include <initializer_list>
+#include <memory>
+#include <mach-o/dyld.h>
+#include <string>
 #include <execinfo.h>
 #include <mach/mach.h>
 #include <os/log.h>
@@ -103,32 +111,41 @@ constexpr uint32_t fourcc(const char *s) { return uint32_t(s[0]) << 24 | uint32_
 constexpr uint64_t kBandwidth = 7680ull * 4320 * 60;   // ponytail: AMD's per-chip number; 8K60 in pixels a second until its unit is read
 
 Engine engine;
-Function hevc;
+Function hevc, vp9;
 Engine *engineList[1] = { &engine };
-Function *functionList[1] = { &hevc };
+Function *functionList[2] = { &hevc, &vp9 };
 Capabilities capabilities;
+
+// A function on the VCN engine: `in` in (the bitstream, 'rawb', for a decoder), the given surface formats out.
+Function decodeFunction(uint32_t kind, uint64_t sub, std::initializer_list<const char *> outs, const char *in = "rawb") {
+	Function f {};
+	f.kind = kind;
+	f.sub = sub;
+	f.engine = 4;
+	f.bandwidth = f.bandwidth2 = kBandwidth;
+	f.inCount = 1;
+	f.in[0] = { fourcc(in), 1 };
+	for (const char *o : outs)
+		f.out[f.outCount++] = { fourcc(o), 1 };
+	return f;
+}
 
 void fillCapabilities() {
 	engine = Engine {};
 	engine.type = 4;
 	strlcpy(engine.name, "vcn0 engine", sizeof(engine.name));
 	engine.bandwidth = kBandwidth;
-	hevc = Function {};
-	hevc.kind = 1;
-	hevc.sub = 0x800;   // AppleGVA's HEVC decoder looks for this one (createDecoderFunctionInfo passes its codec 0x40): AMD's entry 5
-	hevc.engine = 4;
-	hevc.bandwidth = hevc.bandwidth2 = kBandwidth;
-	hevc.inCount = 1;
-	hevc.in[0] = { fourcc("rawb"), 1 };
-	hevc.outCount = 4;   // AMD's for entry 5: 8-bit NV12, its full-range twin, and their 10-bit forms
-	hevc.out[0] = { fourcc("NV12"), 1 };
-	hevc.out[1] = { fourcc("x420"), 1 };
-	hevc.out[2] = { fourcc("420f"), 1 };
-	hevc.out[3] = { fourcc("xf20"), 1 };
+	// AppleGVA's HEVC decoder looks for sub-kind 0x800 (createDecoderFunctionInfo passes its codec 0x40): AMD's entry 5, with its
+	// formats: 8-bit NV12, its full-range twin, and their 10-bit forms.
+	hevc = decodeFunction(1, 0x800, { "NV12", "x420", "420f", "xf20" });
+	// AppleGVAVPXDecoder (VideoToolbox's "VPX HW Decoder", needs the kext's IOGVAXDecode): AppleGVA's VP9 flow looks up its
+	// decode function with codec 0x80, which its function finder answers with sub-kind 0x1000, no buddy (Intel's driver is the
+	// only other one with VP9 for AppleGVA). Its output formats as HEVC's (the VP9 flow asks for x420 and xf20 at 10 bits).
+	vp9 = decodeFunction(1, 0x1000, { "NV12", "x420", "420f", "xf20" });
 	capabilities = Capabilities {};
 	capabilities.engineCount = 1;
 	capabilities.engines = engineList;
-	capabilities.functionCount = 1;
+	capabilities.functionCount = 2;
 	capabilities.functions = functionList;
 	capabilities.units[0] = kBandwidth / 0x5a000;
 }
@@ -179,11 +196,13 @@ uint64_t getDriverParameters(uint64_t listAddress) {
 		switch (p.id) {
 		case 9: {
 			auto *a = static_cast<FunctionAvailability *>(p.value);
-			if (a->kind != hevc.kind || a->sub != hevc.sub || a->engine != hevc.engine) {
-				a->bandwidth = 0;
+			const Function *found = nullptr;
+			for (uint32_t f = 0; f < capabilities.functionCount; f++)
+				if (a->kind == functionList[f]->kind && a->sub == functionList[f]->sub && a->engine == functionList[f]->engine)
+					found = functionList[f];
+			a->bandwidth = found ? static_cast<uint32_t>(found->bandwidth) : 0;
+			if (!found)
 				return 1;
-			}
-			a->bandwidth = static_cast<uint32_t>(hevc.bandwidth);
 			break;
 		}
 		case 13:
@@ -204,7 +223,8 @@ uint64_t getDriverParameters(uint64_t listAddress) {
 // AMD's CreateDecoder the 32-bit values at 0x20 and 0x24 (the size), 0x18 and 0x10.
 struct ContextInfo { uint32_t count, pad; void **functions; void **contexts; };
 struct ContextInit { ContextInfo *info; void *capabilities; };
-struct Context { uint32_t width, height, at18, at10; void *decoder; };
+// sub: the function's sub-kind (codec); decoder: HEVC's (RDNA4VAHevc.mm), vp9: VP9's.
+struct Context { uint32_t width, height, at18, at10; void *decoder; uint64_t sub; std::unique_ptr<vp9::Decoder> vp9; };
 
 uint64_t createContexts(uint64_t initAddress) {
 	auto *init = reinterpret_cast<ContextInit *>(initAddress);
@@ -216,8 +236,13 @@ uint64_t createContexts(uint64_t initAddress) {
 		dump("function info", reinterpret_cast<uint64_t>(f), 128);
 		auto *c = new Context { *reinterpret_cast<const uint32_t *>(f + 0x20), *reinterpret_cast<const uint32_t *>(f + 0x24),
 		                        *reinterpret_cast<const uint32_t *>(f + 0x18), *reinterpret_cast<const uint32_t *>(f + 0x10),
-		                        hevcDecoderCreate() };
-		os_log_error(va_log(), "rdna4va: context %u: %ux%u (0x18 %u, 0x10 %u)", i, c->width, c->height, c->at18, c->at10);
+		                        nullptr, *reinterpret_cast<const uint64_t *>(f + 8) };
+		if (c->sub == hevc.sub)
+			c->decoder = hevcDecoderCreate();
+		if (c->sub == vp9.sub)
+			c->vp9 = std::make_unique<vp9::Decoder>(c->width, c->height);
+		os_log_error(va_log(), "rdna4va: context %u: sub-kind 0x%llx, %ux%u (0x18 %u, 0x10 %u)", i, c->sub, c->width, c->height,
+		             c->at18, c->at10);
 		info->contexts[i] = c;
 	}
 	init->capabilities = &capabilities;
@@ -247,6 +272,22 @@ uint64_t getContextParameters(uint64_t address) {
 	return 0;
 }
 
+// AVD_DriverBitstreamBufferRequirementInfo (AMD: AvdVAInterface::GetBitstreamBufferInfo): the function's kind at 0 (its sub-kind
+// at 4, engine at 8), a flag at 0xc AMD refuses (1), the buffer's size at 0x10 and fourcc at 0x14; out: AMD's alignments, 64 and
+// 128 at 0x1c, 0 and 128 at 0x2c for decode and encode. HEVC does not ask.
+uint64_t getBitstreamBufferInfo(uint64_t address) {
+	auto *r = reinterpret_cast<uint32_t *>(address);
+	if (!r)
+		return 5;
+	if ((r[0] != 1 && r[0] != 2 && r[0] != 0x80) || r[3] == 1)
+		return 1;
+	r[0x1c / 4] = 64;
+	r[0x20 / 4] = 128;
+	r[0x2c / 4] = 0;
+	r[0x30 / 4] = 128;
+	return 0;
+}
+
 // AVD_DriverContextDelete {uint32 count; void **contexts} (AMD: AvdVAInterface::DeleteContexts).
 struct ContextDelete { uint32_t count, pad; Context **contexts; };
 
@@ -256,7 +297,8 @@ uint64_t deleteContexts(uint64_t address) {
 		return 5;
 	for (uint32_t i = 0; i < list->count; i++) {
 		if (Context *c = list->contexts[i]) {
-			hevcDecoderDestroy(c->decoder);
+			if (c->decoder)
+				hevcDecoderDestroy(c->decoder);
 			delete c;
 		}
 	}
@@ -281,11 +323,25 @@ uint64_t scheduleCommands(uint64_t listAddress, uint64_t refconsAddress) {
 		uint8_t *cmd = list->commands[i];
 		auto *context = *reinterpret_cast<Context **>(cmd + 0x18);
 		const auto *data = *reinterpret_cast<const uint8_t **>(cmd + 0x20);
+		if (context && context->sub == vp9.sub) {   // VP9: decode data {+0 the frame, +8 its size, +0x1250 the output surface}
+			const uint8_t *frame = data ? *reinterpret_cast<const uint8_t *const *>(data) : nullptr;
+			const uint32_t bytes = data ? *reinterpret_cast<const uint32_t *>(data + 8) : 0;
+			IOSurfaceRef out = data ? *reinterpret_cast<IOSurfaceRef const *>(data + 0x1250) : nullptr;
+			if (out && CFGetTypeID(out) != IOSurfaceGetTypeID())
+				out = nullptr;
+			bool shown = false;
+			const auto r = frame && bytes && out && context->vp9 ? context->vp9->decode(frame, bytes, out, shown, true) : vp9::Decoder::badData;
+			if (r != vp9::Decoder::ok || refconSerial < 2)
+				os_log_error(va_log(), "rdna4va: vp9 command %u: %u bytes into surface %u: %{public}s", refconSerial, bytes,
+				             out ? IOSurfaceGetID(out) : 0, r == vp9::Decoder::ok ? "decoded" : "not decoded");
+			refcons->refcons[i] = reinterpret_cast<void *>(static_cast<uintptr_t>(++refconSerial));
+			continue;
+		}
 		// The output: decode data +0x10 (AMD's DecodePicture hands it to getIOSurfaceBuffer).
 		IOSurfaceRef surface = data ? *reinterpret_cast<IOSurfaceRef const *>(data + 0x10) : nullptr;
 		if (surface && CFGetTypeID(surface) != IOSurfaceGetTypeID())
 			surface = nullptr;
-		const bool ok = context && hevcDecode(context->decoder, data, context->width, context->height, surface);
+		const bool ok = context && context->decoder && hevcDecode(context->decoder, data, context->width, context->height, surface);
 		if (!ok || refconSerial < 2)
 			os_log_error(va_log(), "rdna4va: command %u: context %p, surface %p (id %u): %{public}s", refconSerial, context, surface,
 			             surface ? IOSurfaceGetID(surface) : 0, ok ? "decoded" : "not decoded");
@@ -354,6 +410,8 @@ template <int N> uint64_t entry(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t 
 		return getDriverParameters(a1);
 	if (N == 2)         // CreateContexts(driver, init)
 		return createContexts(a1);
+	if (N == 4)         // GetBitstreamBufferInfo(driver, requirements)
+		return getBitstreamBufferInfo(a1);
 	if (N == 13)        // GetContextParameter(driver, list)
 		return getContextParameters(a1);
 	if (N == 3)         // DeleteContexts(driver, list)
@@ -397,4 +455,65 @@ extern "C" __attribute__((visibility("default"))) int AVD_CreateAVDAccelerator(v
 extern "C" __attribute__((visibility("default"))) int AVD_DestroyAVDAccelerator(void *accel) {
 	os_log_error(va_log(), "rdna4va: AVD_DestroyAVDAccelerator(%p)", accel);
 	return 0;
+}
+
+// Route 4 system-wide (docs/vcn-plan.md): macOS loads plug-ins from /Library/Video/Plug-Ins only when Apple signed them, so the
+// driver registers its decoder plug-in's H.264 and AV1 decoders itself, in each process that makes its Metal device, when the card
+// decodes video (the kext's IOGVARDNA4VideoDecode key, rdna4-vcn=1): at once when VideoToolbox is loaded, else as soon as it is
+// (WebKit's GPU process makes its Metal device first, 2026-11-29). VideoToolbox picks a registered decoder over its own only if the
+// registration came before the session (a process that made its Metal device only while setting up the session got Apple's).
+// VP9 goes through AppleGVA (this driver's VA side), HEVC too.
+namespace {
+
+void registerDecoders() {
+	Dl_info self {};
+	if (!dladdr(reinterpret_cast<const void *>(&registerDecoders), &self) || !self.dli_fname)
+		return;
+	// <bundle>/Contents/MacOS/<driver> -> <bundle>/Contents/PlugIns/RDNA4VideoDecoders.bundle/Contents/MacOS/RDNA4VideoDecoders
+	std::string path(self.dli_fname);
+	path = path.substr(0, path.rfind('/'));
+	path = path.substr(0, path.rfind('/')) + "/PlugIns/RDNA4VideoDecoders.bundle/Contents/MacOS/RDNA4VideoDecoders";
+	void *plugin = dlopen(path.c_str(), RTLD_LAZY | RTLD_LOCAL);
+	auto add = plugin ? reinterpret_cast<OSStatus (*)(FourCharCode)>(dlsym(plugin, "RDNA4RegisterVideoDecoder")) : nullptr;
+	const OSStatus h264 = add ? add('avc1') : -1, av1 = add ? add('av01') : -1;
+	os_log_error(va_log(), "rdna4va: vt: decoders registered in %{public}s: H.264 %d, AV1 %d%{public}s%{public}s", getprogname(), int(h264),
+	             int(av1), plugin ? "" : ", plug-in not loaded: ", plugin ? "" : dlerror());
+}
+
+std::atomic<bool> registered;
+
+// dyld's image callback (for the images loaded already, then each new one): VideoToolbox's arrival. The registration runs off the
+// callback, outside dyld's lock.
+void imageAdded(const struct mach_header *header, intptr_t) {
+	Dl_info info {};
+	if (registered || !dladdr(header, &info) || !info.dli_fname || !strstr(info.dli_fname, "/VideoToolbox.framework/"))
+		return;
+	if (!registered.exchange(true))
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ registerDecoders(); });
+}
+
+} // namespace
+
+extern "C" void rdna4RegisterVideoDecoders(io_service_t accelerator) {
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{
+		// (the kext's key; its name before 2026-11-29 too, for an older kext)
+		CFTypeRef key = IORegistryEntryCreateCFProperty(accelerator, CFSTR("IOGVARDNA4VideoDecode"), kCFAllocatorDefault, 0);
+		if (!key)
+			key = IORegistryEntryCreateCFProperty(accelerator, CFSTR("RDNA4VideoDecode"), kCFAllocatorDefault, 0);
+		if (!key) {
+			os_log_error(va_log(), "rdna4va: vt: no decoders in %{public}s: no video decode key readable on the accelerator", getprogname());
+			return;
+		}
+		CFRelease(key);
+		bool loaded = false;
+		for (uint32_t i = 0; i < _dyld_image_count() && !loaded; i++)
+			loaded = strstr(_dyld_get_image_name(i), "/VideoToolbox.framework/") != nullptr;
+		if (loaded) {   // (synchronously: the caller may be about to start a session)
+			registered = true;
+			registerDecoders();
+		} else {
+			_dyld_register_func_for_add_image(imageAdded);
+		}
+	});
 }

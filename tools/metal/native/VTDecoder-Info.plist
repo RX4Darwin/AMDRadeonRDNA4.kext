@@ -32,7 +32,7 @@
 			<key>CMDependencies</key>
 			<dict>
 				<key>IORegistryRequiredKey</key>
-				<string>RDNA4VideoDecode</string>
+				<string>IOGVARDNA4VideoDecode</string>
 			</dict>
 			<key>CMExecutableArchitectures</key>
 			<array>
@@ -62,7 +62,7 @@
 			<key>CMDependencies</key>
 			<dict>
 				<key>IORegistryRequiredKey</key>
-				<string>RDNA4VideoDecode</string>
+				<string>IOGVARDNA4VideoDecode</string>
 			</dict>
 			<key>CMExecutableArchitectures</key>
 			<array>
@@ -92,7 +92,7 @@
 			<key>CMDependencies</key>
 			<dict>
 				<key>IORegistryRequiredKey</key>
-				<string>RDNA4VideoDecode</string>
+				<string>IOGVARDNA4VideoDecode</string>
 			</dict>
 			<key>CMExecutableArchitectures</key>
 			<array>

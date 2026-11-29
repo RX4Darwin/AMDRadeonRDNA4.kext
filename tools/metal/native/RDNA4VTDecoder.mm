@@ -15,7 +15,7 @@
 
 #include "RDNA4AV1.h"
 #include "RDNA4H264.h"
-#include "RDNA4VP9.h"
+#include "RDNA4VP9Decoder.h"
 #include "RDNA4VkVideo.h"
 
 #include <memory>
@@ -414,8 +414,6 @@ private:
 
 // ---- VP9 -------------------------------------------------------------------------------------------------------------------
 
-constexpr uint32_t kVP9Slots = 9;   // the eight reference frames and the frame being decoded
-
 class VP9 : public Codec {
 public:
 	// Profile 0 (8 bits) or 2 (10 bits), 4:2:0, from the vpcC (ISO/IEC 14496 VP codec configuration: version and flags, then
@@ -442,81 +440,18 @@ public:
 			return false;
 		}
 		tenBits_ = depth == 10;
-		for (int32_t &slot : names_)
-			slot = -1;
+		decoder_ = std::make_unique<vp9::Decoder>(width_, height_, tenBits_);
 		return width_ && height_;
 	}
 
 	OSStatus decode(const uint8_t *p, size_t n, IOSurfaceRef surface, bool &shown) override {
-		shown = false;
-		const auto frames = vp9::frames(p, n);
-		if (frames.empty())
-			return kVTVideoDecoderBadDataErr;
-		for (auto [at, size] : frames) {
-			vp9::Frame f;
-			if (!parser_.parse(p + at, size, f)) {
-				LOG("vp9: frame header not parsed");
-				return kVTVideoDecoderBadDataErr;
-			}
-			if (f.showExisting) {   // a reference shown again
-				const int32_t slot = names_[f.showIdx];
-				if (slot < 0 || !session_.session || !vkv::copyOut(session_, surface, 0, 0, width_, height_, slot))
-					return kVTVideoDecoderBadDataErr;
-				parser_.decoded(f);
-				shown = true;
-				continue;
-			}
-			if (f.width != width_ || f.height != height_ || (f.bitDepth == 10) != tenBits_) {
-				LOG("vp9: a %ux%u %u-bit frame in a %ux%u session: not decoded", f.width, f.height, f.bitDepth, width_, height_);
-				return kVTVideoDecoderUnsupportedDataFormatErr;
-			}
-			if (!session_.session && !setUp())
-				return kVTVideoDecoderMalfunctionErr;
-			// The frame's slot: one no reference name holds; its references: the slots of LAST, GOLDEN and ALTREF.
-			int32_t slot = -1;
-			for (int32_t i = 0; i < int32_t(kVP9Slots) && slot < 0; i++) {
-				bool held = false;
-				for (int32_t name : names_)
-					held |= name == i;
-				if (!held)
-					slot = i;
-			}
-			const bool inter = !f.keyFrame && !f.intraOnly;
-			VkVideoDecodeVP9PictureInfoKHR info { VK_STRUCTURE_TYPE_VIDEO_DECODE_VP9_PICTURE_INFO_KHR };
-			vkv::Slot refs[3];
-			uint32_t refCount = 0;
-			for (int i = 0; i < 3; i++) {
-				info.referenceNameSlotIndices[i] = inter ? names_[f.refIdx[i]] : -1;
-				if (inter && names_[f.refIdx[i]] < 0) {
-					LOG("vp9: reference %u missing", f.refIdx[i]);
-					return kVTVideoDecoderBadDataErr;
-				}
-				bool seen = false;
-				for (uint32_t j = 0; j < refCount; j++)
-					seen |= refs[j].index == info.referenceNameSlotIndices[i];
-				if (inter && !seen)
-					refs[refCount++] = { info.referenceNameSlotIndices[i], nullptr };
-			}
-			Std std(f);
-			info.pStdPictureInfo = &std.pic;
-			info.uncompressedHeaderOffset = 0;
-			info.compressedHeaderOffset = f.uncompressedSize;
-			info.tilesOffset = f.uncompressedSize + f.compressedSize;
-			if (!vkv::decode(session_, p + at, size, &info, { slot, nullptr }, refs, refCount)) {
-				LOG("vp9: frame not decoded");
-				return kVTVideoDecoderMalfunctionErr;
-			}
-			parser_.decoded(f);
-			for (int i = 0; i < 8; i++)
-				if (f.refreshFrameFlags >> i & 1)
-					names_[i] = slot;
-			if (f.showFrame) {
-				if (!vkv::copyOut(session_, surface, 0, 0, width_, height_))
-					return kVTVideoDecoderMalfunctionErr;
-				shown = true;
-			}
+		switch (decoder_->decode(p, n, surface, shown)) {
+		case vp9::Decoder::ok: return noErr;
+		case vp9::Decoder::badData: return kVTVideoDecoderBadDataErr;
+		case vp9::Decoder::unsupported: return kVTVideoDecoderUnsupportedDataFormatErr;
+		case vp9::Decoder::failed: break;
 		}
-		return noErr;
+		return kVTVideoDecoderMalfunctionErr;
 	}
 
 	void size(uint32_t &w, uint32_t &h) const override {
@@ -526,78 +461,9 @@ public:
 	OSType pixelFormat() const override {
 		return tenBits_ ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
 	}
-	~VP9() override { vkv::destroy(session_); }
 
 private:
-	// A frame's header as Vulkan's VP9 structures (the picture info points at the other three).
-	struct Std {
-		StdVideoVP9ColorConfig color {};
-		StdVideoVP9LoopFilter lf {};
-		StdVideoVP9Segmentation seg {};
-		StdVideoDecodeVP9PictureInfo pic {};
-		explicit Std(const vp9::Frame &f) {
-			color.flags.color_range = f.colorRange;
-			color.BitDepth = f.bitDepth;
-			color.subsampling_x = color.subsampling_y = 1;
-			color.color_space = StdVideoVP9ColorSpace(f.colorSpace);
-			lf.flags.loop_filter_delta_enabled = f.loopFilter.deltaEnabled;
-			lf.flags.loop_filter_delta_update = f.loopFilter.deltaUpdate;
-			lf.loop_filter_level = f.loopFilter.level;
-			lf.loop_filter_sharpness = f.loopFilter.sharpness;
-			lf.update_ref_delta = f.loopFilter.updateRefDelta;
-			lf.update_mode_delta = f.loopFilter.updateModeDelta;
-			memcpy(lf.loop_filter_ref_deltas, f.loopFilter.refDeltas, sizeof(lf.loop_filter_ref_deltas));
-			memcpy(lf.loop_filter_mode_deltas, f.loopFilter.modeDeltas, sizeof(lf.loop_filter_mode_deltas));
-			seg.flags.segmentation_update_map = f.segmentation.updateMap;
-			seg.flags.segmentation_temporal_update = f.segmentation.temporalUpdate;
-			seg.flags.segmentation_update_data = f.segmentation.updateData;
-			seg.flags.segmentation_abs_or_delta_update = f.segmentation.absOrDeltaUpdate;
-			memcpy(seg.segmentation_tree_probs, f.segmentation.treeProbs, sizeof(seg.segmentation_tree_probs));
-			memcpy(seg.segmentation_pred_prob, f.segmentation.predProbs, sizeof(seg.segmentation_pred_prob));
-			memcpy(seg.FeatureEnabled, f.segmentation.featureEnabled, sizeof(seg.FeatureEnabled));
-			memcpy(seg.FeatureData, f.segmentation.featureData, sizeof(seg.FeatureData));
-			pic.flags.error_resilient_mode = f.errorResilient;
-			pic.flags.intra_only = f.intraOnly;
-			pic.flags.allow_high_precision_mv = f.allowHighPrecisionMv;
-			pic.flags.refresh_frame_context = f.refreshFrameContext;
-			pic.flags.frame_parallel_decoding_mode = f.frameParallel;
-			pic.flags.segmentation_enabled = f.segmentation.enabled;
-			pic.flags.show_frame = f.showFrame;
-			pic.flags.UsePrevFrameMvs = f.usePrevFrameMvs;
-			pic.profile = StdVideoVP9Profile(f.profile);
-			pic.frame_type = f.keyFrame ? STD_VIDEO_VP9_FRAME_TYPE_KEY : STD_VIDEO_VP9_FRAME_TYPE_NON_KEY;
-			pic.frame_context_idx = f.frameContextIdx;
-			pic.reset_frame_context = f.resetFrameContext;
-			pic.refresh_frame_flags = f.refreshFrameFlags;
-			pic.ref_frame_sign_bias_mask = f.signBiasMask;
-			pic.interpolation_filter = StdVideoVP9InterpolationFilter(f.interpolationFilter);
-			pic.base_q_idx = f.baseQIdx;
-			pic.delta_q_y_dc = f.deltaQYDc;
-			pic.delta_q_uv_dc = f.deltaQUvDc;
-			pic.delta_q_uv_ac = f.deltaQUvAc;
-			pic.tile_cols_log2 = f.tileColsLog2;
-			pic.tile_rows_log2 = f.tileRowsLog2;
-			pic.pColorConfig = &color;
-			pic.pLoopFilter = &lf;
-			pic.pSegmentation = &seg;
-		}
-		Std(const Std &) = delete;
-	};
-
-	bool setUp() {
-		profile_.vp9 = { VK_STRUCTURE_TYPE_VIDEO_DECODE_VP9_PROFILE_INFO_KHR, nullptr, tenBits_ ? STD_VIDEO_VP9_PROFILE_2 : STD_VIDEO_VP9_PROFILE_0 };
-		VkVideoDecodeVP9CapabilitiesKHR caps { VK_STRUCTURE_TYPE_VIDEO_DECODE_VP9_CAPABILITIES_KHR };
-		return vkv::queryProfile(profile_.p, &profile_.vp9, VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR, tenBits_, &caps) &&
-		       vkv::create(session_, profile_.p, width_, height_, kVP9Slots, true);
-	}
-
-	struct {
-		VkVideoDecodeVP9ProfileInfoKHR vp9 {};
-		vkv::Profile p;
-	} profile_;
-	vkv::Session session_;
-	vp9::Parser parser_;
-	int32_t names_[8];   // the eight reference frames' DPB slots (-1: none yet)
+	std::unique_ptr<vp9::Decoder> decoder_;
 	uint32_t width_ = 0, height_ = 0;
 	bool tenBits_ = false;
 };
@@ -930,6 +796,12 @@ extern "C" __attribute__((visibility("default"))) OSStatus RDNA4VideoDecoder_Cre
 	*static_cast<Decoder **>(CMBaseObjectGetDerivedStorage(object)) = d;
 	*out = reinterpret_cast<VTVideoDecoderRef>(object);
 	return noErr;
+}
+
+// One decoder registered in this process as a hardware decoder (the Metal driver's rdna4RegisterVideoDecoders, RDNA4VA.mm).
+extern "C" __attribute__((visibility("default"))) OSStatus RDNA4RegisterVideoDecoder(FourCharCode codec) {
+	NSDictionary *info = @{ (__bridge id)kVTVideoDecoder_IsHardwareAccelerated : @YES };
+	return VTRegisterVideoDecoderWithInfo(codec, (__bridge CFDictionaryRef)info, RDNA4VideoDecoder_CreateInstance);
 }
 
 // For a test process: the decoders registered in it, as hardware decoders (as the Info.plist does system-wide).

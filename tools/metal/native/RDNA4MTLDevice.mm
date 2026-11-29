@@ -5412,6 +5412,7 @@ static bool rebindImport(const struct mach_header_64 *image, const char *name, v
 
 // SkyLight's surface calls to ours, once, in a GL process (never WindowServer)
 static void superResolutionInstall(void);   // (at the end of the file)
+extern "C" void rdna4RegisterVideoDecoders(io_service_t accelerator);   // (RDNA4VA.mm)
 static void metalFXInstall(void);           // (at the end of the file)
 
 static void glSurfacesInstall(void)
@@ -5587,6 +5588,7 @@ static void abortStack(int sig)
 	gGlDevice = self;
 	glSurfacesInstall();   // (a GL process: before SkyLight binds its window surfaces)
 	superResolutionInstall();
+	rdna4RegisterVideoDecoders(service);
 	IOObjectRetain(service);
 	_service = service;
 	IORegistryEntryGetRegistryEntryID(service, &_registryID);

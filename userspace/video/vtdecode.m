@@ -4,14 +4,17 @@
 // without it VideoToolbox picks, and the log says which it used.
 //
 //   clang -fobjc-arc -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework AVFoundation \
-//         -framework Foundation -o vtdecode vtdecode.m
+//         -framework Foundation -framework Metal -o vtdecode vtdecode.m
 //   vtdecode clip.mp4 out.nv12 [hw] [x420]      (x420: 10-bit frames, written as P010)
 //   RDNA4_VT_PLUGIN=<plug-in binary> vtdecode ...  the driver's VideoToolbox decoders registered in this process first
 //                                                  (tools/metal/native/RDNA4VTDecoder.mm), without installing them
+//   RDNA4_VT_METAL=1 vtdecode ...  a Metal device made first, as an app that draws with Metal has one before it plays video
+//                                  (the driver registers its decoders when it makes its device)
 #import <AVFoundation/AVFoundation.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
 #import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
 #import <VideoToolbox/VideoToolbox.h>
 #include <dlfcn.h>
 
@@ -131,6 +134,8 @@ int main(int argc, char **argv) {
 		OSStatus (*registerDecoders)(void) = lib ? dlsym(lib, "RDNA4RegisterVideoDecoders") : NULL;
 		fprintf(stderr, "vtdecode: plug-in %s: %s\n", plugin, registerDecoders ? (registerDecoders() ? "registration failed" : "registered") : dlerror());
 	}
+	if (getenv("RDNA4_VT_METAL"))
+		fprintf(stderr, "vtdecode: Metal device %s\n", MTLCreateSystemDefaultDevice().name.UTF8String ?: "none");
 	const bool hw = argc > 3 && !strcmp(argv[3], "hw");
 	const bool ten = argc > 4 && !strcmp(argv[4], "x420");
 	sampleBytes = ten ? 2 : 1;
