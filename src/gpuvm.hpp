@@ -15,6 +15,13 @@
 
 namespace GpuVm {
 
+/* GC invalidate ACK reads return all ones when the MMIO access fails.
+ * Never treat that sentinel as a completed flush, even though every ACK bit
+ * is set. Callers pass the complete ACK mask (normally a one-hot VMID bit). */
+constexpr bool invalidateAcknowledged(uint32_t value, uint32_t mask) {
+	return mask != 0 && value != 0xffffffffu && (value & mask) == mask;
+}
+
 constexpr uint32_t kPageShift = 12;
 constexpr uint64_t kPageBytes = 1ull << kPageShift;
 constexpr uint32_t kIndexBits = 9;
