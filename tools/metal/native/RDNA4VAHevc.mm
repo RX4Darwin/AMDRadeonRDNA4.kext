@@ -232,6 +232,7 @@ struct Decoder {
 	bool started = false;          // the session was reset and the DPB laid out
 	bool slotUsed[kSlots] {};      // the pictures kept for reference: slot (AppleGVA's curr_idx) -> POC
 	int32_t slotPoc[kSlots] {};
+	uint32_t tiles = 0;            // pictures put at a place in their surface (logged once)
 	bool broken = false;           // setting up failed: every picture is refused
 	std::mutex lock;
 };
@@ -426,7 +427,11 @@ void barrier(VkCommandBuffer cmd, VkImage image, uint32_t layers, VkImageLayout 
 	vk.vkCmdPipelineBarrier2(cmd, &di);
 }
 
+// Submitted and waited for under one lock: a queue is shared by every session in the process (Vulkan wants its submissions
+// serialised; CMPhoto's HEIC tiles decode in parallel sessions, and RADV aborted in the race, 2026-11-29).
 bool run(VkCommandBuffer cmd, VkQueue queue) {
+	static std::mutex queues;
+	std::lock_guard<std::mutex> hold(queues);
 	VkSubmitInfo si { VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cmd };
 	return vk.vkEndCommandBuffer(cmd) == VK_SUCCESS && vk.vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE) == VK_SUCCESS &&
 	       vk.vkQueueWaitIdle(queue) == VK_SUCCESS;
@@ -437,8 +442,9 @@ void begin(VkCommandBuffer cmd) {
 	vk.vkBeginCommandBuffer(cmd, &bi);
 }
 
-// The decoded picture into AppleGVA's output surface (NV12: plane 0 luma, plane 1 interleaved chroma).
-bool copyOut(Decoder &d, IOSurfaceRef surface) {
+// The decoded picture into AppleGVA's output surface (NV12: plane 0 luma, plane 1 interleaved chroma), at (x, y): VideoToolbox's
+// tile decoding (CMPhoto's HEIC grids) puts each tile at its place in one surface.
+bool copyOut(Decoder &d, IOSurfaceRef surface, uint32_t x, uint32_t y) {
 	begin(d.copyCmd);
 	barrier(d.copyCmd, d.out, 1, VK_IMAGE_LAYOUT_VIDEO_DECODE_DST_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
 	        VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
@@ -458,12 +464,16 @@ bool copyOut(Decoder &d, IOSurfaceRef surface) {
 	IOSurfaceLock(surface, 0, nullptr);
 	const auto *src = static_cast<const uint8_t *>(d.staging.map);
 	for (size_t plane = 0; plane < 2; plane++) {
-		auto *dst = static_cast<uint8_t *>(IOSurfaceGetBaseAddressOfPlane(surface, plane));
-		const size_t stride = IOSurfaceGetBytesPerRowOfPlane(surface, plane);
-		const size_t rows = std::min<size_t>(IOSurfaceGetHeightOfPlane(surface, plane), plane ? d.height / 2 : d.height);
-		const size_t bytes = std::min(stride, row);
-		for (size_t y = 0; y < rows; y++)
-			memcpy(dst + y * stride, src + y * row, bytes);
+		const size_t stride = IOSurfaceGetBytesPerRowOfPlane(surface, plane), top = plane ? y / 2 : y;
+		const size_t left = size_t(x) * d.profile->bytes;   // (chroma pairs: the same byte offset)
+		const size_t height = IOSurfaceGetHeightOfPlane(surface, plane);
+		if (left >= stride || top >= height)
+			break;
+		auto *dst = static_cast<uint8_t *>(IOSurfaceGetBaseAddressOfPlane(surface, plane)) + top * stride + left;
+		const size_t rows = std::min<size_t>(height - top, plane ? d.height / 2 : d.height);
+		const size_t bytes = std::min(stride - left, row);
+		for (size_t r = 0; r < rows; r++)
+			memcpy(dst + r * stride, src + r * row, bytes);
 		src += row * d.height;
 	}
 	IOSurfaceUnlock(surface, 0, nullptr);
@@ -617,7 +627,11 @@ bool decode(Decoder &d, const uint8_t *data, IOSurfaceRef surface) {
 		d.slotUsed[s] = d.slotUsed[s] && inSet[s];
 	d.slotUsed[slot] = true;
 	d.slotPoc[slot] = poc;
-	return copyOut(d, surface);
+	// The tile's place (decode data +0x38, +0x3c: AMD's DecodePicture takes them when the context is in tile mode, multiples of 16).
+	const uint32_t x = w(data, 0x38), y = w(data, 0x3c);
+	if ((x || y) && !d.tiles++)
+		LOG("tile at %u,%u (0x40 %u, 0x44 %08x %08x %08x %08x)", x, y, w(data, 0x40), w(data, 0x44), w(data, 0x48), w(data, 0x4c), w(data, 0x50));
+	return copyOut(d, surface, x, y);
 }
 
 std::once_flag vkOnce;

@@ -144,14 +144,21 @@ const char *const kNames[16] = { "CreateDriver", "DeleteDriver", "CreateContexts
 	"FreePixelBufferPool", "ScheduleAVDCommands", "QueryAVDCommandStatus", "SetContextParameter", "GetContextParameter",
 	"SetDriverParameter", "GetDriverParameter" };
 
-int driverState;   // what CreateDriver hands out
 
 // AVD_DriverBitstreamBufferPoolInfo (AMD: AvdVAContext::AllocateBitStreamBufferPool): the pool's kind at 0, the size of each
 // buffer at 8, its fourcc at 0xc ('rawb'), the count at 0x14 (1 to 32), and at 0x18 an array the driver fills with each buffer's
 // CPU address; AppleGVA writes the bitstream into them. Two pools: kind 0 or 0x16, and kind 5.
 struct BitstreamPoolInfo { uint32_t kind, pad0, bytes, fourcc, unknown, count; void **buffers; };
 struct BitstreamPool { uint32_t bytes, count; void *buffers[32]; };
-BitstreamPool bitstreamPools[2];
+// A driver, as CreateDriver hands it out: one per AppleGVA session, each with its own bitstream pools (CMPhoto's HEIC tiles open many
+// sessions at once: with pools shared, a new session freed the buffers another was writing into, 2026-11-29).
+struct Driver { BitstreamPool pools[2]; };
+
+void freePool(BitstreamPool &pool) {
+	for (uint32_t i = 0; i < pool.count; i++)
+		vm_deallocate(mach_task_self(), reinterpret_cast<vm_address_t>(pool.buffers[i]), pool.bytes);
+	pool = {};
+}
 
 // AVD_DriverParamList: a count, then an array of {uint32 id; void *value} (AMD: AvdVAInterface::GetDriverParameter). AMD answers
 // 1 (two hardware words), 2 and 8 (content-protection key exchange), 9 (function availability), 13 (decoder bandwidth limit) and
@@ -213,6 +220,29 @@ uint64_t createContexts(uint64_t initAddress) {
 		info->contexts[i] = c;
 	}
 	init->capabilities = &capabilities;
+	return 0;
+}
+
+// AVD_ContextParamList {uint32 count; entries}, 0x30 bytes each: kind at 0 and sub-kind at 8 (as the functions'), the parameter id
+// at 0x20, its value at 0x28 (AMD: AvdVAInterface::GetContextParameter answers id 0xb only, and success to the rest). Id 0xb is
+// what AppleGVAHEVCDecoder hands VTTileDecoderSessionSetTileDecodeRequirements for tile decoding (CMPhoto's HEIC grids): tile
+// width and height pixel alignment, the maximum canvas row bytes (AppleGVA derives the maximum canvas width from it), the smallest
+// and largest tile. Left zero, CMPhoto divided by it and the Wallpaper settings crashed; too small, every HEIC tile failed
+// (2026-11-29). Pictures are copied into the canvas row by row, so any alignment does; the sizes are VCN 5's for HEVC.
+struct ContextParam { uint32_t kind, pad0; uint64_t sub; uint64_t unused[2]; uint32_t id, pad1; void *value; };
+static_assert(sizeof(ContextParam) == 0x30, "ContextParam");
+struct ContextParamList { uint32_t count, pad; ContextParam *params; };
+struct TileInfo { uint32_t widthAlign, heightAlign, maxCanvasRowBytes, minWidth, minHeight, maxWidth, maxHeight; };
+
+uint64_t getContextParameters(uint64_t address) {
+	auto *list = reinterpret_cast<ContextParamList *>(address);
+	if (!list || !list->params)
+		return 5;
+	for (uint32_t i = 0; i < list->count; i++) {
+		const ContextParam &p = list->params[i];
+		if (p.kind == 1 && p.id == 0xb && p.value)
+			*static_cast<TileInfo *>(p.value) = { 16, 16, 65536, 64, 64, 8192, 4352 };
+	}
 	return 0;
 }
 
@@ -279,13 +309,12 @@ uint64_t queryStatus(uint64_t listAddress) {
 	return 0;
 }
 
-uint64_t allocateBitstreamPool(uint64_t infoAddress) {
+uint64_t allocateBitstreamPool(Driver *driver, uint64_t infoAddress) {
 	auto *info = reinterpret_cast<BitstreamPoolInfo *>(infoAddress);
-	if (!info || !info->buffers || info->count < 1 || info->count > 32 || (info->kind && info->kind != 0x16 && info->kind != 5))
+	if (!driver || !info || !info->buffers || info->count < 1 || info->count > 32 || (info->kind && info->kind != 0x16 && info->kind != 5))
 		return 5;
-	BitstreamPool &pool = bitstreamPools[info->kind == 5];
-	for (uint32_t i = 0; i < pool.count; i++)
-		vm_deallocate(mach_task_self(), reinterpret_cast<vm_address_t>(pool.buffers[i]), pool.bytes);
+	BitstreamPool &pool = driver->pools[info->kind == 5];
+	freePool(pool);
 	pool = BitstreamPool { info->bytes, info->count, {} };
 	for (uint32_t i = 0; i < info->count; i++) {
 		vm_address_t at = 0;
@@ -299,7 +328,7 @@ uint64_t allocateBitstreamPool(uint64_t infoAddress) {
 
 template <int N> uint64_t entry(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
 	static int calls;
-	if (calls++ < 4) {   // the first few of each: per-frame calls would flood the log
+	if (calls++ < 8) {   // the first few of each: per-frame and per-session calls would flood the log
 		os_log_error(va_log(), "rdna4va: %{public}s(0x%llx, 0x%llx, 0x%llx, 0x%llx)", kNames[N], a0, a1, a2, a3);
 		callers(kNames[N]);
 		char what[48];
@@ -308,14 +337,24 @@ template <int N> uint64_t entry(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t 
 		snprintf(what, sizeof(what), "%s arg2", kNames[N]);
 		dump(what, a2, 64);
 	}
+	auto *driver = reinterpret_cast<Driver *>(a0);
 	if (N == 0 && a0)   // CreateDriver(void **driver, AVD_DriverCreate *)
-		*reinterpret_cast<void **>(a0) = &driverState;
+		*reinterpret_cast<void **>(a0) = new Driver {};
+	if (N == 1 && driver) {   // DeleteDriver(driver)
+		for (BitstreamPool &pool : driver->pools)
+			freePool(pool);
+		delete driver;
+	}
 	if (N == 5)         // AllocateBitstreamBufferPool(driver, info)
-		return allocateBitstreamPool(a1);
+		return allocateBitstreamPool(driver, a1);
+	if (N == 6 && driver)   // FreeBitstreamBufferPool(driver, kind)
+		freePool(driver->pools[a1 == 5]);
 	if (N == 15)        // GetDriverParameter(driver, list)
 		return getDriverParameters(a1);
 	if (N == 2)         // CreateContexts(driver, init)
 		return createContexts(a1);
+	if (N == 13)        // GetContextParameter(driver, list)
+		return getContextParameters(a1);
 	if (N == 3)         // DeleteContexts(driver, list)
 		return deleteContexts(a1);
 	if (N == 10)        // ScheduleAVDCommands(driver, commands, refcons)
@@ -357,7 +396,8 @@ extern "C" __attribute__((visibility("default"))) int AVD_CreateAVDAccelerator(v
 	caps->capabilities = &capabilities;
 	caps->one = 1;
 	strlcpy(caps->name, "RDNA4AVDDriver", sizeof(caps->name));
-	accelerator.state = &driverState;
+	static int acceleratorState;
+	accelerator.state = &acceleratorState;
 	for (int i = 0; i < 16; i++)
 		accelerator.table[i] = Entries::entries[i];
 	*out = &accelerator;
