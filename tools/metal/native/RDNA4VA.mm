@@ -48,6 +48,7 @@ static void callers(const char *what) {
 
 // RDNA4VAHevc.mm: a decoder per context (null without the card's Vulkan), one picture decoded into `surface` per call.
 void *hevcDecoderCreate();
+void hevcDecoderDestroy(void *decoder);
 bool hevcDecode(void *decoder, const uint8_t *data, uint32_t width, uint32_t height, IOSurfaceRef surface);
 
 namespace {
@@ -215,6 +216,22 @@ uint64_t createContexts(uint64_t initAddress) {
 	return 0;
 }
 
+// AVD_DriverContextDelete {uint32 count; void **contexts} (AMD: AvdVAInterface::DeleteContexts).
+struct ContextDelete { uint32_t count, pad; Context **contexts; };
+
+uint64_t deleteContexts(uint64_t address) {
+	auto *list = reinterpret_cast<ContextDelete *>(address);
+	if (!list || !list->contexts)
+		return 5;
+	for (uint32_t i = 0; i < list->count; i++) {
+		if (Context *c = list->contexts[i]) {
+			hevcDecoderDestroy(c->decoder);
+			delete c;
+		}
+	}
+	return 0;
+}
+
 // AVD_CmdList {uint32 count; AVD_CmdInfo **commands} and AVD_RefConList {uint32 count (the same); out: void **refcons}; each command
 // gets a handle QueryAVDCommandStatus is later asked about (AMD: AvdVAContext::ScheduleCommandList, ScheduleCommand). An
 // AVD_CmdInfo: kind 0 and sub-kind 8 (as the function entries; decode: 1 or 0x80), the context at 0x18, the decode data at 0x20,
@@ -299,6 +316,8 @@ template <int N> uint64_t entry(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t 
 		return getDriverParameters(a1);
 	if (N == 2)         // CreateContexts(driver, init)
 		return createContexts(a1);
+	if (N == 3)         // DeleteContexts(driver, list)
+		return deleteContexts(a1);
 	if (N == 10)        // ScheduleAVDCommands(driver, commands, refcons)
 		return scheduleCommands(a1, a2);
 	if (N == 11)        // QueryAVDCommandStatus(driver, list)

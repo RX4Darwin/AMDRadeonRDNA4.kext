@@ -630,6 +630,36 @@ void *hevcDecoderCreate() {
 	return vkReady ? new Decoder : nullptr;
 }
 
+void hevcDecoderDestroy(void *decoder) {
+	auto *d = static_cast<Decoder *>(decoder);
+	if (!d)
+		return;
+	{
+		std::lock_guard<std::mutex> hold(d->lock);   // (no decode in flight: decoding waits for the queues)
+		if (d->parameters)
+			vk.vkDestroyVideoSessionParametersKHR(vk.device, d->parameters, nullptr);
+		if (d->session)
+			vk.vkDestroyVideoSessionKHR(vk.device, d->session, nullptr);
+		for (uint32_t i = 0; i < d->sessionMemoryCount; i++)
+			vk.vkFreeMemory(vk.device, d->sessionMemory[i], nullptr);
+		for (VkImageView v : { d->dpbView, d->outView })
+			if (v)
+				vk.vkDestroyImageView(vk.device, v, nullptr);
+		for (VkImage i : { d->dpb, d->out })
+			if (i)
+				vk.vkDestroyImage(vk.device, i, nullptr);
+		for (VkDeviceMemory m : { d->dpbMemory, d->outMemory })
+			if (m)
+				vk.vkFreeMemory(vk.device, m, nullptr);
+		freeBuffer(d->bits);
+		freeBuffer(d->staging);
+		for (VkCommandPool pool : { d->decodePool, d->copyPool })   // (their command buffers with them)
+			if (pool)
+				vk.vkDestroyCommandPool(vk.device, pool, nullptr);
+	}
+	delete d;
+}
+
 bool hevcDecode(void *decoder, const uint8_t *data, uint32_t width, uint32_t height, IOSurfaceRef surface) {
 	auto *d = static_cast<Decoder *>(decoder);
 	if (!d || !data || !surface)
