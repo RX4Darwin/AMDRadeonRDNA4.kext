@@ -5318,7 +5318,11 @@ static uint32_t floatBits(float f)
 enum { kMiscBytes = 0x5800, kMiscTables = 0x1000 };   // (0x5800: the fragment stage's texture handles end at 0x5800)
 // draws in flight: each has its own IB page and state page until its fence has come. 16 kept the submit loop waiting for the card for
 // most of a frame of 80 draws, and WindowServer's main thread with it (commitAndWaitUntilSubmitted: 25 % of a window drag, 2026-11-20)
-enum { kSlots = 128, kBatchSlots = 32 };   // a batch is submitted at kBatchSlots: up to 96 slots in flight while the next is written
+// A batch is submitted at kBatchSlots: up to kSlots - kBatchSlots slots in flight while the next is written. (128 slots before:
+// WindowServer's work queue waited in takeSlot for the card a tenth of the time while a window was dragged, its main thread behind it in
+// waitUntilScheduled, and the apps that ask it about their surfaces at each swap behind that: Mixxx drew 41 frames a second, not 60,
+// 2026-11-29.)
+enum { kSlots = 512, kBatchSlots = 32 };
 
 // A fence: nothing to wait for, a command buffer's steps run in order on the device's one work queue (VectorKit makes one: Maps,
 // 2026-11-20). Encoders' updateFence: / waitForFence: are answered by RDNA4_ANSWER_MISSING (nothing).
@@ -5646,6 +5650,11 @@ RDNA4_ANSWER_MISSING
 	// What each slot's work may touch of memory the CPU's index jobs use, until the slot is taken again or a drain: [start, end) of what it
 	// writes or reads as indices, and of a copy's source. A slot whose work could write anywhere has the whole range.
 	uint64_t _slotUse[kSlots][2][2];
+	// The last gfx fence known to have passed (takeSlot, drainGfx, the finishing queue): a slot whose fence it covers reads and
+	// writes nothing any more. Its _slotUse was only cleared by a drain or when the slot came round again; once a GL app's command
+	// buffers ended without draining, 512 slots of stale ranges made nearly every index job's memory "in flight": Mixxx ran 4173
+	// of them on the card, each with its barrier, and 100 on the CPU (2026-11-29).
+	std::atomic<uint64_t> _fencePassed;
 	uint8_t _slotKind[kSlots];   // (RDNA4_DRAWTIME) what the slot ran: kSlotDraw (kSlotRunFirst), kSlotDispatch, kSlotBarrier; kSlotBatchFirst
 	NSString *_slotName[kSlots]; // (RDNA4_DRAWTIME) its draw's pipeline, "vertex / fragment"
 	uint64_t _slotVerts[kSlots]; // (RDNA4_DRAWTIME) its draw's vertices times instances
@@ -5837,10 +5846,14 @@ static void abortStack(int sig)
 	if (why)
 		return why;
 	const uint64_t t0 = nowUs();
-	const kern_return_t kr = _slotFence[*slot] ? rdna4_wait_gfx_fence(&_gpu, _slotFence[*slot], 2000, NULL) : KERN_SUCCESS;
+	// (a fence known to have passed is not asked for: the kext's call takes its lock, which every client's submits take: 44 us a slot
+	// on Mixxx's main thread, 693 ms in 5 s, 2026-11-30)
+	const BOOL passed = _slotFence[*slot] <= _fencePassed.load();
+	const kern_return_t kr = !passed ? rdna4_wait_gfx_fence(&_gpu, _slotFence[*slot], 2000, NULL) : KERN_SUCCESS;
 	statAdd(kStatSlotUs, nowUs() - t0);
 	if (kr)
 		return rdna4Error([NSString stringWithFormat:@"waiting for slot %u's earlier draw", *slot], kr);
+	[self fencePassed:_slotFence[*slot]];
 	_slotFence[*slot] = 0;
 	memset(_slotUse[*slot], 0, sizeof _slotUse[*slot]);
 	// The last draw's slot taken again: that draw is done, and its stream fence word is the new use's. Command buffers that end without a
@@ -6283,12 +6296,27 @@ static void padSlot(uint32_t *page, uint32_t n)
 	return nil;
 }
 
+- (void)fencePassed:(uint64_t)fence
+{
+	uint64_t seen = _fencePassed.load();
+
+	while (fence > seen && !_fencePassed.compare_exchange_weak(seen, fence))
+		;
+}
+
 - (BOOL)indexMemoryBusy:(uint64_t)at bytes:(uint64_t)bytes
 {
-	for (uint32_t s = 0; s < kSlots; s++)
+	const uint64_t passed = _fencePassed.load();
+
+	for (uint32_t s = 0; s < kSlots; s++) {
+		if (_slotFence[s] && _slotFence[s] <= passed)   // (submitted and done; one not submitted yet has no fence)
+			continue;
+
 		for (int r = 0; r < 2; r++)
 			if (at < _slotUse[s][r][1] && _slotUse[s][r][0] < at + bytes)
 				return YES;
+	}
+
 	return NO;
 }
 
@@ -6361,6 +6389,8 @@ static void padSlot(uint32_t *page, uint32_t n)
 	rdna4_t *gpu = &_gpu;
 	dispatch_async(_finishing, ^{
 		const kern_return_t kr = !flushed && fence ? rdna4_wait_gfx_fence(gpu, fence, 2000, NULL) : KERN_SUCCESS;
+		if (!kr && !flushed)
+			[self fencePassed:fence];
 		finish(flushed ?: kr ? rdna4Error(@"waiting for a command buffer's draws", kr) : nil);
 	});
 }
@@ -6386,6 +6416,8 @@ static void padSlot(uint32_t *page, uint32_t n)
 	const uint64_t t0 = nowUs();
 	kern_return_t kr = rdna4_wait_gfx_fence(&_gpu, fence, 2000, NULL);
 	statAdd(kStatDrainUs, nowUs() - t0);
+	if (!kr)
+		[self fencePassed:fence];
 	if (!kr)
 		streamFence = *(volatile uint32_t *)(_miscCpu + (uint64_t)_lastSlot * kMiscBytes);
 	if (kr) {
