@@ -43,7 +43,7 @@ for l in AMDRadeonRDNA4 Headers Resources; do
 	ln -s "Versions/Current/$l" "$fw/$l"
 done
 clang++ -std=c++17 -arch x86_64 -mmacosx-version-min=13.0 -fobjc-arc -Wall -Wno-protocol -Wno-objc-protocol-property-synthesis -Wno-objc-protocol-method-implementation -bundle \
-	-Iinclude -Iuserspace/rdna4-run -Isrc -Ilib/Mesa/include tools/metal/native/RDNA4MTLDevice.mm tools/metal/native/RDNA4FXTemporal.mm tools/metal/native/RDNA4VA.mm tools/metal/native/RDNA4VAHevc.mm tools/metal/native/RDNA4VP9.cpp tools/metal/native/RDNA4VP9Decoder.mm tools/metal/native/RDNA4VkVideo.mm -F"$c/Frameworks" -framework AMDRadeonRDNA4 -Wl,-rpath,@loader_path/../Frameworks \
+	-Iinclude -Iuserspace/rdna4-run -Isrc -Ilib/Mesa/include tools/metal/native/RDNA4MTLDevice.mm tools/metal/native/RDNA4FXTemporal.mm tools/metal/native/RDNA4VA.mm tools/metal/native/RDNA4VAHevc.mm tools/metal/native/RDNA4VAH264.mm tools/metal/native/RDNA4H264Decoder.mm tools/metal/native/RDNA4H264.cpp tools/metal/native/RDNA4VP9.cpp tools/metal/native/RDNA4VP9Decoder.mm tools/metal/native/RDNA4VkVideo.mm -F"$c/Frameworks" -framework AMDRadeonRDNA4 -Wl,-rpath,@loader_path/../Frameworks \
 	-framework Foundation -framework Metal -framework IOKit -framework IOSurface -framework QuartzCore -o "$c/MacOS/$name"
 
 # The VideoToolbox decoder plug-in (route 4, docs/vcn-plan.md): H.264 on the card's VCN through RADV. VideoToolbox looks for it in
@@ -52,7 +52,7 @@ p=$c/PlugIns/RDNA4VideoDecoders.bundle/Contents
 mkdir -p "$p/MacOS"
 sed "s/@VERSION@/$version/" tools/metal/native/VTDecoder-Info.plist > "$p/Info.plist"
 clang++ -std=c++17 -arch x86_64 -mmacosx-version-min=13.0 -fobjc-arc -Wall -bundle -undefined dynamic_lookup -Ilib/Mesa/include \
-	tools/metal/native/RDNA4VTDecoder.mm tools/metal/native/RDNA4H264.cpp tools/metal/native/RDNA4VP9.cpp tools/metal/native/RDNA4VP9Decoder.mm tools/metal/native/RDNA4AV1.cpp tools/metal/native/RDNA4VkVideo.mm \
+	tools/metal/native/RDNA4VTDecoder.mm tools/metal/native/RDNA4H264.cpp tools/metal/native/RDNA4H264Decoder.mm tools/metal/native/RDNA4VP9.cpp tools/metal/native/RDNA4VP9Decoder.mm tools/metal/native/RDNA4AV1.cpp tools/metal/native/RDNA4VkVideo.mm \
 	-framework Foundation -framework CoreMedia -framework CoreVideo -framework VideoToolbox -framework IOSurface -o "$p/MacOS/RDNA4VideoDecoders"
 
 for p in "$dir/bin/rdna4-run" "$dir/bin/rdna4-iop" "$dir/bin/rdna4-logd" Build/m3/x86_64/air2amdgpu; do

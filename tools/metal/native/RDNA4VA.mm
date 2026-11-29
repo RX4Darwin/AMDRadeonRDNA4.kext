@@ -58,6 +58,9 @@ static void callers(const char *what) {
 bool hevcAvailable();   // RADV opened and the card's decode queue found (once per process)
 void *hevcDecoderCreate();
 void hevcDecoderDestroy(void *decoder);
+void *h264VaCreate();   // RDNA4VAH264.mm
+void h264VaDestroy(void *decoder);
+bool h264VaDecode(void *decoder, const uint8_t *data, const uint8_t *bitstream, size_t bitstreamBytes, IOSurfaceRef surface);
 bool hevcDecode(void *decoder, const uint8_t *data, uint32_t width, uint32_t height, IOSurfaceRef surface);
 
 namespace {
@@ -110,14 +113,17 @@ struct Caps {   // AVD_CreateAVDAccelerator's third argument, 0x128 bytes
 constexpr uint32_t fourcc(const char *s) { return uint32_t(s[0]) << 24 | uint32_t(s[1]) << 16 | uint32_t(s[2]) << 8 | uint32_t(s[3]); }
 constexpr uint64_t kBandwidth = 7680ull * 4320 * 60;   // ponytail: AMD's per-chip number; 8K60 in pixels a second until its unit is read
 
-Engine engine;
-Function hevc, vp9;
-Engine *engineList[1] = { &engine };
-Function *functionList[2] = { &hevc, &vp9 };
+Engine engine, engine0;
+Function hevc, vp9, h264, h264Buddy, h264Conversion, h264Post;
+Engine *engineList[2] = { &engine, &engine0 };
+Function *functionList[6] = { &hevc, &vp9, &h264, &h264Buddy, &h264Conversion, &h264Post };
 Capabilities capabilities;
 
-// A function on the VCN engine: `in` in (the bitstream, 'rawb', for a decoder), the given surface formats out.
-Function decodeFunction(uint32_t kind, uint64_t sub, std::initializer_list<const char *> outs, const char *in = "rawb") {
+// A function on the VCN engine: `in` in (the bitstream, 'rawb', for a decoder), the given surface formats out, each with the word
+// `outFlag` beside it. AppleGVA's HEVC and VP9 match outputs by fourcc alone; its H.264 setup (stripped code at 0x7ffa0c5b5218 in
+// the extracted AppleGVA, matcher 0x7ffa0c5aedc9) wants {fourcc, 5}, as Intel's driver lists them: with 1, "ctx_info.error = d".
+Function decodeFunction(uint32_t kind, uint64_t sub, std::initializer_list<const char *> outs, const char *in = "rawb",
+                        uint32_t outFlag = 1) {
 	Function f {};
 	f.kind = kind;
 	f.sub = sub;
@@ -126,7 +132,7 @@ Function decodeFunction(uint32_t kind, uint64_t sub, std::initializer_list<const
 	f.inCount = 1;
 	f.in[0] = { fourcc(in), 1 };
 	for (const char *o : outs)
-		f.out[f.outCount++] = { fourcc(o), 1 };
+		f.out[f.outCount++] = { fourcc(o), outFlag };
 	return f;
 }
 
@@ -142,10 +148,28 @@ void fillCapabilities() {
 	// decode function with codec 0x80, which its function finder answers with sub-kind 0x1000, no buddy (Intel's driver is the
 	// only other one with VP9 for AppleGVA). Its output formats as HEVC's (the VP9 flow asks for x420 and xf20 at 10 bits).
 	vp9 = decodeFunction(1, 0x1000, { "NV12", "x420", "420f", "xf20" });
+	// VideoToolbox's own H.264 (GVA) decoder: sub-kind 0x8 with a kind-0x10 buddy (AMD's entries 0 and 20: NV12 out, the buddy NV12
+	// in), and a kind-0x80 "conversion" function whose buddy is the decoder (AMD's entry 9, 'rawb' in and out): AppleGVA's
+	// createDecoderInstance wants it (m_conv_cap) and compares its engine's name. Its encoder lookup (kind 2, sub-kind 0x10) falls
+	// back to a type-0 engine and compares that one's name too (with none, the name was NULL and strcmp crashed): engine0, which
+	// runs no function.
+	engine0 = Engine {};
+	engine0.type = 0;
+	strlcpy(engine0.name, "uvd0 engine", sizeof(engine0.name));
+	h264Buddy = decodeFunction(0x10, 0x1, { "NV12", "2vuy" }, "NV12", 5);
+	h264 = decodeFunction(1, 0x8, { "NV12" }, "rawb", 5);
+	h264.buddy = &h264Buddy;
+	h264Conversion = decodeFunction(0x80, 0x1, { "rawb" });
+	h264Conversion.buddy = &h264;
+	// Its post-processor: VideoToolbox's H.264 (GVA) request lists a kind-2, sub-kind-0x10 function; without a format converter
+	// (kind 0x10, sub-kind 0x20, only looked for when 2vuy or BGRA is asked for) AppleGVA wants one whose inputs take the decoder's
+	// output and whose outputs give the format asked for (stripped code at 0x7ffa0c5b3488 and 0x7ffa0c5b385c), else
+	// "ctx_info.error = d" (2026-11-29).
+	h264Post = decodeFunction(2, 0x10, { "NV12", "420v", "420f", "2vuy" }, "NV12", 5);
 	capabilities = Capabilities {};
-	capabilities.engineCount = 1;
+	capabilities.engineCount = 2;
 	capabilities.engines = engineList;
-	capabilities.functionCount = 2;
+	capabilities.functionCount = 6;
 	capabilities.functions = functionList;
 	capabilities.units[0] = kBandwidth / 0x5a000;
 }
@@ -224,7 +248,7 @@ uint64_t getDriverParameters(uint64_t listAddress) {
 struct ContextInfo { uint32_t count, pad; void **functions; void **contexts; };
 struct ContextInit { ContextInfo *info; void *capabilities; };
 // sub: the function's sub-kind (codec); decoder: HEVC's (RDNA4VAHevc.mm), vp9: VP9's.
-struct Context { uint32_t width, height, at18, at10; void *decoder; uint64_t sub; std::unique_ptr<vp9::Decoder> vp9; };
+struct Context { uint32_t width, height, at18, at10; void *decoder; uint64_t sub; std::unique_ptr<vp9::Decoder> vp9; void *h264 = nullptr; };
 
 uint64_t createContexts(uint64_t initAddress) {
 	auto *init = reinterpret_cast<ContextInit *>(initAddress);
@@ -241,6 +265,8 @@ uint64_t createContexts(uint64_t initAddress) {
 			c->decoder = hevcDecoderCreate();
 		if (c->sub == vp9.sub)
 			c->vp9 = std::make_unique<vp9::Decoder>(c->width, c->height);
+		if (c->sub == h264.sub)
+			c->h264 = h264VaCreate();
 		os_log_error(va_log(), "rdna4va: context %u: sub-kind 0x%llx, %ux%u (0x18 %u, 0x10 %u)", i, c->sub, c->width, c->height,
 		             c->at18, c->at10);
 		info->contexts[i] = c;
@@ -299,10 +325,21 @@ uint64_t deleteContexts(uint64_t address) {
 		if (Context *c = list->contexts[i]) {
 			if (c->decoder)
 				hevcDecoderDestroy(c->decoder);
+			if (c->h264)
+				h264VaDestroy(c->h264);
 			delete c;
 		}
 	}
 	return 0;
+}
+
+// A word at `p`, or 0 where nothing is mapped (for walking AppleGVA's structures).
+uint64_t readWord(uint64_t p) {
+	uint64_t v = 0;
+	vm_size_t got = 0;
+	if (p < 0x1000 || vm_read_overwrite(mach_task_self(), p, 8, reinterpret_cast<vm_address_t>(&v), &got) != KERN_SUCCESS || got != 8)
+		return 0;
+	return v;
 }
 
 // AVD_CmdList {uint32 count; AVD_CmdInfo **commands} and AVD_RefConList {uint32 count (the same); out: void **refcons}; each command
@@ -314,7 +351,7 @@ struct RefConList { uint32_t count, pad; void **refcons; };
 uint32_t refconSerial;
 
 // Each command decoded before this returns: its refcon then says done (1) to QueryAVDCommandStatus.
-uint64_t scheduleCommands(uint64_t listAddress, uint64_t refconsAddress) {
+uint64_t scheduleCommands(Driver *driver, uint64_t listAddress, uint64_t refconsAddress) {
 	auto *list = reinterpret_cast<CmdList *>(listAddress);
 	auto *refcons = reinterpret_cast<RefConList *>(refconsAddress);
 	if (!list || !refcons || list->count != refcons->count)
@@ -323,6 +360,27 @@ uint64_t scheduleCommands(uint64_t listAddress, uint64_t refconsAddress) {
 		uint8_t *cmd = list->commands[i];
 		auto *context = *reinterpret_cast<Context **>(cmd + 0x18);
 		const auto *data = *reinterpret_cast<const uint8_t **>(cmd + 0x20);
+		// H.264 (VideoToolbox's GVA decoder): each picture comes as the decoder's command (kind 1) and its buddy's (kind 0x10, the same
+		// output surface): the first decodes, the second has nothing left to do. The output: command +0x30 -> +0x20 -> +0x10; the
+		// slices: the driver's bitstream buffer (docs/avd-interface.md "H.264").
+		if (context && context->h264) {
+			bool ok = true;
+			IOSurfaceRef out = nullptr;
+			if (*reinterpret_cast<const uint32_t *>(cmd) == 1) {
+				const uint64_t output = readWord(readWord(reinterpret_cast<uint64_t>(cmd) + 0x30) + 0x20);
+				out = output ? reinterpret_cast<IOSurfaceRef>(readWord(output + 0x10)) : nullptr;
+				if (out && CFGetTypeID(out) != IOSurfaceGetTypeID())
+					out = nullptr;
+				const BitstreamPool *pool = driver ? &driver->pools[0] : nullptr;
+				ok = data && out && pool && pool->count &&
+				     h264VaDecode(context->h264, data, static_cast<const uint8_t *>(pool->buffers[0]), pool->bytes, out);
+			}
+			if (!ok || refconSerial < 2)
+				os_log_error(va_log(), "rdna4va: h264 command %u (kind %u): surface %u: %{public}s", refconSerial,
+				             *reinterpret_cast<const uint32_t *>(cmd), out ? IOSurfaceGetID(out) : 0, ok ? "decoded" : "not decoded");
+			refcons->refcons[i] = reinterpret_cast<void *>(static_cast<uintptr_t>(++refconSerial));
+			continue;
+		}
 		if (context && context->sub == vp9.sub) {   // VP9: decode data {+0 the frame, +8 its size, +0x1250 the output surface}
 			const uint8_t *frame = data ? *reinterpret_cast<const uint8_t *const *>(data) : nullptr;
 			const uint32_t bytes = data ? *reinterpret_cast<const uint32_t *>(data + 8) : 0;
@@ -417,7 +475,7 @@ template <int N> uint64_t entry(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t 
 	if (N == 3)         // DeleteContexts(driver, list)
 		return deleteContexts(a1);
 	if (N == 10)        // ScheduleAVDCommands(driver, commands, refcons)
-		return scheduleCommands(a1, a2);
+		return scheduleCommands(driver, a1, a2);
 	if (N == 11)        // QueryAVDCommandStatus(driver, list)
 		return queryStatus(a1);
 	return 0;
