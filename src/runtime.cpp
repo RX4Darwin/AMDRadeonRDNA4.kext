@@ -1682,8 +1682,11 @@ bool RDNA4Compute::vmBootSelfTest() {
 						RLOG("vm: B restore flush failed; remaining diagnostics abandoned");
 					}
 				} else if (v == kV) {
-					wr(IpDiscovery::HwGc, Reg { 0, GcCtx1Cntl.dword + curVmid - 1 }, 0);
-					if (!vmInvalidate(curVmid, "variant V restore")) {
+					const Reg vmid12Context { 0, GcCtx1Cntl.dword + curVmid - 1 };
+					wr(IpDiscovery::HwGc, vmid12Context, 0);
+					const bool vmid12Disabled = rdGc(vmid12Context) == 0;
+					const bool vmid12Invalidated = vmInvalidate(curVmid, "variant V restore");
+					if (!vmid12Disabled || !vmid12Invalidated) {
 						invalidationFailed = true;
 						vmidUsed[curVmid] = true;
 						abandon = true;
