@@ -6,11 +6,14 @@
 //   clang -fobjc-arc -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework AVFoundation \
 //         -framework Foundation -o vtdecode vtdecode.m
 //   vtdecode clip.mp4 out.nv12 [hw] [x420]      (x420: 10-bit frames, written as P010)
+//   RDNA4_VT_PLUGIN=<plug-in binary> vtdecode ...  the driver's VideoToolbox decoders registered in this process first
+//                                                  (tools/metal/native/RDNA4VTDecoder.mm), without installing them
 #import <AVFoundation/AVFoundation.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
 #import <Foundation/Foundation.h>
 #import <VideoToolbox/VideoToolbox.h>
+#include <dlfcn.h>
 
 static FILE *out;
 static size_t sampleBytes = 1;   // 2 for 'x420' (10 bits in 16, as P010)
@@ -121,6 +124,12 @@ int main(int argc, char **argv) {
 	if (argc < 3) {
 		fprintf(stderr, "usage: vtdecode in.{h264,mp4} out.nv12 [hw] [x420]\n");
 		return 2;
+	}
+	const char *plugin = getenv("RDNA4_VT_PLUGIN");
+	if (plugin) {
+		void *lib = dlopen(plugin, RTLD_NOW);
+		OSStatus (*registerDecoders)(void) = lib ? dlsym(lib, "RDNA4RegisterVideoDecoders") : NULL;
+		fprintf(stderr, "vtdecode: plug-in %s: %s\n", plugin, registerDecoders ? (registerDecoders() ? "registration failed" : "registered") : dlerror());
 	}
 	const bool hw = argc > 3 && !strcmp(argv[3], "hw");
 	const bool ten = argc > 4 && !strcmp(argv[4], "x420");

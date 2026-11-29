@@ -1117,6 +1117,12 @@ int accelTo(int value)
 			}
 			rdna4Log("AMDRadeonRDNA4: accel: AppleGVA keys published (rdna4-gva=1): HEVC decode through AMDRadeonRDNA4MTLDriver\n");
 		}
+		// The driver's own VideoToolbox decoders (route 4, tools/metal/native/RDNA4VTDecoder.mm): their Info.plist names this key
+		// (IORegistryRequiredKey), so VideoToolbox offers them only where the video engine was started (rdna4-vcn=1). When VCN did not
+		// come up, RADV has no decode queue and the plug-in declines its sessions: VideoToolbox decodes on the CPU instead.
+		uint32_t vcn = 0;
+		if (Trial::bootArg("rdna4-vcn", vcn) && vcn)
+			gAccel->setProperty("RDNA4VideoDecode", "1");
 		gAccel->setProperty("IOAccelRevision", 2ull, 32);
 		gAccel->setProperty("AccelCaps", 7ull, 32);
 		if (OSDictionary *caps = OSDictionary::withCapacity(2)) {
