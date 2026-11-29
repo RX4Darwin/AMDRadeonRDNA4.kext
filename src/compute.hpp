@@ -1053,7 +1053,7 @@ private:
 	bool ptPhys(RtClient &c, uint64_t off, uint64_t &phys);
 	bool hasTables(const RtClient &c) const { return c.tableShadow || c.sp; }
 	bool sparseOpen(RtClient &c, uint32_t quotaPages);
-	void sparseTeardown(RtClient &c, bool clearVram);
+	void sparseTeardown(RtClient &c, bool clearVram, bool translationsInvalidated = true);
 	// W13 S7-lite (docs/w13-vmid.md): with rdna4-vmshared=1 clients own no HQD. Two kernel-owned MEC queues (VMID 0, PRIV_STATE|KMD_QUEUE,
 	// one per MEC pipe) run every client job as INDIRECT_BUFFER(vmid = the client's) followed by a ring-level fence, as amdgpu's kernel
 	// compute rings do. Clients keep a static VMID 8-15. Default off; the per-client-HQD path is unchanged when off.
@@ -1081,7 +1081,7 @@ private:
 	bool sharedReserve(uint32_t k, uint32_t dwords);
 	void sharedCommit(uint32_t k, uint32_t seq, uint32_t dwords);
 	uint32_t vmAcquire(RtClient &c);                 // a VMID bound to the client's tables, rebound/flushed as needed; 0 = none available
-	void vmReleaseVmids(RtClient &c);                // client closes: every VMID it owns goes back, contexts off
+	bool vmReleaseVmids(RtClient &c);                // client closes: every VMID it owns goes back, contexts off
 	IOReturn rtOpenPooled(const void *owner, uint32_t slot, RtClient *c);
 	bool vmSharedEnsure();
 	IOReturn rtOpenShared(const void *owner, uint32_t slot, RtClient *c);
