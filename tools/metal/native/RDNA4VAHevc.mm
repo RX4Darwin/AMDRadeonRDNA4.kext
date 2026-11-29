@@ -40,19 +40,44 @@ struct Vk {
 	uint32_t decodeFamily = UINT32_MAX, copyFamily = UINT32_MAX;
 	VkQueue decodeQueue = VK_NULL_HANDLE, copyQueue = VK_NULL_HANDLE;
 	VkPhysicalDeviceMemoryProperties memory {};
-	VkVideoCapabilitiesKHR caps {};
 #define DECLARE(f) PFN_##f f = nullptr;
 	INSTANCE_FUNCS(DECLARE) DEVICE_FUNCS(DECLARE)
 #undef DECLARE
 };
 Vk vk;
 
-// H.265 Main, 4:2:0, 8 bits: what the capabilities offer AppleGVA (RDNA4VA.mm).
-VkVideoDecodeH265ProfileInfoKHR h265Profile { VK_STRUCTURE_TYPE_VIDEO_DECODE_H265_PROFILE_INFO_KHR, nullptr, STD_VIDEO_H265_PROFILE_IDC_MAIN };
-VkVideoProfileInfoKHR profile { VK_STRUCTURE_TYPE_VIDEO_PROFILE_INFO_KHR, &h265Profile, VK_VIDEO_CODEC_OPERATION_DECODE_H265_BIT_KHR,
-	VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR, VK_VIDEO_COMPONENT_BIT_DEPTH_8_BIT_KHR, VK_VIDEO_COMPONENT_BIT_DEPTH_8_BIT_KHR };
-VkVideoProfileListInfoKHR profiles { VK_STRUCTURE_TYPE_VIDEO_PROFILE_LIST_INFO_KHR, nullptr, 1, &profile };
-constexpr VkFormat kFormat = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
+// H.265 4:2:0 Main and Main 10, what the capabilities offer AppleGVA (RDNA4VA.mm): 'NV12'/'420v' surfaces, and 'x420' ones (10 bits
+// in 16, as VCN's P010).
+struct Profile {
+	VkVideoDecodeH265ProfileInfoKHR h265;
+	VkVideoProfileInfoKHR info;
+	VkVideoProfileListInfoKHR list;
+	VkFormat format;
+	uint32_t bytes;   // per sample
+	VkVideoCapabilitiesKHR caps;
+	bool ok;
+};
+Profile profiles[2];   // [0] Main, [1] Main 10
+
+void queryProfile(Profile &p, bool ten) {
+	p.h265 = { VK_STRUCTURE_TYPE_VIDEO_DECODE_H265_PROFILE_INFO_KHR, nullptr,
+		       ten ? STD_VIDEO_H265_PROFILE_IDC_MAIN_10 : STD_VIDEO_H265_PROFILE_IDC_MAIN };
+	const VkVideoComponentBitDepthFlagBitsKHR depth = ten ? VK_VIDEO_COMPONENT_BIT_DEPTH_10_BIT_KHR : VK_VIDEO_COMPONENT_BIT_DEPTH_8_BIT_KHR;
+	p.info = { VK_STRUCTURE_TYPE_VIDEO_PROFILE_INFO_KHR, &p.h265, VK_VIDEO_CODEC_OPERATION_DECODE_H265_BIT_KHR,
+		       VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR, depth, depth };
+	p.list = { VK_STRUCTURE_TYPE_VIDEO_PROFILE_LIST_INFO_KHR, nullptr, 1, &p.info };
+	p.format = ten ? VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16 : VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
+	p.bytes = ten ? 2 : 1;
+	VkVideoDecodeH265CapabilitiesKHR h265Caps { VK_STRUCTURE_TYPE_VIDEO_DECODE_H265_CAPABILITIES_KHR };
+	VkVideoDecodeCapabilitiesKHR decodeCaps { VK_STRUCTURE_TYPE_VIDEO_DECODE_CAPABILITIES_KHR, &h265Caps };
+	p.caps = { VK_STRUCTURE_TYPE_VIDEO_CAPABILITIES_KHR, &decodeCaps };
+	const VkResult r = vk.vkGetPhysicalDeviceVideoCapabilitiesKHR(vk.gpu, &p.info, &p.caps);
+	p.caps.pNext = nullptr;
+	p.ok = r == VK_SUCCESS;
+	LOG("%{public}s: %d: max %ux%u, %u DPB slots, bitstream alignment %llu/%llu", ten ? "Main 10" : "Main", r,
+	    p.caps.maxCodedExtent.width, p.caps.maxCodedExtent.height, p.caps.maxDpbSlots, p.caps.minBitstreamBufferOffsetAlignment,
+	    p.caps.minBitstreamBufferSizeAlignment);
+}
 constexpr uint32_t kSlots = 17;   // H.265's 16 references and the picture being decoded
 
 bool vkInit() {
@@ -108,14 +133,10 @@ bool vkInit() {
 		LOG("no H.265 decode queue (%u) or transfer queue (%u)", vk.decodeFamily, vk.copyFamily);
 		return false;
 	}
-	VkVideoDecodeH265CapabilitiesKHR h265Caps { VK_STRUCTURE_TYPE_VIDEO_DECODE_H265_CAPABILITIES_KHR };
-	VkVideoDecodeCapabilitiesKHR decodeCaps { VK_STRUCTURE_TYPE_VIDEO_DECODE_CAPABILITIES_KHR, &h265Caps };
-	vk.caps = { VK_STRUCTURE_TYPE_VIDEO_CAPABILITIES_KHR, &decodeCaps };
-	if (VkResult r = vk.vkGetPhysicalDeviceVideoCapabilitiesKHR(vk.gpu, &profile, &vk.caps); r != VK_SUCCESS) {
-		LOG("video capabilities: %d", r);
+	queryProfile(profiles[0], false);
+	queryProfile(profiles[1], true);
+	if (!profiles[0].ok)
 		return false;
-	}
-	vk.caps.pNext = nullptr;
 	const float priority = 1;
 	VkDeviceQueueCreateInfo queues[2] {
 		{ VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr, 0, vk.decodeFamily, 1, &priority },
@@ -135,9 +156,7 @@ bool vkInit() {
 #undef LOAD_DEVICE
 	vk.vkGetDeviceQueue(vk.device, vk.decodeFamily, 0, &vk.decodeQueue);
 	vk.vkGetDeviceQueue(vk.device, vk.copyFamily, 0, &vk.copyQueue);
-	LOG("device ready: decode family %u, copy family %u, max %ux%u, %u DPB slots, bitstream alignment %llu/%llu",
-	    vk.decodeFamily, vk.copyFamily, vk.caps.maxCodedExtent.width, vk.caps.maxCodedExtent.height, vk.caps.maxDpbSlots,
-	    vk.caps.minBitstreamBufferOffsetAlignment, vk.caps.minBitstreamBufferSizeAlignment);
+	LOG("device ready: decode family %u, copy family %u", vk.decodeFamily, vk.copyFamily);
 	return true;
 }
 
@@ -194,6 +213,7 @@ template <typename T> T *ptr(const uint8_t *p, size_t at) {
 }
 
 struct Decoder {
+	const Profile *profile = nullptr;
 	uint32_t width = 0, height = 0;
 	VkVideoSessionKHR session = VK_NULL_HANDLE;
 	VkDeviceMemory sessionMemory[8] {};
@@ -216,11 +236,11 @@ struct Decoder {
 	std::mutex lock;
 };
 
-VkImage makeImage(uint32_t width, uint32_t height, uint32_t layers, VkImageUsageFlags usage, VkDeviceMemory &memory,
+VkImage makeImage(const Profile &p, uint32_t width, uint32_t height, uint32_t layers, VkImageUsageFlags usage, VkDeviceMemory &memory,
                   VkImageView &view) {
 	const uint32_t families[2] = { vk.decodeFamily, vk.copyFamily };
 	const bool shared = usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT && vk.decodeFamily != vk.copyFamily;
-	VkImageCreateInfo info { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, &profiles, 0, VK_IMAGE_TYPE_2D, kFormat, { width, height, 1 }, 1,
+	VkImageCreateInfo info { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, &p.list, 0, VK_IMAGE_TYPE_2D, p.format, { width, height, 1 }, 1,
 		                     layers, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL, usage,
 		                     shared ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE, shared ? 2u : 0u, families,
 		                     VK_IMAGE_LAYOUT_UNDEFINED };
@@ -230,7 +250,7 @@ VkImage makeImage(uint32_t width, uint32_t height, uint32_t layers, VkImageUsage
 	VkMemoryRequirements req;
 	vk.vkGetImageMemoryRequirements(vk.device, image, &req);
 	memory = allocate(req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-	VkImageViewCreateInfo vi { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0, image, VK_IMAGE_VIEW_TYPE_2D_ARRAY, kFormat, {},
+	VkImageViewCreateInfo vi { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0, image, VK_IMAGE_VIEW_TYPE_2D_ARRAY, p.format, {},
 		                       { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, layers } };
 	if (!memory || vk.vkBindImageMemory(vk.device, image, memory, 0) != VK_SUCCESS ||
 	    vk.vkCreateImageView(vk.device, &vi, nullptr, &view) != VK_SUCCESS)
@@ -247,13 +267,13 @@ bool makeCommands(uint32_t family, VkCommandPool &pool, VkCommandBuffer &cmd) {
 	return vk.vkAllocateCommandBuffers(vk.device, &ai, &cmd) == VK_SUCCESS;
 }
 
-bool setUp(Decoder &d, uint32_t width, uint32_t height) {
+bool setUp(Decoder &d, const Profile &p, uint32_t width, uint32_t height) {
+	d.profile = &p;
 	d.width = width;
 	d.height = height;
-	VkVideoSessionCreateInfoKHR si { VK_STRUCTURE_TYPE_VIDEO_SESSION_CREATE_INFO_KHR, nullptr, vk.decodeFamily, 0, &profile, kFormat,
-		                             { width, height }, kFormat, std::min(kSlots, vk.caps.maxDpbSlots),
-		                             std::min(vk.caps.maxActiveReferencePictures, 16u),
-		                             &vk.caps.stdHeaderVersion };
+	VkVideoSessionCreateInfoKHR si { VK_STRUCTURE_TYPE_VIDEO_SESSION_CREATE_INFO_KHR, nullptr, vk.decodeFamily, 0, &p.info, p.format,
+		                             { width, height }, p.format, std::min(kSlots, p.caps.maxDpbSlots),
+		                             std::min(p.caps.maxActiveReferencePictures, 16u), &p.caps.stdHeaderVersion };
 	if (VkResult r = vk.vkCreateVideoSessionKHR(vk.device, &si, nullptr, &d.session); r != VK_SUCCESS) {
 		LOG("video session %ux%u: %d", width, height, r);
 		return false;
@@ -274,16 +294,16 @@ bool setUp(Decoder &d, uint32_t width, uint32_t height) {
 	d.sessionMemoryCount = n;
 	if (vk.vkBindVideoSessionMemoryKHR(vk.device, d.session, n, binds) != VK_SUCCESS)
 		return false;
-	const uint32_t gw = vk.caps.pictureAccessGranularity.width ?: 1, gh = vk.caps.pictureAccessGranularity.height ?: 1;
+	const uint32_t gw = p.caps.pictureAccessGranularity.width ?: 1, gh = p.caps.pictureAccessGranularity.height ?: 1;
 	const uint32_t iw = (width + gw - 1) / gw * gw, ih = (height + gh - 1) / gh * gh;
-	d.dpb = makeImage(iw, ih, kSlots, VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR, d.dpbMemory, d.dpbView);
-	d.out = makeImage(iw, ih, 1, VK_IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, d.outMemory, d.outView);
-	if (!d.dpb || !d.out || !makeBuffer(d.staging, VkDeviceSize(width) * height * 3 / 2, VK_BUFFER_USAGE_TRANSFER_DST_BIT, nullptr) ||
+	d.dpb = makeImage(p, iw, ih, kSlots, VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR, d.dpbMemory, d.dpbView);
+	d.out = makeImage(p, iw, ih, 1, VK_IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, d.outMemory, d.outView);
+	if (!d.dpb || !d.out || !makeBuffer(d.staging, VkDeviceSize(width) * height * 3 / 2 * p.bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, nullptr) ||
 	    !makeCommands(vk.decodeFamily, d.decodePool, d.decodeCmd) || !makeCommands(vk.copyFamily, d.copyPool, d.copyCmd)) {
 		LOG("images, buffers or command buffers for %ux%u failed", width, height);
 		return false;
 	}
-	LOG("session %ux%u (images %ux%u), %u memory bindings", width, height, iw, ih, n);
+	LOG("session %ux%u, %u bits (images %ux%u), %u memory bindings", width, height, p.bytes == 2 ? 10 : 8, iw, ih, n);
 	return true;
 }
 
@@ -424,13 +444,15 @@ bool copyOut(Decoder &d, IOSurfaceRef surface) {
 	        VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
 	const VkBufferImageCopy regions[2] {
 		{ 0, 0, 0, { VK_IMAGE_ASPECT_PLANE_0_BIT, 0, 0, 1 }, {}, { d.width, d.height, 1 } },
-		{ VkDeviceSize(d.width) * d.height, 0, 0, { VK_IMAGE_ASPECT_PLANE_1_BIT, 0, 0, 1 }, {}, { d.width / 2, d.height / 2, 1 } },
+		{ VkDeviceSize(d.width) * d.height * d.profile->bytes, 0, 0, { VK_IMAGE_ASPECT_PLANE_1_BIT, 0, 0, 1 }, {}, { d.width / 2, d.height / 2, 1 } },
 	};
 	vk.vkCmdCopyImageToBuffer(d.copyCmd, d.out, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, d.staging.buffer, 2, regions);
 	if (!run(d.copyCmd, vk.copyQueue))
 		return false;
-	if (IOSurfaceGetPlaneCount(surface) != 2 || IOSurfaceGetBytesPerElementOfPlane(surface, 0) != 1) {
-		LOG("output surface not 8-bit two-plane (%zu planes)", IOSurfaceGetPlaneCount(surface));
+	const size_t row = size_t(d.width) * d.profile->bytes;   // (chroma: width / 2 pairs, as many bytes)
+	if (IOSurfaceGetPlaneCount(surface) != 2 || IOSurfaceGetBytesPerElementOfPlane(surface, 0) != d.profile->bytes) {
+		LOG("output surface: %zu planes, %zu bytes a sample, not the decoder's %u", IOSurfaceGetPlaneCount(surface),
+		    IOSurfaceGetBytesPerElementOfPlane(surface, 0), d.profile->bytes);
 		return false;
 	}
 	IOSurfaceLock(surface, 0, nullptr);
@@ -439,10 +461,10 @@ bool copyOut(Decoder &d, IOSurfaceRef surface) {
 		auto *dst = static_cast<uint8_t *>(IOSurfaceGetBaseAddressOfPlane(surface, plane));
 		const size_t stride = IOSurfaceGetBytesPerRowOfPlane(surface, plane);
 		const size_t rows = std::min<size_t>(IOSurfaceGetHeightOfPlane(surface, plane), plane ? d.height / 2 : d.height);
-		const size_t bytes = std::min<size_t>(stride, d.width);   // (chroma: width / 2 pairs = width bytes)
+		const size_t bytes = std::min(stride, row);
 		for (size_t y = 0; y < rows; y++)
-			memcpy(dst + y * stride, src + y * d.width, bytes);
-		src += size_t(d.width) * d.height;
+			memcpy(dst + y * stride, src + y * row, bytes);
+		src += row * d.height;
 	}
 	IOSurfaceUnlock(surface, 0, nullptr);
 	return true;
@@ -466,8 +488,9 @@ bool decode(Decoder &d, const uint8_t *data, IOSurfaceRef surface) {
 		LOG("decode data without parameter sets or slices (%u)", sliceCount);
 		return false;
 	}
-	if (w(sps, 0xe2c) || w(sps, 0xe30)) {
-		LOG("not 8-bit (%u/%u): not decoded", w(sps, 0xe2c), w(sps, 0xe30));
+	const uint32_t depthMinus8 = d.profile->bytes == 2 ? 2 : 0;   // the session's: Main 10 or Main
+	if (w(sps, 0xe2c) != depthMinus8 || w(sps, 0xe30) != depthMinus8) {
+		LOG("%u/%u bits in a %u-byte session: not decoded", w(sps, 0xe2c) + 8, w(sps, 0xe30) + 8, d.profile->bytes);
 		return false;
 	}
 	// The slices: 0x328 bytes each, {bitstream buffer at 0, offset in it at 0x10, size at 0x18, the parsed slice header at 0x20}.
@@ -484,11 +507,11 @@ bool decode(Decoder &d, const uint8_t *data, IOSurfaceRef surface) {
 		return false;
 	if (!updateParameters(d, sps, pps))
 		return false;
-	const VkDeviceSize align = vk.caps.minBitstreamBufferSizeAlignment ?: 1;
+	const VkDeviceSize align = d.profile->caps.minBitstreamBufferSizeAlignment ?: 1;
 	const VkDeviceSize size = (end + align - 1) / align * align;
 	if (size > d.bits.size) {
 		freeBuffer(d.bits);
-		if (!makeBuffer(d.bits, size > (1 << 20) ? size * 2 : 1 << 20, VK_BUFFER_USAGE_VIDEO_DECODE_SRC_BIT_KHR, &profiles))
+		if (!makeBuffer(d.bits, size > (1 << 20) ? size * 2 : 1 << 20, VK_BUFFER_USAGE_VIDEO_DECODE_SRC_BIT_KHR, &d.profile->list))
 			return false;
 	}
 	memcpy(d.bits.map, bitstream, end);
@@ -612,8 +635,11 @@ bool hevcDecode(void *decoder, const uint8_t *data, uint32_t width, uint32_t hei
 	if (!d || !data || !surface)
 		return false;
 	std::lock_guard<std::mutex> hold(d->lock);
-	if (!d->session && !d->broken)
-		d->broken = !setUp(*d, width, height);
+	if (!d->session && !d->broken) {   // the profile from the first picture's SPS: Main 10 when its luma has 10 bits
+		const uint8_t *sps = ptr<const uint8_t>(data, 0x18);
+		const Profile &p = profiles[sps && w(sps, 0xe2c) == 2];
+		d->broken = !p.ok || !setUp(*d, p, width, height);
+	}
 	if (d->broken)
 		return false;
 	return decode(*d, data, surface);

@@ -5,7 +5,7 @@
 //
 //   clang -fobjc-arc -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework AVFoundation \
 //         -framework Foundation -o vtdecode vtdecode.m
-//   vtdecode clip.mp4 out.nv12 [hw]
+//   vtdecode clip.mp4 out.nv12 [hw] [x420]      (x420: 10-bit frames, written as P010)
 #import <AVFoundation/AVFoundation.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
@@ -13,6 +13,7 @@
 #import <VideoToolbox/VideoToolbox.h>
 
 static FILE *out;
+static size_t sampleBytes = 1;   // 2 for 'x420' (10 bits in 16, as P010)
 static int frames, errors;
 static NSMutableArray *decodedFrames;   // {pts, bytes}: written in presentation order at the end (frames arrive in decode order)
 
@@ -28,12 +29,12 @@ static void decoded(void *ref, void *frameRef, OSStatus status, VTDecodeInfoFlag
 	if (!frames)
 		fprintf(stderr, "vtdecode: frames of %zux%zu, pixel format %.4s\n", w, h,
 		        (char *)&(FourCharCode){ CFSwapInt32HostToBig(CVPixelBufferGetPixelFormatType(image)) });
-	NSMutableData *bytes = [NSMutableData dataWithCapacity:w * h * 3 / 2];
+	NSMutableData *bytes = [NSMutableData dataWithCapacity:w * h * 3 / 2 * sampleBytes];
 	for (size_t plane = 0; plane < 2; plane++) {
 		const uint8_t *base = CVPixelBufferGetBaseAddressOfPlane(image, plane);
 		const size_t stride = CVPixelBufferGetBytesPerRowOfPlane(image, plane), rows = plane ? h / 2 : h;
 		for (size_t y = 0; y < rows; y++)
-			[bytes appendBytes:base + y * stride length:w];
+			[bytes appendBytes:base + y * stride length:w * sampleBytes];
 	}
 	CVPixelBufferUnlockBaseAddress(image, kCVPixelBufferLock_ReadOnly);
 	@synchronized(decodedFrames) {
@@ -118,10 +119,12 @@ static CMVideoFormatDescriptionRef container(NSString *path, NSMutableArray *sam
 
 int main(int argc, char **argv) {
 	if (argc < 3) {
-		fprintf(stderr, "usage: vtdecode in.{h264,mp4} out.nv12 [hw]\n");
+		fprintf(stderr, "usage: vtdecode in.{h264,mp4} out.nv12 [hw] [x420]\n");
 		return 2;
 	}
 	const bool hw = argc > 3 && !strcmp(argv[3], "hw");
+	const bool ten = argc > 4 && !strcmp(argv[4], "x420");
+	sampleBytes = ten ? 2 : 1;
 	NSString *path = @(argv[1]);
 	NSMutableArray *samples = [NSMutableArray array];
 	decodedFrames = [NSMutableArray array];
@@ -135,7 +138,8 @@ int main(int argc, char **argv) {
 	const FourCharCode codec = CMFormatDescriptionGetMediaSubType(format);
 	NSDictionary *spec = hw ? @{ (id)kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder : @YES }
 	                        : @{ (id)kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder : @YES };
-	NSDictionary *attrs = @{ (id)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) };
+	NSDictionary *attrs = @{ (id)kCVPixelBufferPixelFormatTypeKey : @(ten ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+		                                                                   : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) };
 	VTDecompressionOutputCallbackRecord cb = { decoded, NULL };
 	VTDecompressionSessionRef session = NULL;
 	OSStatus st = VTDecompressionSessionCreate(NULL, format, (__bridge CFDictionaryRef)spec, (__bridge CFDictionaryRef)attrs, &cb,
