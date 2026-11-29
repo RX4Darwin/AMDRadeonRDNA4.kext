@@ -142,7 +142,15 @@ Not a route: MediaExtension (above).
    Vulkan image. Not done: film grain (not applied), frame size changes and superres (declined), AV1 global motion (parsed,
    never met in a test clip). System-wide use needs the bundle linked into `/Library/Video/Plug-Ins` (the package does it;
    on the rig it waits for a `sudo ln -s`), then VideoToolbox picks it from its `Info.plist` (gated on the kext's
-   `RDNA4VideoDecode` key, published with `rdna4-vcn=1`): untested, as is a by-eye check in Safari and QuickTime.
+   `RDNA4VideoDecode` key, published with `rdna4-vcn=1`).
+   **`/Library/Video/Plug-Ins` is closed to us (read 2026-11-29, Tahoe 26.6.2).** CoreMedia's FigRegistry marks every
+   bundle found there (VideoToolbox adds that path with search option 1; `registryCacheProcessBundle` copies the bit to the
+   item) and, before using one, checks its signature against `kFigRegistryAppleCodeSignRequirement`: `anchor apple`, or
+   `anchor apple generic` with a `com.apple.` bundle identifier and an Apple-issued leaf certificate. The way around it,
+   `figregistry_ignore_codesign` in `com.apple.coremedia`, is read only on Apple-internal macOS
+   (`os_variant_has_internal_content`). With the bundle linked there, VP9 and AV1 sessions found no decoder (-12906), and H.264
+   went to VideoToolbox's built-in "H.264 (GVA)" decoder, whose AppleGVA call into our VA driver failed (error 7, -12913).
+   What still works is registering the decoders in a process (`VTRegisterVideoDecoderWithInfo`, as `vtdecode` does).
    Seen once: after several decoder-service crashes in a row (since fixed), VideoToolbox stopped offering the hardware HEVC
    decoder (-12906, AppleGVA never loaded) until a reboot.
 3. Encode: H.264 and HEVC (VideoToolbox's hardware encoder, e.g. QuickTime export and screen recording).

@@ -13,7 +13,8 @@ otherwise). The newest version is on top. How versions and branches work is in `
   4), in the Metal driver bundle: it parses each stream's headers itself and decodes on the card through RADV's Vulkan
   Video. Film grain is not applied; frame size changes and superres are declined. On the rig, with the plug-in registered
   in a test process: 6 H.264, 5 VP9 and 6 AV1 clips (8 and 10 bits, up to 4K) came out as the CPU decode's bytes. Not
-  yet: macOS's own players using it (the bundle has to be linked into `/Library/Video/Plug-Ins`; the package does it).
+  yet: macOS's own players using it. macOS loads plug-ins from `/Library/Video/Plug-Ins` only when Apple signed them, so
+  the link the package makes there does not bring it in.
 
 - Hardware HEVC decoding for macOS's own video (VideoToolbox), with `rdna4-vcn=1 rdna4-gva=1`, off by default
   (`docs/vcn-plan.md` route 3): the Metal driver bundle is also AppleGVA's video driver and decodes on the card through RADV's
