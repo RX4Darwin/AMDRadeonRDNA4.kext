@@ -2341,7 +2341,12 @@ void RDNA4Device::logPciState(const char *when) {
 	if (rmmio && ipDiscovery.isValid()) {
 		uint32_t off = 0;
 		auto ip = [&](uint16_t hw, uint8_t seg, uint32_t dword) {
-			return ipDiscovery.regByteOffset(hw, 0, seg, dword, off) && off + 4 <= rmmioSize ? rmmio[off / 4] : 0xdeadbeefu;
+			if (!ipDiscovery.regByteOffset(hw, 0, seg, dword, off) ||
+			    !rmmio || rmmioSize < sizeof(uint32_t) ||
+			    (off & (sizeof(uint32_t) - 1)) ||
+			    static_cast<size_t>(off) > rmmioSize - sizeof(uint32_t))
+				return 0xdeadbeefu;
+			return rmmio[off / sizeof(uint32_t)];
 		};
 		FBLOG("cold: %s: mmio: VRAM size 0x%08x, C2PMSG_35 0x%08x (bootloader), C2PMSG_81 0x%08x (sOS)", when,
 		      ip(IpDiscovery::HwNbif, 2, 0x00c3), ip(IpDiscovery::HwMp0, 0, 0x63), ip(IpDiscovery::HwMp0, 0, 0x91));
