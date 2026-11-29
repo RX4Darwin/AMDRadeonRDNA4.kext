@@ -50,6 +50,13 @@ bool ours(IOService *fb);
 /* The port of framebuffer `fb` (0 the boot head's, 1.. the extra heads' as count() numbers them), -1 when it is no head's. */
 int portOf(IOService *fb);
 
+/*
+ * Whether every head knows what it has: none waits for the display clocks, and none has a monitor on its pin that it has not taken yet.
+ * The order of the framebuffers with a display (rdna4accel.cpp) is fixed when the display machine starts, and WindowServer's display IDs
+ * with it.
+ */
+bool settled();
+
 /* Whether decided() has been told yet. */
 bool known();
 

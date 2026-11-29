@@ -198,22 +198,43 @@ public:
 			// (hidden, the heads lit after their open never got a display in WindowServer, 2026-11-28: the controller's connection
 			// changes seem to reach it through its first framebuffer), but has none, and must not take a display's place among
 			// the pipes.
+			// In the same order every boot, once every head knows whether it has a monitor (waited for before the machine starts):
+			// the lit ones by their port, the others by dependent index. The pipe index is part of WindowServer's display ID: with
+			// a head taken late, or the registry's order another, the IDs changed from boot to boot and the saved arrangement was
+			// not found ("no saved conf", 2026-11-29). Not the lit ones' dependent index: wrapFbOpen gives each framebuffer the
+			// first free slot as it opens, in no fixed order.
 			for (int pass = 0; pass < 2; pass++) {
-				while (IORegistryEntry *e = it ? it->getNextObject() : nullptr) {
-					if (!e->metaCast("IOFramebuffer") || !RDNA4Accel::showsFramebuffer(e) || hasDisplay(e) != !pass)
-						continue;
+				for (uint32_t place = 0; place < 8; place++) {
+					while (IORegistryEntry *e = it ? it->getNextObject() : nullptr) {
+						if (!e->metaCast("IOFramebuffer") || !RDNA4Accel::showsFramebuffer(e) || hasDisplay(e) != !pass ||
+						    placeOf(e, !pass) != place)
+							continue;
 
-					rdna4Log("AMDRadeonRDNA4: accel: display machine: framebuffer %s 0x%llx (%s) first\n", e->getName(),
-					         e->getRegistryEntryID(), pass ? "shown, no display" : "lit");
-					super::found_framebuffer(static_cast<IOFramebuffer *>(e));
+						rdna4Log("AMDRadeonRDNA4: accel: display machine: framebuffer %s 0x%llx (%s %u) first\n", e->getName(),
+						         e->getRegistryEntryID(), pass ? "shown, no display, dependent" : "lit, port", place);
+						super::found_framebuffer(static_cast<IOFramebuffer *>(e));
+					}
+
+					if (it)
+						it->reset();
 				}
-
-				if (it)
-					it->reset();
 			}
 			OSSafeReleaseNULL(it);
 		}
 		return super::found_framebuffer(fb);
+	}
+	// Where a shown framebuffer goes among its kind: a lit head by its port, else by its dependent index
+	static uint32_t placeOf(IORegistryEntry *e, bool lit)
+	{
+#ifdef AMDRadeonRDNA4_PVGPU
+		if (lit)
+			return static_cast<uint32_t>(PvScanout::portOf(OSDynamicCast(IOService, e)));
+#else
+		(void)lit;
+#endif
+		auto *index = OSDynamicCast(OSNumber, e->getProperty("IOFBDependentIndex"));
+
+		return index ? index->unsigned32BitValue() : 0;
 	}
 	// Whether a shown framebuffer is a head with a display (its port known), not only shown
 	static bool hasDisplay(IORegistryEntry *e)
@@ -1108,6 +1129,13 @@ int accelTo(int value)
 		if (!dm)
 			return ENODEV;
 		// (init and start return nothing: what rax held, the lock's address: not a result; the framebuffers' IOAccelIndex tell)
+		// (not waited for in found_framebuffer: the heads are not lit while the machine holds its lock)
+		uint32_t waited = 0;
+#ifdef AMDRadeonRDNA4_PVGPU
+		for (; !PvScanout::settled() && waited < 20000; waited += 100)
+			IOSleep(100);
+#endif
+		rdna4Log("AMDRadeonRDNA4: accel: the heads %s after %u ms\n", waited < 20000 ? "know their monitors" : "did NOT settle", waited);
 		rdna4Log("AMDRadeonRDNA4: accel: display machine init and start on the GPU\n");
 		dm->init(gAccel);
 		dm->start(reinterpret_cast<IOPCIDevice *>(gpu));   // (gpu is the GPU's IOPCIDevice)
@@ -1647,25 +1675,55 @@ void RDNA4Accel::waitForWindowServer()
 	// one, and WindowServer was let go 15 s late, the displays black meanwhile (2026-11-29).
 	// Given up after 2 s when none has come by then: with the boot display taken over by a head, the heads' come only once
 	// WindowServer has them, and the full 15 s went by on every boot.
-	uint32_t connectMs = 0, missing = 0, first = 0;
+	// By framebuffer, not by count: one that is lit later is opened then, and the wait is over when the same ones miss theirs for 2 s.
+	enum { kPending = 8 };
+	uint64_t opened[kPending] {}, was[kPending] {};
+	uint32_t connectMs = 0, missing = 0, sameMs = 0;
 	for (; gFamilyClients && connectMs <= 15000; connectMs += 100) {
+		uint64_t now[kPending] {};
+
 		missing = 0;
 		eachFramebuffer([&](IORegistryEntry *e) {
 			auto *fb = OSDynamicCast(IOService, e);
 			if (fb && isLit(fb) && hasDisplay(fb) && !hasDisplayConnect(e)) {
+				const uint64_t id = e->getRegistryEntryID();
+				bool fresh = true;
+
+				for (uint64_t &o : opened) {
+					if (o == id)
+						fresh = false;
+				}
+
+				if (missing < kPending)
+					now[missing] = id;
+
 				missing++;
 #ifdef AMDRadeonRDNA4_PVGPU
-				if (!connectMs)
+				if (fresh)
 					rdna4Log("AMDRadeonRDNA4: accel: framebuffer %s 0x%llx: lit, no IODisplayConnect yet: opened (0x%x)\n", e->getName(),
 					         e->getRegistryEntryID(), PvHooks::openFramebuffer(fb));
+
+				// Opened with the head still offline (IOFramebuffer opens a card's framebuffers together, the heads wait for the display
+				// clocks): its monitor's connection change waits for WindowServer, which then starts with displays it cannot name, lays
+				// them out by default and moves them to the saved arrangement at login: a display reconfiguration that ended
+				// loginwindow's transition early (a grey desktop, the windows animated in again, 2026-11-29).
+				if (fresh && !hasDisplayConnect(e))
+					rdna4Log("AMDRadeonRDNA4: accel: framebuffer %s 0x%llx: its connection change processed (0x%x)\n", e->getName(),
+					         e->getRegistryEntryID(), PvHooks::processConnectChange(fb));
 #endif
+				for (uint64_t &o : opened) {
+					if (fresh && !o) {
+						o = id;
+						break;
+					}
+				}
 			}
 			return true;
 		});
-		if (!connectMs)
-			first = missing;
+		sameMs = memcmp(now, was, sizeof(now)) ? 0 : sameMs + 100;
+		memcpy(was, now, sizeof(was));
 
-		if (!missing || (connectMs >= 2000 && missing == first))
+		if (!missing || sameMs >= 2000)
 			break;
 
 		IOSleep(100);

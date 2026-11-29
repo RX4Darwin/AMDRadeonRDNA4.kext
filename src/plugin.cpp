@@ -2718,6 +2718,18 @@ bool PvScanout::framebufferLit(IOService *fb)
 	return false;
 }
 
+bool PvScanout::settled()
+{
+	for (size_t i = 0; i < headCount; i++) {
+		const Head2 *h = heads[i];
+
+		if (h->waitClocks || (h == pvBootHead && !h->connected) || (h->hpdSeen && !h->connected))
+			return false;
+	}
+
+	return true;
+}
+
 bool PvScanout::enabled()
 {
 	return pvHeads;
