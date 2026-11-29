@@ -83,7 +83,17 @@ VTDecoderXPCService -> AppleGVAHEVCDecoder -> AppleGVA -> our `AVD_CreateAVDAcce
 `int Create(void **accelerator, const struct { int flag; void *p; int i; uint8_t zero[16]; } *params, void *caps)` with
 `*accelerator` zeroed before and required non-null after, `caps` 0x128 bytes zeroed before (AppleGVA writes the renderer ID into
 its first word after a success), 0 = success. What goes into `caps` and behind `*accelerator` (AppleGVACore names an
-`AVD_features` member) is to be read from AMD's implementation next.
+`AVD_features` member) is to be read from AMD's implementation next. With a stub that returns an accelerator (any object) and leaves
+`caps` zero, `Create` succeeds but AppleGVA still reports "Error creating the physical accelerator" and calls our `Destroy`
+without calling the object: it checks `caps` first.
+
+**Route 2 covers more codecs than route 3 (read 2026-11-29):** Apple's own decoder plug-in, `AppleVideoDecoder.bundle`, has
+H.264, HEVC, VP9 and AV1 decoders, each marked `VTIsParavirtualizationAware` and enabled by `IOAVDHEVCDecodeCapabilities` /
+`IOAVDH264DecodeCapabilities` / `IOAVDAV1DecodeCapabilities`. In a macOS VM those keys come from Apple's paravirtual kext and
+the same plug-ins send their sessions through it to the host's VideoToolbox. So a service of ours that answers what that
+plug-in asks of the paravirtual kext would get all four codecs, H.264 and AV1 included, which route 3 cannot. What the plug-in
+sends (it is the host's VideoToolbox that decodes, so probably compressed samples and pictures, not hardware commands) is the
+next thing to read on that side.
 
 Not a route: MediaExtension (above).
 
