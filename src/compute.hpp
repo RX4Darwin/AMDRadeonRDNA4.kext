@@ -644,6 +644,8 @@ private:
 	mutable uint32_t gfxOffBy[7] {};             // wakes by: compute job, gfx job, copy, Vulkan, doorbell, register access, other
 	const char *gfxOffLastWhy { "" };
 	mutable uint64_t gfxOffSince { 0 }, gfxOffNs { 0 };   // when the last Allow went out; the time GFXOFF was allowed in all
+	mutable uint64_t gfxOffLastWake { 0 }, gfxOffLastAllow { 0 };   // mach times of the last wake and Allow (wedge snapshots)
+	mutable uint32_t gfxOffPendingRestores { 0 };                    // queues restored with jobs unread or unfinished
 	static void gfxOffTick(thread_call_param_t self, thread_call_param_t);
 	void gfxOffArm();
 	bool gfxOffIdle(const char **why);
@@ -1183,6 +1185,7 @@ private:
 	IOReturn rtOpenInner(const void *owner);
 	bool sharedStart(uint32_t k);
 	void sharedStopAll(const char *why);
+	void sharedWedgeSnapshot(uint32_t k, const char *tag);
 	bool sharedQueueFor(RtClient &c);   // the client moved off a wedged shared queue; false if neither runs
 	bool recoverSharedQueue(uint32_t k, uint32_t guiltyVmid, const char *tag);
 	// The VMID a client's next submission runs in. One place: the client's fixed VMID (modes 0 and 1), or, with rdna4-vmshared=2, a VMID the

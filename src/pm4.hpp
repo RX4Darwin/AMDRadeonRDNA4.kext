@@ -105,6 +105,7 @@ public:
 	uint64_t wptr() const { return wp; }     // dwords, never wraps (64-bit)
 
 	bool emit(const uint32_t *dw, uint32_t count);
+	uint32_t at(uint64_t dw) const { return q[dw % size]; }   // a dword already written (diagnostics)
 
 private:
 	volatile uint32_t *q { nullptr };

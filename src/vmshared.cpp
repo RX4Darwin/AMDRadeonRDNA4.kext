@@ -141,6 +141,7 @@ bool RDNA4Compute::recoverSharedQueue(uint32_t k, uint32_t guiltyVmid, const cha
 		s.wedged = true;
 		return false;
 	}
+	sharedWedgeSnapshot(k, tag);
 	SLOG("%s: recovering shared queue %u (guilty VMID %u) without a GPU reset", tag, k, guiltyVmid);
 	logComputeQueueState(tag, s.pipe, s.queue, 0);
 	// One packet through the queue as it stands: true if it ran. As a fence (RELEASE_MEM) it is written when the pipeline reports it,
@@ -296,6 +297,62 @@ uint32_t RDNA4Compute::vmAcquire(RtClient &c) {
 		     reinterpret_cast<const RtClient *>(g.prevOwner) >= clients ? static_cast<int>(reinterpret_cast<const RtClient *>(g.prevOwner) - clients) : -1,
 		     static_cast<int>(&c - clients), c.pasid);
 	return g.vmid;
+}
+
+// What a stopped shared queue was doing, before anything resets it (the 2026-11-29 wedges: the MEC idle inside a client's IB, no wave,
+// no fault): the CP's stall reasons, the HQD's IB state, the ring around its read pointer, and the address space the IB is fetched in
+// (its context as the hub has it, the table root its pool owner should have, the owner's IB page).
+void RDNA4Compute::sharedWedgeSnapshot(uint32_t k, const char *tag) {
+	SharedQueue &s = sharedQ[k];
+	grbmSelect(1, s.pipe, s.queue, 0);
+	const uint32_t hqdVmid = rdGc(CpHqdVmid), rptr = rdGc(CpHqdPqRptr);
+	SLOG("%s: snapshot q%u: HQD vmid 0x%08x rptr 0x%x IB 0x%08x_%08x IB rptr 0x%x IB control 0x%08x error 0x%08x", tag, k, hqdVmid, rptr,
+	     rdGc(CpHqdIbBaseHi), rdGc(CpHqdIbBase), rdGc(CpHqdIbRptr), rdGc(CpHqdIbControl), rdGc(CpHqdError));
+	grbmSelect(0, 0, 0, 0);
+	SLOG("%s: snapshot q%u: CPC stalled 0x%08x busy 0x%08x busy2 0x%08x, CPF stalled 0x%08x status 0x%08x busy 0x%08x, GRBM 0x%08x "
+	     "GRBM2 0x%08x, GCVM L2 status 0x%08x, inv eng17 req 0x%08x ack 0x%08x", tag, k, rdGc(CpCpcStalledStat1), rdGc(CpCpcBusyStat),
+	     rdGc(CpCpcBusyStat2), rdGc(CpCpfStalledStat1), rdGc(CpCpfStatus), rdGc(CpCpfBusyStat), rdGc(GrbmStatus), rdGc(GrbmStatus2),
+	     rdGc(GcL2StatusReg), rdGc(Reg { 0, GcInvEng0Req.dword + kGcInvEngGart }), rdGc(Reg { 0, GcInvEng0Ack.dword + kGcInvEngGart }));
+	uint32_t mec[8], me[8];
+	for (uint32_t i = 0; i < 8; i++)
+		mec[i] = rdGc(CpMecMe1HeaderDump), me[i] = rdGc(CpMeHeaderDump);
+	SLOG("%s: snapshot q%u: MEC headers %08x %08x %08x %08x %08x %08x %08x %08x; ME headers %08x %08x %08x %08x %08x %08x %08x %08x; PQ status 0x%08x",
+	     tag, k, mec[0], mec[1], mec[2], mec[3], mec[4], mec[5], mec[6], mec[7], me[0], me[1], me[2], me[3], me[4], me[5], me[6], me[7],
+	     rdGc(CpPqStatus));
+	// The ring from the packet before the read pointer (the INDIRECT_BUFFER being run) to the write pointer, 8 dwords a line.
+	const uint64_t wp = s.pm.wptr(), size = s.pm.sizeDwords();
+	uint64_t from = wp - ((wp - rptr) % size);   // the absolute position of the read pointer
+	from = from >= 8 ? from - 8 : 0;
+	for (uint64_t at = from; at < wp && at < from + 64; at += 8) {
+		uint32_t w[8] {};
+		for (uint32_t i = 0; i < 8 && at + i < wp; i++)
+			w[i] = s.pm.at(at + i);
+		SLOG("%s: snapshot q%u ring @%llu: %08x %08x %08x %08x %08x %08x %08x %08x", tag, k, static_cast<unsigned long long>(at % size), w[0],
+		     w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+	}
+	uint64_t sinceWake = 0, sinceAllow = 0;
+	absolutetime_to_nanoseconds(mach_absolute_time() - gfxOffLastWake, &sinceWake);
+	absolutetime_to_nanoseconds(mach_absolute_time() - gfxOffLastAllow, &sinceAllow);
+	SLOG("%s: snapshot q%u: GFXOFF %u wakes, %u allows, the last wake %llu ms ago, the last Allow %llu ms ago, %u queue(s) restored with work pending",
+	     tag, k, gfxOffWakes, gfxOffAllows, gfxOffLastWake ? sinceWake / 1000000 : 0ull, gfxOffLastAllow ? sinceAllow / 1000000 : 0ull,
+	     gfxOffPendingRestores);
+	const uint32_t v = (hqdVmid >> 8) & 0xf;   // IB_VMID
+	if (v < Vmid::kFirst || v > Vmid::kLast)
+		return;
+	const RtClient *owner = reinterpret_cast<const RtClient *>(vmPool.ownerOf(v));
+	const bool ours = owner >= clients && owner < clients + kClientSlots;
+	SLOG("%s: snapshot q%u: VMID %u context 0x%08x table 0x%08x_%08x; pool owner client slot %d (PASID %u), its root 0x%llx (as a PDE 0x%llx)",
+	     tag, k, v, rdGc(Reg { 0, static_cast<uint16_t>(GcCtx1Cntl.dword + v - 1) }),
+	     rdGc(Reg { 0, static_cast<uint16_t>(GcCtx1PtBaseHi.dword + 2 * (v - 1)) }),
+	     rdGc(Reg { 0, static_cast<uint16_t>(GcCtx1PtBaseLo.dword + 2 * (v - 1)) }), ours ? static_cast<int>(owner - clients) : -1,
+	     ours ? owner->pasid : 0, ours ? static_cast<unsigned long long>(owner->rootPhys) : 0ull,
+	     ours ? static_cast<unsigned long long>(GpuVm::encodePde(owner->rootPhys, GpuVm::kValid, 0)) : 0ull);
+	if (!ours || !owner->shared)
+		return;
+	for (uint32_t at = 0; at < 32; at += 8) {
+		volatile uint32_t *w = poolDw(owner->poolOff + kVmIb + 4 * at);
+		SLOG("%s: snapshot q%u owner IB +%u: %08x %08x %08x %08x %08x %08x %08x %08x", tag, k, at, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+	}
 }
 
 // A shared queue's client on a queue a dead job took out of service goes on the other one: its jobs carry its VMID in their

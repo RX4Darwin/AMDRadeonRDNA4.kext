@@ -1412,6 +1412,7 @@ void RDNA4Compute::gcWake(uint32_t what) const {
 		                  (what >> 24) == 0xdb ? "a doorbell write, dword" : "a GC register access, seg<<16|dword";
 		if (resp == kSmuRespOk) {
 			const uint32_t n = ++gfxOffWakes;
+			gfxOffLastWake = mach_absolute_time();
 			gfxOffBy[what == 0xfffffff1u ? 0 : what == 0xfffffff2u ? 1 : what == 0xfffffff3u ? 2 : what == 0xfffffff4u ? 3 :
 			         (what >> 24) == 0xdb ? 4 : what < 0xfffffff0u ? 5 : 6]++;
 			if (gfxOffSince) {
@@ -1534,9 +1535,30 @@ uint32_t RDNA4Compute::gfxOffRestoreQueues() {
 				kept++;
 				continue;
 			}
+			// A queue saved with its read pointer short of its write pointer had work when GFXOFF was allowed (it is meant to be idle).
+			const uint32_t savedRptr = h.v[4], savedWptr = h.v[15];
+			if (savedRptr != (savedWptr & 0x3ff) && ++gfxOffPendingRestores <= 20)
+				CLOG("gfxoff: HQD ME1/pipe%u/queue%u restored with rptr 0x%x short of wptr 0x%x (work pending when GFXOFF was allowed; wake %u)",
+				     pipe, queue, savedRptr, savedWptr, gfxOffWakes);
 			wr(IpDiscovery::HwGc, CpPqWptrPollCntl, poll & ~kPqWptrPollEn);
+			// The read pointer the CP reports to memory, made the saved one: the restored queue took its read pointer from there, which
+			// lagged by a packet, and ran a fence again first (2026-11-29).
+			const uint64_t report = (static_cast<uint64_t>(h.v[12] & 0xffff) << 32) | (h.v[11] & ~3u);
+			if (report >= pool.mcAddress && report + 4 <= pool.mcAddress + pool.size)
+				*poolDw(static_cast<uint32_t>(report - pool.mcAddress)) = savedRptr;
+			// The EOP queue started afresh, as hqdInitFor starts it: an empty buffer, read pointer 0 and INIT_FETCHER. GFXOFF is only
+			// allowed with the queues idle, so no end-of-pipe event is pending; the power-down reset the EOP queue's write side, so its saved
+			// read pointer named entries that were gone. Replayed as saved, the fetcher stayed off and the queue never got past its next
+			// RELEASE_MEM (the shared queues' wedges of 2026-11-29: the MEC idle, the queue not, the read pointer at a fence packet, each
+			// within a second or two after a GFXOFF wake); started at the saved pointer, the fetcher waited for those entries for good.
+			constexpr uint32_t kEopBytes = 0x800;   // hqdInitFor's EOP size: 2^(8+1) dwords
+			const uint64_t eop = ((static_cast<uint64_t>(h.v[1]) << 32) | h.v[0]) << 8;
+			if (eop >= pool.mcAddress && eop + kEopBytes <= pool.mcAddress + pool.size)
+				for (uint32_t off = 0; off < kEopBytes; off += 4)
+					*poolDw(static_cast<uint32_t>(eop - pool.mcAddress) + off) = 0;
+			flushHdp();   // (the read pointer above and the EOP buffer)
 			for (uint32_t i = 0; i < kHqdSnapRegs; i++)
-				wr(IpDiscovery::HwGc, kHqdSnapList[i], h.v[i]);
+				wr(IpDiscovery::HwGc, kHqdSnapList[i], kHqdSnapList[i].dword == CpHqdEopRptr.dword ? kEopInitFetcher : h.v[i]);
 			wr(IpDiscovery::HwGc, CpPqStatus, rdGc(CpPqStatus) | kPqStatusDoorbellEnable);
 			const bool up = rdGc(CpHqdActive) & 1;
 			restored += up;
@@ -1732,7 +1754,7 @@ bool RDNA4Compute::gfxOffAllow() {
 		if (resp == kSmuRespOk) {
 			gcState = kGcOff;
 			ok = true;
-			gfxOffAllows++, gfxOffSince = mach_absolute_time();
+			gfxOffAllows++, gfxOffSince = gfxOffLastAllow = mach_absolute_time();
 		} else if (resp == 0) {
 			// S6: a timeout is ambiguous, the SMU may still have processed the message. Treat it as
 			// possibly allowed: keep the flag set and go through the guard as if allowed.

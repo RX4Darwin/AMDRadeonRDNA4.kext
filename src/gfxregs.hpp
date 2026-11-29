@@ -368,6 +368,18 @@ constexpr Reg CpHqdEopRptr        { 0, 0x1fd1 };   // INIT_FETCHER [31]
 constexpr Reg RlcCpSchedulers     { 1, 0x098a };   // scheduler0 [7:0]: 0x80 | me<<5 | pipe<<3 | queue
 constexpr uint32_t kEopInitFetcher  = 1u << 31;
 constexpr Reg CpHqdPqWptrLo       { 0, 0x1fdf };
+// Where the CP waits (gc_12_0_0_offset.h): the stall and busy summaries, the HQD's indirect-buffer state.
+constexpr Reg CpCpcStalledStat1   { 0, 0x0e26 };
+constexpr Reg CpCpfStalledStat1   { 0, 0x0e29 };
+constexpr Reg CpCpcBusyStat2      { 0, 0x0e2a };
+constexpr Reg CpHqdIbBase         { 0, 0x1fbb };
+constexpr Reg CpHqdIbBaseHi       { 0, 0x1fbc };
+constexpr Reg CpHqdIbRptr         { 0, 0x1fbd };
+constexpr Reg CpHqdIbControl      { 0, 0x1fbe };
+constexpr Reg CpHqdError          { 0, 0x1fdc };
+constexpr Reg CpMecMe1HeaderDump  { 0, 0x0e2e };   // the MEC's recent packet headers, one a read
+constexpr Reg CpMeHeaderDump      { 0, 0x0f41 };
+constexpr Reg GcL2StatusReg       { 0, 0x15c7 };
 constexpr Reg CpHqdPqWptrHi       { 0, 0x1fe0 };
 constexpr Reg ScratchReg0         { 1, 0x2040 };   // UCONFIG: absolute dword 0xa000 + 0x2040
 constexpr Reg SpiComputeQueueReset { 0, 0x1f73 };  // SPI_COMPUTE_QUEUE_RESET (gc_12_0_0_offset.h): 1 ends the selected queue's waves
