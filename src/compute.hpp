@@ -962,8 +962,10 @@ private:
 	static constexpr uint32_t kVmKernarg = 0x6000;
 	static constexpr uint32_t kVmIb = 0x7000;                 // shared mode: the client's IB page
 	static constexpr uint64_t kHostMaxBuffer = 256ull << 20;
-	static constexpr uint64_t kHostMaxClient = 1ull << 30;
-	static constexpr uint64_t kHostMaxTotal = 4ull << 30;
+	// With 1 GiB a client WindowServer ran out on three 3840x2160 displays (its surfaces' shadows alone were 1066 MiB), and MPS
+	// retried the failed allocation without end on WindowServer's main thread: the desktop froze (2026-11-29).
+	static constexpr uint64_t kHostMaxClient = 4ull << 30;
+	static constexpr uint64_t kHostMaxTotal = 8ull << 30;
 	static constexpr uint32_t kMaxIbOutstanding = 16;
 	static constexpr uint32_t kMaxGfxIbOutstanding = 128;  // a client's gfx IBs in flight: the paravirtual host submits draws without waiting,
 	                                                       // the native device up to 64 (its draws' slots)

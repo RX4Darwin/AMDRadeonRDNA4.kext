@@ -276,9 +276,9 @@ namespace {
 struct Pooled { rdna4_t *gpu; rdna4_buffer_t buf; void *cpu; uint64_t bytes; CFAbsoluteTime at; };
 constexpr uint64_t kPoolBytes = 128ull << 20;
 constexpr size_t kPoolCount = 1024;
-// The kext enforces 1 GiB of host memory per client. Leave headroom for new
+// The kext enforces 4 GiB of host memory per client (RDNA4Compute::kHostMaxClient). Leave headroom for new
 // textures while the compositor still holds the previous frame's resources.
-constexpr uint64_t kHostWorkingSet = 768ull << 20;
+constexpr uint64_t kHostWorkingSet = 3ull << 30;
 std::mutex gPoolLock;
 std::vector<Pooled> gPool;
 uint64_t gPooledBytes;
