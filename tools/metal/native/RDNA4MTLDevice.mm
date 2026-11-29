@@ -2584,7 +2584,7 @@ static NSError *translateFunctionNow(id<MTLFunction> function, NSArray<id<MTLFun
 
 // ---- compute pipelines
 
-enum RDNA4IndexKind { kIndexTriSeq = 1, kIndexQuadSeq = 2, kIndexTri16 = 4 };
+enum RDNA4IndexKind { kIndexTriSeq = 1, kIndexQuadSeq = 2, kIndexTri16 = 4, kIndexStripSeq = 8, kIndexFanSeq = 16, kIndexKindLast = kIndexFanSeq };
 
 @interface RDNA4MTLComputePipeline : NSObject <MTLComputePipelineState>
 @property (readonly) rdna4_program_t program;
@@ -2606,7 +2606,7 @@ enum RDNA4IndexKind { kIndexTriSeq = 1, kIndexQuadSeq = 2, kIndexTri16 = 4 };
 	_device = device;
 	_indicesOnly = [function.name isEqualToString:@"fixIndexBuffer"];
 	_functionName = function.name;
-	_indexKinds = kIndexTriSeq | kIndexQuadSeq | kIndexTri16;
+	_indexKinds = kIndexTriSeq | kIndexQuadSeq | kIndexTri16 | kIndexStripSeq | kIndexFanSeq;
 	NSError *why = [self loadFunction:function];
 	if (why && error)
 		*error = why;
@@ -2722,7 +2722,7 @@ static int cpuIndexMode(void)
 static void indexBytes(uint32_t kind, const RDNA4IndexJob &j, uint64_t *in, uint64_t *out)
 {
 	*in = kind == kIndexTri16 ? 2 * MIN(3 * j.threads, (uint64_t)*j.count) : 0;
-	*out = (kind == kIndexQuadSeq ? 24 : kind == kIndexTriSeq ? 12 : 6) * j.threads;
+	*out = (kind == kIndexQuadSeq ? 24 : kind == kIndexTri16 ? 6 : 12) * j.threads;
 }
 
 // Whether the form writes every primitive of the job: its vertices are all below the count. A job of another shape is not that form's:
@@ -2731,6 +2731,9 @@ static void indexBytes(uint32_t kind, const RDNA4IndexJob &j, uint64_t *in, uint
 // showed half of their quads and its waveforms jumped (2026-11-29).
 static BOOL indexFormCovers(uint32_t kind, const RDNA4IndexJob &j)
 {
+	if (kind == kIndexStripSeq || kind == kIndexFanSeq)
+		return j.threads + 2 <= (uint64_t)*j.count;
+
 	return (kind == kIndexQuadSeq ? 4 : 3) * j.threads <= (uint64_t)*j.count;
 }
 
@@ -2746,6 +2749,19 @@ static BOOL fixIndices(uint32_t kind, const RDNA4IndexJob &j, uint8_t *to)
 		uint32_t *o = (uint32_t *)to;
 		for (uint64_t i = 0; i < 3 * j.threads && i + 2 < count; i += 3)
 			o[i] = (uint32_t)i + 2, o[i + 1] = (uint32_t)i, o[i + 2] = (uint32_t)i + 1;
+	} else if (kind == kIndexStripSeq) {
+		// a strip's triangles as a list's, the last vertex first and the winding kept: 2 0 1, 3 2 1, 4 2 3, ... (Sequoia's renderer
+		// draws its quads as strips of 4: Mixxx's waveforms, a job and a draw each; left on the card, each cost two barriers)
+		uint32_t *o = (uint32_t *)to;
+		for (uint64_t p = 0; p < j.threads && p + 2 < count; p++) {
+			const uint32_t v = (uint32_t)p, odd = v & 1;
+			o[3 * p] = v + 2, o[3 * p + 1] = v + odd, o[3 * p + 2] = v + 1 - odd;
+		}
+	} else if (kind == kIndexFanSeq) {
+		// a fan's triangles: 2 0 1, 3 0 2, 4 0 3, ... (kitty's quads)
+		uint32_t *o = (uint32_t *)to;
+		for (uint64_t p = 0; p < j.threads && p + 2 < count; p++)
+			o[3 * p] = (uint32_t)p + 2, o[3 * p + 1] = 0, o[3 * p + 2] = (uint32_t)p + 1;
 	} else if (kind == kIndexQuadSeq) {
 		uint32_t *o = (uint32_t *)to;
 		for (uint64_t p = 0, i = 0; p < j.threads && i + 3 < count; p++, i += 4) {
@@ -6417,7 +6433,11 @@ static void padSlot(uint32_t *page, uint32_t n)
 // opens with ACQUIRE_MEM, so the card's caches hold nothing older of it.
 - (BOOL)indicesOnCpu:(RDNA4MTLComputePipeline *)k job:(const RDNA4IndexJob &)j
 {
-	const uint32_t kind = k.indexKinds;
+	uint32_t kind = k.indexKinds;
+	// Forms left that no job has told apart yet (a list's, a strip's and a fan's kernel write the same for one triangle): the list's,
+	// while the job is one they write alike
+	if ((kind & kIndexTriSeq) && !(kind & (kIndexQuadSeq | kIndexTri16)) && j.threads == 1 && *j.count >= 3)
+		kind = kIndexTriSeq;
 	if (cpuIndexMode() != 1 || !j.outCpu || k.indexChecks < 16 || __builtin_popcount(kind) != 1 || !indexFormCovers(kind, j))
 		return NO;
 	uint64_t inBytes, outBytes;
@@ -6445,7 +6465,7 @@ static void padSlot(uint32_t *page, uint32_t n)
 	const uint64_t bytes = MIN(24 * j.threads, j.outRoom);
 	std::vector<uint8_t> mine(bytes);
 	uint32_t kinds = before;
-	for (uint32_t kind = 1; kind <= kIndexTri16; kind <<= 1) {
+	for (uint32_t kind = 1; kind <= kIndexKindLast; kind <<= 1) {
 		if (!(kinds & kind))
 			continue;
 		memcpy(mine.data(), j.outCpu, bytes);
