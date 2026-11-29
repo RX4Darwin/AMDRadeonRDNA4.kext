@@ -299,23 +299,30 @@ uint32_t RDNA4Compute::vmAcquire(RtClient &c) {
 }
 
 // The client closes: every VMID it owns goes back to the pool with its context switched off, its IH LUT entry cleared and its TLB flushed.
-void RDNA4Compute::vmReleaseVmids(RtClient &c) {
+bool RDNA4Compute::vmReleaseVmids(RtClient &c) {
 	const uintptr_t owner = reinterpret_cast<uintptr_t>(&c);
+	bool ok = true;
 	for (uint32_t v = Vmid::kFirst; v <= Vmid::kLast; v++) {
 		if (vmPool.ownerOf(v) != owner)
 			continue;
-		wr(IpDiscovery::HwGc, Reg { 0, GcCtx1Cntl.dword + v - 1 }, 0);
+		const Reg context { 0, GcCtx1Cntl.dword + v - 1 };
+		wr(IpDiscovery::HwGc, context, 0);
+		const bool contextDisabled = rdGc(context) == 0;
 		wr(IpDiscovery::HwOsssys, Reg { 0, v }, 0);
-		if (!vmInvalidate(v, "vmpool release")) {
+		const bool invalidated = vmInvalidate(v, "vmpool release");
+		if (!contextDisabled || !invalidated) {
 			/* A stale translation may still name memory the client is about to free.
 			 * Keep this hardware VMID unavailable until a GPU reset clears its TLB. */
-			SLOG("VMID %u: release invalidation failed; quarantining until GPU reset", v);
+			ok = false;
+			SLOG("VMID %u: release teardown not acknowledged (context %s, invalidate %s); quarantining until GPU reset",
+			     v, contextDisabled ? "disabled" : "UNKNOWN", invalidated ? "acked" : "FAILED");
 			vmPool.quarantine(owner, v);
 		}
 	}
 	uint32_t first = 0;
 	vmPool.forget(owner, true, first);
 	c.vmid = 0;
+	return ok;
 }
 
 int RDNA4Compute::vmClientSlotByPasid(uint32_t pasid) const {
