@@ -153,17 +153,19 @@ int main(int argc, char **argv) {
 	VTSessionCopyProperty(session, kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder, NULL, &usingHw);
 	fprintf(stderr, "vtdecode: %.4s, %lu samples, hardware decoder: %s\n", (char *)&(FourCharCode){ CFSwapInt32HostToBig(codec) },
 	        (unsigned long)samples.count, usingHw == kCFBooleanTrue ? "yes" : "no");
+	const CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
 	for (id sample in samples) {
 		st = VTDecompressionSessionDecodeFrame(session, (__bridge CMSampleBufferRef)sample, 0, NULL, NULL);
 		if (st)
 			fprintf(stderr, "vtdecode: decode: %d\n", (int)st), errors++;
 	}
 	VTDecompressionSessionWaitForAsynchronousFrames(session);
+	const double seconds = CFAbsoluteTimeGetCurrent() - t0;
 	VTDecompressionSessionInvalidate(session);
 	[decodedFrames sortUsingComparator:^NSComparisonResult(NSArray *a, NSArray *b) { return [a[0] compare:b[0]]; }];
 	for (NSArray *f in decodedFrames)
 		fwrite([f[1] bytes], 1, [f[1] length], out);
 	fclose(out);
-	fprintf(stderr, "vtdecode: %d frames, %d errors\n", frames, errors);
+	fprintf(stderr, "vtdecode: %d frames, %d errors, %.1f frames/s\n", frames, errors, frames / seconds);
 	return errors ? 1 : 0;
 }
