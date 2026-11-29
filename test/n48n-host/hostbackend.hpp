@@ -28,6 +28,9 @@ struct HostBackend {
 	// `finishAt` times since the last submission, or never (~0). The clock moves a millisecond with every pause.
 	uint64_t finishAt = 0, pauses = 0, clockNs = 1, lostCalls = 0;
 	uint32_t finishedSequence = 0, lastSequence = 0, lastCount = 0, busyReplies = 0, submitReply = N48N::kSuccess;
+	// The video queue: off unless `videoOn`; its work finishes only when a test sets `vcnFinished`.
+	bool videoOn = false;
+	uint32_t vcnFinished = 0, lastQueue = 0;
 	N48N::Ib lastIbs[N48N_MAX_IBS] {};
 
 	// The display: 2560x1440 showing the console; a buffer shown appears one frame later.
@@ -98,8 +101,11 @@ struct HostBackend {
 			auto *h = static_cast<HostBackend *>(c);
 			out = N48N::Pools { kVisible, kVisible - h->visibleUsed, kHigh, kHigh - h->highUsed };
 		};
-		b.submit = [](void *c, const N48N::Ib *ibs, uint32_t count, uint32_t sequence) -> uint32_t {
+		b.submit = [](void *c, uint32_t queue, const N48N::Ib *ibs, uint32_t count, uint32_t sequence) -> uint32_t {
 			auto *h = static_cast<HostBackend *>(c);
+			h->lastQueue = queue;
+			if (queue == N48N::kQueueVcn)
+				return N48N::kSuccess;
 			if (h->submitReply != N48N::kSuccess)
 				return h->submitReply;
 			if (h->busyReplies) {
@@ -114,8 +120,15 @@ struct HostBackend {
 				h->finishedSequence = sequence;
 			return N48N::kSuccess;
 		};
-		b.finished = [](void *c) { return static_cast<HostBackend *>(c)->finishedSequence; };
-		b.lost = [](void *c) { static_cast<HostBackend *>(c)->lostCalls++; };
+		b.finished = [](void *c, uint32_t queue) {
+			auto *h = static_cast<HostBackend *>(c);
+			return queue == N48N::kQueueVcn ? h->vcnFinished : h->finishedSequence;
+		};
+		b.video = [](void *c, uint32_t &firmware, uint32_t &ip) {
+			firmware = 0x0910c01a, ip = 5u << 16;
+			return static_cast<HostBackend *>(c)->videoOn;
+		};
+		b.lost = [](void *c, uint32_t) { static_cast<HostBackend *>(c)->lostCalls++; };
 		b.now = [](void *c) { return static_cast<HostBackend *>(c)->clockNs; };
 		b.pause = [](void *c) {
 			auto *h = static_cast<HostBackend *>(c);

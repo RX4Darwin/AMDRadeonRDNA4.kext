@@ -51,6 +51,7 @@
 #include <kern/thread_call.h>
 
 #include "amdfw.hpp"
+namespace N48N { struct Ib; }   // n48n.hpp
 #include "codeobj.hpp"
 #include "flip.hpp"
 #include "gfxregs.hpp"
@@ -315,6 +316,11 @@ private:
 	void logMmhubFault();
 	bool mmHubInit();        // mmhub_v4_1_0_gart_enable for VMID0-physical use: the MM hub's contexts translate after it
 	uint32_t mmHubFlush(uint32_t vmid);
+	uint32_t mmHubContextSet(uint32_t vmid, uint64_t rootPhys);   // rootPhys 0 = off
+	// The video queue for the Vulkan clients (N48N kQueueVcn), once stageVcn's tests passed: vcnSubmit puts a submission on it.
+	bool     vcnReady { false };
+	uint32_t vcnWp { 0 }, vcnFirmware { 0 }, vcnIpVersion { 0 };
+	uint32_t vcnSubmit(uint32_t vmid, const N48N::Ib *ibs, uint32_t count, uint64_t fenceMc, uint32_t sequence);
 	static void dmubWrite(void *ctx, uint32_t reg, uint32_t value);
 
 	// Stage 3.

@@ -19,6 +19,7 @@
 #include "compute.hpp"
 #include "gpuvm.hpp"
 #include "klog.hpp"
+#include "n48n.hpp"
 #include <IOKit/IOLib.h>
 
 #define CLOG(fmt, ...)  rdna4Log("AMDRadeonRDNA4: vcn: " fmt "\n", ## __VA_ARGS__)
@@ -98,7 +99,6 @@ constexpr uint32_t kMmInvFlush = 1u << 19 | 1u << 20 | 1u << 21 | 1u << 22 | 1u 
 // test's addresses, 165 ms an IB, no fault logged).
 bool RDNA4Compute::vcnVmTest() {
 	auto mm = [&](const Reg &g) { return rd(IpDiscovery::HwMmhub, g); };
-	auto mmw = [&](const Reg &g, uint32_t v) { wr(IpDiscovery::HwMmhub, g, v); };
 	CLOG("MMHUB: L1_TLB_CNTL 0x%08x L2_CNTL 0x%08x 0x%08x 0x%08x 0x%08x 0x%08x CONTEXT0 0x%08x CONTEXT1 0x%08x FAULT_CNTL 0x%08x",
 	     mm(MmL1TlbCntl), mm(MmL2Cntl), mm(MmL2Cntl2), mm(MmL2Cntl3), mm(MmL2Cntl4), mm(MmL2Cntl5), mm(MmCtx0Cntl),
 	     mm(MmCtx1Cntl), mm(MmFaultCntl));
@@ -125,8 +125,23 @@ bool RDNA4Compute::vcnVmTest() {
 	}
 	flushHdp();
 
-	const uint32_t n = kVcnTestVmid - 1;
-	const uint64_t pde = GpuVm::encodePde(phys[0], GpuVm::kValid, 0);
+	const uint32_t us = mmHubContextSet(kVcnTestVmid, phys[0]);
+	CLOG("MMHUB context %u: table at 0x%llx, CNTL 0x%08x, flush %s after %u us", kVcnTestVmid, phys[0],
+	     mm(Reg { 0, static_cast<uint32_t>(MmCtx1Cntl.dword + kVcnTestVmid - 1) }), us < 100000 ? "acknowledged" : "NOT acknowledged",
+	     us);
+	return us < 100000;
+}
+
+// MM hub context `vmid` (1..15) on the four-level table at `rootPhys` (the same tables the GC hub walks), flushed;
+// rootPhys 0 turns it off. The microseconds the flush took (100000 = not acknowledged).
+uint32_t RDNA4Compute::mmHubContextSet(uint32_t vmid, uint64_t rootPhys) {
+	auto mmw = [&](const Reg &g, uint32_t v) { wr(IpDiscovery::HwMmhub, g, v); };
+	const uint32_t n = vmid - 1;
+	if (!rootPhys) {
+		mmw(Reg { 0, static_cast<uint32_t>(MmCtx1Cntl.dword + n) }, 0);
+		return mmHubFlush(vmid);
+	}
+	const uint64_t pde = GpuVm::encodePde(rootPhys, GpuVm::kValid, 0);
 	mmw(Reg { 0, static_cast<uint32_t>(MmCtx1BaseLo.dword + 2 * n) }, static_cast<uint32_t>(pde));
 	mmw(Reg { 0, static_cast<uint32_t>(MmCtx1BaseHi.dword + 2 * n) }, static_cast<uint32_t>(pde >> 32));
 	mmw(Reg { 0, static_cast<uint32_t>(MmCtx1StartLo.dword + 2 * n) }, 0);
@@ -134,10 +149,36 @@ bool RDNA4Compute::vcnVmTest() {
 	mmw(Reg { 0, static_cast<uint32_t>(MmCtx1EndLo.dword + 2 * n) }, 0xffffffff);   // max_pfn - 1 for 48 bits
 	mmw(Reg { 0, static_cast<uint32_t>(MmCtx1EndHi.dword + 2 * n) }, 0xf);
 	mmw(Reg { 0, static_cast<uint32_t>(MmCtx1Cntl.dword + n) }, kMmCtxCntl);
-	const uint32_t us = mmHubFlush(kVcnTestVmid);
-	CLOG("MMHUB context %u: table at 0x%llx, CNTL 0x%08x, flush %s after %u us", kVcnTestVmid, phys[0],
-	     mm(Reg { 0, static_cast<uint32_t>(MmCtx1Cntl.dword + n) }), us < 100000 ? "acknowledged" : "NOT acknowledged", us);
-	return us < 100000;
+	return mmHubFlush(vmid);
+}
+
+// A client's command buffers on the unified queue, as amdgpu's job on it: vcn_v2_0_enc_ring_emit_ib for each in the
+// client's VMID (its MM hub context mirrors its GC one), then a fence of `sequence` at `fenceMc` and a trap, padded with
+// NO_OPs to the queue's 64 dwords and rung by doorbell. Room is counted from the queue's read pointer.
+uint32_t RDNA4Compute::vcnSubmit(uint32_t vmid, const N48N::Ib *ibs, uint32_t count, uint64_t fenceMc, uint32_t sequence) {
+	if (!vcnReady)
+		return N48N::kNotReady;
+	const uint32_t need = (5 * count + 5 + kAlignDw - 1) / kAlignDw * kAlignDw;
+	const uint32_t rptr = rd(kHwVcn, RbRptr);
+	if (rptr == kBad)
+		return N48N::kNotResponding;
+	const uint32_t used = (vcnWp - rptr) & kRingMaskDw;
+	if (need + used + kAlignDw > kRingMaskDw + 1)
+		return N48N::kBusy;
+	uint32_t at = vcnWp;
+	auto put = [&](uint32_t v) { *poolDw(kVcnOffset + kVcnRing + (at++ & kRingMaskDw) * 4) = v; };
+	for (uint32_t i = 0; i < count; i++) {
+		put(kCmdIb), put(vmid), put(static_cast<uint32_t>(ibs[i].va)), put(static_cast<uint32_t>(ibs[i].va >> 32));
+		put(ibs[i].dwords);
+	}
+	put(kCmdFence), put(static_cast<uint32_t>(fenceMc)), put(static_cast<uint32_t>(fenceMc >> 32)), put(sequence);
+	put(kCmdTrap);
+	while (at != vcnWp + need)
+		put(0);
+	vcnWp = at & kRingMaskDw;
+	flushHdp();
+	reinterpret_cast<volatile uint32_t *>(doorbells)[kDoorbellRing] = vcnWp;
+	return N48N::kSuccess;
 }
 
 // MMVM_INVALIDATE_ENG17 for one VMID; the microseconds it took to be acknowledged (100000 = not).
@@ -205,6 +246,7 @@ void RDNA4Compute::logMmhubFault() {
 }
 
 void RDNA4Compute::stageVcn() {
+	vcnReady = false;
 #ifdef AMDRadeonRDNA4_NO_FIRMWARE
 	CLOG("this build carries no firmware");
 #else
@@ -418,7 +460,13 @@ void RDNA4Compute::stageVcn() {
 	CLOG("MMHUB before: L1_TLB_CNTL 0x%08x L2_CNTL 0x%08x", rd(IpDiscovery::HwMmhub, MmL1TlbCntl), rd(IpDiscovery::HwMmhub, MmL2Cntl));
 	const bool vmOk = mmHubInit() && vcnVmTest() && ibTest(kVcnTestVmid, GpuVm::kVaStart);
 	logMmhubFault();
+	(void)mmHubContextSet(kVcnTestVmid, 0);
 	env.owner->setProperty("Compute,VCN", vmOk ? "ring, IB and VM tests passed" : "ring and IB tests passed, VM test failed");
+	// The queue is the Vulkan clients' from here on (N48N's video queue), if the address-space test passed.
+	vcnWp = wp & kRingMaskDw;
+	vcnFirmware = hdr.ucodeVersion;
+	vcnIpVersion = static_cast<uint32_t>(ip.major) << 16 | static_cast<uint32_t>(ip.minor) << 8 | ip.revision;
+	vcnReady = vmOk;
 	trail("vcn: done");
 #endif
 }

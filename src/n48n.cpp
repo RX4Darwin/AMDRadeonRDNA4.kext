@@ -245,6 +245,12 @@ void Client::info(n48n_info &out) {
 	retire();
 	out = n48n_info {};
 	out.flags = lost ? N48N_INFO_HUNG : 0;
+	uint32_t vcnFirmware = 0, vcnIp = 0;
+	if (be.video && be.video(be.context, vcnFirmware, vcnIp)) {
+		out.flags |= N48N_INFO_VCN;
+		out.reserved[3] = vcnFirmware;
+		out.reserved[4] = vcnIp;
+	}
 	out.seq_emitted = emitted;
 	out.seq_retired = retired;
 	out.abi_version = N48N_ABI_VERSION;
@@ -290,16 +296,19 @@ bool Client::covered(uint64_t va, uint64_t bytes) const {
 void Client::retire() {
 	if (retired == emitted)
 		return;
-	// The card reports 32 bits of a sequence; far fewer than 2^31 submissions are ever on the queue.
-	const uint64_t now = emitted - static_cast<uint32_t>(static_cast<uint32_t>(emitted) - be.finished(be.context));
-	if (now <= retired)
-		return;
-	retired = now;
-	progressAt = be.now(be.context);
+	// Each queue reports 32 bits of a sequence; far fewer than 2^31 submissions are ever on a queue.
+	uint32_t finished[kQueues];
+	for (uint32_t q = 0; q < kQueues; q++)
+		finished[q] = be.finished(be.context, q);
 	uint32_t done = 0;
-	for (; done < jobCount && jobs[done].sequence <= retired; done++)
+	for (; done < jobCount && static_cast<int32_t>(finished[jobs[done].queue] - static_cast<uint32_t>(jobs[done].sequence)) >= 0;
+	     done++)
 		if (const Buffer *b = buffer(jobs[done].fenceHandle))
 			be.store(be.context, b->memory, jobs[done].fenceOffset, jobs[done].sequence);
+	if (!done)
+		return;
+	retired = jobs[done - 1].sequence;
+	progressAt = be.now(be.context);
 	for (uint32_t i = done; i < jobCount; i++)
 		jobs[i - done] = jobs[i];
 	jobCount -= done;
@@ -319,7 +328,7 @@ uint32_t Client::waitFor(uint64_t sequence, uint64_t timeoutNs) {
 		if (now - progressAt >= kLostAfterNs) {
 			lost = true;
 			jobCount = 0;          // their fences are never written
-			be.lost(be.context);
+			be.lost(be.context, jobCount ? jobs[0].queue : kQueueGfx);
 			return kTimeout;
 		}
 		if (now - start >= timeoutNs)
@@ -343,10 +352,21 @@ uint32_t Client::submit(const void *structIn, size_t structInSize, uint64_t *out
 		return kNotFound;
 
 	Ib ibs[N48N_MAX_IBS];
+	uint32_t ipType = 0, queue = kQueueGfx;
 	for (uint32_t i = 0; i < h.num_ibs; i++) {
 		const n48n_cs_ib ib =
 			read<n48n_cs_ib>(static_cast<const uint8_t *>(structIn) + sizeof(h) + i * sizeof(n48n_cs_ib));
-		if (ib._pad || ib.ip_type != N48N_HW_IP_GFX || ib.ip_instance || ib.ring)
+		if (i == 0) {
+			ipType = ib.ip_type;
+			queue = ipType == N48N_HW_IP_VCN_ENC ? kQueueVcn : kQueueGfx;
+			uint32_t vcnFirmware = 0, vcnIp = 0;
+			if (queue == kQueueVcn && (!be.video || !be.video(be.context, vcnFirmware, vcnIp)))
+				return kUnsupported;
+		}
+		if (ib._pad || ib.ip_type != ipType || ib.ip_instance || ib.ring ||
+		    (ipType != N48N_HW_IP_GFX && ipType != N48N_HW_IP_VCN_ENC))
+			return kBadArgument;
+		if (queue == kQueueVcn && ib.flags)
 			return kBadArgument;
 		if (!ib.ib_bytes || (ib.ib_bytes & 3) || ib.ib_bytes > 0xfffffu * 4)   // the packet's length field is 20 bits of dwords
 			return kBadArgument;
@@ -377,15 +397,15 @@ uint32_t Client::submit(const void *structIn, size_t structInSize, uint64_t *out
 	if (r != kSuccess)
 		return r;
 	const uint32_t sequence = static_cast<uint32_t>(emitted + 1);
-	r = be.submit(be.context, ibs, h.num_ibs, sequence);
+	r = be.submit(be.context, queue, ibs, h.num_ibs, sequence);
 	if (r == kBusy && (r = waitFor(emitted, ~0ull)) == kSuccess)
-		r = be.submit(be.context, ibs, h.num_ibs, sequence);
+		r = be.submit(be.context, queue, ibs, h.num_ibs, sequence);
 	if (r != kSuccess)
 		return r;
 	if (retired == emitted)
 		progressAt = be.now(be.context);    // the clock for "lost" starts when work goes onto an idle queue
 	emitted++;
-	jobs[jobCount++] = Job { emitted, (h.flags & N48N_CS_HAS_FENCE) ? h.fence_handle : 0, h.fence_offset };
+	jobs[jobCount++] = Job { emitted, (h.flags & N48N_CS_HAS_FENCE) ? h.fence_handle : 0, h.fence_offset, queue };
 	out[0] = emitted;
 	return kSuccess;
 }

@@ -138,6 +138,7 @@ struct RDNA4Compute::N48nState {
 	uint64_t     fencePage;      // pool offset of the dword the graphics queue reports finished work in
 	uint32_t     ringDwords;     // what this client has on the graphics ring (part of n48nRingDwords) since its work last all finished
 	uint32_t     ringSequence;   // the last sequence it put there
+	uint32_t     vcnSequence;    // the last sequence it put on the video queue (reported at fencePage + 8)
 	bool         scanTaken;      // the client has the display's plane; scanSurface is what it showed before
 	Flip::Surface scanSurface;
 	N48N::Client client;         // a few hundred KiB
@@ -240,6 +241,8 @@ struct N48nBackend {
 		RDNA4Compute &c = of(context);
 		c.flushHdp();
 		(void)c.vmInvalidate(me(context).vmid, "vulkan client");
+		if (c.vcnReady)
+			(void)c.mmHubFlush(me(context).vmid);   // the video queue reads the same tables through the MM hub
 	}
 
 	static bool readRegs(void *context, uint32_t dword, uint32_t count, uint32_t *out) {
@@ -259,9 +262,15 @@ struct N48nBackend {
 	// Work on the kernel's graphics ring, as the runtime puts its own clients' there (gfxClientEmit;
 	// docs/w12k-gfx-submit.md has each packet against what Linux emits): the ring stays in address space 0, each
 	// command-buffer packet names the client's, and a last packet reports the sequence to the fence dword.
-	static uint32_t submit(void *context, const N48N::Ib *ibs, uint32_t count, uint32_t sequence) {
+	static uint32_t submit(void *context, uint32_t queue, const N48N::Ib *ibs, uint32_t count, uint32_t sequence) {
 		RDNA4Compute &c = of(context);
 		RDNA4Compute::N48nState &s = me(context);
+		if (queue == N48N::kQueueVcn) {   // the video queue (src/vcn.cpp): its own fence dword in the client's page
+			const uint32_t r = c.vcnSubmit(s.vmid, ibs, count, c.poolMc(static_cast<uint32_t>(s.fencePage) + 8), sequence);
+			if (r == N48N::kSuccess)
+				s.vcnSequence = sequence;
+			return r;
+		}
 		(void)c.gcEnsureAwake(0xfffffff4u);   // GFXOFF: the wake rebuilds the gfx ring, so before this writes to it
 		const IOReturn ready = c.gfxClientReady();
 		if (ready != kIOReturnSuccess)   // no graphics ring this boot (rdna4-gfx=2), not up yet, or halted after lost work
@@ -297,8 +306,14 @@ struct N48nBackend {
 		s.ringSequence = sequence;
 		return N48N::kSuccess;
 	}
-	static uint32_t finished(void *context) {
-		return *of(context).poolDw(static_cast<uint32_t>(me(context).fencePage));
+	static uint32_t finished(void *context, uint32_t queue) {
+		return *of(context).poolDw(static_cast<uint32_t>(me(context).fencePage) + (queue == N48N::kQueueVcn ? 8 : 0));
+	}
+	static bool video(void *context, uint32_t &firmware, uint32_t &ipVersion) {
+		const RDNA4Compute &c = of(context);
+		firmware = c.vcnFirmware;
+		ipVersion = c.vcnIpVersion;
+		return c.vcnReady;
 	}
 	/* The client's work made no progress for ten seconds. The client is finished (n48n.cpp); the ring is kept for
 	 * everybody else if its hung waves can be removed (gfxRingRelease, runtime.cpp: verified with this client).
@@ -306,9 +321,16 @@ struct N48nBackend {
 	 * records only the first fault after a clear, every submission's own stray entry comes first, and a hung wave
 	 * here does not fault again when that is cleared (tried: no entry for the address space in 10 s of looking).
 	 * Noticing sooner needs the stray entry gone or the hub's fault interrupt. */
-	static void lost(void *context) {
+	static void lost(void *context, uint32_t queue) {
 		RDNA4Compute &c = of(context);
 		RDNA4Compute::N48nState &s = me(context);
+		// ponytail: a hung video job is only logged; the queue is left as it is (amdgpu stops and starts VCN,
+		// vcn_v5_0_0_ring_reset) until one is seen.
+		if (queue == N48N::kQueueVcn) {
+			VLOG("video work of address space %u did not finish (fence %u of %u)", s.vmid,
+			     *c.poolDw(static_cast<uint32_t>(s.fencePage) + 8), s.vcnSequence);
+			return;
+		}
 		if (!c.gfxRingRelease(s.vmid, c.poolDw(static_cast<uint32_t>(s.fencePage)), s.ringSequence, "vulkan client"))
 			c.gfxClientWedge("vulkan client");
 	}
@@ -434,6 +456,7 @@ struct N48nBackend {
 		b.submit = submit;
 		b.finished = finished;
 		b.lost = lost;
+		b.video = video;
 		b.now = now;
 		b.pause = pause;
 		b.store = store;
@@ -574,6 +597,8 @@ IOReturn RDNA4Compute::n48nOpen(const void *owner) {
 		return kIOReturnNoMemory;
 	}
 	N48nBackend::zero(*this, s->fencePage, kPage);
+	if (vcnReady)
+		(void)mmHubContextSet(vmid, s->client.root());   // the video queue's view of the same address space
 	N48nBackend::flush(s);
 	n48n[slot] = s;
 	if (vmShared != 2)
@@ -601,6 +626,8 @@ void RDNA4Compute::n48nClose(const void *owner) {
 		VLOG("client closes with work on the graphics queue that did not finish");
 	n48nRingDwords -= s->ringDwords;
 	wr(IpDiscovery::HwGc, Reg { 0, static_cast<uint16_t>(GcCtx1Cntl.dword + s->vmid - 1) }, 0);   // the context goes off before its table does
+	if (vcnReady)
+		(void)mmHubContextSet(s->vmid, 0);
 	n48nReleaseVmid(s);
 	if (((rdGc(GcL2FaultStatusLo) >> 20) & 0xf) == s->vmid)
 		gcFaultClear();                // a fault of this client's left in the hub would hide the next client's (vmJobFaulted)
@@ -647,6 +674,9 @@ void RDNA4Compute::n48nResume() {
 			continue;
 		}
 		*poolDw(static_cast<uint32_t>(s->fencePage)) = s->ringSequence;
+		*poolDw(static_cast<uint32_t>(s->fencePage) + 8) = s->vcnSequence;
+		if (vcnReady)
+			(void)mmHubContextSet(s->vmid, s->client.root());
 		N48nBackend::flush(s);
 		VLOG("client kept across the sleep: address space %u", s->vmid);
 	}

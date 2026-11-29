@@ -25,3 +25,8 @@
 	url = https://gitlab.com/kernel-firmware/linux-firmware.git
 	update = none
 	shallow = true
+[submodule "lib/FFmpeg"]
+	path = lib/FFmpeg
+	url = https://github.com/FFmpeg/FFmpeg.git
+	shallow = true
+	update = none

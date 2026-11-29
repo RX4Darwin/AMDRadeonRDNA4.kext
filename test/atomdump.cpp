@@ -2726,6 +2726,35 @@ static int testN48N() {
 	                  host.finishedSequence == N48N_FENCE_SLOTS + 4 && !c.buffer(fenceBo),
 	                  "n48n: a buffer freed before the work on the queue had finished");
 
+	// The video queue: refused while the backend has none; then a graphics job and a video job behind it, the video one
+	// finished first: a wait for it is still busy until the graphics one is, as submissions retire in order.
+	{
+		Cs gfx = good, vcn = good;
+		gfx.h.flags = vcn.h.flags = 0, gfx.h.fence_handle = vcn.h.fence_handle = 0, gfx.h.fence_offset = vcn.h.fence_offset = 0;
+		vcn.ib[0].flags = 0, vcn.ib[0].ip_type = N48N_HW_IP_VCN_ENC;
+		const bool refused = submit(vcn) == N48N::kUnsupported;
+		host.videoOn = true;
+		n48n_info vi {};
+		size_t viSize = sizeof(vi);
+		uint32_t viN = 0;
+		const bool reported = c.call(N48N_SEL_QUERYINFO, nullptr, 0, nullptr, 0, nullptr, &viN, &vi, &viSize) == N48N::kSuccess &&
+		                      (vi.flags & N48N_INFO_VCN) && vi.reserved[3] == 0x0910c01a && vi.reserved[4] == 5u << 16;
+		host.finishAt = ~0ull;
+		const bool both = submit(gfx) == N48N::kSuccess && host.lastQueue == N48N::kQueueGfx &&
+		                  submit(vcn) == N48N::kSuccess && host.lastQueue == N48N::kQueueVcn;
+		const uint64_t gfxSeq = out[0] - 1, vcnSeq = out[0], waitVcn[3] = { vcnSeq, 0, 0 };
+		host.vcnFinished = static_cast<uint32_t>(vcnSeq);
+		const bool held = call(N48N_SEL_WAITSEQ, waitVcn, 3, nullptr, 0, 3, nullptr, 0) == N48N::kSuccess && out[0] == 1 &&
+		                  out[1] == gfxSeq - 1;
+		host.finishedSequence = static_cast<uint32_t>(gfxSeq);
+		const bool through = call(N48N_SEL_WAITSEQ, waitVcn, 3, nullptr, 0, 3, nullptr, 0) == N48N::kSuccess && out[0] == 0 &&
+		                     out[1] == vcnSeq;
+		host.finishAt = 0;
+		failures += check(refused && reported && both && held && through,
+		                  "n48n: the video queue (refused %d, reported %d, both %d, held %d, through %d)", refused, reported, both,
+		                  held, through);
+	}
+
 	// The display. Handle 3 is 168 MiB of VRAM past the BAR: room for three pictures of 2560x1440.
 	const uint64_t picture = 2560ull * 1440 * 4, zero1[1] = { 0 }, one1[1] = { 1 };
 	n48n_scan_query sq {};
