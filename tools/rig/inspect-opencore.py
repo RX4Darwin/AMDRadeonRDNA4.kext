@@ -15,13 +15,16 @@ def mapping(value: Any) -> dict:
 
 
 def text(value: Any) -> str:
+    """Format scalar plist metadata; never dump arbitrary nested values into the report."""
     if isinstance(value, bytes):
         return value.hex()
     if isinstance(value, bool):
         return "true" if value else "false"
     if value is None:
         return "(unset)"
-    return str(value)
+    if isinstance(value, (str, int, float)):
+        return str(value)
+    return f"<{type(value).__name__} omitted>"
 
 
 def section(title: str) -> None:
