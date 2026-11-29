@@ -3829,9 +3829,18 @@ void RDNA4Compute::gfxClientReset() {
 bool RDNA4Compute::gfxRingRelease(uint32_t vmid, const volatile uint32_t *fenceWord, uint32_t fence, const char *why) {
 	if (vmid < 1 || vmid > 15)
 		return false;
-	RLOG("gfx: %s: work in address space %u did not finish (fence %u of %u): hub fault 0x%08x at 0x%llx, GRBM 0x%08x, CP_STAT 0x%08x; "
-	     "the CP in the IB at 0x%08x%08x (%u dwords, %u left, offset 0x%x)", why, vmid, *fenceWord, fence, rdGc(GcL2FaultStatusLo), gcFaultVa(),
-	     rdGc(GrbmStatus), rdGc(CpStat), rdGc(CpIb1BaseHi), rdGc(CpIb1BaseLo), rdGc(CpIb1CmdBufsz), rdGc(CpIb1Bufsz), rdGc(CpIb1Offset));
+	const uint32_t initialFaultStatus = rdGc(GcL2FaultStatusLo);
+	if (initialFaultStatus == 0xffffffffu) {
+		RLOG("gfx: %s: work in address space %u did not finish (fence %u of %u): hub fault-status MMIO read failed; "
+		     "GRBM 0x%08x, CP_STAT 0x%08x; CP IB 0x%08x%08x (%u dwords, %u left, offset 0x%x)",
+		     why, vmid, *fenceWord, fence, rdGc(GrbmStatus), rdGc(CpStat),
+		     rdGc(CpIb1BaseHi), rdGc(CpIb1BaseLo), rdGc(CpIb1CmdBufsz), rdGc(CpIb1Bufsz), rdGc(CpIb1Offset));
+	} else {
+		RLOG("gfx: %s: work in address space %u did not finish (fence %u of %u): hub fault 0x%08x at 0x%llx, GRBM 0x%08x, CP_STAT 0x%08x; "
+		     "the CP in the IB at 0x%08x%08x (%u dwords, %u left, offset 0x%x)", why, vmid, *fenceWord, fence,
+		     initialFaultStatus, gcFaultVa(), rdGc(GrbmStatus), rdGc(CpStat), rdGc(CpIb1BaseHi), rdGc(CpIb1BaseLo),
+		     rdGc(CpIb1CmdBufsz), rdGc(CpIb1Bufsz), rdGc(CpIb1Offset));
+	}
 
 	// The status keeps the first fault until it is cleared, and the CP's read of VA 0 since the bring-up (gfxFaultMark) holds it: cleared
 	// and read again a moment later, it shows what the hung work retries now, if it waits on a fault.
