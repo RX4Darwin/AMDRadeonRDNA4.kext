@@ -4990,10 +4990,15 @@ bool RDNA4Compute::sysCopy(uint64_t srcBus, uint64_t dstBus, uint32_t bytes) {
 }
 
 bool RDNA4Compute::dmaInit() {
-	if (!poolCpu || !sdmaRing.sizeBytes() || !sv.fbMcTop) {
+	if (!env.pci || !poolCpu || !sdmaRing.sizeBytes() || !sv.fbMcTop) {
 		RLOG("dma: not set up: %s", !sdmaRing.sizeBytes() ? "no SDMA queue" : "no compute pool");
 		return false;
-	}
+	}}
+	// Save the prior PCI command state and keep bus mastering disabled while
+	// constructing and flushing the AGP aperture. It is enabled only below,
+	// after the GPU has acknowledged the aperture configuration.
+	busMasterWas = env.pci->setBusMasterEnable(false);
+	busMasterSet = true;
 	// 1. Pinned (buffer memory is wired), physically contiguous, 40-bit.
 	bounce = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
 		kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous, kBounceBytes,
@@ -5036,8 +5041,7 @@ bool RDNA4Compute::dmaInit() {
 	}
 
 	// 4. The GPU may master the bus from here on (the display never needs to).
-	busMasterWas = env.pci->setBusMasterEnable(true);
-	busMasterSet = true;
+	env.pci->setBusMasterEnable(true);
 
 	// 5. Self-test, reads first: until the GPU has fetched a known pattern
 	//    from the bounce buffer, a wrong mapping costs a mismatch, never a
