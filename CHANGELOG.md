@@ -5,6 +5,10 @@ otherwise). The newest version is on top. How versions and branches work is in `
 
 ## After 0.4.0 (on `next`, no number yet)
 
+- The card's name (`model` in the I/O Registry) is published as bytes, as Apple's drivers and the firmware publish it,
+  not as text: apps that read it as data got no GPU name. On the rig: `ioreg` shows `<"AMD Radeon RX 9070 XT">`, System
+  Report the name as before.
+
 - The first step toward hardware video decode and encode (`docs/vcn-plan.md`), with `rdna4-vcn=1`, off by default: the
   video engine (VCN 5.0.0) starts on the kext's own firmware (`vcn_5_0_0.bin` through the PSP, dynamic power gating as Linux
   does it) and its queue answers a test command. Nothing decodes yet. On the rig (Tahoe 26.6.2): the ring test passed in

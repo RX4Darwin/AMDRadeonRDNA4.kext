@@ -2689,7 +2689,9 @@ bool RDNA4Device::init(IOPCIDevice *pci, IOService *ownerService) {
 	if (!isAmd)
 		model = "VM test (vmware-svga)";
 	else
-		pciDevice->setProperty("model", model);   // System Report / ioreg
+		// System Report / ioreg; as bytes with the NUL, as Apple's drivers and the firmware publish it: apps that read
+		// it as CFData (Chromium's GPU info among them) get nothing from a string.
+		pciDevice->setProperty("model", const_cast<char *>(model), static_cast<unsigned>(strlen(model) + 1));
 	owner->setProperty("GPU,Variant", model);
 
 	if (isAmd) {
