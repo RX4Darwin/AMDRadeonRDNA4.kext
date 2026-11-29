@@ -54,9 +54,16 @@ IOAccelerator besides system libraries. We write a bundle that exports the same 
 code from Mesa's `radeon_vcn_dec.c` or RADV's video code (MIT), submitting through our kext. AMD's and Intel's bundles are read
 only to learn the interface; none of their code is used or shipped. For: no command translation (route 1), no virtio emulation
 (route 2), and Mesa's VCN 5 code. Against: what `AVD_CreateAVDAccelerator` receives and returns (probably an object whose
-functions AppleGVA calls) has to be read from AppleGVA's call sites, and it is not yet known whether AppleGVA loads a VA bundle
-from outside the sealed `/System/Library/Extensions` (how our Metal bundle is found is the first thing to compare). If it does
-not, this route needs another way in. Encode entry points are not in these exports; how hardware encode is reached is unread.
+functions AppleGVA calls) has to be read from AppleGVA's call sites. Encode entry points are not in these exports; how hardware
+encode is reached is unread.
+
+**Where AppleGVA loads a VA bundle from (read 2026-11-29, Tahoe 26.6.2):** `LoadAllGPUAccelerators` takes the accelerator
+service's `IOVARendererID` and its `IODVDBundleName` (AMD's: `AMDRadeonVADriver2`, Intel's: `AppleIntelKBLGraphicsVADriver`), and
+formats `<name>.bundle/Contents/MacOS/<name>`. `PluginConnect` then tries that under two directories from a table in
+`__TEXT,__const`, in this order: `/Library/GPUBundles/`, then `/System/Library/Extensions/`, and `dlopen`s the first that is
+there. `/Library/GPUBundles` is where our Metal driver bundle already installs, so a VA bundle of ours there is found: route 3
+needs no way into the sealed volume. (Read with `dyld_info -disassemble` and `-section __TEXT __const` on the rig; that
+disassembler names every stub call wrongly, so the `dlsym` names were not found that way.)
 
 Not a route: MediaExtension (above).
 
