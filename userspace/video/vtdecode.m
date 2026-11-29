@@ -1,4 +1,4 @@
-// vtdecode: decode a video file through VideoToolbox and write the frames as raw NV12, to compare with a CPU decode
+// vtdecode: decode a video file through VideoToolbox and write the frames as raw NV12 in presentation order, to compare with a CPU decode
 // (docs/vcn-plan.md). An .h264 file is read as Annex B; anything else (an .mp4 with H.264, HEVC or VP9) through AVFoundation,
 // whose compressed samples go to VideoToolbox unchanged. With "hw" the session requires a hardware decoder (fails without one);
 // without it VideoToolbox picks, and the log says which it used.
@@ -14,6 +14,7 @@
 
 static FILE *out;
 static int frames, errors;
+static NSMutableArray *decodedFrames;   // {pts, bytes}: written in presentation order at the end (frames arrive in decode order)
 
 static void decoded(void *ref, void *frameRef, OSStatus status, VTDecodeInfoFlags flags, CVImageBufferRef image, CMTime pts,
                     CMTime dur) {
@@ -27,13 +28,17 @@ static void decoded(void *ref, void *frameRef, OSStatus status, VTDecodeInfoFlag
 	if (!frames)
 		fprintf(stderr, "vtdecode: frames of %zux%zu, pixel format %.4s\n", w, h,
 		        (char *)&(FourCharCode){ CFSwapInt32HostToBig(CVPixelBufferGetPixelFormatType(image)) });
+	NSMutableData *bytes = [NSMutableData dataWithCapacity:w * h * 3 / 2];
 	for (size_t plane = 0; plane < 2; plane++) {
 		const uint8_t *base = CVPixelBufferGetBaseAddressOfPlane(image, plane);
 		const size_t stride = CVPixelBufferGetBytesPerRowOfPlane(image, plane), rows = plane ? h / 2 : h;
 		for (size_t y = 0; y < rows; y++)
-			fwrite(base + y * stride, 1, w, out);
+			[bytes appendBytes:base + y * stride length:w];
 	}
 	CVPixelBufferUnlockBaseAddress(image, kCVPixelBufferLock_ReadOnly);
+	@synchronized(decodedFrames) {
+		[decodedFrames addObject:@[ @(CMTimeGetSeconds(pts)), bytes ]];
+	}
 	frames++;
 }
 
@@ -119,6 +124,7 @@ int main(int argc, char **argv) {
 	const bool hw = argc > 3 && !strcmp(argv[3], "hw");
 	NSString *path = @(argv[1]);
 	NSMutableArray *samples = [NSMutableArray array];
+	decodedFrames = [NSMutableArray array];
 	CMVideoFormatDescriptionRef format = [path.pathExtension isEqualToString:@"h264"]
 	                                         ? annexB([NSData dataWithContentsOfFile:path], samples)
 	                                         : container(path, samples);
@@ -150,6 +156,9 @@ int main(int argc, char **argv) {
 	}
 	VTDecompressionSessionWaitForAsynchronousFrames(session);
 	VTDecompressionSessionInvalidate(session);
+	[decodedFrames sortUsingComparator:^NSComparisonResult(NSArray *a, NSArray *b) { return [a[0] compare:b[0]]; }];
+	for (NSArray *f in decodedFrames)
+		fwrite([f[1] bytes], 1, [f[1] length], out);
 	fclose(out);
 	fprintf(stderr, "vtdecode: %d frames, %d errors\n", frames, errors);
 	return errors ? 1 : 0;
