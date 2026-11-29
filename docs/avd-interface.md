@@ -182,10 +182,30 @@ into VCN's HEVC decode message (`rvcn_dec_message_hevc_t`, Mesa `src/amd/common/
 | init_qp_minus26 (message +0x74) | b pps+0x1c |
 | num_delta_pocs_ref_rps_idx | the short-term set's byte 0 (sps+0x2b34 + 0x188 x index, the index from the picture's slice data) |
 | curr_idx, curr_poc | b decode data +0, w decode data +4 |
-| ref_pic_list, poc_list, ref_pic_set_st_curr_before / _after / lt_curr | AMD's own DPB bookkeeping (`AvdHevcDecDataProcessor::decodeRPS`, from decode data +0x10): to be read |
+| ref_pic_list, poc_list, ref_pic_set_st_curr_before / _after / lt_curr | the driver's own DPB bookkeeping, below |
 | scaling lists | `setupScalingListBuffer(sps, pps)`: to be read |
 | sps+0xe10 (64-bit) | the coded size AMD keeps for the decoder (`DecodePicture`) |
 
 AMD's per-codec decode processors (`AvdAvcDecDataProcessor`, `AvdHevcDecDataProcessor`, `AvdVcn*DecDataProcessor`) take
 AppleGVA's parsed parameter sets (`avc_seq_parameter_set_t`, `avc_pic_parameter_set_t`, ...) through `ScheduleAVDCommands`'
 `AVD_CmdInfo` (`AvdVAContext::DecodePicture`) and `SetPictureDecodeParam`, and build VCN messages (`uvd_msg_s`) from them.
+
+### References (AMD: `AvdHevcDecDataProcessor::decodeRPS`)
+
+The driver keeps the DPB itself. Every decoded picture is remembered as {slot = decode data byte 0 (AppleGVA picks it: the
+message's `curr_idx`), POC = decode data word 4}. For a new picture AMD reads the parsed **slice header** `S` = (decode data +0x30
+-> +0x20) and turns its reference picture set into POCs:
+
+| Slice header field | What |
+|---|---|
+| w S+0x108, w S+0x10c | NumNegativePics, NumPositivePics (the short-term set in use) |
+| b S+0x114[i], b S+0x124[i] | used_by_curr_pic_s0 / _s1 |
+| w S+0x134[i], w S+0x174[i] | DeltaPocS0 / DeltaPocS1 (a reference's POC = the current POC + delta) |
+| w S+0x1b4, w S+0x1b8 | num_long_term_sps, num_long_term_pics |
+| w S+0x7bc[i], b S+0x7fc[i], w S+0x80c[i], b S+0x24c[i] | the long-term entries: PocLsbLt, delta_poc_msb_present_flag, DeltaPocMsbCycleLt (shifted by log2_max_pic_order_cnt_lsb, from w S+0x20), used_by_curr_pic_lt |
+
+Used negative ones are StCurrBefore, used positive ones StCurrAfter, the rest StFoll; long-term ones LtCurr / LtFoll (matched by full
+POC, or by LSBs without an MSB). Each is looked up in the remembered pictures; the message gets `ref_pic_list[k]` = its slot,
+`poc_list[k]` = its POC, and `ref_pic_set_st_curr_before` / `_after` / `lt_curr` = indices k into that list (0xff where unused).
+In Vulkan Video terms: the references are the DPB slots, and `StdVideoDecodeH265PictureInfo`'s `RefPicSetStCurrBefore`, `After`
+and `LtCurr` are the same lists (of slot indices).
