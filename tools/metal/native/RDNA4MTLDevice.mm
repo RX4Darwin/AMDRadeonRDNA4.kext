@@ -637,6 +637,11 @@ static void bcBlock(const uint8_t *b, uint32_t bytes, bool explicitAlpha, uint8_
 // menu titles strip on the 4K display (3752x60, 15040 bytes a row) read all zeros, its app menus never showed (2026-11-20).
 - (void)drewIntoShadow;
 - (void)writeBack;
+// (work queue) The copy's rows into the surface by the card, behind the draws on its ring, not waited for: NO when it cannot (too many
+// rows, the surface's memory not mapped), and the CPU's writeBack is due once the draws are done. `generation`: the copy's state then;
+// wroteBackOnCard: with it once the card is done: the surface is current again unless the copy was drawn since.
+- (BOOL)writeBackOnCard:(RDNA4MTLDevice *)device generation:(uint32_t *)generation error:(NSError **)why;
+- (void)wroteBackOnCard:(uint32_t)generation;
 - (NSError *)generateMipmaps;
 - (BOOL)mipInVram:(NSUInteger)level;
 - (BOOL)copyVideoPlaneToMipBase:(RDNA4MTLTexture *)dst size:(MTLSize)size error:(NSError * __autoreleasing *)error;
@@ -721,6 +726,10 @@ static void wrote(uint64_t lo, uint64_t hi)
 	}
 }
 
+// (work queue) `rows` rows of `rowBytes` copied by the card, behind the draws on its ring, between memory of two row pitches
+static NSError *copyRowsOnCard(RDNA4MTLDevice *device, uint64_t from, uint64_t fromPitch, uint64_t to, uint64_t toPitch, uint64_t rowBytes,
+                               NSUInteger rows);
+
 // An IOSurface's memory mapped into the GPU, shared by the textures made of it and kept 2 s after the last was made: WindowServer makes
 // textures of the same surfaces (the displays', the windows') every frame, and each import and its free were kext calls of about 1 ms,
 // 2 s of every 5 while a window moved (2026-11-20). The import holds the surface.
@@ -771,6 +780,8 @@ static BOOL vramTargets(void)
 	uint64_t _written[kWrittenRanges][2];   // (gCopied) identity addresses [lo, hi), sorted, apart
 	uint32_t _writtenCount;
 	BOOL _shadowAhead;   // (drewIntoShadow) the copy holds newer pixels than the surface: on the root texture, not a view
+	uint32_t _shadowGeneration;      // (drewIntoShadow) counts the draws into the copy
+	RDNA4MTLBuffer *_surfaceImport;  // (writeBackOnCard) the surface's own memory in the GPU
 	RDNA4MTLDevice *_device;
 	RDNA4MTLBuffer *_memory;
 	NSUInteger _width, _height;
@@ -966,8 +977,45 @@ static char gCopyKey;
 }
 - (void)drewIntoShadow
 {
-	if (_surfaceRows)
+	if (_surfaceRows) {
 		self.root->_shadowAhead = YES;
+		self.root->_shadowGeneration++;
+	}
+}
+- (BOOL)writeBackOnCard:(RDNA4MTLDevice *)device generation:(uint32_t *)generation error:(NSError **)why
+{
+	enum { kRows = 512 };
+	RDNA4MTLTexture *r = self.root;
+	const uint64_t rowBytes = r->_width * r.bpp;
+
+	*generation = r->_shadowGeneration;
+
+	if (!r->_shadowAhead || !r->_surfaceRows)
+		return YES;
+
+	if (!r->_surface || r->_height > kRows || (rowBytes & 3) || !r.gpuBase)
+		return NO;
+
+	void *base = IOSurfaceGetBaseAddress(r->_surface);
+
+	if (!r->_surfaceImport)
+		r->_surfaceImport = importedSurface(device, r->_surface, base, IOSurfaceGetAllocSize(r->_surface));
+
+	if (!r->_surfaceImport || r->_surfaceImport.readOnly || r->_surfaceImport.contents != base)
+		return NO;
+
+	const uint64_t to = r->_surfaceImport.gpuAddress + (uint64_t)(r->_surfaceRows - (const uint8_t *)base);
+
+	*why = copyRowsOnCard(device, r.gpuBase, r->_rowBytes, to, r->_surfaceRowBytes, rowBytes, r->_height);
+
+	return !*why;
+}
+- (void)wroteBackOnCard:(uint32_t)generation
+{
+	RDNA4MTLTexture *r = self.root;
+
+	if (r->_shadowGeneration == generation)
+		r->_shadowAhead = NO;
 }
 - (void)writeBack
 {
@@ -2749,6 +2797,25 @@ typedef struct { uint64_t src, dst, bytes; uint32_t pattern; } RDNA4Copy;   // G
 - (BOOL)indicesOnCpu:(RDNA4MTLComputePipeline *)k job:(const RDNA4IndexJob &)j;
 - (NSError *)learnIndices:(RDNA4MTLComputePipeline *)k job:(const RDNA4IndexJob &)j;
 @end
+
+static NSError *copyRowsOnCard(RDNA4MTLDevice *device, uint64_t from, uint64_t fromPitch, uint64_t to, uint64_t toPitch, uint64_t rowBytes,
+                               NSUInteger rows)
+{
+	enum { kBatch = (RDNA4_TRIRUN_PAGE / 4 - 64) / 7 };   // (what a barrier's IB page holds: 7 dwords a copy, room for its idle barrier)
+	RDNA4Copy copies[kBatch];
+	NSError *why = nil;
+
+	for (NSUInteger y = 0; y < rows && !why; y += kBatch) {
+		const uint32_t n = (uint32_t)MIN((NSUInteger)kBatch, rows - y);
+
+		for (uint32_t i = 0; i < n; i++)
+			copies[i] = (RDNA4Copy){ from + (y + i) * fromPitch, to + (y + i) * toPitch, rowBytes };
+
+		why = [device gpuBarrier:copies count:n];
+	}
+
+	return why;
+}
 
 // Whether the card is done with a resource, as Apple's GL-on-Metal renderer asks (-isComplete, -isWriteComplete, -waitUntilComplete,
 // 2026-11-21): command buffers run in order on the device's work queue, each until its work is done, so the work queue drained is every
@@ -5103,6 +5170,26 @@ static int64_t earlyBacklog(void)
 		// (commitAndWaitUntilSubmitted), and the kext's present copies it behind them on the same ring, after an idle barrier. Scheduled
 		// when the command buffer only started, the display showed frames half drawn (a moving window torn between two places); scheduled
 		// once its draws were done, WindowServer's main thread waited for the card in 23 % of a window drag (spindump, 2026-11-20).
+		// A GL app's shadows (window surfaces of a row pitch the card cannot draw in place) written back by the card, behind the draws:
+		// waited for and copied by the CPU, each such swap held the work queue until the card was done, and the app's next flush
+		// behind it: 5 of Mixxx's about 20 command buffers a frame (2026-11-29).
+		NSMutableArray<NSArray *> *onCard = [NSMutableArray array];   // {texture, its generation}
+		BOOL shadowsOnCard = self->_drawnShadows.count > 0 && gGlPrograms.load();
+
+		for (RDNA4MTLTexture *t in shadowsOnCard ? self->_drawnShadows.allObjects : @[]) {
+			uint32_t generation = 0;
+
+			if (why || ![t writeBackOnCard:device generation:&generation error:&why]) {
+				shadowsOnCard = NO;
+				break;
+			}
+
+			[onCard addObject:@[ t, @(generation) ]];
+		}
+
+		if (onCard.count && !why)
+			why = [device gpuBarrier:NULL count:0];   // (the L2 written back after the copies, as heldWriteBackAll's)
+
 		NSError *flushed = [device flushBatch];   // (the last batch of draws onto the ring first)
 		why = why ?: flushed;
 		if (tl)
@@ -5124,7 +5211,7 @@ static int64_t earlyBacklog(void)
 		// A buffer that drew into shadows (surfaces the card cannot draw in place) is scheduled only once their pixels are back in the
 		// surfaces: iTerm2 presents its drawable when waitUntilScheduled returns (presentsWithTransaction), and WindowServer composed the
 		// surface as the frame before left it: the end of the text vanished now and then and came back (2026-11-21).
-		const BOOL shadowsDrawn = self->_drawnShadows.count > 0;
+		const BOOL shadowsDrawn = self->_drawnShadows.count > 0 && !shadowsOnCard;
 		if (!shadowsDrawn)
 			scheduledNow();
 		// The rest once its draws are done. A GL app's next command buffer need not wait for that: the ring keeps them in order with its
@@ -5136,8 +5223,10 @@ static int64_t earlyBacklog(void)
 		const BOOL canOverlap = !shadowsDrawn && !self->_drawables.count && !heldBack;
 		[device finishAfterDraws:^(NSError *drained) {
 			self->_error = why ?: drained;
-			for (RDNA4MTLTexture *t in self->_drawnShadows)   // the draws done: their pixels into the surfaces
+			for (RDNA4MTLTexture *t in shadowsDrawn ? self->_drawnShadows.allObjects : @[])   // the draws done: their pixels into the surfaces
 				[t writeBack];
+			for (NSArray *done in shadowsDrawn ? @[] : onCard)
+				[(RDNA4MTLTexture *)done[0] wroteBackOnCard:[done[1] unsignedIntValue]];
 			[self->_drawnShadows removeAllObjects];
 			// held surfaces the kext does not present (a screenshot's, read by screencaptureui as soon as this completes): their pixels into
 			// their memory now, not at the idle write-back (screenshots came out all transparent, 2026-11-22)
