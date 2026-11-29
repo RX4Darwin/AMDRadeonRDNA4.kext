@@ -4017,6 +4017,18 @@ static bool readVmTestEntry(void *ctx, uint64_t address, uint64_t &entry) {
 
 static int testGpuVm() {
 	int failures = 0;
+	failures += check(GpuVm::invalidateAcknowledged(1u, 1u),
+	                  "GPUVM invalidate ACK accepts a readable asserted bit");
+	failures += check(GpuVm::invalidateAcknowledged(1u << 9, 1u << 9),
+	                  "GPUVM invalidate ACK accepts the requested VMID bit");
+	failures += check(!GpuVm::invalidateAcknowledged(0u, 1u),
+	                  "GPUVM invalidate ACK rejects an unset bit");
+	failures += check(!GpuVm::invalidateAcknowledged(1u, 1u << 9),
+	                  "GPUVM invalidate ACK rejects a different VMID bit");
+	failures += check(!GpuVm::invalidateAcknowledged(0xffffffffu, 1u),
+	                  "GPUVM invalidate ACK rejects all-ones MMIO failure sentinel");
+	failures += check(!GpuVm::invalidateAcknowledged(0xffffffffu, 1u << 9),
+	                  "GPUVM invalidate ACK rejects sentinel for every VMID");
 	const uint64_t physical = 0x0000123400000000ull;
 	const uint64_t pte = GpuVm::encodePte(physical,
 		GpuVm::kValid | GpuVm::kReadable | GpuVm::kWritable | GpuVm::kIsPte,
