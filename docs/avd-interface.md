@@ -239,3 +239,32 @@ accelerators publish it, so Intel's VA driver (`CHAL_VP9Decoder`) is the only ot
 So a VA driver can decode VP9 from the bitstream alone, with its own header parser and DPB, as ours does (`RDNA4VP9Decoder.mm`).
 Found by matching each pointer's first word against an IOSurface's Objective-C class (the non-pointer isa's class bits,
 `0x00007ffffffffff8`); calling `CFGetTypeID` on a guessed pointer crashed the decoder service.
+
+## H.264 (read 2026-11-29 on the rig; decoding not written yet)
+
+VideoToolbox's built-in "H.264 (GVA)" decoder (needs only `IOGVACodec`) reaches a VA driver once its function table has:
+
+- the decoder: kind 1, sub-kind **0x8**, `rawb` in, `NV12` out, with a kind-0x10 **buddy** (sub-kind 1, `NV12` in, `NV12`/`2vuy`
+  out);
+- a kind-0x80 "conversion" entry (sub-kind 1, `rawb`) whose buddy is the decoder;
+- a type-0 engine (AppleGVA compares the name of the engine of a kind-2 function, a NULL name when there is none: it crashed);
+- a **post-processor**: kind 2, sub-kind **0x10**, `NV12` in, `NV12`/`420v`/`420f`/`2vuy` out. VideoToolbox's request lists such a
+  function, and without a format converter (kind 0x10, sub-kind 0x20, only looked for when `2vuy` or `BGRA` is asked for) AppleGVA
+  wants one that takes the decoder's output and gives the format asked for (stripped code at 0x7ffa0c5b3488 and 0x7ffa0c5b385c in
+  the extracted AppleGVA). Without it the setup ends in `ctx_info.error = d`, printed only with `defaults write com.apple.AppleGVA
+  enableSyslog -bool YES` (delete it afterwards); VideoToolbox then says -12913.
+- The outputs carry `{fourcc, 5}`, as Intel's driver lists them (HEVC's and VP9's matching looks at the fourcc alone).
+
+With those, `CreateContexts` gets two contexts (sub-kinds 0x8 and 0x10, the size at 0x20/0x24 as for HEVC) and every frame comes
+as one `ScheduleAVDCommands` holding two command entries, the decoder's (kind 1) and its buddy's (kind 0x10 at command +0x40,
+its data at +0x60):
+
+| Where | What |
+|---|---|
+| command +0x30 -> +0x20 -> +0x10 | the output IOSurface (the +0x20 structure starts with the width and height); the buddy's data +0x10 is the same surface |
+| our bitstream buffer (pool 0, the 2 MiB one) from offset 0 | the picture's slice NAL units in Annex B form (`00 00 00 01 65 ...`); SPS, PPS and SEI are not there |
+| decode data +0x04, +0x14, +0x18 | frame_num, then picture order counts (0/0, 2/2 on the second frame) |
+| decode data +0x260 -> | AppleGVA's parsed SPS (`avc_seq_parameter_set_t`): profile_idc at +0x4, level_idc at +0x24, chroma_format_idc +0x2c, log2_max_pic_order_cnt_lsb_minus4 likely +0x40c, max_num_ref_frames +0x820, pic_width_in_mbs_minus1 +0x828, pic_height_in_map_units_minus1 +0x82c, frame_mbs_only +0x830, direct_8x8_inference +0x838 (one 720p High-profile clip; the rest to be read from AMD's AvdAvcDecDataProcessor) |
+| decode data +0x268 -> | the parsed PPS: entropy_coding_mode +0xc, num_ref_idx_l0_default_active_minus1 +0x90, weighted_pred +0x98, weighted_bipred_idc +0x9c, pic_init_qp_minus26 +0xa0, chroma_qp_index_offset +0xa8, deblocking_filter_control_present +0xac, transform_8x8_mode +0xb8, second_chroma_qp_index_offset +0x480 |
+| decode data +0x280 -> | the slice's NAL header: {1, 0, nal_ref_idc, nal_unit_type} |
+| decode data +0x288 -> +0x800 -> | {the slice's size with its 4-byte start code (22848 for a 22844-byte IDR slice), its header's length in bits (68)}; +0x288 -> +0 -> AppleGVA's parsed slice header. Slice entries repeat every 0x2b0 bytes (+0x530, +0x7e0, ...) |
