@@ -4889,7 +4889,11 @@ bool RDNA4Compute::agpReach(uint64_t busEnd) {
 		return false;
 	wr(IpDiscovery::HwGc, GcAgpTop, static_cast<uint32_t>(end >> 24));
 	wr(IpDiscovery::HwGc, GcSysApertureHigh, static_cast<uint32_t>(end >> 18));
-	gcHubFlush();
+	if (!gcHubFlush()) {
+		RLOG("dma: AGP aperture extension flush was not acknowledged; tearing down DMA rather than trusting the new range");
+		dmaTeardown("AGP aperture extension flush failed");
+		return false;
+	}
 	RLOG("dma: AGP aperture extended to MC 0x%llx (bus addresses below 0x%llx)", end, end - agpStart + 1);
 	agpEnd = end;
 	return true;
@@ -4975,7 +4979,10 @@ bool RDNA4Compute::dmaInit() {
 	wr(IpDiscovery::HwGc, GcAgpBot, static_cast<uint32_t>(agpStart >> 24));
 	wr(IpDiscovery::HwGc, GcAgpTop, static_cast<uint32_t>(agpEnd >> 24));
 	wr(IpDiscovery::HwGc, GcSysApertureHigh, static_cast<uint32_t>(agpEnd >> 18));
-	gcHubFlush();
+	if (!gcHubFlush()) {
+		dmaTeardown("initial AGP aperture flush was not acknowledged");
+		return false;
+	}
 
 	// 4. The GPU may master the bus from here on (the display never needs to).
 	busMasterWas = env.pci->setBusMasterEnable(true);
@@ -5087,12 +5094,29 @@ bool RDNA4Compute::dmaInit() {
 }
 
 void RDNA4Compute::dmaTeardown(const char *why) {
+	if (resumeQuarantined || sdmaQuarantined) {
+		resumeQuarantined = true;
+		RLOG("dma: teardown deferred — GPU work is not proven quiescent; retaining ring, AGP aperture and pinned bounce memory");
+		return;
+	}
 	RLOG("dma: off — %s; transfers stay on the CPU through the BAR", why);
 	dmaReady = false;
 	wr(IpDiscovery::HwGc, GcAgpBase, 0);
 	wr(IpDiscovery::HwGc, GcAgpBot, 0xffffff);                 // aperture closed
 	wr(IpDiscovery::HwGc, GcAgpTop, 0);
 	wr(IpDiscovery::HwGc, GcSysApertureHigh, static_cast<uint32_t>(sv.fbMcTop >> 18));
+	if (!gcHubFlush()) {
+		/* The device may still have the old aperture cached. Do not release the
+		 * DMA mapping or its pinned backing. PCI bus-master disable is the host-side
+		 * containment boundary when the GPU cannot acknowledge the close. */
+		resumeQuarantined = true;
+		if (env.pci && (env.pci->configRead16(kIOPCIConfigCommand) & kIOPCICommandBusMaster)) {
+			env.pci->setBusMasterEnable(false);
+			RLOG("dma: PCI bus mastering disabled after unacknowledged aperture close");
+		}
+		RLOG("dma: aperture close flush failed; retaining DMA command, bounce mapping and pinned memory until reset");
+		return;
+	}
 	if (busMasterSet) {
 		env.pci->setBusMasterEnable(busMasterWas);
 		busMasterSet = false;
@@ -5106,7 +5130,6 @@ void RDNA4Compute::dmaTeardown(const char *why) {
 	bounceVa = nullptr;
 	bounceBus = 0;
 }
-
 // VRAM past the BAR and the compute pool: from the pool's end up to half
 // of the card's VRAM (at most 8 GiB), always below the DMUB memory the
 // display keeps near the top; the firmware's reservations (TMR, discovery)
