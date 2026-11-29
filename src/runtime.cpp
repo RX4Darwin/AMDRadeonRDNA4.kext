@@ -1856,10 +1856,11 @@ bool RDNA4Compute::logClientFault(RtClient &c, const char *tag) {
 	if (!vmInvalidate(c.vmid, "fault clear")) {
 		RLOG("vmid %u: fault-clear invalidate failed; retiring address space before any fault-page scrub", c.vmid);
 		if (c.shared && vmShared == 2) {
-			if (vmReleaseVmids(c)) {
+			/* Releasing every pooled VMID makes the fault page safe to scrub, but
+			 * this client no longer owns a usable address space. It must still be
+			 * quarantined and the dispatch/wait must report failure. */
+			if (vmReleaseVmids(c))
 				scrubFaultPage();
-				return true;
-			}
 		} else if (c.vmid >= Vmid::kFirst && c.vmid <= Vmid::kLast) {
 			const uint32_t failedVmid = c.vmid;
 			const Reg context { 0, GcCtx1Cntl.dword + failedVmid - 1 };
