@@ -90,8 +90,8 @@ def main() -> None:
             "NVRAM": [],
             "PlatformInfo": "invalid",
             "ACPI": [],
-            "Kernel": {"Patch": "invalid", "Add": 17, "Quirks": None},
-            "UEFI": None,
+            "Kernel": {"Patch": "invalid", "Add": 17, "Quirks": "invalid"},
+            "UEFI": "invalid",
             "DeviceProperties": [],
         }))
         malformed_result = run(malformed)
