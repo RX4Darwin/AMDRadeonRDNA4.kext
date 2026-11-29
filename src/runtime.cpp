@@ -643,10 +643,14 @@ bool RDNA4Compute::sparseOpen(RtClient &c, uint32_t quotaPages) {
 
 /* Give a sparse client's table memory back. With clearVram the VRAM pages are first overwritten with zeros (a stale PTE page must not be
  * readable through a reused chunk); after a resume the VRAM is gone and only the host memory is freed. */
-void RDNA4Compute::sparseTeardown(RtClient &c, bool clearVram) {
+void RDNA4Compute::sparseTeardown(RtClient &c, bool clearVram, bool translationsInvalidated) {
 	if (!c.sp)
 		return;
-	if (clearVram) {
+	bool vramCleared = !clearVram;
+	if (clearVram && !translationsInvalidated) {
+		vramCleared = false;
+		RLOG("vmid %u: sparse page-table backing retained because VMID invalidation was not confirmed", c.vmid);
+	} else if (clearVram) {
 		for (uint32_t id = 0; id < c.sp->s.idCount(); id++) {
 			uint64_t *shadow = nullptr, heapOffset = 0;
 			if (!c.sp->s.pageAt(id, shadow, heapOffset))
@@ -654,9 +658,11 @@ void RDNA4Compute::sparseTeardown(RtClient &c, bool clearVram) {
 			bzero(shadow, 0x1000);
 			c.sp->s.markDirty(id);
 		}
-		(void)sparseSync(c);
+		vramCleared = sparseSync(c);
+		if (!vramCleared)
+			RLOG("vmid %u: sparse page-table clear failed; retaining VRAM chunks to prevent stale tables being reused", c.vmid);
 	}
-	c.sp->s.releaseAll(sparseHost(), clearVram);
+	c.sp->s.releaseAll(sparseHost(), vramCleared);
 	IOFree(c.sp, sizeof(SparseTables));
 	c.sp = nullptr;
 	c.rootMc = c.rootPhys = 0;
@@ -4217,6 +4223,7 @@ void RDNA4Compute::rtRelease(const void *owner) {
 	// The jobs on a shared compute queue too, before the buffers they use go (they were waited for after it, and a job still running
 	// wrote memory given to the next owner)
 	bool computeDone = true;
+	bool queueInactive = true;
 
 	if (c && vmEnabled && c->shared && c->ibOutstanding) {
 		const uint32_t want = c->fence;
@@ -4226,44 +4233,56 @@ void RDNA4Compute::rtRelease(const void *owner) {
 		computeDone = fenceReached(*c->fenceCpu, want) || recoverSharedQueue(c->sq, c->vmid, "client close");
 	}
 
-	// Work that could not be ended may still read and write the client's memory: it is left allocated (and its VMID taken) rather than
-	// handed to someone else. A wedged gfx ring halted the CP, but a wave stuck in a shader still runs.
-	if (c && ((gfxBusy && gfxWedged) || !computeDone)) {
+	// A private HQD must be inactive before any queue or mapped allocation is released.
+	if (c && vmEnabled && !c->shared) {
+		vmOpTrace("release before dequeue", c->vmid, c->pipe, c->queue);
+		grbmSelect(1, c->pipe, c->queue, c->vmid);
+		wr(IpDiscovery::HwGc, CpHqdDequeueReq, 1);
+		queueInactive = false;
+		for (uint32_t us = 0; us < 100000; us += 10) {
+			if (!(rdGc(CpHqdActive) & 1)) { queueInactive = true; break; }
+			IODelay(10);
+		}
+		wr(IpDiscovery::HwGc, CpHqdDequeueReq, 0);
+		if (!queueInactive)
+			RLOG("vmid %u: queue MEC1 pipe %u queue %u dequeue timeout (ACTIVE 0x%08x); allocations quarantined",
+			     c->vmid, c->pipe, c->queue, rdGc(CpHqdActive));
+		grbmSelect(0, 0, 0, 0);
+		vmOpTrace(queueInactive ? "release after dequeue" : "release after dequeue TIMEOUT", c->vmid, c->pipe, c->queue);
+	}
+	if (c && (!queueInactive || (gfxBusy && gfxWedged) || !computeDone)) {
 		quarantineLocked(owner, *c);
 		return;
 	}
 
 	uint32_t nb = 0, np = 0;
-	bool hostUnmapped = false;
+	bool unmapsSynced = true;
 	for (RtBuffer &b : buffers) {
 		if (b.owner == owner) {
-			if (c)
-				vmUnmap(*c, b.va, b.bytes);
-			if (b.host) {
-				hostUnmapped = true;
-			} else {
-				(b.device ? devHeap : heap).free(b.offset);
-				b.owner = nullptr;
-			}
+			if (c && vmEnabled && b.va)
+				unmapsSynced = vmUnmap(*c, b.va, b.bytes) && unmapsSynced;
 			nb++;
 		}
 	}
 	for (RtProgram &p : programs) {
 		if (p.owner == owner) {
-			if (c)
-				vmUnmap(*c, p.va, heap.lengthOf(p.offset));
-			heap.free(p.offset);
-			p.owner = nullptr;
+			if (c && vmEnabled && p.va)
+				unmapsSynced = vmUnmap(*c, p.va, heap.lengthOf(p.offset)) && unmapsSynced;
 			np++;
 		}
 	}
-	const bool hostForgotten = !c || !hostUnmapped || vmInvalidateOwned(*c, "host unmap");
-
-	if (!hostForgotten)
-		RLOG("vmid %u: host buffer cleanup invalidation timed out: their pages are kept, not reused", c->vmid);
-
+	const bool mappingsForgotten = !c || !vmEnabled || !(nb || np) ||
+	                               (unmapsSynced && vmInvalidateOwned(*c, "client close unmap"));
+	if (!mappingsForgotten) {
+		RLOG("vmid %u: client close unmap sync/invalidation failed; all allocations retained", c ? c->vmid : 0);
+		if (c)
+			quarantineLocked(owner, *c);
+		return;
+	}
 	for (RtBuffer &b : buffers) {
-		if (b.owner == owner && b.host) {
+		if (b.owner != owner)
+			continue;
+		if (b.host) {
 			const uint64_t rounded = b.mapped || b.hostImported ? 0 : (b.bytes + GpuVm::kPageBytes - 1) &
 			                                                          ~(GpuVm::kPageBytes - 1);
 			if (c && c->hostBytes >= rounded)
@@ -4271,47 +4290,47 @@ void RDNA4Compute::rtRelease(const void *owner) {
 			if (hostBytesTotal >= rounded)
 				hostBytesTotal -= rounded;
 			RLOG("vmid %u: host buffer unmapped during client close", c ? c->vmid : 0);
-			if (hostForgotten)
-				releaseHost(b);
-			else
-				leakHost(b);
-			b.owner = nullptr;
+			releaseHost(b);
+		} else if (!b.foreign) {
+			(b.device ? devHeap : heap).free(b.offset);
 		}
+		b.owner = nullptr;
+	}
+	for (RtProgram &p : programs) {
+		if (p.owner != owner)
+			continue;
+		heap.free(p.offset);
+		p.owner = nullptr;
 	}
 	if (nb || np)
-		RLOG("client closed: freed %u buffer(s), %u program(s)", nb, np);
+		RLOG("client closed: released %u buffer(s), %u program(s)", nb, np);
 	if (c && vmEnabled) {
+		const uint32_t closingVmid = c->vmid;
+		bool ownedVmidsReleased = true;
 		if (c->shared) {
 			/* No HQD to dequeue. Jobs still in flight on the shared queue must finish before the tables go: wait (bounded) for
 			 * the client's fence, and recover the queue (kill this VMID's waves) if they do not. */
 			vmOpTrace("release (shared)", c->vmid, c->pipe, c->queue);   // its jobs were waited for before its buffers went
 			rdna4Step("rtRelease: shared client, VM context off");
-			if (vmShared == 2)
-				vmReleaseVmids(*c);    // every VMID the client owns: context off, IH LUT cleared, flushed, back to the pool
-			else
-				wr(IpDiscovery::HwGc, Reg { 0, GcCtx1Cntl.dword + c->vmid - 1 }, 0);   // the context goes off before its tables do
-		} else {
-		/* Dequeue is deliberately polled: W1's interrupt path is not required. */
-		vmOpTrace("release before dequeue", c->vmid, c->pipe, c->queue);
-		grbmSelect(1, c->pipe, c->queue, c->vmid);
-		wr(IpDiscovery::HwGc, CpHqdDequeueReq, 1);
-		bool inactive = false;
-		for (uint32_t us = 0; us < 100000; us += 10) {
-			if (!(rdGc(CpHqdActive) & 1)) { inactive = true; break; }
-			IODelay(10);
-		}
-		wr(IpDiscovery::HwGc, CpHqdDequeueReq, 0);
-		if (!inactive)
-			RLOG("vmid %u: queue MEC1 pipe %u queue %u dequeue timeout (ACTIVE 0x%08x)",
-			     c->vmid, c->pipe, c->queue, rdGc(CpHqdActive));
-		grbmSelect(0, 0, 0, 0);
-		vmOpTrace(inactive ? "release after dequeue" : "release after dequeue TIMEOUT", c->vmid, c->pipe, c->queue);
+			if (vmShared == 2) {
+				ownedVmidsReleased = vmReleaseVmids(*c);
+			} else if (c->vmid >= Vmid::kFirst && c->vmid <= Vmid::kLast) {
+				const Reg context { 0, GcCtx1Cntl.dword + c->vmid - 1 };
+				wr(IpDiscovery::HwGc, context, 0);
+				const bool contextDisabled = rdGc(context) == 0;
+				const bool invalidated = contextDisabled && vmInvalidate(c->vmid, "client close");
+				ownedVmidsReleased = contextDisabled && invalidated;
+				if (!ownedVmidsReleased) {
+					vmidUsed[c->vmid] = true;
+					RLOG("vmid %u: shared client context teardown not acknowledged; page-table backing retained", c->vmid);
+				}
+			}
 		}
 		if (c->sp) {
-			/* Sparse tables: zero every backed page in VRAM, then give the chunks and the wired shadow pages back. */
-			sparseTeardown(*c, true);
-			RLOG("client slot %d (PASID %u) closed: page tables freed (%u shadow pages still wired in all)",
-			     static_cast<int>(c - clients), c->pasid, sparseShadowPages);
+			/* Sparse chunks are reusable only after the owning VMID translations were retired. */
+			sparseTeardown(*c, true, ownedVmidsReleased);
+			RLOG("client slot %d (PASID %u) closed: page tables %s (%u shadow pages still wired in all)",
+			     static_cast<int>(c - clients), c->pasid, ownedVmidsReleased ? "released where safe" : "retained after VMID failure", sparseShadowPages);
 			*c = RtClient {};
 			return;
 		}
@@ -4320,24 +4339,39 @@ void RDNA4Compute::rtRelease(const void *owner) {
 		 * image before releasing the VMID or its backing VRAM. */
 		rdna4Step("rtRelease: clearing the page table in VRAM (vmTableSync)");
 		bzero(c->tableShadow, kVmTableBytes);
-		if (!vmTableSync(*c, 0, kVmTableBytes))
-			RLOG("vmid %u: page-table teardown clear failed", c->vmid);
+		const bool tableCleared = vmTableSync(*c, 0, kVmTableBytes);
+		if (!tableCleared)
+			RLOG("vmid %u: page-table teardown clear failed; retaining VRAM backing", c->vmid);
 		rdna4Step("rtRelease: TLB invalidate");
-		vmInvalidate(c->vmid, "client close");
+		bool contextDisabled = ownedVmidsReleased;
+		bool invalidated = ownedVmidsReleased;
+		if (!(c->shared && vmShared == 2) && c->vmid >= Vmid::kFirst && c->vmid <= Vmid::kLast) {
+			const Reg context { 0, GcCtx1Cntl.dword + c->vmid - 1 };
+			wr(IpDiscovery::HwGc, context, 0);
+			contextDisabled = rdGc(context) == 0;
+			invalidated = contextDisabled && vmInvalidate(c->vmid, "client close");
+		}
 		rdna4Step("rtRelease: done");
-		vmidUsed[c->vmid] = false;
-		if (!c->shared)
+		const bool tableSafeToFree = tableCleared && ownedVmidsReleased && contextDisabled && invalidated;
+		if (!(c->shared && vmShared == 2))
+			vmidUsed[closingVmid] = !tableSafeToFree;
+		if (!contextDisabled || !invalidated)
+			RLOG("vmid %u: close teardown not acknowledged; VMID and page-table backing retained until GPU reset", closingVmid);
+		if (!c->shared && queueInactive)
 			queueUsed[c->pipe][c->queue] = false;
 		IOFree(c->tableShadow, kVmTableBytes);
-		if (c->tableCpu)
-			heap.free(c->tableOffset);
-		else
-			devHeap.free(c->tableOffset);
+		if (tableSafeToFree) {
+			if (c->tableCpu)
+				heap.free(c->tableOffset);
+			else
+				devHeap.free(c->tableOffset);
+		}
 		if (c->shared)
-			RLOG("vmid %u: shared-queue client closed, freed its page tables", c->vmid);
+			RLOG("vmid %u: shared-queue client closed, page-table backing %s", closingVmid,
+			     tableSafeToFree ? "freed" : "retained after teardown failure");
 		else
-			RLOG("vmid %u: client closed, freed MEC1 pipe %u queue %u and page tables",
-			     c->vmid, c->pipe, c->queue);
+			RLOG("vmid %u: client closed, MEC1 pipe %u queue %u and page-table backing %s",
+			     closingVmid, c->pipe, c->queue, tableSafeToFree ? "freed" : "retained after teardown failure");
 		*c = RtClient {};
 	} else if (c) {
 		*c = RtClient {};
