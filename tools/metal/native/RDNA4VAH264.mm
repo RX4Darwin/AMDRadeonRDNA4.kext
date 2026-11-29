@@ -180,6 +180,14 @@ uint64_t readWord(const uint8_t *base, uint32_t at) {
 	return v;
 }
 
+// `n` bytes of AppleGVA's at `p` into `dst`, false where they are not mapped: its pointers are not all valid (a slice entry past the
+// picture's own held a freed-memory pattern, 0x4f545541a1a1a1a1, and the decoder service crashed reading it, 2026-11-29).
+bool readIn(uint64_t p, void *dst, size_t n) {
+	vm_size_t got = 0;
+	return p >= 0x1000 && vm_read_overwrite(mach_task_self(), p, n, reinterpret_cast<vm_address_t>(dst), &got) == KERN_SUCCESS &&
+	       got == n;
+}
+
 } // namespace
 
 void *h264VaCreate() { return new h264::Decoder; }
@@ -188,9 +196,10 @@ void h264VaDestroy(void *decoder) { delete static_cast<h264::Decoder *>(decoder)
 // One picture: AppleGVA's decode data (`data`) and the bitstream buffer it wrote the slices into, into `surface`.
 bool h264VaDecode(void *decoder, const uint8_t *data, const uint8_t *bitstream, size_t bitstreamBytes, IOSurfaceRef surface) {
 	auto *d = static_cast<h264::Decoder *>(decoder);
-	const auto *sps = reinterpret_cast<const uint8_t *>(readWord(data, 0x260));
-	const auto *pps = reinterpret_cast<const uint8_t *>(readWord(data, 0x268));
-	if (!d || !sps || !pps || !bitstream || !surface)
+	static thread_local uint8_t sps[0x854], pps[0x484];   // (copies: the parameter sets as far as spsNal and ppsNal read)
+	if (!d || !bitstream || !surface || !readIn(readWord(data, 0x260), sps, sizeof(sps)) || !readIn(readWord(data, 0x268), pps, sizeof(pps)))
+		return false;
+	if (word(sps, 0x2c) == 3)   // (4:4:4: not decoded here; its PPS matrices would also reach past the copy)
 		return false;
 	const std::vector<uint8_t> spsBytes = spsNal(sps), ppsBytes = ppsNal(pps, word(sps, 0x2c));
 	if (ppsBytes.empty() || !d->parameterSet(spsBytes.data(), spsBytes.size()) || !d->parameterSet(ppsBytes.data(), ppsBytes.size())) {
@@ -200,15 +209,15 @@ bool h264VaDecode(void *decoder, const uint8_t *data, const uint8_t *bitstream, 
 	// The slices: their count at +0x278; +0x288 -> two arrays of pointers, the parsed slice headers from +0, from +0x800 each
 	// slice's {size with its start code, header bits} (a four-slice picture: four of each). Their data one after another from the
 	// buffer's start, each behind its start code.
-	const auto *slices = reinterpret_cast<const uint8_t *>(readWord(data, 0x288));
+	const uint64_t slices = readWord(data, 0x288);
 	const int32_t count = word(data, 0x278);
 	std::vector<const uint8_t *> nals;
 	std::vector<size_t> sizes;
 	size_t at = 0;
 	for (int32_t k = 0; slices && k < count && k < 256; k++) {
-		const auto *info = reinterpret_cast<const uint8_t *>(readWord(slices, 0x800 + 8 * uint32_t(k)));
-		const uint32_t bytes = info ? static_cast<uint32_t>(word(info, 0)) : 0;
-		if (bytes <= 4 || at + bytes > bitstreamBytes)
+		uint64_t info = 0;
+		uint32_t bytes = 0;
+		if (!readIn(slices + 0x800 + 8 * uint64_t(k), &info, 8) || !readIn(info, &bytes, 4) || bytes <= 4 || at + bytes > bitstreamBytes)
 			break;
 		const uint8_t *nal = bitstream + at;
 		size_t skip = 0;   // (its start code: 00 00 01 or 00 00 00 01)
