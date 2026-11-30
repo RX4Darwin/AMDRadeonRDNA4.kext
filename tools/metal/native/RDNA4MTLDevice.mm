@@ -5351,6 +5351,22 @@ static BOOL pairedLevels(id<MTLTexture> from, id<MTLTexture> to, NSUInteger *fro
 	return NO;
 }
 
+// A texture in host memory whose rows the card can copy into too, behind the draws before it on the ring: the CPU's copy was a step,
+// and a step first waits for every draw before it. Mixxx uploads an image or two a frame (glTexSubImage2D: a buffer-to-texture blit)
+// and its main thread waited there for the card, 15 to 20 % of its time (2026-11-30). Not an IOSurface's (its shadow goes back by the
+// CPU), nor block-compressed (the CPU decodes it). RDNA4_UPLOADONCARD=0 copies by the CPU as before.
+static RDNA4MTLTexture *hostRowsOnCard(id<MTLTexture> t)
+{
+	static const BOOL on = !getenv("RDNA4_UPLOADONCARD") || atoi(getenv("RDNA4_UPLOADONCARD"));
+
+	if (!on || ![(id)t isKindOfClass:[RDNA4MTLTexture class]])
+		return nil;
+
+	RDNA4MTLTexture *r = (RDNA4MTLTexture *)t;
+
+	return r.memory && !r.onSurface && !r.isDepth && r.samples == 1 && !bcBlockBytes(r.pixelFormat) && r.gpuBase ? r : nil;
+}
+
 - (void)copyFromBuffer:(id<MTLBuffer>)from sourceOffset:(NSUInteger)fromOffset toBuffer:(id<MTLBuffer>)to
      destinationOffset:(NSUInteger)toOffset size:(NSUInteger)size
 {
@@ -5405,6 +5421,17 @@ static BOOL pairedLevels(id<MTLTexture> from, id<MTLTexture> to, NSUInteger *fro
 		            size.width * t.bpp, size.height);
 		return;
 	}
+
+	RDNA4MTLTexture *host = size.depth <= 1 ? [hostRowsOnCard(to) level:level slice:slice] : nil;
+	const uint64_t src = from.gpuAddress + offset, dst = host ? host.gpuBase + origin.y * host.rowBytes + origin.x * host.bpp : 0;
+
+	if (host && from.gpuAddress && offset + bpr * (size.height - 1) + host.bpp * size.width <= from.length &&
+	    !((src | bpr | dst | host.rowBytes | size.width * host.bpp) & 3)) {
+		cardRowCopy(_commandBuffer, src, bpr, dst, host.rowBytes, size.width * host.bpp, size.height);
+
+		return;
+	}
+
 	[_commandBuffer record:^NSError * {
 		NSError *why = colourOnly(to);
 		if (!why && offset + bpr * (size.height - 1) + ((RDNA4MTLTexture *)to).bpp * size.width > from.length)   // (Maps' glyphs: R8)
