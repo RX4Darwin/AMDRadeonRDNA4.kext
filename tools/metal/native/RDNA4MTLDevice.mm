@@ -5648,8 +5648,13 @@ static int64_t earlyBacklog(void)
 		// WindowServer's neither, unless it has a held surface to write back (the copies are made on the work queue): its main thread
 		// waited in waitUntilScheduled behind the command buffer before, 30 % of its time while a window was dragged over two displays,
 		// and the frames of the display beside came late (2026-11-29).
+		// Drawables are presented by `finish` either way, once the fence passed and in order (the finishing queue is serial, and a
+		// draining end waits for it): Qt composes a GL app's window through a CAMetalLayer, and its one command buffer a frame drained
+		// the card on the work queue, where each of the GL flushes after it waited (Mixxx's main thread 4.6 ms a frame, 2026-11-30).
+		// RDNA4_DRAWABLEOVERLAP=0 drains for them as before.
+		static const BOOL drawablesOverlap = !getenv("RDNA4_DRAWABLEOVERLAP") || atoi(getenv("RDNA4_DRAWABLEOVERLAP"));
 		const BOOL heldBack = heldOn() && heldDrawnElsewhere();
-		const BOOL canOverlap = !shadowsDrawn && !self->_drawables.count && !heldBack;
+		const BOOL canOverlap = !shadowsDrawn && (drawablesOverlap || !self->_drawables.count) && !heldBack;
 		void (^finish)(NSError *) = ^(NSError *drained) {
 			self->_error = why ?: drained;
 			for (RDNA4MTLTexture *t in shadowsDrawn ? self->_drawnShadows.allObjects : @[])   // the draws done: their pixels into the surfaces
