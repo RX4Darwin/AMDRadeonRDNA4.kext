@@ -4947,6 +4947,7 @@ static void eventWait(id event, uint64_t value)
 	                                     // for before it runs (its queue's gate)
 	dispatch_group_t _scheduledGroup, _done;
 	BOOL _writesSurface;   // a pass, copy or kernel of it may write an IOSurface's texture (writesTo:)
+	BOOL _waitsScheduled;  // its commit will wait until it is scheduled (commitAndWaitUntilSubmitted): submit runs it in place
 	NSMutableSet<RDNA4Held *> *_writtenHeld;   // the held surfaces among them (WindowServer)
 	BOOL _writesUnheld;                       // one of them is not held
 	NSMutableDictionary *_userDictionary;
@@ -5221,23 +5222,29 @@ static int64_t earlyBacklog(void)
 }
 - (void)commitAndWaitUntilSubmitted
 {
-	[self commit];
 	static const char *const env = getenv("RDNA4_EARLYSUBMIT");
 	// At most earlyBacklog() not yet scheduled: with none, GL's render thread ran ahead of the work queue while loading a cell, the
 	// command buffers in between held their memory until the client's buffers ran out (resource shortage), and Apple's GL renderer crashed
 	// on the texture it did not get (GLRTextureResource::getGLViewResource, OpenMW, 2026-11-24); with 16 or 32 always it still did (the kext's
 	// buffer table, earlyBacklog). One with scheduled handlers waits as before.
 	const BOOL on = env ? atoi(env) == 1 : gGlPrograms.load();
-	if (on && !_writesSurface && !_drawables.count && !_scheduled.count && gUnscheduled.load() <= earlyBacklog()) {
+	const BOOL early = on && !_writesSurface && !_drawables.count && !_scheduled.count && gUnscheduled.load() < earlyBacklog();
+	// (one with scheduled handlers too: its displays' frames have them; the handlers run when it is scheduled, as ever)
+	const BOOL presentLater = !early && presentWaits() && !_drawables.count && gUnscheduled.load() < 8;
+	// One that draws a surface another process reads waits until it is done and written back: answered before, screencapture now
+	// and then read a surface not drawn yet (one display's screenshot white).
+	const BOOL untilDone = presentLater && [self writesReadElsewhere];
+
+	_waitsScheduled = !early && (!presentLater || untilDone);
+	[self commit];
+
+	if (early) {
 		statAdd(kStatCommitEarly, 1);
 		return;
 	}
 
-	// (one with scheduled handlers too: its displays' frames have them; the handlers run when it is scheduled, as ever)
-	if (presentWaits() && !_drawables.count && gUnscheduled.load() <= 8) {
-		// One that draws a surface another process reads waits until it is done and written back: answered before, screencapture now
-		// and then read a surface not drawn yet (one display's screenshot white).
-		if ([self writesReadElsewhere])
+	if (presentLater) {
+		if (untilDone)
 			dispatch_group_wait(_done, DISPATCH_TIME_FOREVER);
 
 		return;
@@ -5308,6 +5315,11 @@ static int64_t earlyBacklog(void)
 {
 	RDNA4MTLDevice *device = (RDNA4MTLDevice *)self.device;
 	NSArray *waits = [_waits copy];   // (a command buffer is submitted once)
+	// A commit that waits until the buffer is scheduled runs its steps itself, in its turn on the gate and the work queue, and does not
+	// hand them to the queue's thread and sleep: two thread switches a flush, about 80 us, 16 times a frame of Mixxx's and a tenth of
+	// its main thread (2026-11-30). RDNA4_INPLACE=0 hands them over as before.
+	static const BOOL inPlaceOn = !getenv("RDNA4_INPLACE") || atoi(getenv("RDNA4_INPLACE"));
+	const BOOL inPlace = _waitsScheduled && inPlaceOn;
 	dispatch_block_t run = ^{
 		const uint64_t started = nowUs();
 		self->_startedUs = started;
@@ -5404,7 +5416,7 @@ static int64_t earlyBacklog(void)
 		// and the frames of the display beside came late (2026-11-29).
 		const BOOL heldBack = heldOn() && heldDrawnElsewhere();
 		const BOOL canOverlap = !shadowsDrawn && !self->_drawables.count && !heldBack;
-		[device finishAfterDraws:^(NSError *drained) {
+		void (^finish)(NSError *) = ^(NSError *drained) {
 			self->_error = why ?: drained;
 			for (RDNA4MTLTexture *t in shadowsDrawn ? self->_drawnShadows.allObjects : @[])   // the draws done: their pixels into the surfaces
 				[t writeBack];
@@ -5464,9 +5476,27 @@ static int64_t earlyBacklog(void)
 				dispatch_async(device.work, ^{
 					heldIdle(device);
 				});
-		} canOverlap:canOverlap];
+		};
+		// (run on the committing thread, commitAndWaitUntilSubmitted: that thread waited until this point only, so an end that waits for
+		// the card goes behind this block on the work queue, ahead of every later command buffer)
+		if (inPlace && !canOverlap)
+			dispatch_async(device.work, ^{
+				[device finishAfterDraws:finish canOverlap:NO];
+			});
+		else
+			[device finishAfterDraws:finish canOverlap:canOverlap];
 	};
 	// through the queue's gate, in order: the events it waits for first, there (its queue's later buffers wait behind it, others do not)
+	if (inPlace) {
+		dispatch_sync(_queue.gate, ^{
+			for (NSArray *w in waits)
+				eventWait(w[0], [w[1] unsignedLongLongValue]);
+			dispatch_sync(device.work, run);
+		});
+
+		return;
+	}
+
 	dispatch_async(_queue.gate, ^{
 		for (NSArray *w in waits)
 			eventWait(w[0], [w[1] unsignedLongLongValue]);
