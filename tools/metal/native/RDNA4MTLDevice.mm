@@ -298,6 +298,7 @@ struct HeapPiece { rdna4_buffer_t buf; void *cpu; size_t chunk; uint64_t at, off
                    deallocator:(void (^)(void *, NSUInteger))deallocator;
 - (void)keepOwner:(void (^)(void))release;   // called when the buffer goes
 - (void)countAsShadow;                         // (the stats' gauge)
+- (void)usedBy:(id<MTLCommandBuffer>)commandBuffer;   // (encoding) see resourceIdle
 @property (readonly) BOOL imported, readOnly, vram, lazyUnimported;   // the caller's memory; mapped for the GPU to read only; in card VRAM; deferred import
 - (const rdna4_buffer_t *)runtimeBuffer;        // its runtime buffer (an import's handle: rdna4_share_source)
 - (kern_return_t)readVramAt:(uint64_t)offset into:(void *)dst length:(uint64_t)len;
@@ -609,6 +610,39 @@ kern_return_t largeAlloc(rdna4_t *gpu, uint64_t bytes, rdna4_buffer_t *buf, void
 }   // namespace
 
 static void deviceIdle(RDNA4MTLDevice *device);   // (below: the device's work queue declared first)
+
+// Whether the card is done with a resource, as Apple's GL-on-Metal renderer asks before the CPU writes it (glTexSubImage2D: -isWriteComplete):
+// the last command buffer that used it (usedBy:, at encoding) complete, not waited for unless `wait`. deviceIdle waited for all of the
+// device's work, the card's included, for a texture the card never used: Mixxx made one a frame from an image and its main thread stood
+// there 4 % of the time (2026-11-30). One still encoding is not waited for (deviceIdle, as before). The work queue runs command buffers in
+// commit order, so the last user complete is every earlier committed one too. IOSurfaces' textures drain as before: one surface can be
+// several textures. RDNA4_RESIDLE=0 drains for every resource.
+static BOOL resourceIdle(RDNA4MTLDevice *device, id<MTLCommandBuffer> last, BOOL onSurface, BOOL wait)
+{
+	static const BOOL on = !getenv("RDNA4_RESIDLE") || atoi(getenv("RDNA4_RESIDLE"));
+
+	if (!on || onSurface) {
+		deviceIdle(device);
+
+		return YES;
+	}
+
+	if (!last || last.status >= MTLCommandBufferStatusCompleted)
+		return YES;
+
+	if (last.status < MTLCommandBufferStatusCommitted) {
+		deviceIdle(device);
+
+		return YES;
+	}
+
+	if (!wait)
+		return NO;
+
+	[last waitUntilCompleted];
+
+	return YES;
+}
 
 // What the caches hold back for reuse (surfaces' imports, freed host memory, held copies) given up; NO when they held nothing. Tried once where memory
 // ran out: WindowServer's address space did with three 4K video players, and the texture it then lacked aborted it (2026-12-02).
@@ -1115,9 +1149,11 @@ static bool vramPoolPurge(rdna4_t *gpu)
 	std::atomic<bool> _hasDirty;
 	std::atomic<bool> _gpuDirty;
 	BOOL _inDirtyList;
+	__weak id<MTLCommandBuffer> _lastUser;   // (usedBy:)
 }
-- (BOOL)isComplete { deviceIdle(_device); return YES; }
-- (void)waitUntilComplete { deviceIdle(_device); }   // (Sublime Text's GL)
+- (BOOL)isComplete { return resourceIdle(_device, _lastUser, NO, NO); }
+- (void)waitUntilComplete { resourceIdle(_device, _lastUser, NO, YES); }   // (Sublime Text's GL)
+- (void)usedBy:(id<MTLCommandBuffer>)commandBuffer { _lastUser = commandBuffer; }
 - (id<MTLHeap>)heap { return _heap; }
 - (NSUInteger)heapOffset { return _heap ? (NSUInteger)_piece.offset : 0; }
 - (void)makeAliasable
@@ -1689,6 +1725,7 @@ static void bcBlock(const uint8_t *b, uint32_t bytes, bool explicitAlpha, uint8_
 // command buffer's draws). Before, the draws stayed in the copy and the next refresh put the surface's old pixels over them: WindowServer's
 // menu titles strip on the 4K display (3752x60, 15040 bytes a row) read all zeros, its app menus never showed (2026-11-20).
 - (void)viewMade:(RDNA4MTLTexture *)view;   // (a view's init) kept, weakly, by its root
+- (void)usedBy:(id<MTLCommandBuffer>)commandBuffer;   // (encoding) see resourceIdle
 - (void)moveToVram:(BOOL)keep;              // (encoding) see its definition
 - (void)drewIntoShadow;
 - (void)writeBack;
@@ -2258,6 +2295,7 @@ static BOOL vramTargets(void)
 	id<MTLBuffer> _overBuffer;   // made over a buffer (newTextureWithDescriptor:offset:bytesPerRow:): it, the offset and the row pitch given
 	NSUInteger _overOffset, _overRowBytes;
 	uint32_t _swizzle;   // its descriptor's or view's MTLTextureSwizzleChannels, red .. alpha a byte each; 0: none (pvdraw.hpp viewSel)
+	__weak id<MTLCommandBuffer> _lastUser;   // (usedBy:, on the root)
 	BOOL _shadowAhead;   // (drewIntoShadow) the copy holds newer pixels than the surface: on the root texture, not a view
 	uint32_t _shadowGeneration;      // (drewIntoShadow) counts the draws into the copy
 	RDNA4MTLBuffer *_surfaceImport;  // (writeBackOnCard) the surface's own memory in the GPU
@@ -2508,6 +2546,13 @@ static char gCopyKey;
 	while (t->_parent)
 		t = t->_parent;
 	return t;
+}
+
+- (void)usedBy:(id<MTLCommandBuffer>)commandBuffer
+{
+	self.root->_lastUser = commandBuffer;
+	if ([(id)_overBuffer isKindOfClass:[RDNA4MTLBuffer class]])
+		[(RDNA4MTLBuffer *)_overBuffer usedBy:commandBuffer];
 }
 - (void)drewIntoShadow
 {
@@ -2943,12 +2988,12 @@ static char gCopyKey;
 {
 	return _swizzle ?: MTLTextureSwizzleRed | MTLTextureSwizzleGreen << 8 | MTLTextureSwizzleBlue << 16 | (uint32_t)MTLTextureSwizzleAlpha << 24;
 }
-- (BOOL)isWriteComplete { deviceIdle(_device); return YES; }
+- (BOOL)isWriteComplete { return resourceIdle(_device, self.root->_lastUser, self.onSurface, NO); }
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state { return MTLPurgeableStateNonVolatile; }   // (as buffers: never purged)
 - (id<MTLBuffer>)buffer { return _overBuffer; }   // (MoltenVK asks)
 - (NSUInteger)bufferOffset { return _overOffset; }
 - (NSUInteger)bufferBytesPerRow { return _overRowBytes; }
-- (void)waitUntilComplete { deviceIdle(_device); }
+- (void)waitUntilComplete { resourceIdle(_device, self.root->_lastUser, self.onSurface, YES); }
 - (MTLTextureCompressionType)compressionType { return MTLTextureCompressionTypeLossless; }
 - (BOOL)allowGPUOptimizedContents { return NO; }
 // ponytail: the T# as it is when asked (MoltenVK: when it writes the descriptor), not refreshed if the texture's memory moves later.
@@ -6192,6 +6237,7 @@ struct DispatchStep { uint8_t args[8 * kMaxBufferIndex + 32]; uint32_t argsLengt
 // encoding, a client's pixels came out transparent (Safari's page showed the desktop through, 2026-11-20).
 - (NSArray<RDNA4MTLTexture *> *)refreshShadows:(NSArray<RDNA4MTLTexture *> *)shadowed;
 - (BOOL)refreshLate:(NSArray<RDNA4MTLTexture *> *)late;   // those, when the step runs (work queue), once a command buffer each; YES if any copied
+- (void)uses:(id<MTLResource>)resource;   // (encoding) a texture or buffer of this device it reads or writes (resourceIdle)
 - (void)writesTo:(id<MTLTexture>)texture;   // (encoding) it may write `texture`: commitAndWaitUntilSubmitted waits if an IOSurface's
 - (void)drewInto:(RDNA4MTLTexture *)target;   // (work queue) a shadowed IOSurface's copy drawn: written back to it at the end
 - (void)addStagedVramCopy:(RDNA4Copy)copy;
@@ -6218,6 +6264,8 @@ struct DispatchStep { uint8_t args[8 * kMaxBufferIndex + 32]; uint32_t argsLengt
 
 - (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)usage
 {
+	[_commandBuffer uses:r];
+
 	if (usage & MTLResourceUsageWrite)
 		markVramBufferGpuDirty(r);
 	if (![(id)r isKindOfClass:[RDNA4MTLTexture class]] || ((RDNA4MTLTexture *)r).isDepth || [_used containsObject:(RDNA4MTLTexture *)r])
@@ -6234,7 +6282,15 @@ struct DispatchStep { uint8_t args[8 * kMaxBufferIndex + 32]; uint32_t argsLengt
 - (void)useHeap:(id<MTLHeap>)heap { }   // (its buffers are memory of the process, as any)
 - (void)useHeaps:(const id<MTLHeap> __unsafe_unretained[])heaps count:(NSUInteger)count { }
 
-- (void)setTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i { if (i < 16) { _textures[i] = t; [_commandBuffer hold:t]; } }
+- (void)setTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i
+{
+	if (i >= 16)
+		return;
+
+	_textures[i] = t;
+	[_commandBuffer hold:t];
+	[_commandBuffer uses:t];
+}
 - (void)setSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i { if (i < 16) _samplers[i] = s; }
 - (void)setTextures:(const id<MTLTexture> __unsafe_unretained[])t withRange:(NSRange)r
 {
@@ -6283,6 +6339,7 @@ struct DispatchStep { uint8_t args[8 * kMaxBufferIndex + 32]; uint32_t argsLengt
 		[_commandBuffer hold:buffer];   // (kept by the command buffer, as a draw's: hold:)
 	_bound[index] = buffer;
 	_addresses[index] = buffer ? buffer.gpuAddress + offset : 0;
+	[_commandBuffer uses:buffer];
 }
 
 - (void)setBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index
@@ -6602,6 +6659,8 @@ struct DrawStep { RDNA4Draw d; DrawReads reads; std::vector<uint32_t> levels; };
 // ponytail: a texture a draw writes through one is not written back to a shadowed IOSurface (the compute encoder's are).
 - (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages
 {
+	[_commandBuffer uses:r];
+
 	if (usage & MTLResourceUsageWrite)
 		markVramBufferGpuDirty(r);
 }
@@ -6758,8 +6817,24 @@ struct DrawStep { RDNA4Draw d; DrawReads reads; std::vector<uint32_t> levels; };
 	_depthState = [(id)state isKindOfClass:[RDNA4MTLDepthStencilState class]] ? (RDNA4MTLDepthStencilState *)state : nil;
 }
 
-- (void)setVertexTexture:(__unsafe_unretained id<MTLTexture>)t atIndex:(NSUInteger)i { if (i < kMaxTextures) { _textures[0][i] = t; [_commandBuffer hold:t]; } }
-- (void)setFragmentTexture:(__unsafe_unretained id<MTLTexture>)t atIndex:(NSUInteger)i { if (i < kMaxTextures) { _textures[1][i] = t; [_commandBuffer hold:t]; } }
+- (void)setVertexTexture:(__unsafe_unretained id<MTLTexture>)t atIndex:(NSUInteger)i
+{
+	if (i >= kMaxTextures)
+		return;
+
+	_textures[0][i] = t;
+	[_commandBuffer hold:t];
+	[_commandBuffer uses:t];
+}
+- (void)setFragmentTexture:(__unsafe_unretained id<MTLTexture>)t atIndex:(NSUInteger)i
+{
+	if (i >= kMaxTextures)
+		return;
+
+	_textures[1][i] = t;
+	[_commandBuffer hold:t];
+	[_commandBuffer uses:t];
+}
 - (void)setVertexSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i { if (i < kStageTextures) _samplers[0][i] = s; }
 - (void)setFragmentSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i { if (i < kStageTextures) _samplers[1][i] = s; }
 // several at once (MetalQuake's status bar: answered as missing, its textures were never bound, 2026-11-21)
@@ -6848,6 +6923,7 @@ struct DrawStep { RDNA4Draw d; DrawReads reads; std::vector<uint32_t> levels; };
 		[_commandBuffer hold:buffer];
 	_bound[stage][index] = buffer;
 	_addresses[stage][index] = buffer ? buffer.gpuAddress + offset : 0;
+	[_commandBuffer uses:buffer];
 }
 
 // What of the target a draw can write (d->covered): for a vertex shader whose position is a buffer's matrix times an attribute (POSM), its
@@ -6984,6 +7060,9 @@ struct DrawStep { RDNA4Draw d; DrawReads reads; std::vector<uint32_t> levels; };
 		const StatTime timed { kStatRecordUs };
 		id<MTLBuffer> indirect = _indirect;   // an indirect draw's arguments: read when it runs (written on the card by then, below)
 		const NSUInteger indirectOffset = _indirectOffset;
+		[_commandBuffer uses:indexBuffer];
+		[_commandBuffer uses:indirect];
+
 		if (indirect)
 			[_commandBuffer hold:indirect];
 		// Made once, zeroed, and shared with the step that runs it (not built on the stack and copied into the block, 3 KB twice a draw).
@@ -7616,6 +7695,8 @@ static BOOL pairedLevels(id<MTLTexture> from, id<MTLTexture> to, NSUInteger *fro
 - (void)copyFromBuffer:(id<MTLBuffer>)from sourceOffset:(NSUInteger)fromOffset toBuffer:(id<MTLBuffer>)to
      destinationOffset:(NSUInteger)toOffset size:(NSUInteger)size
 {
+	[_commandBuffer uses:from];
+	[_commandBuffer uses:to];
 	// In a GL app on the card, behind the draws before it: on the CPU each one waited for the card to finish them all first (glBufferSubData's
 	// copy from GL's staging memory, a thousand a second in OpenMW, 2026-11-24). RDNA4_RINGCOPY=0 or 1 decides for a process.
 	static const char *const env = getenv("RDNA4_RINGCOPY");
@@ -7674,6 +7755,8 @@ static BOOL pairedLevels(id<MTLTexture> from, id<MTLTexture> to, NSUInteger *fro
 
 - (void)fillBuffer:(id<MTLBuffer>)buffer range:(NSRange)range value:(uint8_t)value
 {
+	[_commandBuffer uses:buffer];
+
 	if (range.length)
 		markVramBufferGpuDirty(buffer);
 	RDNA4MTLDevice *device = (RDNA4MTLDevice *)self.device;
@@ -7718,6 +7801,7 @@ static BOOL pairedLevels(id<MTLTexture> from, id<MTLTexture> to, NSUInteger *fro
    sourceBytesPerImage:(NSUInteger)bpi sourceSize:(MTLSize)size toTexture:(id<MTLTexture>)to destinationSlice:(NSUInteger)slice
       destinationLevel:(NSUInteger)level destinationOrigin:(MTLOrigin)origin
 {
+	[_commandBuffer uses:from];
 	[_commandBuffer writesTo:to];
 	if (RDNA4MTLTexture *t = size.depth <= 1 ? cardOnly([cardOnly(to) level:level slice:slice]) : nil) {
 		const uint64_t srcAddr = from.gpuAddress + offset, dstAddr = t.gpuBase + origin.y * t.rowBytes + origin.x * t.bpp;
@@ -7774,6 +7858,9 @@ static BOOL pairedLevels(id<MTLTexture> from, id<MTLTexture> to, NSUInteger *fro
              sourceSize:(MTLSize)size toBuffer:(id<MTLBuffer>)to destinationOffset:(NSUInteger)offset
  destinationBytesPerRow:(NSUInteger)bpr destinationBytesPerImage:(NSUInteger)bpi
 {
+	[_commandBuffer uses:from];
+	[_commandBuffer uses:to];
+
 	if (size.width && size.height && size.depth)
 		markVramBufferGpuDirty(to);
 	if (RDNA4MTLTexture *t = size.depth <= 1 ? cardOnly([cardOnly(from) level:level slice:slice]) : nil) {
@@ -7834,6 +7921,7 @@ static BOOL pairedLevels(id<MTLTexture> from, id<MTLTexture> to, NSUInteger *fro
            sourceOrigin:(MTLOrigin)fromOrigin sourceSize:(MTLSize)size toTexture:(id<MTLTexture>)to
        destinationSlice:(NSUInteger)toSlice destinationLevel:(NSUInteger)toLevel destinationOrigin:(MTLOrigin)toOrigin
 {
+	[_commandBuffer uses:from];
 	[_commandBuffer writesTo:to];
 	// either side in the card's memory only: rows copied on the card (the other side's memory is the card's to reach too)
 	if ((cardOnly(from) || cardOnly(to)) && size.depth <= 1 && [(id)from isKindOfClass:[RDNA4MTLTexture class]] &&
@@ -8423,8 +8511,18 @@ static RDNA4Op leftOutIfFails(RDNA4Op op)
 	[_queue reserve:self];
 }
 - (void)waitUntilScheduled { if (_status >= MTLCommandBufferStatusCommitted) dispatch_group_wait(_scheduledGroup, DISPATCH_TIME_FOREVER); }
+- (void)uses:(id<MTLResource>)resource
+{
+	if ([(id)resource isKindOfClass:[RDNA4MTLTexture class]])
+		[(RDNA4MTLTexture *)resource usedBy:self];
+	else if ([(id)resource isKindOfClass:[RDNA4MTLBuffer class]])
+		[(RDNA4MTLBuffer *)resource usedBy:self];
+}
+
 - (void)writesTo:(id<MTLTexture>)texture
 {
+	[self uses:texture];
+
 	markVramBufferGpuDirty(texture);
 	if ([(id)texture isKindOfClass:[RDNA4MTLTexture class]] && ((RDNA4MTLTexture *)texture).onSurface) {
 		_writesSurface = YES;
