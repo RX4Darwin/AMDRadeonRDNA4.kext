@@ -3197,6 +3197,8 @@ static id<MTLFunction> noFragmentFunction(RDNA4MTLDevice *device)
 	return function;
 }
 
+enum { kDrawClearBytes = 1 << 20 };   // a colour target from this size on is cleared by a draw even where the CP's fill could
+
 // The pipeline of a clear by a draw (rdna4_clear_vertex, rdna4_clear_fragment<attachment>) into colour attachment `attachment` (0-3) of a
 // target of `format` and `samples`, made once and kept; nil if it cannot be.
 static id<MTLRenderPipelineState> clearPipeline(RDNA4MTLDevice *device, MTLPixelFormat format, NSUInteger samples, NSUInteger attachment)
@@ -3981,7 +3983,13 @@ RDNA4_ANSWER_MISSING
 		RDNA4MTLDevice *device = (RDNA4MTLDevice *)commandBuffer.device;
 		if (a.loadAction != MTLLoadActionClear)
 			continue;
-		if (![t fillFor:c pattern:&pattern bytes:&bytes] && !integerFormat(t.pixelFormat) && i < 4 && drawClears < 4) {
+		// A draw too for a large target a fill could clear: the CP's fill (DMA_DATA) writes about 11 GB/s into the card's memory and
+		// 3 GB/s into host memory, and Mixxx's high-detail waveforms clear a 74 MB target and two of 5 MB every frame: 10 ms of the
+		// card's time a frame, more than the frame's draws (2026-11-30).
+		const BOOL fills = [t fillFor:c pattern:&pattern bytes:&bytes];
+		const BOOL draws = !integerFormat(t.pixelFormat) && i < 4 && drawClears < 4;
+
+		if (draws && (!fills || (bytes >= kDrawClearBytes && layers.count == 1))) {
 			clearAt[drawClears] = i, clearTo[drawClears++] = c;   // a draw once the pass is set up (below)
 			continue;
 		}
