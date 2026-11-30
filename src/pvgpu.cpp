@@ -8927,7 +8927,16 @@ void RDNA4PvHost::flipDone()
 	}
 
 	for (ScanoutMap &sm : mScanout) {
+		uint64_t requested = 0, inUse = 0;
+
 		if (!sm.flips || !sm.queued || !gCompute->rtGfxFenceDone(this, static_cast<uint32_t>(sm.flipFence)))
+			continue;
+
+		// Not while the frame before is asked for and not yet shown: asked for now, this one would take its place and that one
+		// never be seen. WindowServer presents once a vertical blank, about where the HUBP takes a new address: of its 60 frames a
+		// second 5 to 11 were replaced unseen, and the one before them shown twice (2026-11-30). It waits for the next blank in
+		// its buffer (the host's tick comes back here); a frame after it goes into the same buffer.
+		if (gCompute->rtScanoutShown(sm.hubp, requested, inUse) && requested != inUse)
 			continue;
 
 		gCompute->rtScanoutFlip(sm.hubp, sm.mc[sm.queued - 1]);
