@@ -158,6 +158,16 @@ Not a route: MediaExtension (above).
    - H.264 and AV1: the Metal driver registers the plug-in's decoders when it makes its device in a process, at once when
      VideoToolbox is loaded, else when it loads. VideoToolbox then picks ours over Apple's GVA H.264 in that process. Card: vtdecode
      (a Metal device made first) bit-exact for H.264 and AV1 up to 4K 10-bit; QuickTime plays 4K 10-bit AV1 through it.
+     **Limit: VideoToolbox's first decoder lookup in a process misses AV1 (card, 2026-11-30).** VideoToolbox builds its decoder
+     list lazily, inside the first `VTDecompressionSessionCreate` or `VTIsHardwareDecodeSupported`, and while doing so asks Metal
+     for the GPUs (`MTLCopyAllDevices`, for the render IDs of its IORegistry-gated decoders). That load of our driver is what
+     registers our decoders, nested inside the lookup that has already chosen its candidates. So in a process with no Metal
+     device yet, the first AV1 session fails with -12906 (with or without hardware required: Apple's "SW AV1 Decoder" is listed but
+     never chosen), and the first `VTIsHardwareDecodeSupported('av01')` answers 0. Every later call in the process finds our
+     decoder: a second session decodes bit-exact (vtdecode with the call retried through an interposed library). Apps that draw
+     with Metal or GL (QuickTime, WebKit's GPU process) make their device first and are not affected; a command-line tool whose
+     first VideoToolbox call is an AV1 session is. Our code is not in the process before that lookup, so the driver cannot
+     fix it short of hooking VideoToolbox. H.264 falls back to Apple's GVA decoder in the same case.
    - H.264 in QuickTime and Safari, which run it out of process in VideoToolbox's decoder service and get VideoToolbox's own
      "H.264 (GVA)" decoder there: done by Sunneva's second decision ("figure it out with h.264 and fix it", 2026-11-29), 5bec0e9.
      That decoder now reaches our VA driver (the function table it needs and the frame layout: `docs/avd-interface.md` "H.264"),
