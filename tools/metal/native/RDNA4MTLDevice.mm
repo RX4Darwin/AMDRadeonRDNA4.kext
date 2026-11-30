@@ -5926,9 +5926,84 @@ static int glRemoveSurface(int cid, int wid, int sid)
 	return gRealRemoveSurface(cid, wid, sid);
 }
 static int (*gRealBindSurface)(int, int, int, int, int, int);
+
+// What AppKit asks WindowServer about a GL window's surface at every swap (-[NSCGLSurface flushRect:]: CGSGetSurfaceBinding,
+// CGSGetSurfaceOpacity), kept for 250 ms a surface. Each is a call that waits for WindowServer's main thread, a few milliseconds when
+// that is drawing a frame: with the flush itself three a swap, and Mixxx swaps ten surfaces a frame: 42 % of its main thread stood in
+// the three, 16 % in these two (2026-11-30). Neither answer changes from frame to frame. RDNA4_SURFACEASK=0 asks every time.
+struct SurfaceAnswers { uint64_t bindingAt, opacityAt; int binding[3]; bool opaque; };
+static std::mutex gSurfaceAnswersLock;
+static std::map<uint64_t, SurfaceAnswers> gSurfaceAnswers;   // by window and surface
+static int (*gRealSurfaceBinding)(int, int, int, int *, int *, int *);
+static int (*gRealSurfaceOpacity)(int, int, int, bool *);
+enum { kSurfaceAnswerUs = 250000 };
+
+static BOOL surfaceAnswersKept(void)
+{
+	static const BOOL on = !getenv("RDNA4_SURFACEASK") || atoi(getenv("RDNA4_SURFACEASK"));
+
+	return on;
+}
+
+static int glSurfaceBinding(int cid, int wid, int sid, int *a, int *b, int *c)
+{
+	const uint64_t key = (uint64_t)(uint32_t)wid << 32 | (uint32_t)sid, now = nowUs();
+	{
+		std::lock_guard<std::mutex> hold(gSurfaceAnswersLock);
+		auto it = gSurfaceAnswers.find(key);
+
+		if (it != gSurfaceAnswers.end() && it->second.bindingAt && now - it->second.bindingAt < kSurfaceAnswerUs) {
+			*a = it->second.binding[0], *b = it->second.binding[1], *c = it->second.binding[2];
+
+			return 0;
+		}
+	}
+
+	const int r = gRealSurfaceBinding(cid, wid, sid, a, b, c);
+
+	if (!r) {
+		std::lock_guard<std::mutex> hold(gSurfaceAnswersLock);
+		SurfaceAnswers &kept = gSurfaceAnswers[key];
+
+		kept.bindingAt = now, kept.binding[0] = *a, kept.binding[1] = *b, kept.binding[2] = *c;
+	}
+
+	return r;
+}
+
+static int glSurfaceOpacity(int cid, int wid, int sid, bool *opaque)
+{
+	const uint64_t key = (uint64_t)(uint32_t)wid << 32 | (uint32_t)sid, now = nowUs();
+	{
+		std::lock_guard<std::mutex> hold(gSurfaceAnswersLock);
+		auto it = gSurfaceAnswers.find(key);
+
+		if (it != gSurfaceAnswers.end() && it->second.opacityAt && now - it->second.opacityAt < kSurfaceAnswerUs) {
+			*opaque = it->second.opaque;
+
+			return 0;
+		}
+	}
+
+	const int r = gRealSurfaceOpacity(cid, wid, sid, opaque);
+
+	if (!r) {
+		std::lock_guard<std::mutex> hold(gSurfaceAnswersLock);
+		SurfaceAnswers &kept = gSurfaceAnswers[key];
+
+		kept.opacityAt = now, kept.opaque = *opaque;
+	}
+
+	return r;
+}
 static int glBindSurface(int cid, int wid, int sid, int a, int b, int c)
 {
 	const int r = gRealBindSurface(cid, wid, sid, a, b, c);
+	{
+		std::lock_guard<std::mutex> forget(gSurfaceAnswersLock);   // (bound anew: asked again)
+
+		gSurfaceAnswers.erase((uint64_t)(uint32_t)wid << 32 | (uint32_t)sid);
+	}
 	std::lock_guard<std::mutex> hold(gGLSurfacesLock);
 	gGLBindings[(uint32_t)sid] = { cid, wid };
 	RTRACE(40, @"GL surface 0x%x bound: connection 0x%x, window 0x%x (0x%x 0x%x 0x%x) -> %d", sid, cid, wid, a, b, c, r);
@@ -5979,8 +6054,13 @@ static void glSurfacesInstall(void)
 		if (strstr(_dyld_get_image_name(i), "/OpenGL.framework/Versions/A/OpenGL"))
 			bind |= rebindImport((const struct mach_header_64 *)_dyld_get_image_header(i), "CGSBindSurface", (void *)glBindSurface, (void **)&gRealBindSurface) &&
 			        rebindImport((const struct mach_header_64 *)_dyld_get_image_header(i), "CGSRemoveSurface", (void *)glRemoveSurface, (void **)&gRealRemoveSurface);
-	RLOG(@"RDNA4MTL: GL window surfaces in this process: %@%@", ok ? @"ours" : @"NOT redirected (SkyLight's imports not found)",
-	     bind ? @", their bindings followed" : @"");
+	bool asked = false;
+	for (uint32_t i = 0; i < _dyld_image_count() && surfaceAnswersKept(); i++)
+		if (strstr(_dyld_get_image_name(i), "/AppKit.framework/Versions/C/AppKit"))
+			asked = rebindImport((const struct mach_header_64 *)_dyld_get_image_header(i), "CGSGetSurfaceBinding", (void *)glSurfaceBinding, (void **)&gRealSurfaceBinding) &&
+			        rebindImport((const struct mach_header_64 *)_dyld_get_image_header(i), "CGSGetSurfaceOpacity", (void *)glSurfaceOpacity, (void **)&gRealSurfaceOpacity);
+	RLOG(@"RDNA4MTL: GL window surfaces in this process: %@%@%@", ok ? @"ours" : @"NOT redirected (SkyLight's imports not found)",
+	     bind ? @", their bindings followed" : @"", asked ? @", their bindings and opacity asked for 4 times a second" : @"");
 }
 
 // A GL window's drawable: the IOSurfaces of the surface with its id (setDrawableSurface)
