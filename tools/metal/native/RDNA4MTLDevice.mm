@@ -711,6 +711,8 @@ static void bcBlock(const uint8_t *b, uint32_t bytes, bool explicitAlpha, uint8_
 // The GPU drew into its copy (a shadowed render target): refresh leaves the copy alone until writeBack puts it into the surface (after the
 // command buffer's draws). Before, the draws stayed in the copy and the next refresh put the surface's old pixels over them: WindowServer's
 // menu titles strip on the 4K display (3752x60, 15040 bytes a row) read all zeros, its app menus never showed (2026-11-20).
+- (void)viewMade:(RDNA4MTLTexture *)view;   // (a view's init) kept, weakly, by its root
+- (void)moveToVram:(BOOL)keep;              // (encoding) see its definition
 - (void)drewIntoShadow;
 - (void)writeBack;
 // (work queue) The copy's rows into the surface by the card, behind the draws on its ring, not waited for: NO when it cannot (too many
@@ -843,6 +845,7 @@ static RDNA4MTLBuffer *importedSurface(RDNA4MTLDevice *device, IOSurfaceRef surf
 }
 
 // Private render targets in the card's memory (_vramTarget), unless RDNA4_RTHOST is set (host memory, as before 2026-11-24).
+enum { kManagedTargetBytes = 4 << 20 };   // a managed texture from this size on moves there when a pass draws into it (moveToVram:)
 static BOOL vramTargets(void)
 {
 	static const BOOL on = !getenv("RDNA4_RTHOST");
@@ -883,6 +886,7 @@ static BOOL vramTargets(void)
 	uint32_t _shadowSeed;   // a planar surface's seed when last refreshed (_shadowSeeded)
 	BOOL _shadowSeeded;
 	RDNA4MTLTexture *_parent;   // a view's
+	NSHashTable<RDNA4MTLTexture *> *_views;   // its views, while they live (viewMade:): they follow it into the card's memory (moveToVram:)
 	RDNA4Held *_held;
 	uint64_t _handle;       // (gpuResourceID) its T#'s slot
 	rdna4_buffer_t _vram;   // a depth or multisampled texture's, or a private render target's (_vramTarget)
@@ -1311,6 +1315,7 @@ static char gCopyKey;
 		_levelSlice[k] = layered ? t->_levelSlice[l + k] : 0;
 	}
 	_parent = t;
+	[t.root viewMade:self];
 	return self;
 }
 
@@ -1547,6 +1552,7 @@ static char gCopyKey;
 	           vramTargets() && !rdna4_alloc(device.gpu, bytes, &_vram)) {
 		// A private render target in the card's memory: drawn over PCIe in host memory, MetalQuake's 4K RGBA16Float targets made a
 		// full-screen pass about 5 ms (2026-11-24). The CPU cannot reach it: its clears are fills or draws, its blits row copies on the card.
+		// (A large managed one moves there when a pass first draws into it: moveToVram.)
 		_vramTarget = YES;
 	} else {
 		const NSUInteger fullBytes = bytes;
@@ -1688,6 +1694,87 @@ static char gCopyKey;
 	return YES;
 }
 
+- (void)viewMade:(RDNA4MTLTexture *)view
+{
+	@synchronized(self) {
+		_views = _views ?: [NSHashTable weakObjectsHashTable];
+		[_views addObject:view];
+	}
+}
+
+// A large managed texture into the card's memory when a render pass first draws into it. Apple's GL renderer makes every texture
+// managed and a render target; one that a framebuffer object really draws into was drawn over PCIe in host memory: Mixxx's high-detail
+// waveforms go into one of 14056x1312, 74 MB, and clearing it alone took the card 6.7 ms of every frame, its draws 365 us each
+// (2026-11-30). Moved once, with nothing of the device's in flight; `keep`: its pixels go along (not when the pass clears it). Its views
+// follow; the CPU's reads and writes of it then go through the kext (transferTarget).
+- (void)moveToVram:(BOOL)keep
+{
+	RDNA4MTLTexture *r = self.root;
+
+	@synchronized(r) {
+		if (r->_vram.handle || !r->_managed || !r->_memory || r->_memory.length < kManagedTargetBytes || r->_surface || r->_held ||
+		    r->_type != MTLTextureType2D || r->_levels > 1 || r->_slices || r->_isDepth || r->_samples > 1 || r->_mipTailStart ||
+		    r->_nativeMipChain || bcBlockBytes(r->_format) || !vramTargets())
+			return;
+
+		rdna4_buffer_t vram;
+
+		deviceIdle(r->_device);
+
+		if (rdna4_alloc(r->_device.gpu, r->_memory.length, &vram))
+			return;
+
+		if (keep && rdna4_write(r->_device.gpu, &vram, 0, r->_memory.contents, r->_memory.length)) {
+			rdna4_free(r->_device.gpu, &vram);
+
+			return;
+		}
+
+		r->_vram = vram;
+		r->_vramTarget = YES;
+		r->_memory = nil;
+
+		for (RDNA4MTLTexture *view in r->_views) {
+			view->_vram = vram;
+			view->_vramTarget = YES;
+			view->_memory = nil;
+		}
+	}
+}
+
+// The CPU's read or write of a render target in the card's memory (a managed one: replaceRegion, getBytes): rows through the kext. A read
+// waits for the draws before it.
+- (NSError *)transferTarget:(MTLRegion)r bytes:(void *)bytes rowBytes:(NSUInteger)bpr upload:(BOOL)upload
+{
+	RDNA4MTLTexture *root = self.root;
+	const NSUInteger row = r.size.width * self.bpp;
+
+	if (r.origin.x + r.size.width > _width || r.origin.y + r.size.height > _height || !root->_vram.handle)
+		return rdna4Error(@"a CPU copy past the end of a render target in the card's memory", 0);
+
+	if (!row || !r.size.height)
+		return nil;
+
+	const rdna4_buffer_t vram = root->_vram;
+	const uint64_t offset = self.gpuBase - vram.gpu + r.origin.y * _rowBytes + r.origin.x * self.bpp;
+	rdna4_t *gpu = _device.gpu;
+	kern_return_t kr = KERN_SUCCESS;
+
+	if (!upload)
+		deviceIdle(_device);
+
+	for (NSUInteger y = 0; y < r.size.height && !kr; y++) {
+		uint8_t *at = (uint8_t *)bytes + y * bpr;
+
+		kr = upload ? rdna4_write(gpu, &vram, offset + y * _rowBytes, at, row) : rdna4_read(gpu, &vram, offset + y * _rowBytes, at, row);
+	}
+
+	if (!kr && upload)
+		wrote(vram.gpu + offset, vram.gpu + offset + (r.size.height - 1) * _rowBytes + row);
+
+	return kr ? rdna4Error(@"CPU access to a render target in the card's memory", kr) : nil;
+}
+
 // Explicit CPU access uses the tail only for the duration of the transfer.
 - (NSError *)transferMip:(MTLRegion)r level:(NSUInteger)level bytes:(void *)bytes
                 rowBytes:(NSUInteger)bpr upload:(BOOL)upload
@@ -1731,6 +1818,10 @@ static char gCopyKey;
 {
 	if (level < _levels && [self mipInVram:level]) {
 		[self transferMip:r level:level bytes:(void *)bytes rowBytes:bpr upload:YES];
+		return;
+	}
+	if (_vramTarget && _managed && !level) {
+		[self transferTarget:r bytes:(void *)bytes rowBytes:bpr upload:YES];
 		return;
 	}
 	if (self.vramOnly)
@@ -1871,6 +1962,10 @@ static char gCopyKey;
 - (void)replaceRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice withBytes:(const void *)bytes
           bytesPerRow:(NSUInteger)bpr bytesPerImage:(NSUInteger)bpi
 {
+	if (_vramTarget && _managed && !level && !slice) {
+		[self transferTarget:r bytes:(void *)bytes rowBytes:bpr upload:YES];
+		return;
+	}
 	if (self.vramOnly || (bcBlockBytes(_format) && (_slices || slice)))   // ponytail: BC arrays and cubes not decoded (their rows are blocks)
 		return;
 	if (_type == MTLTextureType1DArray && slice < _layers && !level && r.origin.x + r.size.width <= _width)   // a layer is a row
@@ -1889,6 +1984,10 @@ static char gCopyKey;
 - (void)getBytes:(void *)bytes bytesPerRow:(NSUInteger)bpr bytesPerImage:(NSUInteger)bpi fromRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level
            slice:(NSUInteger)slice
 {
+	if (_vramTarget && _managed && !level && !slice) {
+		[self transferTarget:r bytes:bytes rowBytes:bpr upload:NO];
+		return;
+	}
 	if (self.vramOnly || bcBlockBytes(_format))   // (a BC texture's CPU reads give nothing: see the 2D getBytes)
 		return;
 	if (_slices && slice < _slices && [self fits:r level:level])
@@ -1906,6 +2005,10 @@ static char gCopyKey;
 {
 	if (level < _levels && [self mipInVram:level]) {
 		[self transferMip:r level:level bytes:bytes rowBytes:bpr upload:NO];
+		return;
+	}
+	if (_vramTarget && _managed && !level) {
+		[self transferTarget:r bytes:bytes rowBytes:bpr upload:NO];
 		return;
 	}
 	if (self.vramOnly)
@@ -3961,6 +4064,8 @@ RDNA4_ANSWER_MISSING
 			continue;
 		}
 		// a level of it (Core Animation's blurs draw each mip level from the one before): that level as a texture of its own
+		if ([(id)a.texture isKindOfClass:[RDNA4MTLTexture class]])
+			[(RDNA4MTLTexture *)a.texture moveToVram:a.loadAction != MTLLoadActionClear];
 		RDNA4MTLTexture *t = _targets[i] = [(RDNA4MTLTexture *)a.texture level:a.level slice:a.slice];
 		if (!t)
 			continue;
