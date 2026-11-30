@@ -2982,6 +2982,14 @@ Head2 *pvHead(uint32_t port)
 	return port <= pvPortCount ? const_cast<Head2 *>(pvPorts[port - 1]) : nullptr;
 }
 
+uint32_t PvScanout::refreshMilliHz(uint32_t port)
+{
+	const Head2 *h = pvHead(port);
+	const Modes::Mode *mode = h ? h->ndrv.runningMode() : nullptr;
+
+	return mode ? mode->refreshMilliHz : 0;
+}
+
 // The mode of a size nearest 60 Hz in `table`.
 const Modes::Mode *nearest60(const Modes::Mode *table, size_t n, uint32_t width, uint32_t height)
 {

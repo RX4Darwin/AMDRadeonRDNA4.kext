@@ -726,6 +726,7 @@ private:
 		uint8_t hubp, otg, queued, mode;   // otg: the one hubp feeds; mode: rdna4_pvpresent when it was set up
 		uint32_t triedW, triedH;      // the frame size a mode switch was last tried for
 		uint32_t loggedW, loggedH;    // the frame size the present path last logged (one line a change of size)
+		uint32_t replaced;            // frames replaced in their buffer before they were asked for (the present statistics)
 		bool flips;
 		bool paused;                  // flipping stopped while a frame went by the CPU; the next frame on the card resumes it
 	};
@@ -1426,9 +1427,24 @@ IOReturn RDNA4PvHost::presentAction(OSObject *owner, void *port, void *sid, void
 
 	// (diagnostic, typing felt slow on our accelerator) per port: presents, the time in presentFrame and in the copy's wait, a line every 10 s
 	static uint64_t windowAt;
-	static struct { uint64_t count, frameNs, waitNs, worst; } stat[kScanoutPorts];
+	static struct { uint64_t count, frameNs, waitNs, worst, last; uint32_t gap[4], early; } stat[kScanoutPorts];
 	const uint64_t now = nowNs();
 	if (p < kScanoutPorts) {
+		// the time since the port's present before, in the head's frames: under 3/4, about one, up to 7/4, more (a frame shown
+		// twice or longer); and presents whose flip is asked for while the frame before was asked for but not yet shown (it never is)
+		// (the display host measures no period, vblDue is the guest's: the head's mode says it)
+		const uint32_t milliHz = h->mPortPeriodNs[p] ? 0 : PvScanout::refreshMilliHz(p);
+		const uint64_t period = h->mPortPeriodNs[p] ? h->mPortPeriodNs[p] : milliHz ? 1000000000000ull / milliHz : 16666667;
+		const uint64_t gap = stat[p].last ? from - stat[p].last : period;
+		uint64_t requested = 0, inUse = 0;
+
+		stat[p].gap[gap * 4 < period * 3 ? 0 : gap * 4 < period * 5 ? 1 : gap * 4 < period * 7 ? 2 : 3]++;
+		stat[p].last = from;
+
+		// (its copy done: a frame that waits in its buffer for the one before to be shown, flipDone)
+		if (h->mScanout[p].flips && gCompute->rtScanoutShown(h->mScanout[p].hubp, requested, inUse) && requested != inUse)
+			stat[p].early++;
+
 		stat[p].count++;
 		stat[p].frameNs += copied - from;
 		stat[p].waitNs += now - copied;
@@ -1437,9 +1453,14 @@ IOReturn RDNA4PvHost::presentAction(OSObject *owner, void *port, void *sid, void
 	if (now - windowAt >= 10000000000ull) {
 		for (uint32_t i = 0; windowAt && i < kScanoutPorts; i++)
 			if (stat[i].count)
-				pvlog("host: present: port %u: %llu in %llu s, %llu us building the copy and %llu us waiting for it on average, the longest %llu us",
+				pvlog("host: present: port %u: %llu in %llu s, %llu us building the copy and %llu us waiting for it on average, the longest %llu us; "
+				      "after under 3/4, about 1, up to 7/4 and more frames: %u/%u/%u/%u; %u waited for the one before, %u replaced unseen",
 				      i, stat[i].count, (now - windowAt) / 1000000000ull, stat[i].frameNs / stat[i].count / 1000,
-				      stat[i].waitNs / stat[i].count / 1000, stat[i].worst / 1000);
+				      stat[i].waitNs / stat[i].count / 1000, stat[i].worst / 1000, stat[i].gap[0], stat[i].gap[1], stat[i].gap[2],
+				      stat[i].gap[3], stat[i].early, h->mScanout[i].replaced);
+		for (uint32_t i = 0; i < kScanoutPorts; i++)
+			h->mScanout[i].replaced = 0;
+
 		windowAt = now;
 		memset(stat, 0, sizeof(stat));
 	}
@@ -8621,6 +8642,9 @@ bool RDNA4PvHost::presentOnCard(uint32_t port, uint32_t sid)
 	}
 
 	flipDone();   // the frame before asked for, if its copy is done: this one goes into another buffer
+
+	if (sm.flips && sm.queued)
+		sm.replaced++;
 
 	if (sm.flips && port < 8 && gCompute->rtScanoutUnderflowed(sm.hubp))
 		mPortTiming[port].underflows++;
