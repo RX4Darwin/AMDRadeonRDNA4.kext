@@ -58,6 +58,22 @@ static int registerCases() {
 	return failures;
 }
 
+// The 3840x2160@144 table's 10 bpc RGB stream (RDNA4Device::dscModeFits): the rig's sink takes it, the same decoder with
+// 8 bpc only or without RGB does not.
+static int depthCases() {
+	DpTrain::DscCaps caps, eight, ycbcr;
+	uint8_t d8[16], dy[16];
+	memcpy(d8, kDscSinks[0], 16), d8[0xa] = 0x02;
+	memcpy(dy, kDscSinks[0], 16), dy[0x9] = 0x02;
+	if (DpTrain::parseDscCaps(kDscSinks[0], caps) && DpTrain::dscDecodesRgb(caps, 10) && !DpTrain::dscDecodesRgb(caps, 6) &&
+	    DpTrain::parseDscCaps(d8, eight) && DpTrain::dscDecodesRgb(eight, 8) && !DpTrain::dscDecodesRgb(eight, 10) &&
+	    DpTrain::parseDscCaps(dy, ycbcr) && !DpTrain::dscDecodesRgb(ycbcr, 10))
+		return 0;
+	fprintf(stderr, "dsc: the decoder's RGB bit depths read wrong (caps 0x%02x/0x%02x)\n", caps.colorFormats, caps.colorDepths);
+
+	return 1;
+}
+
 int main() {
 	int failures = 0, on = 0;
 	const size_t n = sizeof(kDscRef) / sizeof(kDscRef[0]);
@@ -105,6 +121,8 @@ int main() {
 		fprintf(stderr, "dsc: %d of %zu register cases differ from Linux\n", bad, nRegs);
 		return 1;
 	}
-	printf("dsc: %zu cases as Linux (%d with DSC); engine registers, OPTC and PPS packets as Linux for %zu streams\n", n, on, nRegs);
+	if (depthCases())
+		return 1;
+	printf("dsc: %zu cases as Linux (%d with DSC); engine registers, OPTC and PPS packets as Linux for %zu streams; RGB bit depths\n", n, on, nRegs);
 	return 0;
 }

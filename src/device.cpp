@@ -3728,12 +3728,14 @@ void RDNA4Device::keepArbiter() {
 	      differ, kGopArbCount, kGopArbFirst + first, was, coldGopArb[first]);
 }
 
-// 3840x2160@144 needs DSC on four HBR3 lanes, DISPCLK raised to DML's 1384.6 MHz (raiseDispclkFor, when switched to)
-// and a console of that size for the plane Linux's table shows, on the boot pipe the table is for (docs/dsc-plan.md).
+// 3840x2160@144 needs DSC on four HBR3 lanes, a decoder that takes the table's 10 bpc RGB stream (relightBootPipe),
+// DISPCLK raised to DML's 1384.6 MHz (raiseDispclkFor, when switched to) and a console of that size for the plane
+// Linux's table shows, on the boot pipe the table is for (docs/dsc-plan.md).
 bool RDNA4Device::dscModeFits(const Edid::DetailedTiming &t) {
 	return pipe.valid() && pipe.signal == Pipe::Signal::DpSst && !pipe.otg && !pipe.hubp && !pipe.dig && !pipe.link &&
-	       pipe.hpd == 1 && bootDpLinkKnown && bootDpSink.hasDsc && bootDpSink.maxRate >= DpTrain::kHbr3 &&
-	       bootDpSink.maxLanes >= 4 && dispclkTargetKHz() && dispclkForKHz(t.pixelClockKHz) <= kDispclkCeilingKHz && fbDepth == 32 &&
+	       pipe.hpd == 1 && bootDpLinkKnown && bootDpSink.hasDsc && DpTrain::dscDecodesRgb(bootDpSink.dsc, 10) &&
+	       bootDpSink.maxRate >= DpTrain::kHbr3 && bootDpSink.maxLanes >= 4 && dispclkTargetKHz() &&
+	       dispclkForKHz(t.pixelClockKHz) <= kDispclkCeilingKHz && fbDepth == 32 &&
 	       fbWidth == t.hActive && fbHeight == t.vActive && fbRowBytes == t.hActive * 4u;
 }
 
