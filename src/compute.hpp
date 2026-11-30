@@ -360,6 +360,7 @@ public:   // (debug.rdna4_fan's handler)
 	                                             // minpwm P | acoustic TARGET LIMIT; 0 or an errno
 	void fanDescribe(char *out, size_t size);    // what is applied, for reading debug.rdna4_fan
 	void pmSurveyNow() { gfxPmSurvey("on request (debug.rdna4_pmsurvey)", false); }   // GC power state into the log
+	bool gfxMinNow(uint32_t mhz);   // a GFXCLK soft minimum (debug.rdna4_gfxmin), 0 automatic
 	void gfxOffDescribe(char *out, size_t size) const;   // debug.rdna4_gfxoff
 	void fanLimits(char *out, size_t size);      // the board's limits, for reading debug.rdna4_fan_limits
 private:

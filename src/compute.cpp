@@ -2163,6 +2163,16 @@ void RDNA4Compute::gfxPmSample(const char *tag) {
 	     rdGc(GrbmStatus), rdGc(CpStat));
 }
 
+bool RDNA4Compute::gfxMinNow(uint32_t mhz) {
+	uint32_t ret = 0;
+	// (PPCLK_GFXCLK << 16) | MHz, 0 the lowest; the SMU took 2 s to answer one while the card was busy
+	const uint32_t r = smuSend(kSmuMsgSetSoftMinByFreq, mhz, ret, 3000);
+
+	CLOG("pm: on request (debug.rdna4_gfxmin): SetSoftMinByFreq(%u MHz) -> 0x%02x", mhz, r);
+
+	return r == kSmuRespOk;
+}
+
 // smu_v14_0_set_soft_freq_limited_range: param = (PPCLK_GFXCLK << 16) | value.
 bool RDNA4Compute::gfxPmSoftLimits(uint32_t maxParam, uint32_t minParam, const char *what) {
 	uint32_t ret = 0;
@@ -2976,6 +2986,30 @@ SYSCTL_PROC(_debug, OID_AUTO, rdna4_gfxoff, CTLTYPE_STRING | CTLFLAG_RD | CTLFLA
 
 SYSCTL_PROC(_debug, OID_AUTO, rdna4_pmsurvey, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, pmSurveySysctl, "I",
             "AMDRadeonRDNA4: read to log the GC power survey (GRBM, CP, RLC, gating, HQDs, SMU)");
+
+// (diagnostic) A GFXCLK soft minimum in MHz, sent at once (SetSoftMinByFreq, the soft max automatic), 0 automatic: whether frames come
+// late because the card clocks down between them (Mixxx's waveforms while a window is dragged, 2026-11-30). A warm reboot may keep
+// the SMU's value: write 0 before. Reads the last value written.
+uint32_t gGfxMin;
+int gfxMinSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
+	int value = static_cast<int>(gGfxMin);
+	const int err = sysctl_handle_int(oidp, &value, 0, req);
+
+	if (err || !req->newptr)
+		return err;
+
+	if (value < 0 || value > 4000)
+		return EINVAL;
+
+	if (!gFanCompute || !gFanCompute->gfxMinNow(static_cast<uint32_t>(value)))
+		return EIO;
+
+	gGfxMin = static_cast<uint32_t>(value);
+
+	return 0;
+}
+SYSCTL_PROC(_debug, OID_AUTO, rdna4_gfxmin, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, gfxMinSysctl, "I",
+            "AMDRadeonRDNA4: a GFXCLK soft minimum in MHz, 0 automatic (diagnostic; root to set)");
 }
 
 void RDNA4Compute::registerFanSysctl() {
@@ -2985,6 +3019,7 @@ void RDNA4Compute::registerFanSysctl() {
 		sysctl_register_oid(&sysctl__debug_rdna4_fan);
 		sysctl_register_oid(&sysctl__debug_rdna4_fan_limits);
 		sysctl_register_oid(&sysctl__debug_rdna4_pmsurvey);
+		sysctl_register_oid(&sysctl__debug_rdna4_gfxmin);
 		sysctl_register_oid(&sysctl__debug_rdna4_gfxoff);
 	}
 }
