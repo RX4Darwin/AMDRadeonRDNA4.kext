@@ -166,8 +166,14 @@ Not a route: MediaExtension (above).
      never chosen), and the first `VTIsHardwareDecodeSupported('av01')` answers 0. Every later call in the process finds our
      decoder: a second session decodes bit-exact (vtdecode with the call retried through an interposed library). Apps that draw
      with Metal or GL (QuickTime, WebKit's GPU process) make their device first and are not affected; a command-line tool whose
-     first VideoToolbox call is an AV1 session is. Our code is not in the process before that lookup, so the driver cannot
-     fix it short of hooking VideoToolbox. H.264 falls back to Apple's GVA decoder in the same case.
+     first VideoToolbox call is an AV1 session is. **Fixed for AV1 the same day** (RDNA4VA.mm `joinLookupInProgress`): when our
+     registration runs inside that lookup, the driver finds VideoToolbox's gating filter on the stack (the frame returning after
+     its `VTCopyRenderIDArrayForIORegistryKey` call; the trigger is AppleVideoDecoder's AV1 decoder, gated on
+     `IOAVDAV1DecodeCapabilities`) and appends our AV1 registry item to the filter's output list. Card: first AV1 sessions in a
+     process without a Metal device bit-exact for 6 clips up to 4K 10-bit, first `VTIsHardwareDecodeSupported('av01')` 1, all
+     H.264/HEVC/VP9 clips unchanged. It reads byte patterns of Tahoe 26.6.2's VideoToolbox and does nothing where they differ.
+     H.264 is left out on purpose: its first lookup gets Apple's GVA decoder (bit-exact); with ours joined, VideoToolbox's decoder
+     service ran the plug-in's H.264 instead and two clips (CAVLC, B-pyramid) differed from the CPU decode there.
    - H.264 in QuickTime and Safari, which run it out of process in VideoToolbox's decoder service and get VideoToolbox's own
      "H.264 (GVA)" decoder there: done by Sunneva's second decision ("figure it out with h.264 and fix it", 2026-11-29), 5bec0e9.
      That decoder now reaches our VA driver (the function table it needs and the frame layout: `docs/avd-interface.md` "H.264"),

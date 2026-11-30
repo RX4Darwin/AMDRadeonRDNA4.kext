@@ -702,6 +702,110 @@ extern "C" __attribute__((visibility("default"))) int AVD_DestroyAVDAccelerator(
 // VP9 goes through AppleGVA (this driver's VA side), HEVC too.
 namespace {
 
+// VideoToolbox builds its decoder list in a process lazily, inside the first decoder lookup (a session or
+// VTIsHardwareDecodeSupported): it copies the codec's registry items, then a filter drops those whose IORegistry key no GPU has,
+// asking Metal for the GPUs (VTCopyRenderIDArrayForIORegistryKey) the first time. That is what loads this driver in a process with
+// no Metal device yet, so our registration lands in the middle of the lookup, after its copy: the first AV1 session failed (-12906)
+// and the first hardware query answered no (docs/vcn-plan.md). When that is so, this puts our just-registered items for the codec
+// of the item the filter is checking into the filter's output list, so the lookup in progress finds them. Read from Tahoe 26.6.2's
+// code (2026-11-30): the filter is found as the frame returning right after its call to VTCopyRenderIDArrayForIORegistryKey, its
+// list and current item as its `mov [rbp+d8], r13 / rbx` slots, the registry as its caller's `mov rdi, [rip+X]` before
+// FigRegistryCopyFilteredItemList; each is type-checked, and anything not found leaves the lookup as it was.
+// ponytail: byte patterns of one macOS build; a VideoToolbox that differs makes this a no-op (the first lookup misses us again).
+void joinLookupInProgress() {
+	using Item = const void *;
+	void *cm = dlopen("/System/Library/Frameworks/CoreMedia.framework/CoreMedia", RTLD_LAZY | RTLD_NOLOAD);
+	const auto renderIDs = reinterpret_cast<const uint8_t *>(dlsym(RTLD_DEFAULT, "VTCopyRenderIDArrayForIORegistryKey"));
+	const void *copyFiltered = cm ? dlsym(cm, "FigRegistryCopyFilteredItemList") : nullptr;
+	auto copyItems = cm ? reinterpret_cast<OSStatus (*)(Item, CFArrayRef *, int)>(dlsym(cm, "FigRegistryCopyItemList")) : nullptr;
+	auto copyMatching = cm ? reinterpret_cast<OSStatus (*)(Item, CFDictionaryRef *)>(dlsym(cm, "FigRegistryItemCopyMatchingInfo")) : nullptr;
+	auto copyBundle = cm ? reinterpret_cast<OSStatus (*)(Item, CFBundleRef *)>(dlsym(cm, "FigRegistryItemCopyBundle")) : nullptr;
+	auto registryType = cm ? reinterpret_cast<CFTypeID (*)()>(dlsym(cm, "FigRegistryGetTypeID")) : nullptr;
+	auto itemType = cm ? reinterpret_cast<CFTypeID (*)()>(dlsym(cm, "FigRegistryItemGetTypeID")) : nullptr;
+	Dl_info vt {};
+	if (!renderIDs || !copyFiltered || !copyItems || !copyMatching || !copyBundle || !registryType || !itemType ||
+	    !dladdr(renderIDs, &vt))
+		return;
+	auto inVT = [&](const uint8_t *p) { Dl_info d {}; return dladdr(p, &d) && d.dli_fbase == vt.dli_fbase; };
+	auto callTarget = [](const uint8_t *call) { return call + 5 + *reinterpret_cast<const int32_t *>(call + 1); };
+	// 1. the filter's frame (frame pointers, inside this thread's stack)
+	const auto top = static_cast<char *>(pthread_get_stackaddr_np(pthread_self()));
+	const char *low = top - pthread_get_stacksize_np(pthread_self());
+	auto onStack = [&](void *p) { return p > low && p < top - 16 && !(uintptr_t(p) & 7); };
+	char *filter = nullptr;
+	const uint8_t *ret = nullptr;
+	auto **fp = static_cast<void **>(__builtin_frame_address(0));
+	for (int depth = 0; onStack(fp) && depth < 64 && !filter; depth++, fp = static_cast<void **>(fp[0])) {
+		const auto *r = static_cast<const uint8_t *>(fp[1]);
+		if (inVT(r) && r[-5] == 0xe8 && callTarget(r - 5) == renderIDs && onStack(fp[0]))
+			filter = static_cast<char *>(fp[0]), ret = r;
+	}
+	if (!filter)
+		return;   // (not inside a lookup: the usual case, a Metal device made before any)
+	// 2. its output list (r13) and current item (rbx): the nearest stores of each before the call
+	int listSlot = 0, itemSlot = 0;
+	for (const uint8_t *p = ret - 9; p > ret - 0x200; p--) {
+		if (!listSlot && p[0] == 0x4c && p[1] == 0x89 && p[2] == 0x6d)   // mov [rbp+d8], r13
+			listSlot = int8_t(p[3]);
+		if (!itemSlot && p[0] == 0x48 && p[1] == 0x89 && p[2] == 0x5d)   // mov [rbp+d8], rbx
+			itemSlot = int8_t(p[3]);
+	}
+	auto list = listSlot ? *reinterpret_cast<CFMutableArrayRef *>(filter + listSlot) : nullptr;
+	auto current = itemSlot ? *reinterpret_cast<Item *>(filter + itemSlot) : nullptr;
+	if (!list || !current || !onStack(filter + listSlot) || CFGetTypeID(list) != CFArrayGetTypeID() || CFGetTypeID(current) != itemType())
+		return;
+	// 3. the registry: in the filter's caller, the `mov rdi, [rip+X]` before its call to FigRegistryCopyFilteredItemList's stub
+	const auto *caller = static_cast<const uint8_t *>(reinterpret_cast<void **>(filter)[1]);
+	Item registry = nullptr;
+	for (const uint8_t *p = caller - 5; inVT(caller) && p > caller - 0x800 && inVT(p) && !registry; p--) {
+		const uint8_t *stub = p[0] == 0xe8 ? callTarget(p) : nullptr;
+		if (!stub || !inVT(stub) || stub[0] != 0xff || stub[1] != 0x25 ||
+		    *reinterpret_cast<void *const *>(stub + 6 + *reinterpret_cast<const int32_t *>(stub + 2)) != copyFiltered)
+			continue;
+		for (const uint8_t *q = p - 7; q > p - 0x30 && !registry; q--)
+			if (q[0] == 0x48 && q[1] == 0x8b && q[2] == 0x3d)
+				registry = *reinterpret_cast<const Item *>(q + 7 + *reinterpret_cast<const int32_t *>(q + 3));
+	}
+	if (!registry || CFGetTypeID(registry) != registryType())
+		return;
+	// 4. the codecs being looked up, and our items for them: hardware, registered in the process (no bundle)
+	auto codecsOf = [&](Item item) {
+		CFDictionaryRef m = nullptr;
+		NSMutableSet *codecs = [NSMutableSet set];
+		if (!copyMatching(item, &m) && m) {
+			id c = ((__bridge NSDictionary *)m)[@"VTCodecType"];
+			[codecs addObjectsFromArray:[c isKindOfClass:[NSArray class]] ? c : c ? @[ c ] : @[]];
+			if (![((__bridge NSDictionary *)m)[@"VTIsHardwareAccelerated"] boolValue])
+				[codecs removeAllObjects];
+			CFRelease(m);
+		}
+		return codecs;
+	};
+	// (AV1 only: a first H.264 lookup has Apple's GVA decoder, which reaches our VA driver; with ours joined there, VideoToolbox's
+	// decoder service ran the plug-in's H.264 instead, and two clips, CAVLC and a B-pyramid, came out differently, 2026-11-30)
+	NSSet *wanted = codecsOf(current);
+	CFArrayRef items = nullptr;
+	int joined = 0;
+	if ([wanted containsObject:@"av01"] && !copyItems(registry, &items, 0) && items) {
+		for (CFIndex i = 0; i < CFArrayGetCount(items); i++) {
+			Item item = CFArrayGetValueAtIndex(items, i);
+			CFBundleRef bundle = nullptr;
+			copyBundle(item, &bundle);
+			if (bundle) {
+				CFRelease(bundle);
+				continue;
+			}
+			NSSet *codecs = codecsOf(item);
+			if (codecs.count == 1 && [codecs containsObject:@"av01"] &&
+			    !CFArrayContainsValue(list, CFRangeMake(0, CFArrayGetCount(list)), item))
+				CFArrayAppendValue(list, item), joined++;
+		}
+		CFRelease(items);
+	}
+	os_log_error(va_log(), "rdna4va: vt: in %{public}s's first decoder lookup (%{public}s): %d of our decoders joined it", getprogname(),
+	             [[wanted.allObjects componentsJoinedByString:@","] UTF8String], joined);
+}
+
 void registerDecoders() {
 	Dl_info self {};
 	if (!dladdr(reinterpret_cast<const void *>(&registerDecoders), &self) || !self.dli_fname)
@@ -715,6 +819,8 @@ void registerDecoders() {
 	const OSStatus h264 = add ? add('avc1') : -1, av1 = add ? add('av01') : -1;
 	os_log_error(va_log(), "rdna4va: vt: decoders registered in %{public}s: H.264 %d, AV1 %d%{public}s%{public}s", getprogname(), int(h264),
 	             int(av1), plugin ? "" : ", plug-in not loaded: ", plugin ? "" : dlerror());
+	if (!h264 || !av1)
+		joinLookupInProgress();
 }
 
 std::atomic<bool> registered;
