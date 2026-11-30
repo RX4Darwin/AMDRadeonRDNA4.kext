@@ -193,6 +193,8 @@ public:
 	// pipe has no connector from then on.
 	bool bootUhdPipe(uint8_t pipeIndex) const;
 	bool releaseBootPipe();
+	// Where pipe `otg`'s timing generator is in its frame: the line, the lines of a frame and the line the vertical blank starts on.
+	bool scanPosition(uint8_t otg, uint32_t &line, uint32_t &lines, uint32_t &blankStart) const;
 	bool bootReleased { false };
 	bool bootDetFreed { false };   // the released boot plane's DET segments are back in the pool (freeBootDet)
 	void freeBootDet();

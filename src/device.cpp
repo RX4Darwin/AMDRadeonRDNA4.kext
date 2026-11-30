@@ -4347,6 +4347,28 @@ bool RDNA4Device::releaseBootPipe()
 	return true;
 }
 
+bool RDNA4Device::scanPosition(uint8_t otg, uint32_t &line, uint32_t &lines, uint32_t &blankStart) const
+{
+	constexpr uint32_t kOtgStatusPosition = 0x1b4a;   // OTG_VERT_COUNT [30:16]
+
+	if (otg >= Pipe::kMaxOtg)
+		return false;
+
+	const uint32_t off = otg * Pipe::Reg::kOtgStride;
+	const uint32_t position = regReadDmu(2, kOtgStatusPosition + off);
+	const uint32_t total = regReadDmu(2, Pipe::Reg::kOtgVTotal + off);
+	const uint32_t blank = regReadDmu(2, Pipe::Reg::kOtgVBlank + off);
+
+	if (position == 0xffffffff || total == 0xffffffff || blank == 0xffffffff)
+		return false;
+
+	line = position >> 16 & 0x7fff;
+	lines = (total & 0x7fff) + 1;
+	blankStart = blank & 0x7fff;
+
+	return line < lines && blankStart < lines;
+}
+
 /*
  * The released boot pipe's plane blanked and its DET segments given back, while its timing generator still runs: a DET
  * size is taken at the pipe's own vupdate (dcn401_wait_for_det_update), so it must be 0 there before another plane may

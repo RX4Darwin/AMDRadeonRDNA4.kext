@@ -501,6 +501,16 @@ struct Head2 {
 	void           (*connectProc)(OSObject *, void *) { nullptr };   // IOFramebuffer's connect interrupt handler
 	OSObject        *connectTarget { nullptr };
 	void            *connectRef { nullptr };
+	// The VBL interrupt handlers registered on its framebuffer (IOFramebuffer's own, the display pipe's): each one's slot is its
+	// interrupt reference (headVblTick)
+	struct VblHandler {
+		void    (*proc)(OSObject *, void *);
+		OSObject *target;
+		void     *ref;
+		bool      on;
+	};
+	VblHandler       vbl[4] {};
+	IOTimerEventSource *vblTimer { nullptr };
 	IOTimerEventSource *hpdTimer { nullptr };
 	bool             hpdSeen { false };     // the pin at the last poll
 	uint8_t          hpdPin { 0 };          // the pin that was last seen high
@@ -1254,6 +1264,109 @@ void startHead2Hotplug(Head2 *h, IOService *fb, void (*proc)(OSObject *, void *)
 	h->hpdTimer->setTimeoutMS(kHpdPollMs);
 }
 
+// A head's vertical blank as its framebuffer's VBL interrupt, on the driver's own accelerator. There is no interrupt service behind an
+// IOBootNDRV, so IOFramebuffer had no VBL at all: its shared memory's VBL time and period, which the display links time their frames
+// by, were never written. Mixxx, which paces its frames by its display link, drew 47 to 53 a second on a 60 Hz head, 13 of every
+// 60 vertical blanks without a new frame; with the head's blanks 0 to 1 (2026-11-30). The timer wakes where the timing generator's
+// vertical blank starts, read from its scan position: no interrupt of the card's is needed. rdna4-headvbl=0 turns it off, =1 on Tahoe too.
+bool gHeadVbl;   // the routes for it are all there, and our accelerator serves WindowServer
+
+void headVblTick(OSObject *owner, IOTimerEventSource *timer) {
+	Head2 *h = headFor(owner);
+
+	if (!h || !h->dev)
+		return;
+
+	const Modes::Mode *mode = h->ndrv.runningMode();
+	const uint64_t periodUs = mode && mode->refreshMilliHz ? 1000000000ull / mode->refreshMilliHz : 16667;
+	uint32_t line = 0, lines = 0, blankStart = 0;
+	uint64_t nextUs = periodUs;
+
+	if (h->connected && h->slot < RDNA4Device::kMaxExtra && h->dev->scanPosition(h->dev->extra[h->slot].pipe, line, lines, blankStart)) {
+		const uint64_t toBlankUs = static_cast<uint64_t>((blankStart + lines - line) % lines) * periodUs / lines;
+
+		// woken early (the blank is still to come): again when it does; else this is the blank
+		if (toBlankUs && toBlankUs < periodUs / 8) {
+			timer->setTimeoutUS(static_cast<UInt32>(toBlankUs));
+
+			return;
+		}
+
+		nextUs = toBlankUs ? toBlankUs : periodUs;
+	}
+
+	for (const Head2::VblHandler &v : h->vbl) {
+		if (v.proc && v.on && h->connected)
+			v.proc(v.target, v.ref);
+	}
+
+	timer->setTimeoutUS(static_cast<UInt32>(nextUs));
+}
+
+Head2::VblHandler *startHeadVbl(Head2 *h, IOService *fb, void (*proc)(OSObject *, void *), OSObject *target, void *ref) {
+	IOWorkLoop *loop = fb->getWorkLoop();
+	Head2::VblHandler *slot = nullptr;
+
+	for (Head2::VblHandler &v : h->vbl) {
+		if (!v.proc && !slot)
+			slot = &v;
+	}
+
+	if (!slot)
+		return nullptr;
+
+	if (!h->vblTimer) {
+		h->vblTimer = loop ? IOTimerEventSource::timerEventSource(fb, headVblTick) : nullptr;
+
+		if (!h->vblTimer || loop->addEventSource(h->vblTimer) != kIOReturnSuccess) {
+			HLOG(h, "vbl: no timer on the head's work loop: no VBL interrupt");
+			OSSafeReleaseNULL(h->vblTimer);
+
+			return nullptr;
+		}
+
+		h->vblTimer->setTimeoutUS(16667);
+	}
+
+	*slot = { proc, target, ref, true };
+	HLOG(h, "vbl: the head's vertical blank is a VBL interrupt of its framebuffer (handler %ld)", static_cast<long>(slot - h->vbl));
+
+	return slot;
+}
+
+Head2::VblHandler *headVblHandler(void *interruptRef) {
+	for (size_t i = 0; i < headCount; i++) {
+		for (Head2::VblHandler &v : heads[i]->vbl) {
+			if (&v == interruptRef)
+				return &v;
+		}
+	}
+
+	return nullptr;
+}
+
+mach_vm_address_t orgUnregisterInterrupt { 0 }, orgSetInterruptState { 0 };
+
+IOReturn wrapUnregisterInterrupt(void *fb, void *interruptRef) {
+	if (Head2::VblHandler *v = headVblHandler(interruptRef)) {
+		*v = {};
+
+		return kIOReturnSuccess;
+	}
+
+	return FunctionCast(wrapUnregisterInterrupt, orgUnregisterInterrupt)(fb, interruptRef);
+}
+
+IOReturn wrapSetInterruptState(void *fb, void *interruptRef, UInt32 state) {
+	if (Head2::VblHandler *v = headVblHandler(interruptRef)) {
+		v->on = state == kEnabledInterruptState;
+
+		return kIOReturnSuccess;
+	}
+
+	return FunctionCast(wrapSetInterruptState, orgSetInterruptState)(fb, interruptRef, state);
+}
+
 // IOFramebuffer registers its connect interrupt handler when it opens: by
 // then it has its work loop, which is where the polls above run. There is no
 // interrupt service behind an IOBootNDRV, so the registration fails as
@@ -1262,9 +1375,22 @@ IOReturn wrapRegisterForInterruptType(void *fb, IOSelect type, void (*proc)(OSOb
                                       OSObject *target, void *ref, void **interruptRef) {
 	const IOReturn ret = FunctionCast(wrapRegisterForInterruptType, orgRegisterForInterruptType)(
 		fb, type, proc, target, ref, interruptRef);
+	auto *service = static_cast<IOService *>(fb);
+
+	if (type == kIOFBVBLInterruptType && ret != kIOReturnSuccess && gHeadVbl && proc) {
+		Head2 *h = headFor(fb);
+		Head2::VblHandler *slot = h && h->dev ? startHeadVbl(h, service, proc, target, ref) : nullptr;
+
+		if (slot) {
+			if (interruptRef)
+				*interruptRef = slot;
+
+			return kIOReturnSuccess;
+		}
+	}
+
 	if (type != kIOFBConnectInterruptType)
 		return ret;
-	auto *service = static_cast<IOService *>(fb);
 	if (Head2 *h = headFor(fb)) {
 		if (hotplugLevel && h->ready && h->dev && !h->hpdTimer && head2Level >= 2 && h->dev->isAmd)
 			startHead2Hotplug(h, service, proc, target, ref);
@@ -2463,12 +2589,28 @@ void processKext(void *, KernelPatcher &patcher, size_t index, mach_vm_address_t
 	if (second >= 2)
 		(void)Trial::option("rdna4-hotplug", hotplug);
 	PE_parse_boot_argn("rdna4-dptrain", &dptrain, sizeof(dptrain));
-	if (hotplug || dptrain) {
+
+	// (the heads' VBL handlers are taken in registerForInterruptType too: routed for them with hot-plug off)
+	// (before Tahoe only, unless asked for: on Tahoe it changes how IOFramebuffer and the display links pace, untested there)
+	uint32_t accel = 0, vblOn = getKernelVersion() < KernelVersion::Tahoe;
+
+	(void)PE_parse_boot_argn("rdna4-headvbl", &vblOn, sizeof(vblOn));
+	const bool headVbl = vblOn && Trial::bootArg("rdna4-accel", accel) && accel == 4;
+
+	if (hotplug || dptrain || headVbl) {
 		KernelPatcher::RouteRequest connect {
 			"__ZN17IONDRVFramebuffer24registerForInterruptTypeEjPFvP8OSObjectPvES1_S2_PS2_",
 			wrapRegisterForInterruptType, orgRegisterForInterruptType,
 		};
 		if (patcher.routeMultiple(index, &connect, 1, address, size)) {
+			KernelPatcher::RouteRequest vblRoutes[] {
+				{ "__ZN17IONDRVFramebuffer19unregisterInterruptEPv", wrapUnregisterInterrupt, orgUnregisterInterrupt },
+				{ "__ZN17IONDRVFramebuffer17setInterruptStateEPvj", wrapSetInterruptState, orgSetInterruptState },
+			};
+
+			gHeadVbl = headVbl && patcher.routeMultiple(index, vblRoutes, 2, address, size);
+			patcher.clearError();
+			FBLOG("vbl: the heads' vertical blanks as VBL interrupts: %s", gHeadVbl ? "on" : "off (rdna4-headvbl=0, Tahoe, no accelerator of ours, or no routes)");
 			hotplugLevel = hotplug;
 			FBLOG("hotplug: routed IONDRVFramebuffer::registerForInterruptType (rdna4-hotplug=%u, "
 			      "rdna4-dptrain=%u)", hotplug, dptrain);
