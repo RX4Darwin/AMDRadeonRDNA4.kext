@@ -2,10 +2,10 @@
 
 Status, 2026-11-29: step 1 is half done. On the card the kext starts the JPEG block, its ring and IB test pass, and the N48N
 JPEG queue runs client decodes; on one boot every still image came out within ±1 of the CPU decode. But when a picture is really
-finished cannot yet be told reliably (below), so results varied between boots and the VideoToolbox front end is **not in the
-tree**: it is kept outside it, as patches and files in `docs/notes/jpeg-frontend/` (`frontend.patch` for the plug-in, its
-`Info.plist` and `build.sh`; `RDNA4VA-jpeg.patch` for the Metal driver's registration; `RDNA4JpegDecoder.{h,mm}` go to
-`tools/metal/native/`). Step 2 (whether ImageIO can reach the card) is read; findings below.
+finished cannot yet be told reliably (below; 2026-12-01: a likely cause and a design), so results varied between boots and
+the VideoToolbox front end is **not in the tree**: it is kept outside it, as patches and files in `docs/notes/jpeg-frontend/`
+(`frontend.patch` for the plug-in, its `Info.plist` and `build.sh`; `RDNA4VA-jpeg.patch` for the Metal driver's
+registration; `RDNA4JpegDecoder.{h,mm}` go to `tools/metal/native/`). Step 2 (whether ImageIO can reach the card) is read; findings below.
 
 The card has a JPEG decoder (JPEG 5.0.0) beside its video engine (VCN 5.0.0, `docs/vcn-plan.md`). It decodes baseline JPEG
 (one scan, 8 bits, Huffman coding) to NV12, YUYV, three planes or one; progressive, lossless and arithmetic-coded images are
@@ -85,9 +85,72 @@ Results on the card (2026-11-29, Tahoe 26.6.2, six boots):
   are in, and only with the session family's OK. The same boot's shared-queue wedge came after two JPEG resets
   (`jpegReset`); whether they are related is not known.
 - What the variation points at: the job's fence lands before the picture is written, and DECODE_DONE is not a flag the CPU
-  can trust to belong to the job just submitted. Next: a completion the decoder itself writes to memory, or the JPEG trap
-  interrupt (`VCN_5_0__SRCID__JPEG_DECODE`, which Linux's fence processing runs on), read from Linux and Mesa before
-  more register sequences are tried on the card.
+  can trust to belong to the job just submitted. Read further on 2026-12-01 (next section).
+
+### When a JPEG job is finished: what Linux and Mesa do (read 2026-12-01, host only)
+
+Sources: Linux `jpeg_v5_0_0.c` and `jpeg_v4_0_3.c` (whose ring packets 5.0.0 uses), `amdgpu_jpeg.c`; Mesa
+`ac_vcn_dec.c` (`vcn_jpeg_build_decode_cmd`, `RDECODE_JPEG_VER_3`); register fields from `vcn_5_0_0_sh_mask.h`.
+
+- **Neither has a completion the decoder writes to memory.** The decoder writes the picture and nothing else. The only word
+  written to memory per job is the ring's fence: `GPCOM_DATA0/1` = the sequence number, `LMI_JRBC_RB_MEM_WR_64BIT_BAR` = the
+  fence address, `GPCOM_CMD` = 8. Then come a type-4 packet on `GPCOM_CMD`, two no-ops and a TYPE7 trap. Ours is the same.
+- **The interrupt is no better than the fence; ruled out.** The ring's TYPE7 trap comes right after the fence. With
+  `JPEG_SYS_INT_EN.DJRBC0` (the only JPEG interrupt Linux enables; the kext sets it too), it reaches the IH as
+  `VCN_5_0__SRCID__JPEG_DECODE`. `jpeg_v5_0_0_process_interrupt` only calls `amdgpu_fence_process`, which reads the fence
+  word from memory. Linux uses the interrupt to look at the fence sooner, not as a second signal.
+- **So Linux's completion is three conditional waits** (PACKETJ type 3, condition 3: wait until
+  `(register & mask) == (reference & mask)`, with the reference and retry timer in `JRBC_IB_REF_DATA`/`JRBC_IB_COND_RD_TIMER`
+  inside an IB and `JRBC_RB_REF_DATA`/`JRBC_RB_COND_RD_TIMER` on the ring; timer 0x01400200 is continuous poll, interval 0x40,
+  512 retries):
+  1. at the end of Mesa's IB, `JPEG_RB_RPTR` == the bitstream's dwords (the bitstream is fetched);
+  2. then `JPEG_OUTBUF_WPTR` bit 0 set (output idle), then `JPEG_CNTL` = 4 (engine stopped);
+  3. on the ring, right after TYPE2 starts the IB: `JRBC_STATUS.IB_JOB_DONE` (bit 1) set. Only then the fence.
+
+  A fence before the picture means one of these did not hold on the card.
+- **Which one: probably the ring's wait (3), from our own logs; not proven.** TYPE2 hands the IB to its own fetcher (the
+  block has separate `JRBC_RB_BUF_STATUS` and `JRBC_IB_BUF_STATUS`, and `JRBC_IB_SIZE_UPDATE.REMAIN_IB_SIZE`). The ring
+  goes on, and its wait (3) is what holds it back until the IB is done. Before every client job on 2026-11-29 the kext logged
+  `JRBC_STATUS` 0x00000403 (RB_JOB_DONE, IB_JOB_DONE, RB_TRAP_STATUS): **IB_JOB_DONE from the previous IB was still set**.
+  If the ring reads it before the new IB's fetcher clears it, the ring writes the fence at once, while the IB is still
+  working through waits 1 and 2. That fits every result of 2026-11-29:
+  - The never-met wait "passed" with any timer and either register set: the IB was really waiting, but in the background.
+  - Mesa's waits and an added DECODE_DONE wait in the IB "did nothing" to when the fence landed.
+  - Boots varied: a race between the ring's read and the IB fetcher starting.
+
+  Nothing measured an IB still running after its fence, so this stays a hypothesis until the boot test below.
+- Mesa's `OUTBUF_WPTR` wait uses the register Mesa names `vcnipUVD_JPEG_OUTBUF_WPTR_1` (0x4041). On 5.0.0 that is
+  `UVD_JPEG_OUTBUF_WPTR` itself (MMIO 0x601), not a second core's: the `_1` names only matter on 4.0.3's eight cores.
+
+### The kext's completion: design (not built)
+
+1. **One boot test in `stageJpeg`, kext only.** No client, no N48N call, so rtLock is never held. It still needs a rig
+   boot, so it needs the family's OK. The IB:
+   - a wait that is never met, with a finite timer (continuous poll off, `0x00ffffff`);
+   - then a write of a marker to `JPEG_PITCH`.
+
+   Right after the ring's fence and again 100 ms later, the kext logs `JRBC_IB_SIZE_UPDATE`, `JRBC_IB_BUF_STATUS`,
+   `JRBC_STATUS` and the pitch. If the IB is still running at the fence (remaining size above 0, no marker yet) and done
+   later (marker, `IB_COND_REG_RD_TIMEOUT` set), the hypothesis holds. If it is done by the fence, the waits themselves do
+   not hold (go to 3). The same boot also tries 2's two forms with plain IBs: whether a fence written from inside an IB
+   reaches memory, and whether `REMAIN_IB_SIZE` reads above 0 between `JRBC_IB_SIZE` and the end of the IB. Afterwards
+   `jpegReset`, so the boot's client queue starts clean.
+2. **If it holds: a fence the IB itself writes, after Mesa's waits.** The kext already copies the client's IB (parse_cs),
+   so it appends after the client's last packet: `GPCOM_DATA0/1` = the sequence number,
+   `LMI_JRBC_IB_MEM_WR_64BIT_BAR` (0x40b8/9, outside what clients may write) = the job's fence address, `GPCOM_CMD` = 8.
+   An IB runs its packets in order, so this fence lands only after Mesa's waits and the engine stop, that is, after the
+   picture is written. The ring's fence stays as it is and the N48N fence moves into the IB. No Linux driver writes a
+   fence from an IB, so the boot test checks first that `GPCOM_CMD` 8 inside an IB writes to the IB's write address, as the
+   register's name says. The other form keeps the fence on the ring: replace wait (3) with a ring wait on
+   `JRBC_IB_SIZE_UPDATE.REMAIN_IB_SIZE` == 0 (mask 0x007ffff0). Writing `JRBC_IB_SIZE` loads that value before TYPE2, so a
+   stale value cannot pass the wait the way IB_JOB_DONE does; this too is checked by the boot test. Either way `jpegIdle`
+   becomes "the fence is in", and the DECODE_DONE poll goes. One decode at a time and the 3 s reset stay.
+3. **If the waits do not hold at all: the CPU reads Mesa's own end-of-decode condition, made per job.** One decode runs at
+   a time, so before ringing the doorbell the kext writes `JPEG_OUTBUF_WPTR` = 0 from the CPU. A job is done when its fence
+   is in and `OUTBUF_WPTR` bit 0 is set again. The boot test also checks that the register can be written (0 written,
+   0 read back). This keeps a CPU poll, like today's DECODE_DONE, but on a flag cleared for each job.
+
+The plan's rule stands: no client JPEG test on the rig until 2 or 3 is in, and then only with Sunneva's OK.
 
 ## Step 2: ImageIO (Preview, Photos, Finder, Safari): read 2026-11-29, Tahoe 26.6.2
 
