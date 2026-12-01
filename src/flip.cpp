@@ -210,7 +210,7 @@ bool flipTo(RDNA4Compute &compute, const Surface &surface, uint64_t target,
 		if (f == kBad || p == kBad)
 			return false;
 		frame = f & 0xffffffu;
-		line = (p >> 16) & 0xffffu;
+		line = p & 0x7fffu;   // OTG_VERT_COUNT
 		return true;
 	};
 	auto waitForPendingClear = [&]() {
@@ -465,14 +465,14 @@ bool scan(RDNA4Compute &compute, uint8_t otg, uint32_t &line, uint32_t &lines, u
 	if (otg >= Pipe::kMaxOtg)
 		return false;
 
-	const uint32_t position = dmuRead2(kOtgStatusPosition);   // OTG_VERT_COUNT [30:16]
+	const uint32_t position = dmuRead2(kOtgStatusPosition);   // OTG_VERT_COUNT [14:0], OTG_HORZ_COUNT [30:16]
 	const uint32_t total = dmuRead2(Pipe::Reg::kOtgVTotal);     // lines - 1
 	const uint32_t blank = dmuRead2(Pipe::Reg::kOtgVBlank);     // OTG_V_BLANK_START [14:0]
 
 	if (position == kBad || total == kBad || blank == kBad)
 		return false;
 
-	line = position >> 16 & 0x7fff;
+	line = position & 0x7fff;
 	lines = (total & 0x7fff) + 1;
 	blankStart = blank & 0x7fff;
 
