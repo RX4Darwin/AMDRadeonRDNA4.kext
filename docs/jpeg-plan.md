@@ -386,6 +386,25 @@ Not built towards until 2026-12-01: Sunneva's decision (2026-11-29: step 2 is in
   sandboxed apps not checked) and the fake `IGPU@2`. On a successful command with nothing decoded ImageIO handed out an
   unwritten picture, so the driver now refuses JPEG commands until it decodes them: AppleVPA then gives up and ImageIO
   decodes on the CPU (233 ms for the 4K image; its pixels were not compared).
+- **Decoding AppleVPA's commands, 2026-12-01 12:08** (Sunneva: "make the driver decode AppleVPA's JPEG commands"; one boot
+  with `rdna4-vpanub=1` and the preference, both removed again, then the verified bundle d2ad92e back). The driver bundle
+  now carries the JPEG front end too (`RDNA4JPEG.cpp`, `RDNA4JpegDecoder.mm` in `build.sh`'s driver line). A JPEG decoder
+  context gets an `rdna4jpeg::Decoder`, on its own connection to the kext; AppleVPA's JPEG contexts no longer open the card's
+  Vulkan. A command parses the bitstream buffer (`jpeg::parse` stops at EOI, so the 2 MiB buffer goes in whole). It takes
+  the IOSurface at the decoder's data `+0`, checked to be one by its object's class (`isSurfaceObject`). It decodes only when
+  that surface has the image's size and the format our decoder writes for it, else it refuses and ImageIO uses the CPU. The
+  scaler is not run.
+  - **Result, on the 4K 4:2:0 still through ImageIO (`iiodecode`, now able to write the pixels it gets):** decoded on the card
+    ("JPEG command: 3840x2160 into surface 74 (3840x2160 '420f'): decoded"), and the picture is right. Against ImageIO's CPU
+    decode of the same file, brightness differs by 0.05 on average and 13 at most. 89% of samples are identical and 97.8%
+    within 8. The 2.2% further off (up to 226) are on sharp colour edges, 89% of them, in one band of the test image: the
+    two paths upsample the half-resolution colour planes differently.
+  - **Slower than the CPU here:** 10 decodes of the 4K image took 78 ms each through the card against 17 ms each on the CPU
+    (ImageIO's own decoder, many cores). The first took 219 ms. Not yet broken down: the card's decode (about 20 ms, see
+    above), the picture's copy from system memory into the IOSurface, the decoder's 1 ms waits, and AppleVPA's and ImageIO's
+    own work. 720p stills never reached the driver (AppleVPA leaves them to the CPU).
+  - Not tried: 4:2:2, 4:4:4 and greyscale through AppleVPA (which surface format it gives them), thumbnails (the scaler),
+    sandboxed processes (Preview, Quick Look) and the preference.
 
 Tools: `userspace/video/iiodecode.m` (an image through ImageIO, the driver's decoders registered first if asked);
 AppleVPA's strings and disassembly from the Tahoe dyld cache (`Build/dsc-tahoe-26.6.2`, `ipsw dyld extract ... AppleVPA`;

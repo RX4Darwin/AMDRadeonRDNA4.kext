@@ -6,7 +6,8 @@
 // private kCGImageSourceUseHardwareAcceleration set.
 //
 //   clang -fobjc-arc -framework ImageIO -framework CoreGraphics -framework Foundation -o iiodecode iiodecode.m
-//   [RDNA4_VT_PLUGIN=...] [IIO_use_hw_decoder=1] iiodecode image.jpg [count] [hw]
+//   [RDNA4_VT_PLUGIN=...] [IIO_use_hw_decoder=1] iiodecode image.jpg [count] [hw|cpu] [out.rgba]
+// With out.rgba the first decode's pixels are written there, drawn as 8-bit RGBA (sRGB) rows, to compare two decodes.
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
 #import <ImageIO/ImageIO.h>
@@ -42,6 +43,17 @@ int main(int argc, char **argv) {
 		if (!i)
 			fprintf(stderr, "iiodecode: %zux%zu, %zu bits a pixel, %s\n", CGImageGetWidth(image), CGImageGetHeight(image),
 			        CGImageGetBitsPerPixel(image), CGImageGetUTType(image) ? [(__bridge NSString *)CGImageGetUTType(image) UTF8String] : "?");
+		if (!i && argc > 4) {
+			const size_t w = CGImageGetWidth(image), h = CGImageGetHeight(image);
+			NSMutableData *pixels = [NSMutableData dataWithLength:w * h * 4];
+			CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+			CGContextRef cg = CGBitmapContextCreate(pixels.mutableBytes, w, h, 8, w * 4, srgb, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+			CGContextDrawImage(cg, CGRectMake(0, 0, w, h), image);
+			CGContextRelease(cg);
+			CGColorSpaceRelease(srgb);
+			if (![pixels writeToFile:@(argv[4]) atomically:NO])
+				fprintf(stderr, "iiodecode: %s not written\n", argv[4]);
+		}
 		CGImageRelease(image);
 		CFRelease(source);
 	}

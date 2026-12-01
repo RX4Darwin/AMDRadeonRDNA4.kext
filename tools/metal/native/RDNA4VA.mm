@@ -8,6 +8,7 @@
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
 #include "RDNA4Encoder.h"
+#include "RDNA4JpegDecoder.h"
 #include "RDNA4VP9Decoder.h"
 
 #include <IOKit/IOKitLib.h>
@@ -116,9 +117,9 @@ constexpr uint32_t fourcc(const char *s) { return uint32_t(s[0]) << 24 | uint32_
 constexpr uint64_t kBandwidth = 7680ull * 4320 * 60;   // ponytail: AMD's per-chip number; 8K60 in pixels a second until its unit is read
 
 Engine engine, engine0;
-Function hevc, vp9, h264, h264Buddy, h264Conversion, h264Post, enc20, encH264, encHevc, jpeg, jpegScaler;
+Function hevc, vp9, h264, h264Buddy, h264Conversion, h264Post, enc20, encH264, encHevc, jpegDecoder, jpegScaler;
 Engine *engineList[2] = { &engine, &engine0 };
-Function *functionList[11] = { &hevc, &vp9, &h264, &h264Buddy, &h264Conversion, &h264Post, &enc20, &encH264, &encHevc, &jpeg,
+Function *functionList[11] = { &hevc, &vp9, &h264, &h264Buddy, &h264Conversion, &h264Post, &enc20, &encH264, &encHevc, &jpegDecoder,
                               &jpegScaler };
 Capabilities capabilities;
 
@@ -179,10 +180,10 @@ void fillCapabilities(bool vpa) {
 	capabilities.engineCount = 2;
 	capabilities.engines = engineList;
 	// AppleVPA (ImageIO's hardware JPEG path, reached through the kext's rdna4-vpanub=1 entry, docs/jpeg-plan.md step 2): its
-	// Scheduler_JPEG::create_decode_node looks for a function of kind 1, sub-kind 0x400. A spike: listed for AppleVPA alone, to log
-	// what it asks next; nothing decodes it yet. ponytail: one capability list per process, so a process using both AppleGVA and
-	// AppleVPA sees the last Create's.
-	jpeg = decodeFunction(1, 0x400, { "420v", "420f", "2vuy", "BGRA", "NV12" });
+	// Scheduler_JPEG::create_decode_node looks for a function of kind 1, sub-kind 0x400, listed for AppleVPA alone; its commands
+	// are decoded in scheduleCommands. ponytail: one capability list per process, so a process using both AppleGVA and AppleVPA
+	// sees the last Create's.
+	jpegDecoder = decodeFunction(1, 0x400, { "420v", "420f", "2vuy", "BGRA", "NV12" });
 	// Its create_scaler_node then wants kind 2, sub-kind 0x800 (a post-processor, as H.264's kind 2, 0x10).
 	jpegScaler = decodeFunction(2, 0x800, { "420v", "420f", "2vuy", "BGRA", "NV12" }, "NV12");
 	capabilities.functionCount = vpa ? 11 : 9;
@@ -266,6 +267,7 @@ struct ContextInit { ContextInfo *info; void *capabilities; };
 // sub: the function's sub-kind (codec); decoder: HEVC's (RDNA4VAHevc.mm), vp9: VP9's.
 struct Context { uint32_t width, height, at18, at10; void *decoder; uint64_t sub; std::unique_ptr<vp9::Decoder> vp9; void *h264 = nullptr;
                  bool encode = false; std::unique_ptr<enc::Encoder> encoder;
+                 std::unique_ptr<rdna4jpeg::Decoder> jpeg;   // AppleVPA's JPEG decoder function (sub-kind 0x400)
                  uint32_t ringAt = 0;   // encode (AppleGVAHEVCEncoder): where the next picture goes in the bitstream buffer
 };
 
@@ -276,11 +278,19 @@ uint64_t createContexts(uint64_t initAddress) {
 	// The card's Vulkan, opened by the first session that decodes or encodes in this process: without it the session fails here
 	// (VideoToolbox then uses the CPU), not later (a session accepted but never given a picture hangs whatever waits for it: Tahoe's
 	// video wallpapers did, 2026-11-29).
-	if (!hevcAvailable()) {
+	ContextInfo *info = init->info;
+	// AppleVPA's JPEG decoder and scaler need no Vulkan: the decoder goes through the kext's JPEG queue on a connection of its own.
+	bool jpegOnly = true;
+	for (uint32_t i = 0; i < info->count; i++) {
+		auto *f = static_cast<const uint8_t *>(info->functions[i]);
+		const uint32_t kind = *reinterpret_cast<const uint32_t *>(f);
+		const uint64_t sub = *reinterpret_cast<const uint64_t *>(f + 8);
+		jpegOnly &= (kind == 1 && sub == jpegDecoder.sub) || (kind == 2 && sub == jpegScaler.sub);
+	}
+	if (!jpegOnly && !hevcAvailable()) {
 		os_log_error(va_log(), "rdna4va: no contexts in %{public}s: the card's Vulkan did not open", getprogname());
 		return 1;
 	}
-	ContextInfo *info = init->info;
 	for (uint32_t i = 0; i < info->count; i++) {
 		auto *f = static_cast<const uint8_t *>(info->functions[i]);
 		dump("function info", reinterpret_cast<uint64_t>(f), 128);
@@ -295,6 +305,12 @@ uint64_t createContexts(uint64_t initAddress) {
 		if (kind == 1 && c->sub == h264.sub)
 			c->h264 = h264VaCreate();
 		c->encode = kind == 0x20;
+		if (kind == 1 && c->sub == jpegDecoder.sub && !(c->jpeg = rdna4jpeg::Decoder::make())) {   // (no JPEG queue or no free connection)
+			delete c;
+			for (uint32_t j = 0; j < i; j++)
+				delete static_cast<Context *>(info->contexts[j]);
+			return 1;
+		}
 		os_log_error(va_log(), "rdna4va: context %u: sub-kind 0x%llx, %ux%u (0x18 %u, 0x10 %u)", i, c->sub, c->width, c->height,
 		             c->at18, c->at10);
 		info->contexts[i] = c;
@@ -320,14 +336,10 @@ uint64_t getContextParameters(uint64_t address) {
 		return 5;
 	for (uint32_t i = 0; i < list->count; i++) {
 		const ContextParam &p = list->params[i];
-		if (p.sub == 0x400 || (p.kind == 2 && p.sub == 0x800)) {   // (AppleVPA's JPEG decoder and scaler, the step 2 spike)
-			os_log_error(va_log(), "rdna4va: JPEG context parameter asked: kind 0x%x sub-kind 0x%llx id 0x%x", p.kind, p.sub, p.id);
-			dump("JPEG context parameter value", reinterpret_cast<uint64_t>(p.value), 64);
-		}
 		// AppleVPA's JPEG decoder limits (id 8): {count, up to 16 32-bit values, the largest width at 0x44, height at 0x48}; its scaler's
 		// (id 5): eight doubles, the least and largest input width and height, then the same for the output (docs/jpeg-plan.md,
 		// step 2). The card's JPEG decoder takes 64 to 16384 a side (Mesa's ac_video.c). ponytail: the list's meaning is not known;
-		// a guess of output pixel formats, to see what AppleVPA does next.
+		// a guess of output pixel formats, which AppleVPA accepted (card, 2026-12-01).
 		if (p.kind == 1 && p.sub == 0x400 && p.id == 8 && p.value) {
 			auto *limits = static_cast<uint32_t *>(p.value);
 			const uint32_t formats[] = { fourcc("420f"), fourcc("420v"), fourcc("2vuy"), fourcc("BGRA") };
@@ -354,10 +366,6 @@ uint64_t setContextParameters(uint64_t address) {
 		return 5;
 	for (uint32_t i = 0; i < list->count; i++) {
 		const ContextParam &p = list->params[i];
-		if (p.sub == 0x400 || (p.kind == 2 && p.sub == 0x800)) {   // (AppleVPA's JPEG decoder and scaler, the step 2 spike)
-			os_log_error(va_log(), "rdna4va: JPEG context parameter set: kind 0x%x sub-kind 0x%llx id 0x%x", p.kind, p.sub, p.id);
-			dump("JPEG context parameter value", reinterpret_cast<uint64_t>(p.value), 64);
-		}
 		if (p.kind != 0x20)
 			continue;
 		os_log_error(va_log(), "rdna4va: encode parameter %u (sub-kind 0x%llx)", p.id, p.sub);
@@ -510,6 +518,21 @@ void encodePicture(Driver *driver, Context *c, uint8_t *data) {
 }
 
 // Each command decoded before this returns: its refcon then says done (1) to QueryAVDCommandStatus.
+// Whether `p` is an IOSurface: its first word, read with vm_read (a word that is not a pointer is only refused), has the class of an
+// IOSurface this process made (x86_64's non-pointer isa: the class bits alone, without the retain count).
+bool isSurfaceObject(uint64_t p) {
+	constexpr uint64_t kIsaMask = 0x00007ffffffffff8ull;
+	static const uint64_t isa = [] {
+		IOSurfaceRef probe = IOSurfaceCreate((__bridge CFDictionaryRef) @{ (id)kIOSurfaceWidth : @16, (id)kIOSurfaceHeight : @16,
+		                                                                   (id)kIOSurfaceBytesPerElement : @4 });
+		const uint64_t word = probe ? readWord(reinterpret_cast<uint64_t>(probe)) : 0;
+		if (probe)
+			CFRelease(probe);
+		return word;
+	}();
+	return p > 0x1000 && isa && (readWord(p) & kIsaMask) == (isa & kIsaMask);
+}
+
 uint64_t scheduleCommands(Driver *driver, uint64_t listAddress, uint64_t refconsAddress) {
 	auto *list = reinterpret_cast<CmdList *>(listAddress);
 	auto *refcons = reinterpret_cast<RefConList *>(refconsAddress);
@@ -545,61 +568,36 @@ uint64_t scheduleCommands(Driver *driver, uint64_t listAddress, uint64_t refcons
 			refcons->refcons[i] = reinterpret_cast<void *>(static_cast<uintptr_t>(++refconSerial));
 			continue;
 		}
-		if (context && (context->sub == 0x400 || context->sub == 0x800)) {   // AppleVPA's JPEG decoder or scaler (step 2 spike): logged, refused
-			static int jpegCommands;
-			if (jpegCommands++ < 6) {
-				os_log_error(va_log(), "rdna4va: JPEG %{public}s command: kind %u, data %p", context->sub == 0x400 ? "decoder" : "scaler",
-				             *reinterpret_cast<const uint32_t *>(cmd), data);
-				dump("JPEG command", reinterpret_cast<uint64_t>(cmd), 0x80);
-				dump("JPEG command data", reinterpret_cast<uint64_t>(data), 0x100);
-				if (data && context->sub == 0x400) {   // what the decoder's data points at, and the bitstream buffer
-					static const struct { uint32_t at; const char *name; } kPointers[] = {
-						{ 0x00, "data[0x00] ->" }, { 0x08, "data[0x08] ->" }, { 0x10, "data[0x10] ->" }, { 0x38, "data[0x38] ->" },
-						{ 0x58, "data[0x58] ->" }, { 0x78, "data[0x78] ->" } };
-					for (const auto &k : kPointers)
-						dump(k.name, readWord(reinterpret_cast<uint64_t>(data) + k.at), 0x100);
-					if (driver && driver->pools[0].count)
-						dump("bitstream buffer", reinterpret_cast<uint64_t>(driver->pools[0].buffers[0]), 0x80);
-				}
-				// Where the IOSurfaces are: words in the data block, and one level below it, whose object has an IOSurface's class pointer
-				// (read with vm_read, so a word that is not a pointer is only skipped).
-				static uint64_t surfaceIsa;
-				if (!surfaceIsa)
-					if (IOSurfaceRef probe = IOSurfaceCreate((__bridge CFDictionaryRef) @{ (id)kIOSurfaceWidth : @16, (id)kIOSurfaceHeight : @16,
-					                                                                       (id)kIOSurfaceBytesPerElement : @4 })) {
-						surfaceIsa = readWord(reinterpret_cast<uint64_t>(probe));
-						CFRelease(probe);
-					}
-				constexpr uint64_t kIsaMask = 0x00007ffffffffff8ull;   // (x86_64's non-pointer isa: the class, without the retain count)
-				auto isSurface = [](uint64_t p) { return p > 0x1000 && surfaceIsa && (readWord(p) & kIsaMask) == (surfaceIsa & kIsaMask); };
-				auto report = [](const char *where, uint32_t at, uint32_t below, uint64_t p) {
-					auto *surface = reinterpret_cast<IOSurfaceRef>(p);
-					const OSType f = IOSurfaceGetPixelFormat(surface);
-					os_log_error(va_log(), "rdna4va: JPEG %{public}s surface at data+0x%x (+0x%x below): id %u, %zux%zu, '%c%c%c%c'", where, at,
-					             below, IOSurfaceGetID(surface), IOSurfaceGetWidth(surface), IOSurfaceGetHeight(surface), char(f >> 24),
-					             char(f >> 16), char(f >> 8), char(f));
-				};
-				// The command's second function (+0x40: kind, sub-kind, engine, context, data at +0x60) is the scaler that follows the decoder.
-				const uint64_t scalerData = readWord(reinterpret_cast<uint64_t>(cmd) + 0x60);
-				for (int pass = 0; pass < 2; pass++)
-				for (uint32_t at = 0; at < 0x100; at += 8) {
-					const char *where = pass ? "scaler" : "decoder";
-					const uint64_t base = pass ? scalerData : reinterpret_cast<uint64_t>(data);
-					if (!base)
-						break;
-					const uint64_t w = readWord(base + at);
-					if (isSurface(w)) {
-						report(where, at, 0, w);
-						continue;
-					}
-					for (uint32_t below = 0; w > 0x1000 && below < 0x100; below += 8) {
-						const uint64_t v = readWord(w + below);
-						if (isSurface(v))
-							report(where, at, below, v);
-					}
-				}
+		// AppleVPA's JPEG decode (ImageIO's hardware path, docs/jpeg-plan.md step 2): one command, the decoder's function with the
+		// scaler's after it at +0x40. The bitstream buffer holds the whole JPEG file; the decoder's data +0 is the IOSurface it wants
+		// the picture in (4K 4:2:0: '420f'). Decoded when the surface is the size and format our decoder writes for that image, else
+		// refused, and AppleVPA leaves it to the CPU. ponytail: the scaler (for smaller outputs) is not run; a command that needs it
+		// gets the decoder's picture only.
+		if (context && (context->sub == jpegDecoder.sub || context->sub == jpegScaler.sub)) {
+			const BitstreamPool *pool = driver ? &driver->pools[0] : nullptr;
+			const uint64_t surfaceWord = data ? readWord(reinterpret_cast<uint64_t>(data)) : 0;
+			IOSurfaceRef out = isSurfaceObject(surfaceWord) ? reinterpret_cast<IOSurfaceRef>(surfaceWord) : nullptr;
+			jpeg::Image image;
+			const bool parsed = context->jpeg && pool && pool->count && jpeg::parse(static_cast<const uint8_t *>(pool->buffers[0]), pool->bytes, image);
+			const bool fits = parsed && out && IOSurfaceGetWidth(out) == image.width && IOSurfaceGetHeight(out) == image.height &&
+			                  IOSurfaceGetPixelFormat(out) == rdna4jpeg::pixelFormat(image.sampling);
+			const bool ok = fits && context->jpeg->decode(image, out);
+			static int logged;
+			if (!ok || logged++ < 4) {
+				const char *result = "decoded";
+				if (!parsed)
+					result = image.why ? image.why : "no decoder or no bitstream";
+				else if (!ok)
+					result = "refused";
+				const OSType f = out ? IOSurfaceGetPixelFormat(out) : 0;
+				os_log_error(va_log(), "rdna4va: JPEG command: %ux%u into surface %u (%zux%zu '%c%c%c%c'): %{public}s", image.width,
+				             image.height, out ? IOSurfaceGetID(out) : 0, out ? IOSurfaceGetWidth(out) : 0, out ? IOSurfaceGetHeight(out) : 0,
+				             char(f >> 24), char(f >> 16), char(f >> 8), char(f), result);
 			}
-			return 1;   // (not decoded: refused, so AppleVPA falls back to the CPU instead of handing out an unwritten picture)
+			if (!ok)
+				return 1;
+			refcons->refcons[i] = reinterpret_cast<void *>(static_cast<uintptr_t>(++refconSerial));
+			continue;
 		}
 		if (context && context->sub == vp9.sub) {   // VP9: decode data {+0 the frame, +8 its size, +0x1250 the output surface}
 			const uint8_t *frame = data ? *reinterpret_cast<const uint8_t *const *>(data) : nullptr;
