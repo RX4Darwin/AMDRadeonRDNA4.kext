@@ -297,7 +297,35 @@ VA bundle, read from AppleVPA's call sites and Intel's VA driver as route 3 was.
 anyway (WebKit turns hardware decoding off in its content processes; not checked). HEIC through ImageIO already reaches the
 card: CMPhoto decodes it with VideoToolbox's HEVC decoder, which is AppleGVA's and so ours (`docs/vcn-plan.md`, route 3).
 
-Not built towards: Sunneva's decision (2026-11-29: step 2 is investigation only).
+Not built towards until 2026-12-01: Sunneva's decision (2026-11-29: step 2 is investigation only).
+
+**Spike, 2026-12-01 (Sunneva: "Start the spike")**, kext `v0.5.0-test3-85-gba438d64`, `rdna4-vpanub=1` and the per-user
+`disablePlatformCheck` preference for one boot each (both removed again). Read from AppleVPA first (Tahoe 26.6.2):
+- After `IGPU@2` (or `GFX0@2`) is found, AppleVPA walks its IOService children for one named `IntelAccelerator` and reads
+  `IOGVACodec`, `IOVARendererID` and `IODVDBundleName` off it (searching recursively). `IOGVACodec` must be an Intel
+  generation: "Gen7", "Gen75", "Gen8", "Gen9", "Gen95" or "Gen11". `IOVARendererID`, a 4-byte number, must be above a
+  per-service table (0x01080001, 0x01080003, 0x01080007, 0x01080001), else "CreateIntelAccelerator: Error loading GPU
+  renderer". The bundle is `/Library/GPUBundles/<name>.bundle/Contents/MacOS/<name>` (else `/System/Library/Extensions`),
+  checked with `gpu_bundle_is_path_trusted`. AppleVPA resolves `AVD_CreateAVDAccelerator` and `AVD_DestroyAVDAccelerator` and
+  calls Create with the same three arguments AppleGVA uses (out, parameters, a capability struct whose first word is the
+  renderer ID).
+- `rdna4-vpanub=1` (`publishVpaNub`, `src/rdna4accel.cpp`): the kext attaches, without registering, an `IGPU@2` under
+  `AppleACPIPCI` with an `IntelAccelerator` child: "Gen9", 0x01080008, `AMDRadeonRDNA4MTLDriver`. The first boot used
+  0x01080002 and stopped at the renderer table.
+- **Result on the rig:** `iiodecode` on a 4K JPEG (ImageIO's hardware path, through CMPhoto) **reached our driver bundle**:
+  AppleVPA called our `AVD_CreateAVDAccelerator` and then the `CreateDriver` function of the table it returns. It stopped at
+  `Scheduler_JPEG::create_decode_node(): JPEG decode capability not found`. Gates 1 and 2 are passed. The desktop and the
+  driver's VideoToolbox decoding (JPEG, AV1) worked with the entry present. ImageIO fell back to the CPU, so the picture was
+  right.
+- **Gate 3 starts here.** `create_decode_node` looks through the capability array our Create returns for an entry whose
+  first word is 1 and whose kind (at +8) is `0x400`: a JPEG decode engine. Ours lists the VCN engine only. Past that it makes
+  a decode node and calls three more functions through function tables (AppleVPA at `0x7ff81e152af4`, `0x15b4a0`,
+  `0x165e3c`, then `0x166134` with 10). Not read yet: what those functions pass to the driver. If they are Intel command
+  structures (Intel's media engine), our driver would have to translate them into the card's JPEG commands; if they are
+  picture parameters, the decoder we have is most of it.
+- Next step if wanted: the same boot-arg, plus a JPEG engine (kind `0x400`) added to the capability list our Create returns
+  (`tools/metal/native/RDNA4VA.mm`), logging what AppleVPA calls next and with what. Still open beyond that: whether
+  sandboxed processes (Preview, Quick Look) read the preference, and what else on the system reacts to an `IGPU@2`.
 
 Tools: `userspace/video/iiodecode.m` (an image through ImageIO, the driver's decoders registered first if asked);
 AppleVPA's strings and disassembly from the Tahoe dyld cache (`Build/dsc-tahoe-26.6.2`, `ipsw dyld extract ... AppleVPA`;
