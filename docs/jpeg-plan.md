@@ -187,6 +187,17 @@ fails without the repeats. Open, and to be checked with one real decode:
   repeated waits on it pass at once just as before; probe C tells whether the CPU can clear it instead;
 - how long the largest pictures (up to 16384x16384) take, against 24 x 9.6 ms.
 
+**First decode with the long waits, 2026-12-01 10:15** (kext `v0.5.0-test3-73-ga153381f`, Sunneva's OK for one real
+decode; log `boot-20261201-101206.log`). `s420-4k.jpg` (3840x2160, 4:2:0) went through vtdecode with the staged plug-in,
+twice: the first call's output went unchecked through a grep of mine, so it ran again. Both pictures are **within ±1 of
+ffmpeg** in every plane. At each job's first look after its fence, `TIER_STATUS` was already 0x3 (DECODE_DONE). On
+2026-11-29, 12 of 34 such first looks still read 0x1. The second job started with `OUTBUF_WPTR` = 1 left from the first and
+still came out right. This points at the waits now holding until the picture is written, but it is not proof: the
+DECODE_DONE poll was still in force, and two jobs are few. Not yet measured: the time from the doorbell to the fence (it
+should now be the decode time, about 20 ms here). VideoToolbox reported "hardware decoder: no" for the session even so;
+the parked plug-in may not answer that property, not checked. Next before the poll can go: log that time, and run the
+other stills and a movie.
+
 The plan's rule stands: no client JPEG test on the rig until a reliable completion is in, and then only with Sunneva's OK.
 
 ## Step 2: ImageIO (Preview, Photos, Finder, Safari): read 2026-11-29, Tahoe 26.6.2
