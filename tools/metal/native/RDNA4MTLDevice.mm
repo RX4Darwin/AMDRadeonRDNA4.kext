@@ -217,6 +217,15 @@ static const char *protocolTypes(Protocol *p, SEL sel)
 
 static NSMethodSignature *missingSignature(Class cls, SEL sel)
 {
+	// Looked up once a class and selector: walking the protocols for each call was 10 % of WindowServer's main thread while a window was
+	// dragged (2026-12-01)
+	static NSMutableDictionary<NSString *, NSMethodSignature *> *known;
+	NSString *key = [NSString stringWithFormat:@"%p %p", (__bridge void *)cls, (void *)sel];
+	@synchronized ([NSMethodSignature class]) {
+		known = known ?: [NSMutableDictionary dictionary];
+		if (NSMethodSignature *sig = known[key])
+			return sig;
+	}
 	const char *types = NULL;
 	for (Class c = cls; c && !types; c = class_getSuperclass(c)) {
 		unsigned n = 0;
@@ -225,7 +234,11 @@ static NSMethodSignature *missingSignature(Class cls, SEL sel)
 			types = protocolTypes(list[i], sel);
 		free(list);
 	}
-	return [NSMethodSignature signatureWithObjCTypes:types ?: "@@:"];
+	NSMethodSignature *sig = [NSMethodSignature signatureWithObjCTypes:types ?: "@@:"];
+	@synchronized ([NSMethodSignature class]) {
+		known[key] = sig;
+	}
+	return sig;
 }
 
 static void missingCall(id obj, NSInvocation *inv)
@@ -1038,6 +1051,14 @@ static BOOL vramTargets(void)
 	NSMutableDictionary<NSNumber *, RDNA4MTLTexture *> *_depthImages;
 	uint32_t _samples;
 }
+
+// What WindowServer asks of a texture every frame, answered without the forwarding (missingCall): no heap, nothing protected or
+// accounted to another process
+- (id<MTLHeap>)heap { return nil; }
+- (NSUInteger)protectionOptions { return 0; }
+- (void)setResponsibleProcess:(int)pid { (void)pid; }
+- (void)didModifyData {}
+
 @synthesize label;
 
 - (instancetype)initDepthWithDevice:(RDNA4MTLDevice *)device descriptor:(MTLTextureDescriptor *)d
@@ -4126,6 +4147,9 @@ struct DispatchStep { uint8_t args[8 * kMaxBufferIndex + 32]; uint32_t argsLengt
 	id<MTLSamplerState> _samplers[16];
 	NSMutableArray<RDNA4MTLTexture *> *_used;   // textures in argument buffers (useResource:usage:): kept and written back as bound ones
 }
+
+- (uint64_t)globalTraceObjectID { return 0; }   // (WindowServer's, every frame: answered without the forwarding)
+
 @synthesize label;
 
 - (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)usage
@@ -5673,6 +5697,11 @@ static void eventWait(id event, uint64_t value)
 	uint64_t _startedUs, _doneUs;        // when the work queue began and finished it: GPUStartTime / GPUEndTime
 	NSError *_error;
 }
+
+// (WindowServer's, every frame: answered without the forwarding) nothing protected
+- (NSUInteger)protectionOptions { return 0; }
+- (void)setProtectionOptions:(NSUInteger)options { (void)options; }
+
 + (instancetype)allocWithZone:(NSZone *)zone
 {
 	gBuffersLive++;
@@ -8553,6 +8582,9 @@ RDNA4_ANSWER_MISSING
 	NSUInteger _size, _used;
 	MTLStorageMode _storage;
 }
+
+- (NSUInteger)protectionOptions { return 0; }   // (WindowServer's: answered without the forwarding)
+
 @synthesize label;
 
 - (instancetype)initWithDevice:(RDNA4MTLDevice *)device descriptor:(MTLHeapDescriptor *)d
