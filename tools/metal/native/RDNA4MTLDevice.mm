@@ -54,6 +54,7 @@
 #import <Foundation/Foundation.h>
 #import <IOKit/IOKitLib.h>
 #import <IOSurface/IOSurface.h>
+#import <CoreVideo/CoreVideo.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <MetalFX/MetalFX.h>   // (its types; the classes are found by name, MetalFX is not linked)
 #import <Metal/Metal.h>
@@ -6671,6 +6672,184 @@ static bool glServerSurface(GLSurface &g)
 	return true;
 }
 
+// A GL app's display link kept running between its frames. Qt stops a screen's link once it delivered every update requested and
+// starts it at the next request; started later than half a frame after a vertical blank, CoreVideo's link skips the next one. Mixxx
+// requests each frame's update about 13 ms after the blank, so Qt delivered every other one: its frames were timed by a 30 Hz signal
+// and its waveforms stuttered (2026-11-30). A stop is done 50 ms later, unless the app asked for the link again since (a start, or
+// whether it runs: what Qt asks before it starts one); the app's own images only, not the system's. RDNA4_DLKEEP=0: as Qt does it.
+// Until then the link runs for us only: the app's output is not called once its stop returned, as with CoreVideo's own (Sublime Text
+// frees what its callback uses right after the stop, and the calls after it crashed it as it quit, 2026-12-06).
+static std::atomic<uint64_t> gLinkAsked;
+static CVReturn (*gRealLinkStart)(CVDisplayLinkRef), (*gRealLinkStop)(CVDisplayLinkRef);
+static Boolean (*gRealLinkRunning)(CVDisplayLinkRef);
+static CVReturn (*gRealLinkSetCallback)(CVDisplayLinkRef, CVDisplayLinkOutputCallback, void *);
+static CVReturn (*gRealLinkSetHandler)(CVDisplayLinkRef, CVDisplayLinkOutputHandler);
+
+// A link's output as the app set it, called by ours while the app has not stopped the link
+struct KeptLink {
+	CVDisplayLinkOutputCallback callback;
+	void *context;
+	CVDisplayLinkOutputHandler handler;
+	std::atomic<bool> stopped { false };   // the app stopped it: its output not called
+	std::atomic<int> calls { 0 };           // the app's output running
+	std::atomic<uint64_t> thread { 0 };     // on that thread
+};
+static std::mutex gKeptLinksLock;
+static std::unordered_map<CVDisplayLinkRef, KeptLink *> gKeptLinks;   // never freed: a few a process
+
+static uint64_t threadId(void)
+{
+	uint64_t id = 0;
+
+	pthread_threadid_np(NULL, &id);
+
+	return id;
+}
+
+// `link`'s entry, made when `make` (a new output: a link at a freed one's address starts afresh), else NULL when it has none
+static KeptLink *keptLink(CVDisplayLinkRef link, bool make)
+{
+	std::lock_guard<std::mutex> hold(gKeptLinksLock);
+	auto it = gKeptLinks.find(link);
+
+	if (it != gKeptLinks.end() || !make)
+		return it != gKeptLinks.end() ? it->second : nullptr;
+
+	return gKeptLinks[link] = new KeptLink;
+}
+
+static CVReturn keptLinkOutput(KeptLink *k, CVDisplayLinkRef link, const CVTimeStamp *now, const CVTimeStamp *out, CVOptionFlags in,
+                               CVOptionFlags *flags)
+{
+	CVReturn r = kCVReturnSuccess;
+
+	k->calls++;   // (before the check: a stop then sees the call and waits for it)
+	k->thread = threadId();
+
+	if (!k->stopped)
+		r = k->handler ? k->handler(link, now, out, in, flags) : k->callback(link, now, out, in, flags, k->context);
+
+	k->thread = 0;
+	k->calls--;
+
+	return r;
+}
+
+static CVReturn keptLinkCallback(CVDisplayLinkRef link, const CVTimeStamp *now, const CVTimeStamp *out, CVOptionFlags in,
+                                 CVOptionFlags *flags, void *k)
+{
+	return keptLinkOutput((KeptLink *)k, link, now, out, in, flags);
+}
+
+static CVReturn keptLinkSetCallback(CVDisplayLinkRef link, CVDisplayLinkOutputCallback callback, void *context)
+{
+	KeptLink *k = keptLink(link, true);
+
+	k->callback = callback, k->context = context, k->handler = nil, k->stopped = false;
+
+	return gRealLinkSetCallback(link, callback ? keptLinkCallback : nullptr, callback ? k : nullptr);
+}
+
+static CVReturn keptLinkSetHandler(CVDisplayLinkRef link, CVDisplayLinkOutputHandler handler)
+{
+	KeptLink *k = keptLink(link, true);
+
+	k->handler = handler, k->callback = nullptr, k->stopped = false;
+
+	if (!handler)
+		return gRealLinkSetHandler(link, nil);
+
+	return gRealLinkSetHandler(link, ^CVReturn(CVDisplayLinkRef l, const CVTimeStamp *now, const CVTimeStamp *out, CVOptionFlags in,
+	                                           CVOptionFlags *flags) {
+		return keptLinkOutput(k, l, now, out, in, flags);
+	});
+}
+
+static CVReturn keptLinkStart(CVDisplayLinkRef link)
+{
+	KeptLink *k = keptLink(link, false);
+
+	gLinkAsked++;
+
+	if (k)
+		k->stopped = false;
+
+	return gRealLinkRunning(link) ? kCVReturnSuccess : gRealLinkStart(link);
+}
+
+// Running as the app sees it: not after its stop, while we keep the link
+static Boolean keptLinkRunning(CVDisplayLinkRef link)
+{
+	KeptLink *k = keptLink(link, false);
+
+	gLinkAsked++;
+
+	return !(k && k->stopped) && gRealLinkRunning(link);
+}
+
+static CVReturn keptLinkStop(CVDisplayLinkRef link)
+{
+	KeptLink *k = keptLink(link, false);
+
+	if (!k)   // its output set before ours were in place: stopped as CoreVideo does
+		return gRealLinkStop(link);
+
+	const uint64_t asked = gLinkAsked.load();
+
+	k->stopped = true;
+
+	// as CoreVideo's stop: a call of the app's output under way finished first, unless it is ours (a stop from the output), at most 100 ms
+	for (int i = 0; i < 1000 && k->calls.load() && k->thread.load() != threadId(); i++)
+		usleep(100);
+
+	CVDisplayLinkRetain(link);
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+		if (gLinkAsked.load() == asked)
+			gRealLinkStop(link);
+		CVDisplayLinkRelease(link);
+	});
+
+	return kCVReturnSuccess;
+}
+
+static bool keepDisplayLinks(void)
+{
+	static const BOOL on = !getenv("RDNA4_DLKEEP") || atoi(getenv("RDNA4_DLKEEP"));
+	bool kept = false;
+
+	if (!on)
+		return false;
+
+	for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+		const char *n = _dyld_get_image_name(i);
+		const auto *image = (const struct mach_header_64 *)_dyld_get_image_header(i);
+		void *start = nullptr, *stop = nullptr, *running = nullptr, *callback = nullptr, *handler = nullptr;
+
+		if (!strncmp(n, "/System/", 8) || !strncmp(n, "/usr/lib/", 9) || strstr(n, "AMDRadeonRDNA4"))
+			continue;
+
+		// the outputs first (alone they change nothing), then all three or none: a stop kept for a start that is not seen would never be done
+		const bool setCallback = rebindImport(image, "CVDisplayLinkSetOutputCallback", (void *)keptLinkSetCallback, &callback);
+		const bool setHandler = rebindImport(image, "CVDisplayLinkSetOutputHandler", (void *)keptLinkSetHandler, &handler);
+
+		if (setCallback)
+			gRealLinkSetCallback = (CVReturn (*)(CVDisplayLinkRef, CVDisplayLinkOutputCallback, void *))callback;
+		if (setHandler)
+			gRealLinkSetHandler = (CVReturn (*)(CVDisplayLinkRef, CVDisplayLinkOutputHandler))handler;
+
+		if ((setCallback || setHandler) && rebindImport(image, "CVDisplayLinkStart", (void *)keptLinkStart, &start) &&
+		    rebindImport(image, "CVDisplayLinkStop", (void *)keptLinkStop, &stop) &&
+		    rebindImport(image, "CVDisplayLinkIsRunning", (void *)keptLinkRunning, &running)) {
+			gRealLinkStart = (CVReturn (*)(CVDisplayLinkRef))start;
+			gRealLinkStop = (CVReturn (*)(CVDisplayLinkRef))stop;
+			gRealLinkRunning = (Boolean (*)(CVDisplayLinkRef))running;
+			kept = true;
+		}
+	}
+
+	return kept;
+}
+
 static void glSurfacesInstall(void)
 {
 	static std::mutex lock;
@@ -6707,8 +6886,10 @@ static void glSurfacesInstall(void)
 		if (strstr(_dyld_get_image_name(i), "/AppKit.framework/Versions/C/AppKit"))
 			asked = rebindImport((const struct mach_header_64 *)_dyld_get_image_header(i), "CGSGetSurfaceBinding", (void *)glSurfaceBinding, (void **)&gRealSurfaceBinding) &&
 			        rebindImport((const struct mach_header_64 *)_dyld_get_image_header(i), "CGSGetSurfaceOpacity", (void *)glSurfaceOpacity, (void **)&gRealSurfaceOpacity);
-	RLOG(@"RDNA4MTL: GL window surfaces in this process: %@%@%@", ok ? @"ours" : @"NOT redirected (SkyLight's imports not found)",
-	     bind ? @", their bindings followed" : @"", asked ? @", their bindings and opacity asked for 4 times a second" : @"");
+	const bool links = keepDisplayLinks();
+	RLOG(@"RDNA4MTL: GL window surfaces in this process: %@%@%@%@", ok ? @"ours" : @"NOT redirected (SkyLight's imports not found)",
+	     bind ? @", their bindings followed" : @"", asked ? @", their bindings and opacity asked for 4 times a second" : @"",
+	     links ? @", its display links kept between frames" : @"");
 }
 
 // A GL window's drawable: the IOSurfaces of the surface with its id (setDrawableSurface)
