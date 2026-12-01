@@ -3745,6 +3745,8 @@ static RDNA4Held *heldFor(IOSurfaceRef surface, BOOL make, RDNA4MTLDevice *devic
 // The held surfaces another process may read as soon as a command buffer ends: those no display shows from VRAM
 // (debug.rdna4_pvscanoutsids). Those WindowServer samples itself count too: a screenshot reads the menu bar's, the Dock's and the
 // windows' surfaces, and left out as a frame's intermediates they came out empty or black (Tahoe, 2026-12-02).
+// Only WindowServer's surfaces are shown from VRAM: an app does not ask the kext (two sysctls a command buffer, a quarter of Mixxx's
+// work queue, 2026-12-01).
 static NSArray<RDNA4Held *> *heldReadElsewhere(void)
 {
 	NSArray<RDNA4Held *> *all;
@@ -3753,8 +3755,8 @@ static NSArray<RDNA4Held *> *heldReadElsewhere(void)
 	}
 	uint32_t shown[256];   // (as many as the kext keeps: kPresentSources)
 	size_t len = sizeof shown;
-	if (sysctlbyname("debug.rdna4_pvscanoutsids", shown, &len, NULL, 0))
-		len = 0;   // (an older kext: none known shown)
+	if (!all.count || !isWindowServer() || sysctlbyname("debug.rdna4_pvscanoutsids", shown, &len, NULL, 0))
+		len = 0;   // (none shown, or an older kext: none known shown)
 	NSMutableArray<RDNA4Held *> *out = [NSMutableArray array];
 	for (RDNA4Held *h in all) {
 		BOOL skip = NO;
@@ -3766,9 +3768,20 @@ static NSArray<RDNA4Held *> *heldReadElsewhere(void)
 	return out;
 }
 
-// (work queue) Whether a command buffer's end has a held surface to write back (heldWriteBackAll, `shownToo` NO).
+// (work queue) Whether a command buffer's end has a held surface to write back (heldWriteBackAll, `shownToo` NO). The kext is asked only
+// when one is drawn that may be read elsewhere: the end of every command buffer asks.
 static BOOL heldDrawnElsewhere(void)
 {
+	BOOL drawn = NO;
+
+	@synchronized([RDNA4Held class]) {
+		for (RDNA4Held *h in gHeldAlive.objectEnumerator)
+			drawn |= h.drawn;
+	}
+
+	if (!drawn)
+		return NO;
+
 	for (RDNA4Held *h in heldReadElsewhere())
 		if (h.drawn)
 			return YES;
