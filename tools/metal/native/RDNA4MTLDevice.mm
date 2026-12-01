@@ -5856,6 +5856,8 @@ static RDNA4Held *heldFor(IOSurfaceRef surface, BOOL make, RDNA4MTLDevice *devic
 // them back after every command buffer moved up to 30 GB / 5 s over PCIe and stalled commitAndWaitUntilSubmitted ~2.1 s / 5 s while
 // dragging windows (2026-12-08). Capture targets ("SL.<pid>:CaptureSurface") and window/layer backing surfaces ("flattened-surface")
 // have distinct names and are still written back before scheduledNow. Leave RDNA4_SCANOUT_HELD=0 to include them again.
+// Only WindowServer's surfaces are shown from VRAM: an app does not ask the kext (two sysctls a command buffer, a quarter of Mixxx's
+// work queue, 2026-12-01).
 static NSArray<RDNA4Held *> *heldReadElsewhere(void)
 {
 	static const BOOL skipScanoutName = !(getenv("RDNA4_SCANOUT_HELD") && !strcmp(getenv("RDNA4_SCANOUT_HELD"), "0"));
@@ -5873,8 +5875,8 @@ static NSArray<RDNA4Held *> *heldReadElsewhere(void)
 		if (!checked) {
 			checked = YES;
 			len = sizeof shown;
-			if (sysctlbyname("debug.rdna4_pvscanoutsids", shown, &len, NULL, 0))
-				len = 0;   // (an older kext: none known shown)
+			if (!isWindowServer() || sysctlbyname("debug.rdna4_pvscanoutsids", shown, &len, NULL, 0))
+				len = 0;   // (none shown, or an older kext: none known shown)
 		}
 		BOOL skip = NO;
 		for (size_t i = 0; !skip && i < len / 4; i++)
@@ -5885,9 +5887,20 @@ static NSArray<RDNA4Held *> *heldReadElsewhere(void)
 	return out;
 }
 
-// (work queue) Whether a command buffer's end has a held surface to write back (heldWriteBackAll, `shownToo` NO).
+// (work queue) Whether a command buffer's end has a held surface to write back (heldWriteBackAll, `shownToo` NO). The kext is asked only
+// when one is drawn that may be read elsewhere: the end of every command buffer asks.
 static BOOL heldDrawnElsewhere(void)
 {
+	BOOL drawn = NO;
+
+	@synchronized([RDNA4Held class]) {
+		for (RDNA4Held *h in gHeldAlive.objectEnumerator)
+			drawn |= h.drawn;
+	}
+
+	if (!drawn)
+		return NO;
+
 	for (RDNA4Held *h in heldReadElsewhere())
 		if (h.drawn)
 			return YES;
