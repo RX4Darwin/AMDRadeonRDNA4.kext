@@ -5928,6 +5928,7 @@ static int64_t earlyBacklog(void)
 		// A GL app's shadows (window surfaces of a row pitch the card cannot draw in place) written back by the card, behind the draws:
 		// waited for and copied by the CPU, each such swap held the work queue until the card was done, and the app's next flush
 		// behind it: 5 of Mixxx's about 20 command buffers a frame (2026-11-29).
+		const uint64_t stepped = nowUs();
 		NSMutableArray<NSArray *> *onCard = [NSMutableArray array];   // {texture, its generation}
 		BOOL shadowsOnCard = self->_drawnShadows.count > 0 && gGlPrograms.load();
 
@@ -5945,8 +5946,22 @@ static int64_t earlyBacklog(void)
 		if (onCard.count && !why)
 			why = [device gpuBarrier:NULL count:0];   // (the L2 written back after the copies, as heldWriteBackAll's)
 
+		const uint64_t wroteBack = nowUs();
 		NSError *flushed = [device flushBatch];   // (the last batch of draws onto the ring first)
 		why = why ?: flushed;
+		// (diagnostic, RDNA4_SLOWRUN=<us>) a run of at least that long: where its time went
+		static const uint64_t slowRun = getenv("RDNA4_SLOWRUN") ? strtoull(getenv("RDNA4_SLOWRUN"), NULL, 10) : 0;
+		if (slowRun && nowUs() - started >= slowRun) {
+			struct BlockHead { void *isa; int flags, reserved; void *invoke; };
+			Dl_info where = {};
+			if (slowestAt < self->_ops.count)
+				dladdr(static_cast<const BlockHead *>((__bridge void *)self->_ops[slowestAt])->invoke, &where);
+			RLOG(@"RDNA4MTL slow run: %@ %s: %.2f ms after commit, %lu steps (%lu draws) %.2f ms, the longest %s %.2f ms (%s); %lu shadows "
+			     @"written back %.2f ms; flushed %.2f ms", self.label ?: @"-", inPlace ? "in place" : "queued", (started - self->_committedUs) / 1e3,
+			     (unsigned long)self->_ops.count, (unsigned long)self->_draws.count, (stepped - started) / 1e3,
+			     [self->_draws containsIndex:slowestAt] ? "draw" : "step", slowest / 1e3, where.dli_sname ?: "?",
+			     (unsigned long)self->_drawnShadows.count, (wroteBack - stepped) / 1e3, (nowUs() - wroteBack) / 1e3);
+		}
 		if (tl)
 			RLOG(@"RDNA4MTL timeline: cb %u submitted at +%.2f ms", cbNumber, (nowUs() - started) / 1e3);
 		void (^scheduledNow)(void) = ^{
