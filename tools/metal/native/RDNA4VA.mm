@@ -324,6 +324,22 @@ uint64_t getContextParameters(uint64_t address) {
 			os_log_error(va_log(), "rdna4va: JPEG context parameter asked: kind 0x%x sub-kind 0x%llx id 0x%x", p.kind, p.sub, p.id);
 			dump("JPEG context parameter value", reinterpret_cast<uint64_t>(p.value), 64);
 		}
+		// AppleVPA's JPEG decoder limits (id 8): {count, up to 16 32-bit values, the largest width at 0x44, height at 0x48}; its scaler's
+		// (id 5): eight doubles, the least and largest input width and height, then the same for the output (docs/jpeg-plan.md,
+		// step 2). The card's JPEG decoder takes 64 to 16384 a side (Mesa's ac_video.c). ponytail: the list's meaning is not known;
+		// a guess of output pixel formats, to see what AppleVPA does next.
+		if (p.kind == 1 && p.sub == 0x400 && p.id == 8 && p.value) {
+			auto *limits = static_cast<uint32_t *>(p.value);
+			const uint32_t formats[] = { fourcc("420f"), fourcc("420v"), fourcc("2vuy"), fourcc("BGRA") };
+			limits[0] = 4;
+			memcpy(limits + 1, formats, sizeof(formats));
+			limits[0x44 / 4] = 16384;
+			limits[0x48 / 4] = 16384;
+		}
+		if (p.kind == 2 && p.sub == 0x800 && p.id == 5 && p.value) {
+			const double scaler[8] = { 16, 16, 16384, 16384, 16, 16, 16384, 16384 };
+			memcpy(p.value, scaler, sizeof(scaler));
+		}
 		if (p.kind == 1 && p.id == 0xb && p.value)
 			*static_cast<TileInfo *>(p.value) = { 16, 16, 65536, 64, 64, 8192, 4352 };
 	}
@@ -528,6 +544,62 @@ uint64_t scheduleCommands(Driver *driver, uint64_t listAddress, uint64_t refcons
 				             *reinterpret_cast<const uint32_t *>(cmd), out ? IOSurfaceGetID(out) : 0, ok ? "decoded" : "not decoded");
 			refcons->refcons[i] = reinterpret_cast<void *>(static_cast<uintptr_t>(++refconSerial));
 			continue;
+		}
+		if (context && (context->sub == 0x400 || context->sub == 0x800)) {   // AppleVPA's JPEG decoder or scaler (step 2 spike): logged, refused
+			static int jpegCommands;
+			if (jpegCommands++ < 6) {
+				os_log_error(va_log(), "rdna4va: JPEG %{public}s command: kind %u, data %p", context->sub == 0x400 ? "decoder" : "scaler",
+				             *reinterpret_cast<const uint32_t *>(cmd), data);
+				dump("JPEG command", reinterpret_cast<uint64_t>(cmd), 0x80);
+				dump("JPEG command data", reinterpret_cast<uint64_t>(data), 0x100);
+				if (data && context->sub == 0x400) {   // what the decoder's data points at, and the bitstream buffer
+					static const struct { uint32_t at; const char *name; } kPointers[] = {
+						{ 0x00, "data[0x00] ->" }, { 0x08, "data[0x08] ->" }, { 0x10, "data[0x10] ->" }, { 0x38, "data[0x38] ->" },
+						{ 0x58, "data[0x58] ->" }, { 0x78, "data[0x78] ->" } };
+					for (const auto &k : kPointers)
+						dump(k.name, readWord(reinterpret_cast<uint64_t>(data) + k.at), 0x100);
+					if (driver && driver->pools[0].count)
+						dump("bitstream buffer", reinterpret_cast<uint64_t>(driver->pools[0].buffers[0]), 0x80);
+				}
+				// Where the IOSurfaces are: words in the data block, and one level below it, whose object has an IOSurface's class pointer
+				// (read with vm_read, so a word that is not a pointer is only skipped).
+				static uint64_t surfaceIsa;
+				if (!surfaceIsa)
+					if (IOSurfaceRef probe = IOSurfaceCreate((__bridge CFDictionaryRef) @{ (id)kIOSurfaceWidth : @16, (id)kIOSurfaceHeight : @16,
+					                                                                       (id)kIOSurfaceBytesPerElement : @4 })) {
+						surfaceIsa = readWord(reinterpret_cast<uint64_t>(probe));
+						CFRelease(probe);
+					}
+				constexpr uint64_t kIsaMask = 0x00007ffffffffff8ull;   // (x86_64's non-pointer isa: the class, without the retain count)
+				auto isSurface = [](uint64_t p) { return p > 0x1000 && surfaceIsa && (readWord(p) & kIsaMask) == (surfaceIsa & kIsaMask); };
+				auto report = [](const char *where, uint32_t at, uint32_t below, uint64_t p) {
+					auto *surface = reinterpret_cast<IOSurfaceRef>(p);
+					const OSType f = IOSurfaceGetPixelFormat(surface);
+					os_log_error(va_log(), "rdna4va: JPEG %{public}s surface at data+0x%x (+0x%x below): id %u, %zux%zu, '%c%c%c%c'", where, at,
+					             below, IOSurfaceGetID(surface), IOSurfaceGetWidth(surface), IOSurfaceGetHeight(surface), char(f >> 24),
+					             char(f >> 16), char(f >> 8), char(f));
+				};
+				// The command's second function (+0x40: kind, sub-kind, engine, context, data at +0x60) is the scaler that follows the decoder.
+				const uint64_t scalerData = readWord(reinterpret_cast<uint64_t>(cmd) + 0x60);
+				for (int pass = 0; pass < 2; pass++)
+				for (uint32_t at = 0; at < 0x100; at += 8) {
+					const char *where = pass ? "scaler" : "decoder";
+					const uint64_t base = pass ? scalerData : reinterpret_cast<uint64_t>(data);
+					if (!base)
+						break;
+					const uint64_t w = readWord(base + at);
+					if (isSurface(w)) {
+						report(where, at, 0, w);
+						continue;
+					}
+					for (uint32_t below = 0; w > 0x1000 && below < 0x100; below += 8) {
+						const uint64_t v = readWord(w + below);
+						if (isSurface(v))
+							report(where, at, below, v);
+					}
+				}
+			}
+			return 1;   // (not decoded: refused, so AppleVPA falls back to the CPU instead of handing out an unwritten picture)
 		}
 		if (context && context->sub == vp9.sub) {   // VP9: decode data {+0 the frame, +8 its size, +0x1250 the output surface}
 			const uint8_t *frame = data ? *reinterpret_cast<const uint8_t *const *>(data) : nullptr;

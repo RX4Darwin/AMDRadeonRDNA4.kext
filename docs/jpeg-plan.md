@@ -360,6 +360,32 @@ Not built towards until 2026-12-01: Sunneva's decision (2026-11-29: step 2 is in
   - So the next round can answer both: id 8 with 16384 x 16384 (the card's JPEG limits, Mesa's `ac_video.c`) and a list
     to guess at; id 5 with 64 to 16384 in and out. Then AppleVPA should get to `ScheduleAVDCommands`, where its command
     format, Intel's or something higher-level, decides gate 3's size.
+- **Third round, 2026-12-01 11:45** (Sunneva's OK; one boot with `rdna4-vpanub=1` and the preference, spike bundles swapped in
+  during it; afterwards both removed and the verified bundle, d2ad92e, back). Our driver answered id 8 with four pixel
+  formats (`420f`, `420v`, `2vuy`, `BGRA`, a guess) and 16384 x 16384, and id 5 with 16 to 16384 in and out. **AppleVPA then went
+  all the way**, on the 4K JPEG through `iiodecode`:
+  1. `AllocateBitstreamBufferPool`: one 2 MiB `rawb` buffer;
+  2. `ScheduleAVDCommands` with **one command carrying two functions**: the JPEG decoder (kind 1, `0x400`) and the scaler
+     (kind 2, `0x800`, at command `+0x40`), each with its context and data pointer;
+  3. `QueryAVDCommandStatus`, then teardown.
+
+  What the command carries:
+  - **The bitstream buffer holds the whole JPEG file**, `ffd8 ffe0 … JFIF`, byte for byte the same as `s420-4k.jpg`. That is
+    the form our parser (`RDNA4JPEG.cpp`) and the card's decoder already take.
+  - **The decoder's output is an IOSurface reached through its data `+0x0`**: 3840 x 2160, `420f`, the format our JPEG
+    decoder writes. Found by scanning the data, and one level below it, for objects of IOSurface's class.
+  - The decoder's data block also holds AppleVPA's own objects (three records of pointer, element size and count: 3 of 12
+    bytes, 12 of 24 and 1 of 18, likely its parsed header). Nothing in it looked like hardware commands.
+  - No IOSurface in the scaler's data. At full size ImageIO's 32-bit image probably comes from the decoder's `420f` surface
+    (not confirmed); the scaler is likely for smaller outputs such as thumbnails.
+
+  **So gate 3 is glue, not a new decoder:** take the JPEG file from the bitstream buffer, parse it (`jpeg::parse`), decode it on
+  the card into the given `420f` IOSurface (what `RDNA4JpegDecoder.mm` does for VideoToolbox), report the command done; and
+  later the scaler, a resize into a second surface. Still to find: the file's length (the buffer is 2 MiB), the scaler's
+  surfaces and its use, and what the id 8 list really holds. Unchanged: AppleVPA's platform check (the preference, per user;
+  sandboxed apps not checked) and the fake `IGPU@2`. On a successful command with nothing decoded ImageIO handed out an
+  unwritten picture, so the driver now refuses JPEG commands until it decodes them: AppleVPA then gives up and ImageIO
+  decodes on the CPU (233 ms for the 4K image; its pixels were not compared).
 
 Tools: `userspace/video/iiodecode.m` (an image through ImageIO, the driver's decoders registered first if asked);
 AppleVPA's strings and disassembly from the Tahoe dyld cache (`Build/dsc-tahoe-26.6.2`, `ipsw dyld extract ... AppleVPA`;
