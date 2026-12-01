@@ -54,6 +54,7 @@
 #import <Foundation/Foundation.h>
 #import <IOKit/IOKitLib.h>
 #import <IOSurface/IOSurface.h>
+#import <CoreVideo/CoreVideo.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <MetalFX/MetalFX.h>   // (its types; the classes are found by name, MetalFX is not linked)
 #import <Metal/Metal.h>
@@ -6484,6 +6485,73 @@ static bool glServerSurface(GLSurface &g)
 	return true;
 }
 
+// A GL app's display link kept running between its frames. Qt stops a screen's link once it delivered every update requested and
+// starts it at the next request; started later than half a frame after a vertical blank, CoreVideo's link skips the next one. Mixxx
+// requests each frame's update about 13 ms after the blank, so Qt delivered every other one: its frames were timed by a 30 Hz signal
+// and its waveforms stuttered (2026-11-30). A stop is done 50 ms later, unless the app asked for the link again since (a start, or
+// whether it runs: what Qt asks before it starts one); the app's own images only, not the system's. RDNA4_DLKEEP=0: as Qt does it.
+static std::atomic<uint64_t> gLinkAsked;
+static CVReturn (*gRealLinkStart)(CVDisplayLinkRef), (*gRealLinkStop)(CVDisplayLinkRef);
+static Boolean (*gRealLinkRunning)(CVDisplayLinkRef);
+
+static CVReturn keptLinkStart(CVDisplayLinkRef link)
+{
+	gLinkAsked++;
+
+	return gRealLinkRunning(link) ? kCVReturnSuccess : gRealLinkStart(link);
+}
+
+static Boolean keptLinkRunning(CVDisplayLinkRef link)
+{
+	gLinkAsked++;
+
+	return gRealLinkRunning(link);
+}
+
+static CVReturn keptLinkStop(CVDisplayLinkRef link)
+{
+	const uint64_t asked = gLinkAsked.load();
+
+	CVDisplayLinkRetain(link);
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+		if (gLinkAsked.load() == asked)
+			gRealLinkStop(link);
+		CVDisplayLinkRelease(link);
+	});
+
+	return kCVReturnSuccess;
+}
+
+static bool keepDisplayLinks(void)
+{
+	static const BOOL on = !getenv("RDNA4_DLKEEP") || atoi(getenv("RDNA4_DLKEEP"));
+	bool kept = false;
+
+	if (!on)
+		return false;
+
+	for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+		const char *n = _dyld_get_image_name(i);
+		const auto *image = (const struct mach_header_64 *)_dyld_get_image_header(i);
+		void *start = nullptr, *stop = nullptr, *running = nullptr;
+
+		if (!strncmp(n, "/System/", 8) || !strncmp(n, "/usr/lib/", 9) || strstr(n, "AMDRadeonRDNA4"))
+			continue;
+
+		// all three or none: a stop kept for a start that is not seen would never be done
+		if (rebindImport(image, "CVDisplayLinkStart", (void *)keptLinkStart, &start) &&
+		    rebindImport(image, "CVDisplayLinkStop", (void *)keptLinkStop, &stop) &&
+		    rebindImport(image, "CVDisplayLinkIsRunning", (void *)keptLinkRunning, &running)) {
+			gRealLinkStart = (CVReturn (*)(CVDisplayLinkRef))start;
+			gRealLinkStop = (CVReturn (*)(CVDisplayLinkRef))stop;
+			gRealLinkRunning = (Boolean (*)(CVDisplayLinkRef))running;
+			kept = true;
+		}
+	}
+
+	return kept;
+}
+
 static void glSurfacesInstall(void)
 {
 	static std::mutex lock;
@@ -6520,8 +6588,10 @@ static void glSurfacesInstall(void)
 		if (strstr(_dyld_get_image_name(i), "/AppKit.framework/Versions/C/AppKit"))
 			asked = rebindImport((const struct mach_header_64 *)_dyld_get_image_header(i), "CGSGetSurfaceBinding", (void *)glSurfaceBinding, (void **)&gRealSurfaceBinding) &&
 			        rebindImport((const struct mach_header_64 *)_dyld_get_image_header(i), "CGSGetSurfaceOpacity", (void *)glSurfaceOpacity, (void **)&gRealSurfaceOpacity);
-	RLOG(@"RDNA4MTL: GL window surfaces in this process: %@%@%@", ok ? @"ours" : @"NOT redirected (SkyLight's imports not found)",
-	     bind ? @", their bindings followed" : @"", asked ? @", their bindings and opacity asked for 4 times a second" : @"");
+	const bool links = keepDisplayLinks();
+	RLOG(@"RDNA4MTL: GL window surfaces in this process: %@%@%@%@", ok ? @"ours" : @"NOT redirected (SkyLight's imports not found)",
+	     bind ? @", their bindings followed" : @"", asked ? @", their bindings and opacity asked for 4 times a second" : @"",
+	     links ? @", its display links kept between frames" : @"");
 }
 
 // A GL window's drawable: the IOSurfaces of the surface with its id (setDrawableSurface)
