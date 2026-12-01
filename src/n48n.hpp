@@ -153,6 +153,7 @@ private:
 	Job      jobs[N48N_FENCE_SLOTS] {};
 	uint32_t jobCount { 0 };
 	uint32_t jpegWords[kJpegMaxIbDwords] {};   // the JPEG command buffer being submitted, as checked
+	uint32_t jpegRun[kJpegMaxIbDwords] {};     // its copy that runs, with longer waits (jpegLengthenWaits)
 	// The display: taken or not, the plane's shape when it was taken, and the buffers registered to be shown.
 	struct Slot { uint64_t address, latchedFrame; uint32_t handle, presents; bool used; };
 	bool     scanAcquired { false };

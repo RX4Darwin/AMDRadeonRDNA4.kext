@@ -25,7 +25,9 @@ otherwise). The newest version is on top. How versions and branches work is in `
   ImageIO's hardware JPEG path on Intel Macs (AppleVPA) and what a driver would need to serve it are written up there.
   Command buffers on the JPEG queue may no longer write the block's fence command and its data (`GPCOM_CMD`/`DATA0`/`DATA1`),
   with which a client could have made the block write a word into the kext's memory; Mesa's decode command never writes
-  them (host-tested). `rdna4-jpegprobe=1` runs a boot test for when a JPEG job is really done (not yet run on the card).
+  them (host-tested). `rdna4-jpegprobe=1` runs a boot test for when a JPEG job is really done; on the card it showed that
+  this block's register waits give up after their timer (9.6 ms at most), so the kext now runs each JPEG command buffer
+  with the longest timer and every wait repeated (host-tested; no decode run on the card yet).
 
 - The card's name (`model` in the I/O Registry) is published as bytes, as Apple's drivers and the firmware publish it,
   not as text: apps that read it as data got no GPU name. On the rig: `ioreg` shows `<"AMD Radeon RX 9070 XT">`, System

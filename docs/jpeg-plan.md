@@ -176,14 +176,16 @@ memory. Mesa's command never writes them, so `jpegPacketsValid` refuses them now
 - **C: inconclusive.** `OUTBUF_WPTR` read 0 already, so writing 0 showed nothing. The probe now writes 1, then 0.
 - The desktop came up after the probe (WindowServer running); the boot-arg was removed again afterwards.
 
-**Revised design (not built):** the kext makes the IB's own waits long enough. In its copy of the client's command
-buffer it sets every `JRBC_IB_COND_RD_TIMER` (0x408e) write to `0x00ffffff` (9.6 ms, measured). It also repeats each
-type-3 wait as often as the 256-dword limit allows (Mesa's command is at most 128 dwords, so about 30 repeats, about
-0.3 s per wait). A wait that is met passes at once, so the repeats cost nothing once the picture is done. Open, and to be
-checked with one real decode before the DECODE_DONE poll can go:
+**Revised design, built 2026-12-01 (host-tested, not run on the card):** the kext makes the IB's own waits long enough.
+`jpegLengthenWaits` (`src/n48n.cpp`) makes the copy of the client's command buffer that runs. It sets every
+`JRBC_IB_COND_RD_TIMER` (0x408e) write to `0x00ffffff` (9.6 ms, measured) and repeats each type-3 wait as often as the
+256-dword limit allows. Mesa's decode command has 4 waits in about 72 dwords, so each wait is repeated 24 times, about
+0.23 s. A wait that is met passes at once, so the repeats cost nothing once the picture is done. The kext's DECODE_DONE
+poll stays behind it until a real decode shows it is not needed. Host test: `test/atomdump.cpp` "the JPEG queue"; it
+fails without the repeats. Open, and to be checked with one real decode:
 - whether `OUTBUF_WPTR` bit 0 is cleared by the job's own start (the logs show 1 left from the previous job), else
   repeated waits on it pass at once just as before; probe C tells whether the CPU can clear it instead;
-- how long the largest pictures (up to 16384x16384) take, against 30 x 9.6 ms.
+- how long the largest pictures (up to 16384x16384) take, against 24 x 9.6 ms.
 
 The plan's rule stands: no client JPEG test on the rig until a reliable completion is in, and then only with Sunneva's OK.
 

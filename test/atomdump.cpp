@@ -2775,8 +2775,14 @@ static int testN48N() {
 		const bool reported = c.call(N48N_SEL_QUERYINFO, nullptr, 0, nullptr, 0, nullptr, &jiN, &ji, &jiSize) == N48N::kSuccess &&
 		                      (ji.flags & N48N_INFO_JPEG);
 		jpeg.ib[0].ib_bytes = 32;
-		const bool copied = submit(jpeg) == N48N::kSuccess && host.lastQueue == N48N::kQueueJpeg && host.lastIbs[0].dwords == 8 &&
-		                    host.lastWords[1] == 0xdeadbeef && host.lastWords[4] == 0x33004003;
+		bool copied = submit(jpeg) == N48N::kSuccess && host.lastQueue == N48N::kQueueJpeg && host.lastIbs[0].dwords == 256 &&
+		              host.lastWords[1] == 0xdeadbeef && host.lastWords[254] == 0x60000000;
+		// The copy that runs (jpegLengthenWaits): the wait timer at its longest, the one wait repeated to fill 256 dwords.
+		put({ 0x408e, 0x01400200, 0x4043, 0xdeadbeef, 0x33004003, 0x2, 0x60000000, 0 });
+		copied &= submit(jpeg) == N48N::kSuccess && host.lastIbs[0].dwords == 256 && host.lastWords[1] == 0x00ffffff &&
+		          host.lastWords[3] == 0xdeadbeef && host.lastWords[254] == 0x60000000;
+		for (uint32_t k = 0; k < 125; k++)
+			copied &= host.lastWords[4 + 2 * k] == 0x33004003 && host.lastWords[5 + 2 * k] == 0x2;
 		bool checks = true;
 		for (uint32_t bad : { 0x1bfffu, 0x01004043u, 0x00004120u, 0x00044043u, 0x30004043u, 0x00003fffu, 0x000041c3u, 0x000040a6u, 0x000040a4u,
 		                      0x000040abu, 0x000040b6u, 0x00004089u, 0x0000410eu,
