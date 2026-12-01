@@ -227,7 +227,9 @@ poll can go (or stay as a cheap second check). Not run: the 1080p movie, two pro
   byte the same as a single run.
 - No resets, no lost work, no busy failures; WindowServer up throughout.
 
-Step 1's decoder side is done on the card. Left: the DECODE_DONE poll goes or stays as a second check.
+Step 1's decoder side is done on the card. The DECODE_DONE poll is gone (2026-12-01, after the run without it above): a
+JPEG job is done when its fence is in, and `rdna4-jpegdonepoll` with it. The kext still logs how long the fence took for the
+first six client jobs of a boot (`jpeg: job N fenced (seen ... us after its doorbell)`).
 
 **The front end in the tree, 2026-12-01 11:00:** the parked patches went in by hand (the AV1 and encoder work had changed
 `RDNA4VTDecoder.mm`, `RDNA4VA.mm` and `build.sh` since). Only AV1 joins VideoToolbox's first lookup in a process: a first JPEG

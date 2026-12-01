@@ -42,7 +42,6 @@ constexpr uint32_t kOno1On = 1u << 4, kOno1Off = 2u << 4, kOno1Status = 1u << 2;
 constexpr uint32_t kCgcDecMode = 0x10000, kCgcEncMode = 0x1000000;           // JPEG_CGC_CTRL JPEG0_DEC_MODE, JPEG_ENC_MODE
 constexpr uint32_t kCgcGateAll = 0x1 | 0x100 | 0x200 | 0x400;                // JPEG_CGC_GATE JPEG0_DEC, JPEG_ENC, JMCIF, JRBBM
 constexpr uint32_t kJmiSoftReset = 0x1, kSysIntDjrbc0 = 0x100;
-constexpr uint32_t kDecodeDone = 0x2;                                         // UVD_JPEG_TIER_STATUS DECODE_DONE
 constexpr uint32_t kSmuPowerUpJpeg = 0x2c, kSmuPowerDownJpeg = 0x2d;           // PPSMC_MSG_PowerUpJpeg, _PowerDownJpeg (smu_v14_0_2_ppsmc.h)
 constexpr uint32_t kDoorbell = (0x188u << 1) + 1;                             // (AMDGPU_NAVI10_DOORBELL64_VCN0_1 << 1) + 1
 constexpr uint32_t kDbEn = 0x40000000;                                        // VCN_JPEG_DB_CTRL EN
@@ -61,29 +60,20 @@ constexpr uint32_t kNop = 0x60000000;               // PACKETJ type 6
 constexpr uint32_t kRingDw = 1024, kRingMask = kRingDw - 1, kAlignDw = 16;   // amdgpu_ring_init(512) x 2 submissions; align_mask 0xf
 } // namespace
 
-// Whether the ring has run every job and the decoder has finished the last client job's picture. The ring cannot tell:
-// its fence comes as soon as the command buffer has been read, as no conditional wait (PACKETJ type 3) in a command buffer
-// blocks on this block (card, 2026-11-29: a wait that is never met passes at once, with any timer value), so
-// the picture is still being written when the fence lands and the next job's soft reset would cut it short. So the CPU
-// reads UVD_JPEG_TIER_STATUS, and one decode runs at a time. ponytail: not reliable yet. A soft reset from the CPU does
-// not clear DECODE_DONE, and whether a job's own packets clear it before its fence lands varied between boots: some
-// pictures were read back before they were written (card, 2026-11-29, docs/jpeg-plan.md). A completion the CPU can trust
-// (a status the decoder writes to memory, or the JPEG interrupt) is the next step.
+// Whether the ring has run every job, the last one's picture included. The copy of a command buffer that runs waits, with
+// the longest timer and each wait repeated, until its picture is written (N48N's jpegLengthenWaits), so a job's fence comes
+// after its picture: card, 2026-12-01, the 4K job's fence 20.9 ms after its doorbell and every picture right without any
+// other check (docs/jpeg-plan.md). One job at a time: the kext keeps one copy of a command buffer.
 bool RDNA4Compute::jpegIdle() {
 	if (*poolDw(kJpegOffset + kJpegFence) != jpegSerial)
 		return false;
-	if (jpegDecoding) {
-		const uint32_t tier = rd(kHwVcn, TierStatus);
-		if (jpegTierLogged < 6) {
-			jpegTierLogged++;
-			uint64_t now = 0;
-			absolutetime_to_nanoseconds(mach_absolute_time(), &now);
-			JLOG("job %u fenced (seen %llu us after its doorbell), TIER_STATUS 0x%08x", jpegSerial, (now - jpegSubmitNs) / 1000, tier);
-		}
-		if (jpegDonePoll && (tier == kBad || !(tier & kDecodeDone)))
-			return false;
-		jpegDecoding = false;
+	if (jpegDecoding && jpegFenceLogged < 6) {   // (the first client jobs of a boot: how long the fence took)
+		jpegFenceLogged++;
+		uint64_t now = 0;
+		absolutetime_to_nanoseconds(mach_absolute_time(), &now);
+		JLOG("job %u fenced (seen %llu us after its doorbell)", jpegSerial, (now - jpegSubmitNs) / 1000);
 	}
+	jpegDecoding = false;
 	return true;
 }
 
@@ -97,13 +87,13 @@ uint32_t RDNA4Compute::jpegSubmit(uint32_t vmid, const uint32_t *words, uint32_t
 	if (!dwords || dwords > kJpegIbMaxDw || vmid > 15)
 		return N48N::kBadArgument;
 	if (!jpegIdle()) {   // (one job at a time, jpegIdle)
-		// A picture still not done 3 s after its job went on (a decoder that met an error stops without DECODE_DONE, card
-		// 2026-11-29) is given up even if its client is not waiting for it: the block is reset.
+		// A job still not fenced 3 s after it went on (its waits end by themselves, so the ring itself is stuck) is given up
+		// even if its client is not waiting for it: the block is reset.
 		uint64_t now = 0;
 		absolutetime_to_nanoseconds(mach_absolute_time(), &now);
 		if (now - jpegSubmitNs < 3000000000ull)
 			return N48N::kBusy;
-		jpegReset("a picture not done in 3 s");
+		jpegReset("a job not fenced in 3 s");
 		if (!jpegReady)
 			return N48N::kNotResponding;
 	}
@@ -249,10 +239,6 @@ void RDNA4Compute::stageJpeg() {
 	JLOG("IB test: %s (fence %u after %u us; pitch 0x%08x after the CPU's 0x%08x, rptr 0x%x wptr 0x%x, JRBC_STATUS 0x%08x)", ok ? "PASS" : "FAIL",
 	     *poolDw(kJpegOffset + kJpegFence), waited, r(Pitch), cpuWrite, r(RbRptr), jpegWp, r(Status));
 	jpegReady = ok;
-	uint32_t poll = 1;
-	jpegDonePoll = !Trial::bootArg("rdna4-jpegdonepoll", poll) || poll;
-	if (!jpegDonePoll)
-		JLOG("DECODE_DONE not read: a job is done when its fence is in (rdna4-jpegdonepoll=0)");
 	uint32_t probe = 0;
 	if (ok && Trial::bootArg("rdna4-jpegprobe", probe) && probe)
 		jpegProbe();

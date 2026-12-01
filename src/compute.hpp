@@ -328,10 +328,9 @@ private:
 	bool jpegStart();
 	void jpegReset(const char *why);   // a job that did not finish: the block stopped and started again
 	bool     jpegReady { false };
-	uint32_t jpegWp { 0 }, jpegSerial { 0 }, jpegLogged { 0 }, jpegTierLogged { 0 };
+	uint32_t jpegWp { 0 }, jpegSerial { 0 }, jpegLogged { 0 }, jpegFenceLogged { 0 };
 	uint64_t jpegSubmitNs { 0 };      // when the last job went on the ring
-	bool     jpegDecoding { false };   // the last job is a client's, its picture not known to be done
-	bool     jpegDonePoll { true };    // DECODE_DONE read too, not only the fence (rdna4-jpegdonepoll=0: the fence alone)
+	bool     jpegDecoding { false };   // the last job is a client's, not yet seen fenced
 	bool     jpegIdle();
 	uint32_t jpegSubmit(uint32_t vmid, const uint32_t *words, uint32_t dwords, uint64_t fenceMc, uint32_t sequence);
 	static void dmubWrite(void *ctx, uint32_t reg, uint32_t value);
