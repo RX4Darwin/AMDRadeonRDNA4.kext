@@ -210,6 +210,15 @@ lost work; WindowServer stayed up and the Vulkan sessions opened and closed. The
 once were not run: comparing that movie means fetching about 900 MB. The DECODE_DONE poll is still in force, so dropping it
 needs a run without it. The fence time is still not logged.
 
+**Without the DECODE_DONE poll, 2026-12-01 10:27** (kext `v0.5.0-test3-76-gaf04ef4f`, `rdna4-jpegdonepoll=0` for that
+boot only; log `boot-20261201-102611.log`; Sunneva's OK). The kext counted a job done as soon as its fence was in. The
+same 12 stills (now with the 4K one) and all 30 movie frames are **within ±1 of ffmpeg, byte for byte the same as with
+the poll**. The two images that must be declined were. **The fence now comes after the picture:** the 4K job's fence was
+seen 20.9 ms after its doorbell, about the decode time (the plain IB test fences in 10 us). The 720p jobs took 1.0 to
+5.2 ms (each an upper bound: when the next look saw it). DECODE_DONE was set at every one of those looks. No resets, no
+lost work; WindowServer up. So the long, repeated waits are what makes a job's fence mean its picture is written. The
+poll can go (or stay as a cheap second check). Not run: the 1080p movie, two processes at once.
+
 The plan's rule stands: no client JPEG test on the rig until a reliable completion is in, and then only with Sunneva's OK.
 
 ## Step 2: ImageIO (Preview, Photos, Finder, Safari): read 2026-11-29, Tahoe 26.6.2
