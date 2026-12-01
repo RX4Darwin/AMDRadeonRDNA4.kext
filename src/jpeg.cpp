@@ -263,7 +263,7 @@ void RDNA4Compute::stageJpeg() {
 //     to the pitch. JRBC_STATUS before the job, and at the fence: the IB's remaining size, buffer status, the pitch;
 //     then when (if) the marker lands.
 //  B. Does GPCOM_CMD 8 from inside an IB write GPCOM_DATA0 to the IB's write address (LMI_JRBC_IB_MEM_WR_64BIT_BAR)?
-//  C. Can the CPU clear UVD_JPEG_OUTBUF_WPTR (0 written, read back)?
+//  C. Can the CPU write UVD_JPEG_OUTBUF_WPTR (1, then 0, each read back)?
 void RDNA4Compute::jpegProbe() {
 	auto r = [&](const Reg &g) { return rd(kHwVcn, g); };
 	auto w = [&](const Reg &g, uint32_t v) { wr(kHwVcn, g, v); };
@@ -300,7 +300,7 @@ void RDNA4Compute::jpegProbe() {
 		     later == kMarker ? "written" : "NOT written", ms, r(IbSizeUpdate), r(IbBufStatus), r(Status), later);
 		const char *verdict = "the IB never finished";
 		if (pitch == kMarker)
-			verdict = "the IB was done at the fence: its wait did not hold";
+			verdict = "the ring waited for the IB, whose wait gave up when its timer ran out (the fence's time above)";
 		else if (later == kMarker)
 			verdict = "the ring fenced while the IB still waited (the IB's wait holds, the ring's does not)";
 		JLOG("probe A: %s", verdict);
@@ -331,10 +331,12 @@ void RDNA4Compute::jpegProbe() {
 
 	// C.
 	const uint32_t was = r(OutbufWptr);
+	w(OutbufWptr, 1);
+	const uint32_t one = r(OutbufWptr);
 	w(OutbufWptr, 0);
-	const uint32_t cleared = r(OutbufWptr);
+	const uint32_t zero = r(OutbufWptr);
 	w(OutbufWptr, was);
-	JLOG("probe C: OUTBUF_WPTR 0x%08x, 0x%08x after the CPU wrote 0 (%s), 0x%08x put back", was, cleared,
-	     cleared == 0 ? "writable" : "not writable", r(OutbufWptr));
+	JLOG("probe C: OUTBUF_WPTR 0x%08x; 0x%08x after the CPU wrote 1, 0x%08x after 0 (%s); 0x%08x put back", was, one, zero,
+	     one == 1 && zero == 0 ? "writable" : "not writable", r(OutbufWptr));
 	jpegReset("probe done");
 }

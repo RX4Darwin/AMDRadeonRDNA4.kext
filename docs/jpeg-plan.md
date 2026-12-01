@@ -108,7 +108,7 @@ Sources: Linux `jpeg_v5_0_0.c` and `jpeg_v4_0_3.c` (whose ring packets 5.0.0 use
   3. on the ring, right after TYPE2 starts the IB: `JRBC_STATUS.IB_JOB_DONE` (bit 1) set. Only then the fence.
 
   A fence before the picture means one of these did not hold on the card.
-- **Which one: probably the ring's wait (3), from our own logs; not proven.** TYPE2 hands the IB to its own fetcher (the
+- **Which one: the ring's wait (3), I thought from our own logs. The probe boot showed otherwise (below).** TYPE2 hands the IB to its own fetcher (the
   block has separate `JRBC_RB_BUF_STATUS` and `JRBC_IB_BUF_STATUS`, and `JRBC_IB_SIZE_UPDATE.REMAIN_IB_SIZE`). The ring
   goes on, and its wait (3) is what holds it back until the IB is done. Before every client job on 2026-11-29 the kext logged
   `JRBC_STATUS` 0x00000403 (RB_JOB_DONE, IB_JOB_DONE, RB_TRAP_STATUS): **IB_JOB_DONE from the previous IB was still set**.
@@ -159,7 +159,33 @@ Writing that probe showed a hole: client command buffers could write `GPCOM_CMD`
 (0x404e..0x404f), which makes the block write a word to the ring's or the IB's write address, both in the kext's own
 memory. Mesa's command never writes them, so `jpegPacketsValid` refuses them now (host test: `test/atomdump.cpp`).
 
-The plan's rule stands: no client JPEG test on the rig until 2 or 3 is in, and then only with Sunneva's OK.
+**Probe boot, 2026-12-01 09:53** (kext `v0.5.0-test3-71-g9e7e0345`, `rdna4-jpegprobe=1` for that boot only; log
+`boot-20261201-095310.log`):
+- **A: the ring does wait for its IB; the IB's wait gives up when its timer runs out.** The plain IB test fences after
+  10 us. The IB with the never-met wait (timer `0x00ffffff`: 65535 retries, interval 0xff, no continuous poll) fenced after
+  **9640 us**, and the marker after the wait was already in the pitch at the fence. `IB_SIZE_UPDATE` read 0, and
+  `JRBC_STATUS` stayed 0x403, with no `IB_COND_REG_RD_TIMEOUT`. So the stale-IB_JOB_DONE idea above is wrong. A wait
+  that is not met ends after its retries x interval, without a sign, and the IB goes on.
+
+  With the 2026-11-29 result (`0x01ffffff`, continuous poll on, the whole decode call in 0.02 s), `CONTINUOUS_POLL_EN`
+  does not keep a wait going on this block: no wait lasts longer than its timer. Mesa's `0x01400200` (512 x 64) is 1/510
+  of `0x00ffffff`, so about 19 us if it scales linearly (not measured). That is far short of a picture's ~20 ms, so Mesa's
+  end-of-decode waits give up and the fence comes early. (The probe's log line said "its wait did not hold"; that wording
+  was wrong and is fixed.)
+- **B: `GPCOM_CMD` 8 inside an IB wrote nothing** to the IB's write address in 100 ms. The IB-fence form of 2 is out.
+- **C: inconclusive.** `OUTBUF_WPTR` read 0 already, so writing 0 showed nothing. The probe now writes 1, then 0.
+- The desktop came up after the probe (WindowServer running); the boot-arg was removed again afterwards.
+
+**Revised design (not built):** the kext makes the IB's own waits long enough. In its copy of the client's command
+buffer it sets every `JRBC_IB_COND_RD_TIMER` (0x408e) write to `0x00ffffff` (9.6 ms, measured). It also repeats each
+type-3 wait as often as the 256-dword limit allows (Mesa's command is at most 128 dwords, so about 30 repeats, about
+0.3 s per wait). A wait that is met passes at once, so the repeats cost nothing once the picture is done. Open, and to be
+checked with one real decode before the DECODE_DONE poll can go:
+- whether `OUTBUF_WPTR` bit 0 is cleared by the job's own start (the logs show 1 left from the previous job), else
+  repeated waits on it pass at once just as before; probe C tells whether the CPU can clear it instead;
+- how long the largest pictures (up to 16384x16384) take, against 30 x 9.6 ms.
+
+The plan's rule stands: no client JPEG test on the rig until a reliable completion is in, and then only with Sunneva's OK.
 
 ## Step 2: ImageIO (Preview, Photos, Finder, Safari): read 2026-11-29, Tahoe 26.6.2
 
