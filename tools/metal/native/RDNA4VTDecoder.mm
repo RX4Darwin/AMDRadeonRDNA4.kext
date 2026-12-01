@@ -38,13 +38,15 @@ struct CMBaseClass {
 	Boolean (*equal)(CMBaseObjectRef, CMBaseObjectRef);
 	OSStatus (*invalidate)(CMBaseObjectRef);
 	void (*finalize)(CMBaseObjectRef);
-	CFStringRef (*copyFormattingDesc)(CMBaseObjectRef, CFDictionaryRef);
-	CFStringRef (*copyDebugDesc)(CMBaseObjectRef);
+	CFStringRef (*copyDebugDesc)(CMBaseObjectRef);   // (+0x24; copyProperty +0x2c, setProperty +0x34, as VideoToolbox calls them)
 	OSStatus (*copyProperty)(CMBaseObjectRef, CFStringRef, CFAllocatorRef, void *);
 	OSStatus (*setProperty)(CMBaseObjectRef, CFStringRef, CFTypeRef);
 	OSStatus (*notificationBarrier)(CMBaseObjectRef);
 	const void *reserved[2];
 };
+// (Until 2026-12-01 a copyFormattingDesc slot sat before copyDebugDesc, so VideoToolbox's property queries reached
+// copyDebugDesc and every session answered "not hardware"; read from VTDecompressionSessionCopyProperty, Tahoe 26.6.2.)
+static_assert(offsetof(CMBaseClass, copyProperty) == 0x2c && offsetof(CMBaseClass, setProperty) == 0x34, "VideoToolbox's offsets");
 struct VTVideoDecoderClass {
 	uint32_t version;
 	OSStatus (*startSession)(VTVideoDecoderRef, VTVideoDecoderSession, CMVideoFormatDescriptionRef);
@@ -588,7 +590,7 @@ struct alignas(8) Classes {
 static_assert(offsetof(Classes, base) % 8 == 4 && offsetof(Classes, decoder) % 8 == 4, "the classes' pointers 8-aligned");
 const Classes kClasses = {
 	0,
-	{ 1, sizeof(Decoder *), nullptr, invalidate, finalize, nullptr, copyDebugDesc, copyProperty, nullptr, nullptr, {} },
+	{ 1, sizeof(Decoder *), nullptr, invalidate, finalize, copyDebugDesc, copyProperty, nullptr, nullptr, {} },
 	0,
 	{ 1, startSession, decodeFrame, copySupportedPropertyDictionary, nullptr, nullptr, canAcceptFormatDescription, finishDelayedFrames, {} },
 };

@@ -246,8 +246,16 @@ Finder came up, and Vulkan clients opened. Every process that made a Metal devic
 in <process>: H.264 0, AV1 0, JPEG 0` (0 = registered). vtdecode built from the tree, with a Metal device made first and no
 plug-in loaded by hand, decoded `s420.jpg`, `s422.jpg` and `mjpeg420.mov` on the card through that registration (14 new
 kext JPEG lines), byte for byte the same as the verified runs. VideoToolbox's session answers "hardware decoder: no" for
-these, and for AV1 as well, which also decodes on the card. The plug-in answers yes, so the session property does not reach
-it for any codec; not looked into.
+these, and for AV1 as well, which also decodes on the card.
+
+**"hardware decoder: no", fixed 2026-12-01.** VideoToolbox never called the plug-in's `copyProperty`, though it read the
+plug-in's supported-property list four times per session. `VTDecompressionSessionCopyProperty` (Tahoe 26.6.2) passes
+other keys to the decoder through its base class at offset `0x2c`, and `setProperty` at `0x34`. The plug-in's `CMBaseClass`
+had an extra `copyFormattingDesc` slot before `copyDebugDesc`, so `0x2c` was `copyDebugDesc`: a debug build logged that
+slot being called with the key as its second argument. Its CFString pointer came back as the error code, so every session
+of every codec answered "not hardware". Without that slot, staged on the rig: `s420.jpg`, `mjpeg420.mov` and `clip-av1.mp4`
+all report "hardware decoder: yes". The JPEG outputs are the same byte for byte as before, and the AV1 frames the same as its
+software reference. A `static_assert` now pins both offsets.
 
 The plan's rule stands: no client JPEG test on the rig until a reliable completion is in, and then only with Sunneva's OK.
 
