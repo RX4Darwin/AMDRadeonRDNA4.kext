@@ -787,6 +787,7 @@ static void bcBlock(const uint8_t *b, uint32_t bytes, bool explicitAlpha, uint8_
 - (void)descriptor:(uint32_t[8])t;          // its T# for shaders (level 0)
 - (void)descriptor:(uint32_t[8])t level:(NSUInteger)level;   // level `level` as an image of its own (explicit-LOD sampling)
 - (void)refresh;                            // an IOSurface's copy for the GPU made current (rows not 128-byte multiples)
+- (BOOL)refreshOnCard:(RDNA4MTLDevice *)device;   // (work queue) the same by the card, before the next draw; NO: refresh is due
 // The GPU drew into its copy (a shadowed render target): refresh leaves the copy alone until writeBack puts it into the surface (after the
 // command buffer's draws). Before, the draws stayed in the copy and the next refresh put the surface's old pixels over them: WindowServer's
 // menu titles strip on the 4K display (3752x60, 15040 bytes a row) read all zeros, its app menus never showed (2026-11-20).
@@ -1252,6 +1253,36 @@ static char gCopyKey;
 		memcpy(self.bytes + y * _rowBytes, _surfaceRows + y * _surfaceRowBytes, _width * self.bpp);
 	statAdd(kStatShadowBytes, _height * _width * self.bpp);
 	statAdd(kStatShadowUs, nowUs() - t0);
+}
+
+// An IOSurface's rows copied into its copy by the card, on the gfx ring before the draw that samples it: by the CPU it was 1 to 1.3 s of
+// WindowServer's work queue in 5 s while a window was dragged (5 to 7 GB, the window's surface copied for each display it was on), ahead of
+// the frame's draws, and Mixxx's frames came late (2026-12-01). RDNA4_REFRESHONCARD=0: by the CPU as before.
+- (BOOL)refreshOnCard:(RDNA4MTLDevice *)device
+{
+	static const BOOL on = !getenv("RDNA4_REFRESHONCARD") || atoi(getenv("RDNA4_REFRESHONCARD"));
+	RDNA4MTLTexture *r = self.root;
+	const uint64_t rowBytes = _width * self.bpp;
+
+	if (!_surfaceRows || r->_shadowAhead)
+		return YES;
+
+	if (!on || !_surface || IOSurfaceGetPlaneCount(_surface) > 0 || (rowBytes & 3) || !self.gpuBase)
+		return NO;
+
+	void *base = IOSurfaceGetBaseAddress(_surface);
+
+	if (!r->_surfaceImport)
+		r->_surfaceImport = importedSurface(device, _surface, base, IOSurfaceGetAllocSize(_surface));
+
+	if (!r->_surfaceImport || r->_surfaceImport.contents != base)
+		return NO;
+
+	const uint64_t from = r->_surfaceImport.gpuAddress + (uint64_t)(_surfaceRows - (const uint8_t *)base);
+
+	statAdd(kStatShadowBytes, _height * rowBytes);
+
+	return !copyRowsOnCard(device, from, _surfaceRowBytes, self.gpuBase, _rowBytes, rowBytes, _height);
 }
 
 - (BOOL)sampleable { return !_isDepth || _depthBytes; }
@@ -3980,7 +4011,7 @@ struct DispatchStep { uint8_t args[8 * kMaxBufferIndex + 32]; uint32_t argsLengt
 // 2026-11-20). Returns those over IOSurfaces, to be made current when the step runs, as before: the surface is retained, and refreshed at
 // encoding, a client's pixels came out transparent (Safari's page showed the desktop through, 2026-11-20).
 - (NSArray<RDNA4MTLTexture *> *)refreshShadows:(NSArray<RDNA4MTLTexture *> *)shadowed;
-- (void)refreshLate:(NSArray<RDNA4MTLTexture *> *)late;   // those, when the step runs (work queue), once a command buffer each
+- (BOOL)refreshLate:(NSArray<RDNA4MTLTexture *> *)late;   // those, when the step runs (work queue), once a command buffer each; YES: any by the card
 - (void)uses:(id<MTLResource>)resource;   // (encoding) a texture or buffer of this device it reads or writes (resourceIdle)
 - (void)writesTo:(id<MTLTexture>)texture;   // (encoding) it may write `texture`: commitAndWaitUntilSubmitted waits if an IOSurface's
 - (void)drewInto:(RDNA4MTLTexture *)target;   // (work queue) a shadowed IOSurface's copy drawn: written back to it at the end
@@ -4231,8 +4262,10 @@ struct DispatchStep { uint8_t args[8 * kMaxBufferIndex + 32]; uint32_t argsLengt
 			rdna4_program_t prog = pipeline.program;
 			const uint32_t g[3] = { (uint32_t)groups.width, (uint32_t)groups.height, (uint32_t)groups.depth };
 			const uint32_t s[3] = { (uint32_t)groupSize.width, (uint32_t)groupSize.height, (uint32_t)groupSize.depth };
-			[cb refreshLate:late];
-			BOOL synced = NO;
+			// Shadows refreshed by the card are copied on the gfx ring, and the dispatch goes to a compute queue: not drained, the copy of
+			// the surface ran after the kernel and put the surface's old pixels over what it wrote (VideoToolbox's 420v -> BGRA into HEIC
+			// thumbnails, 356 pixels at 1440 bytes a row: the Wallpaper settings' previews black, 2026-12-01)
+			BOOL synced = [cb refreshLate:late];
 			for (RDNA4MTLTexture *t in kernelTextures) {
 				NSError *why = t.held ? [t.held sync] : nil;
 				if (why)
@@ -5686,15 +5719,23 @@ static void eventWait(id event, uint64_t value)
 	_drawnShadows = _drawnShadows ?: [NSMutableSet set];
 	[_drawnShadows addObject:target];
 }
-- (void)refreshLate:(NSArray<RDNA4MTLTexture *> *)late
+- (BOOL)refreshLate:(NSArray<RDNA4MTLTexture *> *)late
 {
+	BOOL onCard = NO;
+
 	for (RDNA4MTLTexture *t in late) {
 		if ([_refreshedLate containsObject:t])
 			continue;
 		_refreshedLate = _refreshedLate ?: [NSMutableSet set];
 		[_refreshedLate addObject:t];
-		[t refresh];
+
+		if ([t refreshOnCard:(RDNA4MTLDevice *)self.device])
+			onCard = YES;
+		else
+			[t refresh];
 	}
+
+	return onCard;
 }
 - (NSArray<RDNA4MTLTexture *> *)refreshShadows:(NSArray<RDNA4MTLTexture *> *)shadowed
 {
