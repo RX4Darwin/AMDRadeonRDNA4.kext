@@ -6,7 +6,7 @@
 #       Frameworks/AMDRadeonRDNA4.framework  librdna4, the kext's runtime client, linked by the driver (@rpath), with the user-space
 #                                         headers and its Info.plist (version, the kext ABI it was built for)
 #       Frameworks/libvulkan_radeon.dylib RADV, when `make mesa` built it; Resources/radeon_icd.json names it where it is installed
-#       PlugIns/RDNA4VideoDecoders.bundle the VideoToolbox decoder plug-in (H.264, VP9, AV1 on the VCN)
+#       PlugIns/RDNA4VideoDecoders.bundle the VideoToolbox decoder plug-in (H.264, VP9, AV1 on the VCN, motion JPEG on the JPEG decoder)
 #       Helpers/                          air2amdgpu (when `make metal-helper` built it), rdna4-run, rdna4-iop, rdna4-logd
 #       Resources/rdna4.metallib          the driver's own functions (rdna4.metal)
 #       Resources/fsr3.metallib           AMD FSR 3.1's upscaler for MetalFX's temporal scaler (tools/gen/build-fsr3.sh)
@@ -46,14 +46,16 @@ clang++ -std=c++17 -arch x86_64 -mmacosx-version-min=13.0 -fobjc-arc -Wall -Wno-
 	-Iinclude -Iuserspace/rdna4-run -Isrc -Ilib/Mesa/include tools/metal/native/RDNA4MTLDevice.mm tools/metal/native/RDNA4FXTemporal.mm tools/metal/native/RDNA4VA.mm tools/metal/native/RDNA4VAHevc.mm tools/metal/native/RDNA4VAH264.mm tools/metal/native/RDNA4H264Decoder.mm tools/metal/native/RDNA4H264.cpp tools/metal/native/RDNA4VP9.cpp tools/metal/native/RDNA4VP9Decoder.mm tools/metal/native/RDNA4Encoder.mm tools/metal/native/RDNA4VkVideo.mm -F"$c/Frameworks" -framework AMDRadeonRDNA4 -Wl,-rpath,@loader_path/../Frameworks \
 	-framework Foundation -framework Metal -framework IOKit -framework IOSurface -framework QuartzCore -o "$c/MacOS/$name"
 
-# The VideoToolbox decoder plug-in (route 4, docs/vcn-plan.md): H.264 on the card's VCN through RADV. VideoToolbox looks for it in
+# The VideoToolbox decoder plug-in (route 4, docs/vcn-plan.md): H.264, VP9 and AV1 on the card's VCN through RADV, motion JPEG
+# on its JPEG decoder (docs/jpeg-plan.md). VideoToolbox looks for it in
 # /Library/Video/Plug-Ins (the package links it there); its interface is private, its symbols found when it is loaded.
 p=$c/PlugIns/RDNA4VideoDecoders.bundle/Contents
 mkdir -p "$p/MacOS"
 sed "s/@VERSION@/$version/" tools/metal/native/VTDecoder-Info.plist > "$p/Info.plist"
 clang++ -std=c++17 -arch x86_64 -mmacosx-version-min=13.0 -fobjc-arc -Wall -bundle -undefined dynamic_lookup -Ilib/Mesa/include \
 	tools/metal/native/RDNA4VTDecoder.mm tools/metal/native/RDNA4H264.cpp tools/metal/native/RDNA4H264Decoder.mm tools/metal/native/RDNA4VP9.cpp tools/metal/native/RDNA4VP9Decoder.mm tools/metal/native/RDNA4AV1.cpp tools/metal/native/RDNA4VkVideo.mm \
-	-framework Foundation -framework CoreMedia -framework CoreVideo -framework VideoToolbox -framework IOSurface -o "$p/MacOS/RDNA4VideoDecoders"
+	tools/metal/native/RDNA4JPEG.cpp tools/metal/native/RDNA4JpegDecoder.mm \
+	-framework Foundation -framework CoreMedia -framework CoreVideo -framework VideoToolbox -framework IOSurface -framework IOKit -o "$p/MacOS/RDNA4VideoDecoders"
 
 for p in "$dir/bin/rdna4-run" "$dir/bin/rdna4-iop" "$dir/bin/rdna4-logd" Build/m3/x86_64/air2amdgpu; do
 	if [ -x "$p" ]; then cp "$p" "$c/Helpers/"; else echo "build.sh: $p not built, left out of Helpers/" >&2; fi

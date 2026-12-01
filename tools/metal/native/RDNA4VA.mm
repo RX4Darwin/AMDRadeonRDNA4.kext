@@ -695,10 +695,11 @@ extern "C" __attribute__((visibility("default"))) int AVD_DestroyAVDAccelerator(
 }
 
 // Route 4 system-wide (docs/vcn-plan.md): macOS loads plug-ins from /Library/Video/Plug-Ins only when Apple signed them, so the
-// driver registers its decoder plug-in's H.264 and AV1 decoders itself, in each process that makes its Metal device, when the card
-// decodes video (the kext's IOGVARDNA4VideoDecode key, rdna4-vcn=1): at once when VideoToolbox is loaded, else as soon as it is
-// (WebKit's GPU process makes its Metal device first, 2026-11-29). VideoToolbox picks a registered decoder over its own only if the
-// registration came before the session (a process that made its Metal device only while setting up the session got Apple's).
+// driver registers its decoder plug-in's H.264, AV1 and motion JPEG decoders itself, in each process that makes its Metal
+// device, when the card decodes video (the kext's IOGVARDNA4VideoDecode key, rdna4-vcn=1): at once when VideoToolbox is loaded,
+// else as soon as it is (WebKit's GPU process makes its Metal device first, 2026-11-29). VideoToolbox picks a registered decoder
+// over its own only if the registration came before the session (a process that made its Metal device only while setting up
+// the session got Apple's).
 // VP9 goes through AppleGVA (this driver's VA side), HEVC too.
 namespace {
 
@@ -816,11 +817,11 @@ void registerDecoders() {
 	path = path.substr(0, path.rfind('/')) + "/PlugIns/RDNA4VideoDecoders.bundle/Contents/MacOS/RDNA4VideoDecoders";
 	void *plugin = dlopen(path.c_str(), RTLD_LAZY | RTLD_LOCAL);
 	auto add = plugin ? reinterpret_cast<OSStatus (*)(FourCharCode)>(dlsym(plugin, "RDNA4RegisterVideoDecoder")) : nullptr;
-	const OSStatus h264 = add ? add('avc1') : -1, av1 = add ? add('av01') : -1;
-	os_log_error(va_log(), "rdna4va: vt: decoders registered in %{public}s: H.264 %d, AV1 %d%{public}s%{public}s", getprogname(), int(h264),
-	             int(av1), plugin ? "" : ", plug-in not loaded: ", plugin ? "" : dlerror());
+	const OSStatus h264 = add ? add('avc1') : -1, av1 = add ? add('av01') : -1, mjpeg = add ? add('jpeg') : -1;
+	os_log_error(va_log(), "rdna4va: vt: decoders registered in %{public}s: H.264 %d, AV1 %d, JPEG %d%{public}s%{public}s", getprogname(),
+	             int(h264), int(av1), int(mjpeg), plugin ? "" : ", plug-in not loaded: ", plugin ? "" : dlerror());
 	if (!h264 || !av1)
-		joinLookupInProgress();
+		joinLookupInProgress();   // (AV1's: a first JPEG lookup that misses ours gets Apple's software decoder)
 }
 
 std::atomic<bool> registered;

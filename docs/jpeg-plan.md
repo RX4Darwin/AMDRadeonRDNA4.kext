@@ -1,11 +1,11 @@
 # Hardware JPEG decode, plan
 
-Status, 2026-11-29: step 1 is half done. On the card the kext starts the JPEG block, its ring and IB test pass, and the N48N
-JPEG queue runs client decodes; on one boot every still image came out within ±1 of the CPU decode. But when a picture is really
-finished cannot yet be told reliably (below; 2026-12-01: a likely cause and a design), so results varied between boots and
-the VideoToolbox front end is **not in the tree**: it is kept outside it, as patches and files in `docs/notes/jpeg-frontend/`
-(`frontend.patch` for the plug-in, its `Info.plist` and `build.sh`; `RDNA4VA-jpeg.patch` for the Metal driver's
-registration; `RDNA4JpegDecoder.{h,mm}` go to `tools/metal/native/`). Step 2 (whether ImageIO can reach the card) is read; findings below.
+Status, 2026-12-01: step 1 is done on the card, not yet installed system-wide. The kext starts the JPEG block, and the N48N
+JPEG queue runs client decodes with long, repeated waits in the kext's copy of each command buffer, so a job's fence means its
+picture is written (below). The VideoToolbox front end is in the tree: `RDNA4VTDecoder.mm`'s `JPEG` codec, with
+`RDNA4JPEG.cpp` parsing and `RDNA4JpegDecoder.mm` submitting. The Metal driver registers it (`RDNA4VA.mm`). Run staged through
+vtdecode, every test still, a 30-frame and a 300-frame motion-JPEG movie, and two processes at once came out within ±1 of
+ffmpeg. The driver bundle with it has not yet been installed on the rig. Step 2 (whether ImageIO can reach the card) is read; findings below.
 
 The card has a JPEG decoder (JPEG 5.0.0) beside its video engine (VCN 5.0.0, `docs/vcn-plan.md`). It decodes baseline JPEG
 (one scan, 8 bits, Huffman coding) to NV12, YUYV, three planes or one; progressive, lossless and arithmetic-coded images are
@@ -43,7 +43,7 @@ not its (Mesa's `ac_video.c` lists what VCN 5.0.0's decoder does: no cropping, n
   and runs its own copy: the ring fetches it in address space 0, and only the decoder's reads and writes go through the
   client's (`UVD_LMI_JPEG_VMID`). One job at a time (above); a submit while another client's picture is decoding answers
   busy, which the plug-in retries. Host test: `test/atomdump.cpp` "the JPEG queue" and the lost-work check.
-- **Decode command** (`RDNA4JpegDecoder.mm`, in `docs/notes/jpeg-frontend/`): Mesa's `vcn_jpeg_build_decode_cmd` for
+- **Decode command** (`tools/metal/native/RDNA4JpegDecoder.mm`): Mesa's `vcn_jpeg_build_decode_cmd` for
   `RDECODE_JPEG_VER_3`, without crop or colour conversion (VCN 5.0.0 has neither), linear output. The image goes in rewritten
   (below), padded to 128 bytes; the picture comes back in system memory and is copied into the session's IOSurface. Mesa's
   register numbers are right for JPEG 5.0.0 (internal = 0x4000 + MMIO dword - 0x5c0 for all but the plane bases 0x41c0..2,
@@ -227,8 +227,15 @@ poll can go (or stay as a cheap second check). Not run: the 1080p movie, two pro
   byte the same as a single run.
 - No resets, no lost work, no busy failures; WindowServer up throughout.
 
-Step 1's decoder side is done on the card. Left: the VideoToolbox front end comes into the tree from
-`docs/notes/jpeg-frontend/`, and the DECODE_DONE poll goes or stays as a second check.
+Step 1's decoder side is done on the card. Left: the DECODE_DONE poll goes or stays as a second check.
+
+**The front end in the tree, 2026-12-01 11:00:** the parked patches went in by hand (the AV1 and encoder work had changed
+`RDNA4VTDecoder.mm`, `RDNA4VA.mm` and `build.sh` since). Only AV1 joins VideoToolbox's first lookup in a process: a first JPEG
+lookup that misses ours gets Apple's software decoder, which is still right. The bundle was built into a scratch product dir,
+because `make metal-driver` would pack the product dir's stale `bin/libvulkan_radeon.dylib` (from 2026-11-29, not the bundle's
+2026-11-30 RADV). Its plug-in, run staged through vtdecode on the rig (kext `af04ef4f`), gave output byte for byte the same as
+the parked plug-in's for every test still and the 30-frame movie. Not yet run: the whole bundle installed, so that the Metal
+driver registers the decoder in every process.
 
 The plan's rule stands: no client JPEG test on the rig until a reliable completion is in, and then only with Sunneva's OK.
 

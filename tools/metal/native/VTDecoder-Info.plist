@@ -110,6 +110,36 @@
 				<true/>
 			</dict>
 		</dict>
+		<dict>
+			<key>CMClassID</key>
+			<string>com.apple.videotoolbox.videodecoder</string>
+			<key>CMClassImplementationID</key>
+			<string>org.rdna4.videodecoder.jpeg</string>
+			<key>CMClassImplementationName</key>
+			<string>Motion JPEG (AMD Radeon RDNA4, JPEG decoder)</string>
+			<key>CMClassImplementationVersion</key>
+			<integer>1</integer>
+			<key>CMDependencies</key>
+			<dict>
+				<key>IORegistryRequiredKey</key>
+				<string>IOGVARDNA4VideoDecode</string>
+			</dict>
+			<key>CMExecutableArchitectures</key>
+			<array>
+				<string>x86_64</string>
+			</array>
+			<key>CMFactoryFunction</key>
+			<string>RDNA4VideoDecoder_CreateInstance</string>
+			<key>CMManufacturer</key>
+			<string>AMDRadeonRDNA4</string>
+			<key>CMMatchingInfo</key>
+			<dict>
+				<key>VTCodecType</key>
+				<string>jpeg</string>
+				<key>VTIsHardwareAccelerated</key>
+				<true/>
+			</dict>
+		</dict>
 	</array>
 </dict>
 </plist>

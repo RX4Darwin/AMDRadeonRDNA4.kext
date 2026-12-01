@@ -1,7 +1,7 @@
 // RDNA4VTDecoder: the driver's VideoToolbox decoder plug-in (route 4 of docs/vcn-plan.md): VideoToolbox loads it from
 // /Library/Video/Plug-Ins (CMClassImplementations in its Info.plist) or registers it in a test process
 // (RDNA4RegisterVideoDecoders), and it decodes on the card's VCN through RADV (RDNA4VkVideo). H.264 so far (RDNA4H264.cpp parses
-// it), VP9 (RDNA4VP9.cpp) and AV1 (RDNA4AV1.cpp).
+// it), VP9 (RDNA4VP9.cpp) and AV1 (RDNA4AV1.cpp); motion JPEG on the card's JPEG decoder (RDNA4JPEG.cpp, RDNA4JpegDecoder.mm).
 //
 // VideoToolbox's decoder interface is not in the SDK: it is read from Apple's own plug-ins (AV1DecoderSW's vtable, 2026-11-29).
 // A decoder is a CMBaseObject made by CMDerivedObjectCreate from {reserved, base class, decoder class}, both classes packed to 4
@@ -15,6 +15,7 @@
 
 #include "RDNA4AV1.h"
 #include "RDNA4H264Decoder.h"
+#include "RDNA4JpegDecoder.h"
 #include "RDNA4VP9Decoder.h"
 #include "RDNA4VkVideo.h"
 
@@ -85,6 +86,8 @@ public:
 	virtual OSStatus decode(const uint8_t *p, size_t n, IOSurfaceRef surface, bool &shown) = 0;
 	virtual void size(uint32_t &w, uint32_t &h) const = 0;
 	virtual OSType pixelFormat() const { return kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange; }
+	// A sample, before a surface is taken for it: a JPEG image's sampling decides its pixel format.
+	virtual void look(const uint8_t *, size_t) {}
 };
 
 // ---- H.264 -----------------------------------------------------------------------------------------------------------------
@@ -209,6 +212,57 @@ private:
 	std::unique_ptr<vp9::Decoder> decoder_;
 	uint32_t width_ = 0, height_ = 0;
 	bool tenBits_ = false;
+};
+
+// ---- JPEG --------------------------------------------------------------------------------------------------------------------
+
+// Motion JPEG ('jpeg': one image a sample) on the card's JPEG decoder, which decodes baseline images; others are refused here and
+// VideoToolbox's session reports the error. The surface's format follows the images' sampling (rdna4jpeg::pixelFormat).
+class JPEG : public Codec {
+public:
+	bool start(CMVideoFormatDescriptionRef format) override {
+		const CMVideoDimensions d = CMVideoFormatDescriptionGetDimensions(format);
+		width_ = uint32_t(d.width);
+		height_ = uint32_t(d.height);
+		if (width_ < 64 || height_ < 64 || width_ > 16384 || height_ > 16384) {   // (the decoder's limits, Mesa's ac_video.c)
+			LOG("jpeg: %ux%u: not decoded here", width_, height_);
+			return false;
+		}
+		decoder_ = rdna4jpeg::Decoder::make();
+		return decoder_ != nullptr;
+	}
+
+	void look(const uint8_t *p, size_t n) override {
+		parsed_ = jpeg::parse(p, n, image_);
+		if (parsed_)
+			format_ = rdna4jpeg::pixelFormat(image_.sampling);
+	}
+
+	OSStatus decode(const uint8_t *, size_t, IOSurfaceRef surface, bool &shown) override {
+		shown = true;
+		if (!parsed_) {
+			LOG("jpeg: not one for the card: %{public}s", image_.why);
+			return kVTVideoDecoderUnsupportedDataFormatErr;
+		}
+		if (image_.width != width_ || image_.height != height_) {
+			LOG("jpeg: an image of %ux%u in a %ux%u stream", image_.width, image_.height, width_, height_);
+			return kVTVideoDecoderUnsupportedDataFormatErr;
+		}
+		return decoder_->decode(image_, surface) ? noErr : kVTVideoDecoderMalfunctionErr;
+	}
+
+	void size(uint32_t &w, uint32_t &h) const override {
+		w = width_;
+		h = height_;
+	}
+	OSType pixelFormat() const override { return format_; }
+
+private:
+	std::unique_ptr<rdna4jpeg::Decoder> decoder_;
+	jpeg::Image image_;
+	bool parsed_ = false;
+	OSType format_ = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
+	uint32_t width_ = 0, height_ = 0;
 };
 
 // ---- AV1 -------------------------------------------------------------------------------------------------------------------
@@ -403,6 +457,7 @@ struct Decoder {
 	FourCharCode codecType = 0;
 	VTVideoDecoderSession session = nullptr;
 	std::unique_ptr<Codec> codec;
+	OSType format = 0;   // the surfaces' pixel format VideoToolbox was last given
 };
 
 Decoder *state(CMBaseObjectRef o) { return *static_cast<Decoder **>(CMBaseObjectGetDerivedStorage(o)); }
@@ -430,9 +485,23 @@ OSStatus copyProperty(CMBaseObjectRef, CFStringRef key, CFAllocatorRef, void *va
 	return kVTPropertyNotSupportedErr;
 }
 
+// The surfaces VideoToolbox's pool makes for the codec's pictures.
+OSStatus setAttributes(Decoder *d) {
+	uint32_t w, h;
+	d->codec->size(w, h);
+	d->format = d->codec->pixelFormat();
+	NSDictionary *attributes = @{
+		(id)kCVPixelBufferPixelFormatTypeKey : @(d->format),
+		(id)kCVPixelBufferWidthKey : @(w),
+		(id)kCVPixelBufferHeightKey : @(h),
+		(id)kCVPixelBufferIOSurfacePropertiesKey : @{},
+	};
+	return VTDecoderSessionSetPixelBufferAttributes(d->session, (__bridge CFDictionaryRef)attributes);
+}
+
 OSStatus startSession(VTVideoDecoderRef decoder, VTVideoDecoderSession session, CMVideoFormatDescriptionRef format) {
 	Decoder *d = state(decoder);
-	if (!d || !vkv::available())
+	if (!d || (d->codecType != kCMVideoCodecType_JPEG && !vkv::available()))   // (JPEG needs no RADV)
 		return kVTVideoDecoderNotAvailableNowErr;
 	d->session = session;
 	if (d->codecType == kCMVideoCodecType_H264)
@@ -441,20 +510,16 @@ OSStatus startSession(VTVideoDecoderRef decoder, VTVideoDecoderSession session, 
 		d->codec = std::make_unique<VP9>();
 	else if (d->codecType == kCMVideoCodecType_AV1)
 		d->codec = std::make_unique<AV1>();
+	else if (d->codecType == kCMVideoCodecType_JPEG)
+		d->codec = std::make_unique<JPEG>();
 	if (!d->codec || !d->codec->start(format)) {
 		d->codec.reset();
 		return kVTVideoDecoderUnsupportedDataFormatErr;
 	}
 	uint32_t w, h;
 	d->codec->size(w, h);
-	NSDictionary *attributes = @{
-		(id)kCVPixelBufferPixelFormatTypeKey : @(d->codec->pixelFormat()),
-		(id)kCVPixelBufferWidthKey : @(w),
-		(id)kCVPixelBufferHeightKey : @(h),
-		(id)kCVPixelBufferIOSurfacePropertiesKey : @{},
-	};
 	LOG("session %c%c%c%c %ux%u", char(d->codecType >> 24), char(d->codecType >> 16), char(d->codecType >> 8), char(d->codecType), w, h);
-	return VTDecoderSessionSetPixelBufferAttributes(session, (__bridge CFDictionaryRef)attributes);
+	return setAttributes(d);
 }
 
 OSStatus decodeFrame(VTVideoDecoderRef decoder, VTVideoDecoderFrame frame, CMSampleBufferRef sample, VTDecodeFrameFlags,
@@ -472,6 +537,9 @@ OSStatus decodeFrame(VTVideoDecoderRef decoder, VTVideoDecoderFrame frame, CMSam
 	if (n) {
 		std::vector<uint8_t> bytes(n);
 		if (CMBlockBufferCopyDataBytes(block, 0, n, bytes.data()) == noErr) {
+			d->codec->look(bytes.data(), n);
+			if (d->codec->pixelFormat() != d->format)
+				setAttributes(d);
 			CVPixelBufferPoolRef pool = VTDecoderSessionGetPixelBufferPool(d->session);
 			if (pool && CVPixelBufferPoolCreatePixelBuffer(nullptr, pool, &out) == kCVReturnSuccess && CVPixelBufferGetIOSurface(out))
 				status = d->codec->decode(bytes.data(), n, CVPixelBufferGetIOSurface(out), shown);
@@ -550,7 +618,7 @@ extern "C" __attribute__((visibility("default"))) OSStatus RDNA4RegisterVideoDec
 // For a test process: the decoders registered in it, as hardware decoders (as the Info.plist does system-wide).
 extern "C" __attribute__((visibility("default"))) OSStatus RDNA4RegisterVideoDecoders(void) {
 	NSDictionary *info = @{ (__bridge id)kVTVideoDecoder_IsHardwareAccelerated : @YES };
-	for (CMVideoCodecType codec : { kCMVideoCodecType_H264, kCMVideoCodecType_VP9, kCMVideoCodecType_AV1 })
+	for (CMVideoCodecType codec : { kCMVideoCodecType_H264, kCMVideoCodecType_VP9, kCMVideoCodecType_AV1, kCMVideoCodecType_JPEG })
 		if (OSStatus r = VTRegisterVideoDecoderWithInfo(codec, (__bridge CFDictionaryRef)info, RDNA4VideoDecoder_CreateInstance))
 			return r;
 	return noErr;
