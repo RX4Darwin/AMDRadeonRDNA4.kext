@@ -339,6 +339,27 @@ Not built towards until 2026-12-01: Sunneva's decision (2026-11-29: step 2 is in
   callers), then how it submits the picture (`ScheduleAVDCommands`) and in what form. Those calls decide gate 3's size.
   Still open: whether sandboxed processes (Preview, Quick Look) read the preference, and what else on the system reacts to
   an `IGPU@2`. The logging (`rdna4va: JPEG context parameter ...`) stays in the driver for the next round.
+- **What AppleVPA expects for ids 8 and 5 (read 2026-12-01, host only, AppleVPA Tahoe 26.6.2).** Its wrapper
+  (`0x7ff81e1661aa`) builds one context parameter exactly as our `ContextParam`: the function's kind, sub-kind and engine,
+  the context, the id, and a pointer to the answer. It calls our table's entry 13 (`GetContextParameter`). The JPEG
+  scheduler (`0x7ff81e159712` and `0x7ff81e159766`) zeroes 0x50 bytes for each answer first: id 8's at its `+0x450`, id 5's at
+  `+0x4a0`. It goes on only if the call returns 0, which ours does.
+  - **Id 8, the JPEG decoder's limits**, 0x50 bytes: a count (32 bits) at `+0x00`, then that many 32-bit values from `+0x04`
+    (room for 16), then the largest width at `+0x44` and height at `+0x48`. AppleVPA's `get_function_param` (`0x15bad4`) hands
+    them out unchanged: query (1, 2) gives the width and height as one 64-bit value, query (1, 3) the count and list. Query
+    (1, 1) parses the JPEG's header and refuses a picture larger than that width or height ("JPEG resolution (%d x %d) not
+    supported"). `VPA_HWJPEG_GetProperty` maps four of its property numbers onto queries (1, 2), (1, 3), (2, 0xa) and
+    (2, 0xb), and number 10 onto (2, 0xd), so the list only goes out to the caller. What it lists is **not known**:
+    AppleVPA never reads it, and CMPhoto, the caller, has no direct reference to AppleVPA (it reaches it at run time).
+    Pixel formats or chroma samplings are likely candidates. Intel's `AppleIntelKBLGraphicsVADriver` (which has an
+    `MFXJPGDecodeContext`) gave no constants for it in a first search.
+  - **Id 5, the scaler's limits**: eight doubles. Input width and height at least `+0x00` and `+0x08` and at most `+0x10` and
+    `+0x18`; output width and height at least `+0x20` and `+0x28` and at most `+0x30` and `+0x38` (the check at
+    `0x7ff81e15b616`, against the request's sizes at `+0x0`, `+0x4`, `+0x28` and `+0x2c`). All zeros, as we answered, fails
+    every size, so the scaler step refused and AppleVPA tore everything down.
+  - So the next round can answer both: id 8 with 16384 x 16384 (the card's JPEG limits, Mesa's `ac_video.c`) and a list
+    to guess at; id 5 with 64 to 16384 in and out. Then AppleVPA should get to `ScheduleAVDCommands`, where its command
+    format, Intel's or something higher-level, decides gate 3's size.
 
 Tools: `userspace/video/iiodecode.m` (an image through ImageIO, the driver's decoders registered first if asked);
 AppleVPA's strings and disassembly from the Tahoe dyld cache (`Build/dsc-tahoe-26.6.2`, `ipsw dyld extract ... AppleVPA`;
