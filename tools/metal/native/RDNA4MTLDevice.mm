@@ -6360,7 +6360,12 @@ static int64_t earlyBacklog(void)
 	// on the texture it did not get (GLRTextureResource::getGLViewResource, OpenMW, 2026-11-24); with 16 or 32 always it still did (the kext's
 	// buffer table, earlyBacklog). One with scheduled handlers waits as before.
 	const BOOL on = env ? atoi(env) == 1 : gGlPrograms.load();
-	const BOOL early = on && !_writesSurface && !_drawables.count && !_scheduled.count && gUnscheduled.load() < earlyBacklog();
+	// A GL app's flush that writes its window's surface does not wait to be scheduled either: the ring keeps the draws in order, and
+	// WindowServer composes at the next blank, well after they are on it. Waited for, Mixxx's main thread was busy 86 % of each frame
+	// (half of it in its 15 swaps a frame) and its waveform stood still in 40 % of the screen's refreshes; not waited for, 21 %
+	// (screen recordings, 2026-12-01). RDNA4_GLASYNC=0 waits as before.
+	static const BOOL surfacesEarly = !diagEnv("RDNA4_GLASYNC") || atoi(diagEnv("RDNA4_GLASYNC")) != 0;
+	const BOOL early = on && (!_writesSurface || surfacesEarly) && !_drawables.count && !_scheduled.count && gUnscheduled.load() < earlyBacklog();
 	// (one with scheduled handlers too: its displays' frames have them; the handlers run when it is scheduled, as ever)
 	const BOOL presentLater = !early && presentWaits() && !_drawables.count && gUnscheduled.load() < 8;
 	// One that draws a surface another process reads waits until it is done and written back: answered before, screencapture now
