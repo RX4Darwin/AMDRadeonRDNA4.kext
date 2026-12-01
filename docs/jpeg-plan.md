@@ -1,11 +1,11 @@
 # Hardware JPEG decode, plan
 
-Status, 2026-12-01: step 1 is done on the card, not yet installed system-wide. The kext starts the JPEG block, and the N48N
+Status, 2026-12-01: step 1 is done on the card and installed on the rig. The kext starts the JPEG block, and the N48N
 JPEG queue runs client decodes with long, repeated waits in the kext's copy of each command buffer, so a job's fence means its
 picture is written (below). The VideoToolbox front end is in the tree: `RDNA4VTDecoder.mm`'s `JPEG` codec, with
 `RDNA4JPEG.cpp` parsing and `RDNA4JpegDecoder.mm` submitting. The Metal driver registers it (`RDNA4VA.mm`). Run staged through
 vtdecode, every test still, a 30-frame and a 300-frame motion-JPEG movie, and two processes at once came out within ±1 of
-ffmpeg. The driver bundle with it has not yet been installed on the rig. Step 2 (whether ImageIO can reach the card) is read; findings below.
+ffmpeg. The driver bundle with it is installed on the rig. Step 2 (whether ImageIO can reach the card) is read; findings below.
 
 The card has a JPEG decoder (JPEG 5.0.0) beside its video engine (VCN 5.0.0, `docs/vcn-plan.md`). It decodes baseline JPEG
 (one scan, 8 bits, Huffman coding) to NV12, YUYV, three planes or one; progressive, lossless and arithmetic-coded images are
@@ -234,8 +234,14 @@ Step 1's decoder side is done on the card. Left: the DECODE_DONE poll goes or st
 lookup that misses ours gets Apple's software decoder, which is still right. The bundle was built into a scratch product dir,
 because `make metal-driver` would pack the product dir's stale `bin/libvulkan_radeon.dylib` (from 2026-11-29, not the bundle's
 2026-11-30 RADV). Its plug-in, run staged through vtdecode on the rig (kext `af04ef4f`), gave output byte for byte the same as
-the parked plug-in's for every test still and the 30-frame movie. Not yet run: the whole bundle installed, so that the Metal
-driver registers the decoder in every process.
+the parked plug-in's for every test still and the 30-frame movie. **Installed on the rig, 2026-12-01 10:45** (bundle from `next` ed38299, built in a scratch product dir with the installed
+bundle's RADV; kext `af04ef4f`; previous bundle in `~/rdna4/bundle-pre-jpeg`). After a reboot WindowServer, the Dock and
+Finder came up, and Vulkan clients opened. Every process that made a Metal device logged `rdna4va: vt: decoders registered
+in <process>: H.264 0, AV1 0, JPEG 0` (0 = registered). vtdecode built from the tree, with a Metal device made first and no
+plug-in loaded by hand, decoded `s420.jpg`, `s422.jpg` and `mjpeg420.mov` on the card through that registration (14 new
+kext JPEG lines), byte for byte the same as the verified runs. VideoToolbox's session answers "hardware decoder: no" for
+these, and for AV1 as well, which also decodes on the card. The plug-in answers yes, so the session property does not reach
+it for any codec; not looked into.
 
 The plan's rule stands: no client JPEG test on the rig until a reliable completion is in, and then only with Sunneva's OK.
 
