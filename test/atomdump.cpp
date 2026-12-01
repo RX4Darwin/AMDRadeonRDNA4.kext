@@ -2779,7 +2779,8 @@ static int testN48N() {
 		                    host.lastWords[1] == 0xdeadbeef && host.lastWords[4] == 0x33004003;
 		bool checks = true;
 		for (uint32_t bad : { 0x1bfffu, 0x01004043u, 0x00004120u, 0x00044043u, 0x30004043u, 0x00003fffu, 0x000041c3u, 0x000040a6u, 0x000040a4u,
-		                      0x000040abu, 0x000040b6u, 0x00004089u, 0x0000410eu }) {
+		                      0x000040abu, 0x000040b6u, 0x00004089u, 0x0000410eu,
+		                      0x0000404du, 0x0000404eu, 0x0000404fu, 0x000040b8u }) {
 			put({ 0x4043, 1, bad, 0 });
 			jpeg.ib[0].ib_bytes = 16;
 			checks &= submit(jpeg) == N48N::kBadArgument;

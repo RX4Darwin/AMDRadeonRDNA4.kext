@@ -19,6 +19,7 @@
 #include "compute.hpp"
 #include "klog.hpp"
 #include "n48n.hpp"
+#include "trial.hpp"
 #include <IOKit/IOLib.h>
 
 #define JLOG(fmt, ...)  rdna4Log("AMDRadeonRDNA4: jpeg: " fmt "\n", ## __VA_ARGS__)
@@ -34,6 +35,7 @@ constexpr Reg RbSize { 1, 0x0653 }, RbVmid { 1, 0x0665 }, RbBarLo { 1, 0x0669 },
 constexpr Reg CgcGate { 1, 0x0720 }, CgcCtrl { 1, 0x0721 }, AddrConfig { 1, 0x060a }, JmiCntl { 1, 0x06ce }, SysIntEn { 1, 0x0701 };
 constexpr Reg JpegCntl { 1, 0x05c0 }, JpegRbWptr { 1, 0x05c2 }, JpegRbRptr { 1, 0x05c3 }, IntStat { 1, 0x05cb };
 constexpr Reg TierStatus { 1, 0x05cf }, OutbufWptr { 1, 0x0601 }, JpegVmid { 1, 0x0666 }, ReadLo { 1, 0x0672 }, WriteLo { 1, 0x0674 };
+constexpr Reg IbBufStatus { 1, 0x064c }, IbSizeUpdate { 1, 0x064d };
 
 constexpr uint32_t kPowerAntiHang = 0x1;                                      // UVD_JPEG_POWER_STATUS
 constexpr uint32_t kOno1On = 1u << 4, kOno1Off = 2u << 4, kOno1Status = 1u << 2;   // UVD_IPX_DLDO_CONFIG / _STATUS
@@ -50,6 +52,7 @@ constexpr uint32_t kIpPitch = 0x4043, kIpGpcomCmd = 0x404d, kIpGpcomData0 = 0x40
 constexpr uint32_t kIpIbVmid = 0x40a4, kIpJpegVmid = 0x40a6, kIpFenceLo = 0x40ab, kIpFenceHi = 0x40ac;
 constexpr uint32_t kIpIbLo = 0x40b6, kIpIbHi = 0x40b7, kIpIbSize = 0x4082, kIpRingRdLo = 0x42d4, kIpRingRdHi = 0x42d5;
 constexpr uint32_t kIpCondTimer = 0x4085, kIpRefData = 0x4084, kIpStatus = 0x4089;
+constexpr uint32_t kIpIbCondTimer = 0x408e, kIpIbRefData = 0x408f, kIpIbWriteLo = 0x40b8, kIpIbWriteHi = 0x40b9;
 constexpr uint32_t kIpExternalReg = 0x1bfff, kExternalWriteAddr = 0x18000;
 constexpr uint32_t kMmhubDeepSleepIb = 0x69004;   // PCTL0__MMHUB_DEEPSLEEP_IB on MMHUB 4.1.0 (jpeg_v4_0_3_dec_ring_insert_start)
 
@@ -244,6 +247,94 @@ void RDNA4Compute::stageJpeg() {
 	JLOG("IB test: %s (fence %u after %u us; pitch 0x%08x after the CPU's 0x%08x, rptr 0x%x wptr 0x%x, JRBC_STATUS 0x%08x)", ok ? "PASS" : "FAIL",
 	     *poolDw(kJpegOffset + kJpegFence), waited, r(Pitch), cpuWrite, r(RbRptr), jpegWp, r(Status));
 	jpegReady = ok;
-	env.owner->setProperty("Compute,JPEG", ok ? "IB test passed" : "IB test failed");
+	uint32_t probe = 0;
+	if (ok && Trial::bootArg("rdna4-jpegprobe", probe) && probe)
+		jpegProbe();
+	const char *result = "IB test failed";
+	if (ok)
+		result = jpegReady ? "IB test passed" : "IB test passed, probe reset failed";
+	env.owner->setProperty("Compute,JPEG", result);
 	trail("vcn: jpeg done");
+}
+
+// rdna4-jpegprobe=1, at boot after the IB test, kext only (docs/jpeg-plan.md, "The kext's completion"). Three questions,
+// logged as "jpeg: probe ...", then the block is reset so the clients' queue starts clean:
+//  A. Does the ring fence while its IB still waits? An IB whose wait is never met (finite timer) and then writes a marker
+//     to the pitch. JRBC_STATUS before the job, and at the fence: the IB's remaining size, buffer status, the pitch;
+//     then when (if) the marker lands.
+//  B. Does GPCOM_CMD 8 from inside an IB write GPCOM_DATA0 to the IB's write address (LMI_JRBC_IB_MEM_WR_64BIT_BAR)?
+//  C. Can the CPU clear UVD_JPEG_OUTBUF_WPTR (0 written, read back)?
+void RDNA4Compute::jpegProbe() {
+	auto r = [&](const Reg &g) { return rd(kHwVcn, g); };
+	auto w = [&](const Reg &g, uint32_t v) { wr(kHwVcn, g, v); };
+	auto fenced = [&](uint32_t limitUs) {
+		uint32_t us = 0;
+		for (; us < limitUs && *poolDw(kJpegOffset + kJpegFence) != jpegSerial; us += 10)
+			IODelay(10);
+		return us;
+	};
+	auto pad = [](uint32_t *ib, uint32_t n) {
+		for (; n < 16; n += 2)
+			ib[n] = kNop, ib[n + 1] = 0;
+	};
+	constexpr uint32_t kMarker = 0x50524f42, kSeen = 0x53454e44, kTimer = 0x00ffffff;   // (no continuous poll: the wait ends)
+	trail("vcn: jpeg probe");
+
+	// A.
+	w(Pitch, 0xcafedead);
+	uint32_t a[16] = { pkt(kIpIbRefData), 0x12345678, pkt(kIpIbCondTimer), kTimer, pkt(kIpPitch, 3, 3), 0xffffffff, pkt(kIpPitch), kMarker };
+	pad(a, 8);
+	const uint32_t before = r(Status);
+	if (jpegSubmit(0, a, 16, 0, 0) != N48N::kSuccess) {
+		JLOG("probe: A not submitted");
+	} else {
+		const uint32_t us = fenced(1000000);
+		const uint32_t left = r(IbSizeUpdate), buf = r(IbBufStatus), st = r(Status), pitch = r(Pitch);
+		JLOG("probe A: JRBC_STATUS 0x%08x before; fence %s after %u us: IB_SIZE_UPDATE 0x%08x IB_BUF_STATUS 0x%08x JRBC_STATUS 0x%08x pitch 0x%08x",
+		     before, *poolDw(kJpegOffset + kJpegFence) == jpegSerial ? "in" : "NOT in", us, left, buf, st, pitch);
+		uint32_t ms = 0;
+		for (; ms < 3000 && r(Pitch) != kMarker; ms++)
+			IOSleep(1);
+		const uint32_t later = r(Pitch);
+		JLOG("probe A: marker %s after %u ms more: IB_SIZE_UPDATE 0x%08x IB_BUF_STATUS 0x%08x JRBC_STATUS 0x%08x pitch 0x%08x",
+		     later == kMarker ? "written" : "NOT written", ms, r(IbSizeUpdate), r(IbBufStatus), r(Status), later);
+		const char *verdict = "the IB never finished";
+		if (pitch == kMarker)
+			verdict = "the IB was done at the fence: its wait did not hold";
+		else if (later == kMarker)
+			verdict = "the ring fenced while the IB still waited (the IB's wait holds, the ring's does not)";
+		JLOG("probe A: %s", verdict);
+	}
+	jpegReset("probe A done");
+	if (!jpegReady)
+		return;
+
+	// B.
+	const uint32_t slotOff = kJpegOffset + kJpegFence + 8;
+	*poolDw(slotOff) = 0;
+	flushHdp();
+	const uint64_t slot = poolMc(slotOff);
+	uint32_t b[16] = { pkt(kIpGpcomData0), kSeen, pkt(kIpGpcomData1), kSeen, pkt(kIpIbWriteLo), static_cast<uint32_t>(slot),
+	                   pkt(kIpIbWriteHi), static_cast<uint32_t>(slot >> 32), pkt(kIpGpcomCmd), 0x8 };
+	pad(b, 10);
+	if (jpegSubmit(0, b, 16, 0, 0) != N48N::kSuccess) {
+		JLOG("probe: B not submitted");
+	} else {
+		const uint32_t us = fenced(1000000);
+		uint32_t ms = 0;
+		for (; ms < 100 && *poolDw(slotOff) != kSeen; ms++)
+			IOSleep(1);
+		JLOG("probe B: fence %s after %u us; the IB's own fence %s (0x%08x, %u ms after); JRBC_STATUS 0x%08x",
+		     *poolDw(kJpegOffset + kJpegFence) == jpegSerial ? "in" : "NOT in", us, *poolDw(slotOff) == kSeen ? "WRITTEN" : "not written",
+		     *poolDw(slotOff), ms, r(Status));
+	}
+
+	// C.
+	const uint32_t was = r(OutbufWptr);
+	w(OutbufWptr, 0);
+	const uint32_t cleared = r(OutbufWptr);
+	w(OutbufWptr, was);
+	JLOG("probe C: OUTBUF_WPTR 0x%08x, 0x%08x after the CPU wrote 0 (%s), 0x%08x put back", was, cleared,
+	     cleared == 0 ? "writable" : "not writable", r(OutbufWptr));
+	jpegReset("probe done");
 }

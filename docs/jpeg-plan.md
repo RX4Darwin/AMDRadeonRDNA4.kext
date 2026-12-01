@@ -150,6 +150,15 @@ Sources: Linux `jpeg_v5_0_0.c` and `jpeg_v4_0_3.c` (whose ring packets 5.0.0 use
    is in and `OUTBUF_WPTR` bit 0 is set again. The boot test also checks that the register can be written (0 written,
    0 read back). This keeps a CPU poll, like today's DECODE_DONE, but on a flag cleared for each job.
 
+Built (2026-12-01; not yet run on the card): test 1 is `jpegProbe` in `src/jpeg.cpp`, run by `stageJpeg` after the IB
+test only with the boot-arg `rdna4-jpegprobe=1`, so normal boots don't run it. It logs `jpeg: probe A`, `B` and `C`, and
+says which case of 1 it saw. Then it resets the block (`jpeg: reset (probe done)`), and the boot's JPEG queue starts clean.
+Probe A waits at most about 4 s at boot. To read it after the boot:
+`grep "jpeg: probe\|jpeg: reset" /var/log/rdna4/<boot log>`. One boot with the boot-arg added, then remove it again.
+Writing that probe showed a hole: client command buffers could write `GPCOM_CMD` (0x404d) and its data
+(0x404e..0x404f), which makes the block write a word to the ring's or the IB's write address, both in the kext's own
+memory. Mesa's command never writes them, so `jpegPacketsValid` refuses them now (host test: `test/atomdump.cpp`).
+
 The plan's rule stands: no client JPEG test on the rig until 2 or 3 is in, and then only with Sunneva's OK.
 
 ## Step 2: ImageIO (Preview, Photos, Finder, Safari): read 2026-11-29, Tahoe 26.6.2

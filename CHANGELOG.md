@@ -23,6 +23,9 @@ otherwise). The newest version is on top. How versions and branches work is in `
   greyscale, 4K) came out within ±1 of a CPU decode, on others pictures were read back before they were written. Also fixed:
   work lost on the video queue was reported to the kext as the graphics queue's, so the graphics ring's recovery ran for it.
   ImageIO's hardware JPEG path on Intel Macs (AppleVPA) and what a driver would need to serve it are written up there.
+  Command buffers on the JPEG queue may no longer write the block's fence command and its data (`GPCOM_CMD`/`DATA0`/`DATA1`),
+  with which a client could have made the block write a word into the kext's memory; Mesa's decode command never writes
+  them (host-tested). `rdna4-jpegprobe=1` runs a boot test for when a JPEG job is really done (not yet run on the card).
 
 - The card's name (`model` in the I/O Registry) is published as bytes, as Apple's drivers and the firmware publish it,
   not as text: apps that read it as data got no GPU name. On the rig: `ioreg` shows `<"AMD Radeon RX 9070 XT">`, System

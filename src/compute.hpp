@@ -324,6 +324,7 @@ private:
 	// The JPEG decoder beside VCN (src/jpeg.cpp), started at the end of stageVcn: its ring and IB test. jpegSubmit puts one checked
 	// command buffer (N48N kQueueJpeg) on it, copied into the kext's memory and decoding in `vmid`'s address space.
 	void stageJpeg();
+	void jpegProbe();                  // rdna4-jpegprobe=1: which of the job's waits holds (docs/jpeg-plan.md)
 	bool jpegStart();
 	void jpegReset(const char *why);   // a job that did not finish: the block stopped and started again
 	bool     jpegReady { false };

@@ -42,14 +42,15 @@ template <typename T> T read(const void *p) {
 // register wait (type 3, condition 3), or a no-op, as amdgpu_jpeg_dec_parse_cs allows. Its register range (0x4000..0x41c2
 // outside the atomic 0x4120..0x412a) also holds the decoder's address-space and ring registers (UVD_LMI_JPEG_VMID 0x40a6,
 // the IB, ring and fence addresses), with which a command buffer could reach another client's memory or physical memory;
-// so only the registers Mesa's decode command writes are taken: the decoder's own 0x4000..0x405f, the IB's wait timer and
-// reference 0x408e..0x408f, the bitstream and picture addresses 0x40b2..0x40b5 (in the client's address space) and the
-// plane bases 0x41c0..0x41c2.
+// so only the registers Mesa's decode command writes are taken: the decoder's own 0x4000..0x405f without the fence command
+// and its data (UVD_JPEG_GPCOM_CMD/DATA0/DATA1 0x404d..0x404f: command 8 writes the data to the ring's or the IB's write
+// address, which are the kext's, in address space 0), the IB's wait timer and reference 0x408e..0x408f, the bitstream and
+// picture addresses 0x40b2..0x40b5 (in the client's address space) and the plane bases 0x41c0..0x41c2.
 bool jpegPacketsValid(const uint32_t *w, uint32_t dwords) {
 	for (uint32_t i = 0; i < dwords; i += 2) {
 		const uint32_t reg = w[i] & 0x3ffff, res = w[i] >> 18 & 0x3f, cond = w[i] >> 24 & 0xf, type = w[i] >> 28 & 0xf;
-		const bool allowed = (reg >= 0x4000 && reg <= 0x405f) || reg == 0x408e || reg == 0x408f || (reg >= 0x40b2 && reg <= 0x40b5) ||
-		                     (reg >= 0x41c0 && reg <= 0x41c2);
+		const bool allowed = (reg >= 0x4000 && reg <= 0x405f && (reg < 0x404d || reg > 0x404f)) || reg == 0x408e || reg == 0x408f ||
+		                     (reg >= 0x40b2 && reg <= 0x40b5) || (reg >= 0x41c0 && reg <= 0x41c2);
 		if (w[i] == 0x60000000)   // type 6: a no-op
 			continue;
 		if (res || !allowed || !((type == 0 && cond == 0) || (type == 3 && cond == 3)))
