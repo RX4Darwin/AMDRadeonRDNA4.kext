@@ -508,8 +508,10 @@ struct Head2 {
 		OSObject *target;
 		void     *ref;
 		bool      on;
+		uint32_t  calls, switches;   // (debug.rdna4_headvbl) times called, times turned on or off
 	};
 	VblHandler       vbl[4] {};
+	uint32_t         vblTicks { 0 }, vblLate { 0 };   // (debug.rdna4_headvbl) blanks seen; of them woken past a quarter frame
 	IOTimerEventSource *vblTimer { nullptr };
 	IOTimerEventSource *hpdTimer { nullptr };
 	bool             hpdSeen { false };     // the pin at the last poll
@@ -1270,6 +1272,7 @@ void startHead2Hotplug(Head2 *h, IOService *fb, void (*proc)(OSObject *, void *)
 // 60 vertical blanks without a new frame; with the head's blanks 0 to 1 (2026-11-30). The timer wakes where the timing generator's
 // vertical blank starts, read from its scan position: no interrupt of the card's is needed. rdna4-headvbl=0 turns it off, =1 on Tahoe too.
 bool gHeadVbl;   // the routes for it are all there, and our accelerator serves WindowServer
+uint32_t gVblForce;   // (debug.rdna4_vblforce) bit k: handler k called at every blank, on or not
 
 void headVblTick(OSObject *owner, IOTimerEventSource *timer) {
 	Head2 *h = headFor(owner);
@@ -1293,11 +1296,16 @@ void headVblTick(OSObject *owner, IOTimerEventSource *timer) {
 		}
 
 		nextUs = toBlankUs ? toBlankUs : periodUs;
+		h->vblLate += toBlankUs && toBlankUs < periodUs * 3 / 4;
 	}
 
-	for (const Head2::VblHandler &v : h->vbl) {
-		if (v.proc && v.on && h->connected)
+	h->vblTicks++;
+
+	for (Head2::VblHandler &v : h->vbl) {
+		if (v.proc && (v.on || (gVblForce >> (&v - h->vbl) & 1)) && h->connected) {
+			v.calls++;
 			v.proc(v.target, v.ref);
+		}
 	}
 
 	timer->setTimeoutUS(static_cast<UInt32>(nextUs));
@@ -1359,6 +1367,7 @@ IOReturn wrapUnregisterInterrupt(void *fb, void *interruptRef) {
 
 IOReturn wrapSetInterruptState(void *fb, void *interruptRef, UInt32 state) {
 	if (Head2::VblHandler *v = headVblHandler(interruptRef)) {
+		v->switches += v->on != (state == kEnabledInterruptState);
 		v->on = state == kEnabledInterruptState;
 
 		return kIOReturnSuccess;
@@ -1924,6 +1933,32 @@ int hdaSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
 	startAudio();
 	return 0;
 }
+// (diagnostic) each head's vertical blanks as VBL interrupts: blanks seen (and woken late), and each handler registered (IOFramebuffer's,
+// the accelerator's display pipe's) on or off, how often called and switched
+int headVblSysctl SYSCTL_HANDLER_ARGS
+{
+	char text[1024];
+	size_t at = 0;
+
+	text[0] = 0;
+	for (size_t i = 0; i < headCount && at < sizeof(text); i++) {
+		const Head2 *h = heads[i];
+
+		at += static_cast<size_t>(snprintf(text + at, sizeof(text) - at, "head %zu: %u blanks (%u woken late)", i, h->vblTicks, h->vblLate));
+		for (size_t k = 0; k < 4 && at < sizeof(text); k++)
+			if (h->vbl[k].proc)
+				at += static_cast<size_t>(snprintf(text + at, sizeof(text) - at, "; handler %zu %s, %u calls, %u switches", k,
+				                                   h->vbl[k].on ? "on" : "off", h->vbl[k].calls, h->vbl[k].switches));
+		if (at < sizeof(text))
+			at += static_cast<size_t>(snprintf(text + at, sizeof(text) - at, "\n"));
+	}
+
+	return SYSCTL_OUT(req, text, strlen(text) + 1);
+}
+SYSCTL_UINT(_debug, OID_AUTO, rdna4_vblforce, CTLFLAG_RW | CTLFLAG_LOCKED, &gVblForce, 0,
+            "AMDRadeonRDNA4: bit k calls the heads' VBL handler k at every blank, whether its client turned it on or not (diagnostic)");
+SYSCTL_PROC(_debug, OID_AUTO, rdna4_headvbl, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, headVblSysctl, "A",
+            "AMDRadeonRDNA4: the heads' VBL interrupts (diagnostic)");
 SYSCTL_PROC(_debug, OID_AUTO, rdna4_hda, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, hdaSysctl, "I",
 	    "AMDRadeonRDNA4: write 1 to hand the card's HDMI/DP audio function to AppleGFXHDA (docs/audio-plan.md)");
 
@@ -1951,6 +1986,8 @@ void attach(FbEntry &e) {
 		gHdaGpu = pci;
 		gHdaDev = &dev;
 		sysctl_register_oid(&sysctl__debug_rdna4_hda);
+		sysctl_register_oid(&sysctl__debug_rdna4_headvbl);
+		sysctl_register_oid(&sysctl__debug_rdna4_vblforce);
 		uint32_t audio = 0;   // rdna4-audio=1 (docs/audio-plan.md): the boot display's audio from boot on
 		if (Trial::bootArg("rdna4-audio", audio) && audio)
 			startAudio();
