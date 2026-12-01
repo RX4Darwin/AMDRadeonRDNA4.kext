@@ -517,6 +517,39 @@ public:
 		note("beginTransaction", e);
 		return super::beginTransaction(e);
 	}
+	// (diagnostic) whether anyone asks the pipe for its vertical blanks, and what it says it can do (WindowServer's display timing)
+	uintptr_t enableVBLInterrupt() APPLE_KEXT_OVERRIDE
+	{
+		static uint32_t vblLogged;   // (its own budget: the other hooks use up `logged`)
+
+		if (vblLogged++ < 16)
+			rdna4Log("AMDRadeonRDNA4: accel: pipe %p: enableVBLInterrupt\n", this);
+		return super::enableVBLInterrupt();
+	}
+	uintptr_t disableVBLInterrupt() APPLE_KEXT_OVERRIDE
+	{
+		static uint32_t vblLogged;   // (its own budget: the other hooks use up `logged`)
+
+		if (vblLogged++ < 16)
+			rdna4Log("AMDRadeonRDNA4: accel: pipe %p: disableVBLInterrupt\n", this);
+		return super::disableVBLInterrupt();
+	}
+	uintptr_t copyCapabilities() APPLE_KEXT_OVERRIDE
+	{
+		const uintptr_t caps = super::copyCapabilities();
+		static uint32_t capsLogged;
+
+		// (serialized as any OSObject: OSDynamicCast's OSDictionary::metaClass import kept OpenCore from loading the kext)
+		if (capsLogged++ < 4 && caps) {
+			OSSerialize *text = OSSerialize::withCapacity(1024);
+
+			if (text && reinterpret_cast<OSObject *>(caps)->serialize(text))
+				rdna4Log("AMDRadeonRDNA4: accel: pipe %p: capabilities %.900s\n", this, text->text());
+			OSSafeReleaseNULL(text);
+		}
+
+		return caps;
+	}
 	// (diagnostic) the family clears the pipe's active flag after this: a pipe no longer active refuses WindowServer's transactions
 	uintptr_t destroyFramebufferResource(unsigned int i, IOAccelResource2 *r) APPLE_KEXT_OVERRIDE
 	{
