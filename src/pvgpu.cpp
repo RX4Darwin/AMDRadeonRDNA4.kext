@@ -71,6 +71,9 @@ SYSCTL_INT(_debug, OID_AUTO, rdna4_pvvbldelay, CTLFLAG_RW | CTLFLAG_LOCKED, &gVb
 static int gDrawSync;
 SYSCTL_INT(_debug, OID_AUTO, rdna4_pvdrawsync, CTLFLAG_RW | CTLFLAG_LOCKED, &gDrawSync, 0,
 	   "AMDRadeonRDNA4: submit each paravirtual draw on its own (1), so that a hang names the draw");
+static int gPresentWait;
+SYSCTL_INT(_debug, OID_AUTO, rdna4_presentwait, CTLFLAG_RW | CTLFLAG_LOCKED, &gPresentWait, 0,
+	   "AMDRadeonRDNA4: our display pipes' transactions wait for their frame's copy (diagnostic)");
 static int gProfile;
 SYSCTL_INT(_debug, OID_AUTO, rdna4_pvprofile, CTLFLAG_RW | CTLFLAG_LOCKED, &gProfile, 0,
 	   "AMDRadeonRDNA4: time each submit on the card and name the fragment functions (and copies) that took it longest in the draw stats");
@@ -1263,6 +1266,7 @@ static void registerFrameSysctls()
 	sysctl_register_oid(&sysctl__debug_rdna4_pvframeport);
 	sysctl_register_oid(&sysctl__debug_rdna4_pvframe);
 	sysctl_register_oid(&sysctl__debug_rdna4_pvscanoutsids);
+	sysctl_register_oid(&sysctl__debug_rdna4_presentwait);
 }
 
 // debug.rdna4_pvnotrun: the draws the host could not run since the boot, by reason, the most first: "count reason (first function)".
@@ -1420,9 +1424,10 @@ IOReturn RDNA4PvHost::presentAction(OSObject *owner, void *port, void *sid, void
 	*static_cast<bool *>(ok) = h->presentFrame(p, *static_cast<uint32_t *>(sid), 0);
 	const uint64_t copied = nowNs();
 
-	// The copy done before the transaction is (our pipe's isTransactionComplete: at once), else WindowServer draws the next frame into
-	// the surface while the card still reads it. ponytail: waited here; the fence in isTransactionComplete if the wait shows.
-	if (p < kScanoutPorts && h->mScanout[p].fence)
+	// The copy is not waited for (debug.rdna4_presentwait=1: it is): WindowServer's next draws into the surface come after it on the same
+	// ring. Waited for here, each transaction held the pipe's work loop about 4 ms, and with Mixxx playing WindowServer composed a display
+	// 45 times a second in some runs (2026-12-01). The flip follows the copy's fence (flipDone, on the host's tick).
+	if (gPresentWait && p < kScanoutPorts && h->mScanout[p].fence)
 		h->waitFor(h->mScanout[p].fence);
 
 	// (diagnostic, typing felt slow on our accelerator) per port: presents, the time in presentFrame and in the copy's wait, a line every 10 s
