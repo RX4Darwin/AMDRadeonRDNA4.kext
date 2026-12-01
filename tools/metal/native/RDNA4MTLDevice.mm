@@ -807,6 +807,9 @@ static void bcBlock(const uint8_t *b, uint32_t bytes, bool explicitAlpha, uint8_
 - (BOOL)writeBackOnCard:(RDNA4MTLDevice *)device generation:(uint32_t *)generation error:(NSError **)why;
 - (void)wroteBackOnCard:(uint32_t)generation;
 - (NSError *)generateMipmaps;
+// (encoding) level `level` made from the one before by the card (rdna4_mip_planes): where both are and the kernel's layout; NO where the
+// kernel cannot make it (an IOSurface's, an array, depth, samples, block compression, other than four bytes a pixel)
+- (BOOL)mipLevel:(NSUInteger)level from:(uint64_t *)src to:(uint64_t *)dst layout:(uint32_t *)layout;
 - (BOOL)mipInVram:(NSUInteger)level;
 - (BOOL)copyVideoPlaneToMipBase:(RDNA4MTLTexture *)dst size:(MTLSize)size error:(NSError * __autoreleasing *)error;
 - (NSError *)transferMip:(MTLRegion)region level:(NSUInteger)level bytes:(void *)bytes
@@ -2092,6 +2095,23 @@ static char gCopyKey;
 		wrote(address, address + _levelRow[l] * h);
 	}
 	return nil;
+}
+
+- (BOOL)mipLevel:(NSUInteger)l from:(uint64_t *)src to:(uint64_t *)dst layout:(uint32_t *)layout
+{
+	if (l < 1 || l >= _levels || _parent || _slices || _type != MTLTextureType2D || _surface || _isDepth || _samples > 1 ||
+	    bcBlockBytes(_format) || self.bpp != 4)
+		return NO;
+
+	const NSUInteger srcRow = l == 1 ? _rowBytes : _levelRow[l - 1], dstRow = _levelRow[l];
+
+	*src = [self gpuAddressOfLevel:l - 1];
+	*dst = [self gpuAddressOfLevel:l];
+	layout[0] = (uint32_t)MAX(_width >> l, (NSUInteger)1), layout[1] = (uint32_t)MAX(_height >> l, (NSUInteger)1);
+	layout[2] = (uint32_t)MAX(_height >> (l - 1), (NSUInteger)1), layout[3] = (uint32_t)MAX(_width >> (l - 1), (NSUInteger)1);
+	layout[4] = (uint32_t)(srcRow / 4), layout[5] = (uint32_t)(dstRow / 4), layout[6] = 4;
+
+	return *src && *dst && !((srcRow | dstRow) & 3);
 }
 
 - (NSError *)generateMipmaps
@@ -5591,9 +5611,65 @@ static RDNA4MTLTexture *hostRowsOnCard(id<MTLTexture> t)
 	     destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
 }
 
+// The levels made on the card, behind the draws on the gfx ring, each after the one it is made from (the ring's idle barriers): made by
+// the CPU they were a step, which first waited for every draw before it, on the work queue. Mixxx makes an image's levels every frame,
+// and its GL flushes waited behind that, 1.6 to 7.5 ms 60 times a second (2026-12-01). RDNA4_RINGMIPS=0: by the CPU as before.
+- (BOOL)mipsOnRing:(id<MTLTexture>)texture
+{
+	static const BOOL on = !getenv("RDNA4_RINGMIPS") || atoi(getenv("RDNA4_RINGMIPS"));
+	RDNA4MTLDevice *device = (RDNA4MTLDevice *)_commandBuffer.device;
+	const rdna4_program_t *kernel = on && [(id)texture isKindOfClass:[RDNA4MTLTexture class]] ? [device mipPlanesKernel] : NULL;
+	RDNA4MTLTexture *t = (RDNA4MTLTexture *)texture;
+	uint64_t src = 0, dst = 0;
+	uint32_t layout[7];
+
+	if (!kernel || texture.mipmapLevelCount < 2)
+		return NO;
+
+	rdna4_program_t prog = *kernel;
+
+	if (![device canDispatchOnRing:&prog])
+		return NO;
+
+	for (NSUInteger l = 1; l < texture.mipmapLevelCount; l++)
+		if (![t mipLevel:l from:&src to:&dst layout:layout])
+			return NO;
+
+	for (NSUInteger l = 1; l < texture.mipmapLevelCount; l++) {
+		NSUInteger at = 0;
+		__unsafe_unretained id<MTLBuffer> staged = nil;   // (kept by the command buffer)
+
+		[t mipLevel:l from:&src to:&dst layout:layout];
+		[_commandBuffer stage:layout length:sizeof layout into:&staged offset:&at];
+		const std::array<uint32_t, 3> threads = { 16, 8, 1 }, groups = { (layout[0] + 15) / 16, (layout[1] + 7) / 8, 1 };
+		const struct { uint64_t buffers[3]; uint32_t dims[6]; uint64_t textures; } args =
+		    { { src, dst, staged.gpuAddress + at }, { 16, 8, 1, layout[0], layout[1], 1 }, 0 };
+		NSData *kernargs = [NSData dataWithBytes:&args length:sizeof args];
+		const uint64_t end = dst + (uint64_t)layout[5] * 4 * layout[1];
+
+		[_commandBuffer recordDraw:^NSError * {
+			(void)staged;
+			rdna4_program_t p = prog;
+			NSError *why = [device dispatchOnRing:&p groups:groups.data() size:threads.data() args:(const uint8_t *)kernargs.bytes length:(uint32_t)kernargs.length
+			                                   indices:RDNA4IndexJob {}];
+
+			if (!why)
+				wrote(dst, end);
+
+			return why;
+		}];
+	}
+
+	return YES;
+}
+
 - (void)generateMipmapsForTexture:(id<MTLTexture>)texture
 {
 	[_commandBuffer writesTo:texture];
+
+	if ([self mipsOnRing:texture])
+		return;
+
 	[_commandBuffer record:^NSError * {
 		return colourOnly(texture) ?: [(RDNA4MTLTexture *)texture generateMipmaps];
 	}];
