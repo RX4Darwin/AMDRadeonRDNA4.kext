@@ -1039,7 +1039,8 @@ bool gDisplays;             // the display machine started (debug.rdna4_accel=3)
 
 // rdna4-vpanub=1, a spike (docs/jpeg-plan.md, step 2): what AppleVPA, ImageIO's hardware JPEG path on Intel Macs, looks for before it
 // loads a VA bundle. It takes IOService:/AppleACPIPlatformExpert/PCI0@0/AppleACPIPCI/IGPU@2, walks that entry's children for one named
-// IntelAccelerator, and reads IOGVACodec ("Gen7" to "Gen11"), IOVARendererID (at least 0x1080002) and IODVDBundleName from it; then it
+// IntelAccelerator, and reads IOGVACodec ("Gen7" to "Gen11"), IOVARendererID (above a per-service table: 0x01080001, 0x01080003,
+// 0x01080007, 0x01080001) and IODVDBundleName from it; then it
 // dlopens /Library/GPUBundles/<name>.bundle/Contents/MacOS/<name> and calls its AVD_CreateAVDAccelerator (AppleVPA, Tahoe 26.6.2).
 // Both entries are attached, not registered, so no driver matches on them; other Apple code that looks for IGPU@2 may still find
 // it, hence off by default. ponytail: a spike to see how far AppleVPA gets with our bundle; nothing behind it decodes yet.
@@ -1061,7 +1062,7 @@ void publishVpaNub()
 		igpu->setLocation("2");
 		child->setName("IntelAccelerator");
 		child->setProperty("IOGVACodec", "Gen9");
-		child->setProperty("IOVARendererID", 0x01080002ull, 32);
+		child->setProperty("IOVARendererID", 0x01080008ull, 32);   // (above every per-service minimum, 0x01080001..0x01080007)
 		child->setProperty("IODVDBundleName", "AMDRadeonRDNA4MTLDriver");
 		up = igpu->attach(bridge) && child->attach(igpu);
 	}
