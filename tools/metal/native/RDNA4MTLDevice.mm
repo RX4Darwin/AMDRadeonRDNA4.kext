@@ -3565,11 +3565,20 @@ static void heldIdle(RDNA4MTLDevice *device)
 	if (!heldOn())
 		return;
 	const uint64_t now = nowUs(), mine = ++generation;
+	// Each second only what another process may read is owed (heldReadElsewhere): a display's frames are shown from VRAM and an
+	// intermediate is WindowServer's own. Owing them too, WindowServer wrote back about 100 MB a second while Mixxx played, 1.4 ms on the
+	// card for each 2 MB, three quarters of its card time, ahead of every app's draws on the ring (2026-12-01). They are still written
+	// back once WindowServer is idle. /var/tmp/RDNA4_OWEALL=1 owes them all (diagnostic).
 	if (now - lastBack > 1000000) {
+		static const BOOL oweAll = diagEnv("RDNA4_OWEALL") && atoi(diagEnv("RDNA4_OWEALL")) == 1;
+
 		lastBack = now;
 
+		for (RDNA4Held *h in oweAll ? nil : heldReadElsewhere())
+			[h owe];
+
 		@synchronized([RDNA4Held class]) {
-			for (RDNA4Held *h in gHeldAlive.objectEnumerator)
+			for (RDNA4Held *h in oweAll ? gHeldAlive.objectEnumerator : nil)
 				[h owe];
 		}
 	}
