@@ -512,6 +512,9 @@ struct Head2 {
 	};
 	VblHandler       vbl[4] {};
 	uint32_t         vblTicks { 0 }, vblLate { 0 };   // (debug.rdna4_headvbl) blanks seen; of them woken past a quarter frame
+	uint64_t         vblLastUs { 0 };                 // when the last blank signalled began (uptime)
+	uint64_t         vblPeriodUs { 0 };               // its timing generator's frame (headPeriodUs), for vblMode
+	const void      *vblMode { nullptr };
 	IOTimerEventSource *vblTimer { nullptr };
 	IOTimerEventSource *hpdTimer { nullptr };
 	bool             hpdSeen { false };     // the pin at the last poll
@@ -1271,8 +1274,35 @@ void startHead2Hotplug(Head2 *h, IOService *fb, void (*proc)(OSObject *, void *)
 // by, were never written. Mixxx, which paces its frames by its display link, drew 47 to 53 a second on a 60 Hz head, 13 of every
 // 60 vertical blanks without a new frame; with the head's blanks 0 to 1 (2026-11-30). The timer wakes where the timing generator's
 // vertical blank starts, read from its scan position: no interrupt of the card's is needed. rdna4-headvbl=0 turns it off, =1 on Tahoe too.
+// Each blank once: the scan position says when the last one began, and a wake before the next one (early, or a second in the same
+// frame) only waits for it. Taking any early wake for a blank gave 70 a second on a 60 Hz head, and the display links that time their
+// frames by them ran fast (Mixxx drew 65 frames a second, 2026-12-01).
+// IOFramebuffer's own handler (its target the framebuffer) is called at every blank, whether IOFramebuffer turned it on or not: it
+// writes the VBL time and period into the framebuffer's shared memory, which WindowServer's display timing and CoreVideo's display links
+// go by. IOFramebuffer turns it off after the first frames: WindowServer's idea of the blanks was then up to 35 s old, AppKit's swap
+// pacing and CoreVideo's links ran on it, and Mixxx dropped 5 to 10 frames a second (2026-12-01). Other handlers (the accelerator's
+// display pipes) when their clients turn them on.
 bool gHeadVbl;   // the routes for it are all there, and our accelerator serves WindowServer
 uint32_t gVblForce;   // (debug.rdna4_vblforce) bit k: handler k called at every blank, on or not
+
+static uint64_t uptimeUs() {
+	uint64_t ns = 0;
+
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+
+	return ns / 1000;
+}
+
+// The frame of the head's timing generator: the timing its pipe runs. macOS's mode can be a scaled one, whose refresh is its own: taken
+// for the period it gave 70 blanks a second on a 60 Hz head (2026-12-01).
+static uint64_t headPeriodUs(Head2 *h) {
+	RDNA4Device::ExtraHold hold(*h->dev);
+	h->dev->selectExtra(h->slot);
+	const Edid::DetailedTiming &t = h->dev->xp().target.now.pixelClockKHz ? h->dev->xp().target.now : Pipe2::config().timing;
+	const uint32_t milliHz = t.refreshMilliHz();
+
+	return milliHz >= 20000 ? 1000000000ull / milliHz : 16667;
+}
 
 void headVblTick(OSObject *owner, IOTimerEventSource *timer) {
 	Head2 *h = headFor(owner);
@@ -1281,34 +1311,44 @@ void headVblTick(OSObject *owner, IOTimerEventSource *timer) {
 		return;
 
 	const Modes::Mode *mode = h->ndrv.runningMode();
-	const uint64_t periodUs = mode && mode->refreshMilliHz ? 1000000000ull / mode->refreshMilliHz : 16667;
-	uint32_t line = 0, lines = 0, blankStart = 0;
-	uint64_t nextUs = periodUs;
 
-	if (h->connected && h->slot < RDNA4Device::kMaxExtra && h->dev->scanPosition(h->dev->extra[h->slot].pipe, line, lines, blankStart)) {
-		const uint64_t toBlankUs = static_cast<uint64_t>((blankStart + lines - line) % lines) * periodUs / lines;
-
-		// woken early (the blank is still to come): again when it does; else this is the blank
-		if (toBlankUs && toBlankUs < periodUs / 8) {
-			timer->setTimeoutUS(static_cast<UInt32>(toBlankUs));
-
-			return;
-		}
-
-		nextUs = toBlankUs ? toBlankUs : periodUs;
-		h->vblLate += toBlankUs && toBlankUs < periodUs * 3 / 4;
+	if (!h->vblPeriodUs || mode != h->vblMode) {
+		h->vblPeriodUs = headPeriodUs(h);
+		h->vblMode = mode;
+		HLOG(h, "vbl: a frame of the timing generator is %llu us", h->vblPeriodUs);
 	}
 
+	const uint64_t periodUs = h->vblPeriodUs;
+	const uint64_t now = uptimeUs();
+	uint32_t line = 0, lines = 0, blankStart = 0;
+	uint64_t blankAt = now;   // (no scan position: a blank a period after the last)
+
+	if (h->connected && h->slot < RDNA4Device::kMaxExtra && h->dev->scanPosition(h->dev->extra[h->slot].pipe, line, lines, blankStart))
+		blankAt = now - static_cast<uint64_t>((line + lines - blankStart) % lines) * periodUs / lines;
+
+	// this frame's blank signalled already: woken early for the next one, or twice in a frame
+	if (h->vblLastUs && blankAt < h->vblLastUs + periodUs / 2) {
+		const uint64_t next = h->vblLastUs + periodUs;
+
+		timer->setTimeoutUS(static_cast<UInt32>(next > now + 100 ? next - now : 100));
+
+		return;
+	}
+
+	h->vblLate += now - blankAt > periodUs / 4;
+	h->vblLastUs = blankAt;
 	h->vblTicks++;
 
 	for (Head2::VblHandler &v : h->vbl) {
-		if (v.proc && (v.on || (gVblForce >> (&v - h->vbl) & 1)) && h->connected) {
+		if (v.proc && (v.on || v.target == owner || (gVblForce >> (&v - h->vbl) & 1)) && h->connected) {
 			v.calls++;
 			v.proc(v.target, v.ref);
 		}
 	}
 
-	timer->setTimeoutUS(static_cast<UInt32>(nextUs));
+	const uint64_t next = blankAt + periodUs + 50;   // (a little after it: woken a little early, it would wait another 100 us)
+
+	timer->setTimeoutUS(static_cast<UInt32>(next > now + 100 ? next - now : 100));
 }
 
 Head2::VblHandler *startHeadVbl(Head2 *h, IOService *fb, void (*proc)(OSObject *, void *), OSObject *target, void *ref) {
