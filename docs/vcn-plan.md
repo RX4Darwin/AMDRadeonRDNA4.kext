@@ -199,5 +199,16 @@ Not a route: MediaExtension (above).
      4 Mbit/s (3.7 kept), 1080p 44.5 dB at 8 Mbit/s, 4K 49.6 dB at 20 Mbit/s, 1366x766 44.6 dB, 480 pictures at 80 Mbit/s
      (13 MB through the 7.4 MB ring, so it wraps) 52.1 dB; IDR pictures where the plug-in marks sync samples (every 30 and on
      scene changes; it ignores `MaxKeyFrameInterval`); `avconvert` exports 1080p HEVC through it.
+   - Screen recordings (QuickTime's New Screen Recording, `screencapture -v`, the Screenshot toolbar) stay on the CPU.
+     replayd writes them, and VideoToolbox builds its list of hardware encoders from the process's Metal devices
+     (`h264.gva.<registry ID>`). replayd's sandbox (`com.apple.replayd.sb`: `deny file-map-executable` except system paths,
+     `/Library/Video/Plug-Ins` and `/usr/local/lib`) refuses to map our driver from `/Library/GPUBundles`, so replayd has no
+     Metal device and no `.gva` encoders. VideoToolbox then picks "Apple H.264 (SW)". Reproduced on the card (2026-12-01):
+     `sandbox-exec` with `(deny file-map-executable (subpath "/Library/GPUBundles"))` drops every `.gva` entry from
+     `VTCopyVideoEncoderList`, and vtencode gets `h264`, hardware no. `defaults write com.apple.coremedia VTEncodeServer
+     -bool YES` does not help: the encoder runs in VTEncoderXPCService, but the session already asked for the software encoder.
+     No writable place is mappable by both replayd and WebKit's GPU process: WebKit maps only `/System`, `/usr/lib` and the
+     cryptexes, and reads `/Library/GPUBundles`. Moving the driver would fix recordings but break WebGL. A fix needs the sealed
+     system volume or a kernel-side sandbox exception for replayd. Neither has been tried.
 
 Needs the rig for step 0 on: video files to decode and someone to look at the result for step 2.
