@@ -3502,6 +3502,12 @@ static void surfacesWritten(NSSet *surfaces)
 		IOSurfaceLock((__bridge IOSurfaceRef)s, 0, NULL);
 		IOSurfaceUnlock((__bridge IOSurfaceRef)s, 0, NULL);
 	}
+
+	if (const char *size = diagEnv("RDNA4_SURFSEQ"))   // (diagnostic) when an app hands over a surface of that height (bench/phase.sh)
+		for (id s in surfaces)
+			if (!atoi(size) || IOSurfaceGetHeight((__bridge IOSurfaceRef)s) == (size_t)atoi(size))   // (0: every one)
+				RLOG(@"RDNA4MTL surfflush: %llu %u %zux%zu", nowUs(), IOSurfaceGetID((__bridge IOSurfaceRef)s),
+				     IOSurfaceGetWidth((__bridge IOSurfaceRef)s), IOSurfaceGetHeight((__bridge IOSurfaceRef)s));
 }
 
 static BOOL isWindowServer(void)
@@ -5263,6 +5269,17 @@ struct DrawStep { RDNA4Draw d; DrawReads reads; };
 			for (NSUInteger l = 0; l < MAX(layers, (NSUInteger)1) && !why; l++) {
 				dd.layer = layers ? (uint32_t)l + 1 : 0;
 				RDNA4MTLTexture *into = layerTarget(dd.attachment, l, target);
+				// (diagnostic, RDNA4_SURFSEQ=<height>) when a draw samples which IOSurface of that height: a window's frames as WindowServer
+				// composes them, a frame shown twice where one surface follows itself (bench/surfstat.sh)
+				if (const char *size = diagEnv("RDNA4_SURFSEQ")) {
+					const uint32_t h = (uint32_t)atoi(size), h2 = strchr(size, ',') ? (uint32_t)atoi(strchr(size, ',') + 1) : h;   // (one or two)
+					for (size_t i = 0; i < step->reads.size(); i++) {
+						RDNA4MTLTexture *t = step->reads[i].texture;
+						if (t.iosurface && (t.height == h || t.height == h2))
+							RLOG(@"RDNA4MTL surfseq: %llu %u at %u,%u %ux%u", nowUs(), IOSurfaceGetID(t.iosurface), dd.covered[0], dd.covered[1],
+							     dd.covered[2], dd.covered[3]);
+					}
+				}
 				why = into ? [device draw:&dd pipeline:pipeline target:into] : nil;
 				if (!why && into) {
 					[cb drewInto:into];
