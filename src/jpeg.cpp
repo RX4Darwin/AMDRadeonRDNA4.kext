@@ -76,9 +76,11 @@ bool RDNA4Compute::jpegIdle() {
 		const uint32_t tier = rd(kHwVcn, TierStatus);
 		if (jpegTierLogged < 6) {
 			jpegTierLogged++;
-			JLOG("job %u fenced, TIER_STATUS 0x%08x", jpegSerial, tier);
+			uint64_t now = 0;
+			absolutetime_to_nanoseconds(mach_absolute_time(), &now);
+			JLOG("job %u fenced (seen %llu us after its doorbell), TIER_STATUS 0x%08x", jpegSerial, (now - jpegSubmitNs) / 1000, tier);
 		}
-		if (tier == kBad || !(tier & kDecodeDone))
+		if (jpegDonePoll && (tier == kBad || !(tier & kDecodeDone)))
 			return false;
 		jpegDecoding = false;
 	}
@@ -247,6 +249,10 @@ void RDNA4Compute::stageJpeg() {
 	JLOG("IB test: %s (fence %u after %u us; pitch 0x%08x after the CPU's 0x%08x, rptr 0x%x wptr 0x%x, JRBC_STATUS 0x%08x)", ok ? "PASS" : "FAIL",
 	     *poolDw(kJpegOffset + kJpegFence), waited, r(Pitch), cpuWrite, r(RbRptr), jpegWp, r(Status));
 	jpegReady = ok;
+	uint32_t poll = 1;
+	jpegDonePoll = !Trial::bootArg("rdna4-jpegdonepoll", poll) || poll;
+	if (!jpegDonePoll)
+		JLOG("DECODE_DONE not read: a job is done when its fence is in (rdna4-jpegdonepoll=0)");
 	uint32_t probe = 0;
 	if (ok && Trial::bootArg("rdna4-jpegprobe", probe) && probe)
 		jpegProbe();
