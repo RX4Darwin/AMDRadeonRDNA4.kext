@@ -726,6 +726,8 @@ static BOOL isTargetFormat(MTLPixelFormat f)
 - (NSError *)sync;                   // (work queue) the VRAM copy current before a use on the card
 - (void)dirty:(uint64_t)lo to:(uint64_t)hi;   // (work queue) bytes of the surface drawn in VRAM
 - (BOOL)writeBack:(NSError **)why;    // (work queue) the drawn bytes into the surface (on the card, not waited for): whether any were
+- (void)owe;                          // (work queue) the bytes drawn so far owed to the surface, written back by writeBackOwed
+- (uint64_t)writeBackOwed:(uint64_t)budget error:(NSError **)why;   // (work queue) up to `budget` of them (as writeBack): how many
 - (void)present:(BOOL)on;             // the kext presents the surface's frames from the VRAM copy (or from its memory again)
 @property (readonly) uint32_t surfaceID;
 @property (readonly) BOOL drawn;       // (work queue) bytes drawn in VRAM are not written back yet
@@ -3312,6 +3314,8 @@ static void deviceIdle(RDNA4MTLDevice *device)
 	rdna4_buffer_t _vram;
 	uint64_t _bytes, _dirty[kWrittenRanges][2];   // bytes drawn in VRAM since the last write-back
 	uint32_t _dirtyCount;
+	uint64_t _owed[kWrittenRanges][2];   // of them, those owed (owe) and not written back yet
+	uint32_t _owedCount;
 	uint32_t _seed;
 	std::atomic<bool> _valid;
 	BOOL _presented;   // the kext presents the surface's frames from _vram (rdna4_present_source; an app's: shares them, rdna4_share_source)
@@ -3393,17 +3397,57 @@ static void deviceIdle(RDNA4MTLDevice *device)
 		rangesAdd(_dirty, &_dirtyCount, lo & ~3ull, hi);
 }
 
-- (BOOL)drawn { return _valid && _dirtyCount; }
+- (BOOL)drawn { return _valid && (_dirtyCount || _owedCount); }
+
+- (void)owe
+{
+	for (uint32_t i = 0; _valid && i < _dirtyCount; i++)
+		rangesAdd(_owed, &_owedCount, _dirty[i][0], _dirty[i][1]);
+
+	_dirtyCount = 0;
+}
+
+- (uint64_t)writeBackOwed:(uint64_t)budget error:(NSError **)why
+{
+	RDNA4Copy out[kWrittenRanges];
+	uint64_t bytes = 0;
+	uint32_t n = 0;
+
+	if (!_valid)   // the CPU wrote the surface since: it counts
+		_owedCount = 0;
+
+	while (_owedCount && bytes < budget) {
+		const uint64_t lo = _owed[0][0], hi = MIN(_owed[0][1], lo + ((budget - bytes + 3) & ~3ull));
+
+		out[n++] = (RDNA4Copy){ _vram.gpu + lo, _host.gpuAddress + lo, hi - lo };
+		bytes += hi - lo;
+		statAdd(kStatHeldOut, hi - lo);
+
+		if (hi < _owed[0][1]) {
+			_owed[0][0] = hi;
+			break;
+		}
+
+		memmove(_owed[0], _owed[1], (--_owedCount) * sizeof _owed[0]);
+	}
+
+	if (n)
+		*why = [_device gpuBarrier:out count:n];
+
+	return bytes;
+}
 
 - (BOOL)writeBack:(NSError **)why
 {
-	const uint32_t n = _valid ? _dirtyCount : 0;   // nothing drawn, or the CPU wrote the surface since: it counts
-	_dirtyCount = 0;
+	[self owe];
+
+	const uint32_t n = _valid ? _owedCount : 0;   // nothing drawn, or the CPU wrote the surface since: it counts
+	_owedCount = 0;
 	if (!n)
 		return NO;
 	RDNA4Copy out[kWrittenRanges];
 	for (uint32_t i = 0; i < n; i++) {
-		out[i] = (RDNA4Copy){ _vram.gpu + _dirty[i][0], _host.gpuAddress + _dirty[i][0], _dirty[i][1] - _dirty[i][0] };
+		out[i] = (RDNA4Copy){ _vram.gpu + _owed[i][0], _host.gpuAddress + _owed[i][0], _owed[i][1] - _owed[i][0] };
 		statAdd(kStatHeldOut, out[i].bytes);
 	}
 	*why = [_device gpuBarrier:out count:n];
@@ -3630,19 +3674,43 @@ static void heldReadBack(RDNA4Held *held, RDNA4MTLDevice *device)
 		dispatch_sync(work, back);
 }
 
-// (work queue, after each command buffer) The held surfaces written back 100 ms after the last command buffer, or now if a second went
-// by without (an animation that never stops).
+// (work queue) What the held surfaces owe written back, up to `budget` bytes, not waited for.
+static void heldWriteBackOwed(RDNA4MTLDevice *device, uint64_t budget)
+{
+	NSArray<RDNA4Held *> *all;
+	@synchronized([RDNA4Held class]) {
+		all = gHeldAlive.objectEnumerator.allObjects;
+	}
+	NSError *why = nil;
+	uint64_t done = 0;
+
+	for (RDNA4Held *h in all)
+		if (!why && done < budget)
+			done += [h writeBackOwed:budget - done error:&why];
+
+	if (done && !why)
+		(void)[device gpuBarrier:NULL count:0];   // the L2 written back (RELEASE_MEM) after the copies
+}
+
+// (work queue, after each command buffer) The held surfaces written back 100 ms after the last command buffer. In an animation that never
+// stops, what they were drawn by each second is owed and written back 2 MB a command buffer (0.2 ms on the card): at once, a 4K display's
+// frames were 100 MB, a 9.6 ms copy each second that the frame behind waited for (Mixxx's waveforms jumped, 2026-12-01).
 static void heldIdle(RDNA4MTLDevice *device)
 {
+	static constexpr uint64_t kOwedPerCommandBuffer = 2ull << 20;
 	static uint64_t generation, lastBack;
 	if (!heldOn() && !appHeld())
 		return;
 	const uint64_t now = nowUs(), mine = ++generation;
 	if (heldOn() && now - lastBack > 1000000) {   // (an app's drawables: WindowServer reads them in VRAM; written back once the app is idle)
 		lastBack = now;
-		(void)heldWriteBackAll(device);
-		return;
+
+		@synchronized([RDNA4Held class]) {
+			for (RDNA4Held *h in gHeldAlive.objectEnumerator)
+				[h owe];
+		}
 	}
+	heldWriteBackOwed(device, kOwedPerCommandBuffer);
 	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC), device.work, ^{
 		if (generation != mine)
 			return;
