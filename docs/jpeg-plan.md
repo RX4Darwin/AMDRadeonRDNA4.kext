@@ -219,6 +219,17 @@ seen 20.9 ms after its doorbell, about the decode time (the plain IB test fences
 lost work; WindowServer up. So the long, repeated waits are what makes a job's fence mean its picture is written. The
 poll can go (or stay as a cheap second check). Not run: the 1080p movie, two processes at once.
 
+**The 1080p movie and two processes, 2026-12-01 10:31** (kext `af04ef4f`, DECODE_DONE poll on as by default; log
+`boot-20261201-102611.log`; Sunneva's OK):
+- `mjpeg1080.mov`: all **300 frames** (1920x1080, 4:2:0) decoded at 132.8 frames/s, every frame within ±1 of ffmpeg.
+  On 2026-11-29 this movie lost frames.
+- Two vtdecode processes decoding `mjpeg420.mov` at the same time: both got all 30 frames, within ±1 of ffmpeg and byte for
+  byte the same as a single run.
+- No resets, no lost work, no busy failures; WindowServer up throughout.
+
+Step 1's decoder side is done on the card. Left: the VideoToolbox front end comes into the tree from
+`docs/notes/jpeg-frontend/`, and the DECODE_DONE poll goes or stays as a second check.
+
 The plan's rule stands: no client JPEG test on the rig until a reliable completion is in, and then only with Sunneva's OK.
 
 ## Step 2: ImageIO (Preview, Photos, Finder, Safari): read 2026-11-29, Tahoe 26.6.2
