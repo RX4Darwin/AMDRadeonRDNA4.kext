@@ -232,10 +232,14 @@ Step 1's decoder side is done on the card. Left: the DECODE_DONE poll goes or st
 **The front end in the tree, 2026-12-01 11:00:** the parked patches went in by hand (the AV1 and encoder work had changed
 `RDNA4VTDecoder.mm`, `RDNA4VA.mm` and `build.sh` since). Only AV1 joins VideoToolbox's first lookup in a process: a first JPEG
 lookup that misses ours gets Apple's software decoder, which is still right. The bundle was built into a scratch product dir,
-because `make metal-driver` would pack the product dir's stale `bin/libvulkan_radeon.dylib` (from 2026-11-29, not the bundle's
-2026-11-30 RADV). Its plug-in, run staged through vtdecode on the rig (kext `af04ef4f`), gave output byte for byte the same as
-the parked plug-in's for every test still and the 30-frame movie. **Installed on the rig, 2026-12-01 10:45** (bundle from `next` ed38299, built in a scratch product dir with the installed
-bundle's RADV; kext `af04ef4f`; previous bundle in `~/rdna4/bundle-pre-jpeg`). After a reboot WindowServer, the Dock and
+because I took the product dir's `bin/libvulkan_radeon.dylib` for a stale RADV: it is smaller and has another checksum than the
+bundle's. That was wrong: `build.sh` signs what it packs, and without its signature the bundle's copy differs from `bin/`'s in
+two bytes of the Mach-O header (the `__LINKEDIT` size), with the same build UUID (`F6A8D3FF-…`). So `make metal-driver` packs
+the right RADV. Its plug-in, run staged through vtdecode on the rig (kext `af04ef4f`), gave output byte for byte the same as
+the parked plug-in's for every test still and the 30-frame movie.
+
+**Installed on the rig, 2026-12-01 10:45** (bundle from `next` ed38299, built in a scratch product dir with the same RADV
+as the installed bundle; kext `af04ef4f`; previous bundle in `~/rdna4/bundle-pre-jpeg`). After a reboot WindowServer, the Dock and
 Finder came up, and Vulkan clients opened. Every process that made a Metal device logged `rdna4va: vt: decoders registered
 in <process>: H.264 0, AV1 0, JPEG 0` (0 = registered). vtdecode built from the tree, with a Metal device made first and no
 plug-in loaded by hand, decoded `s420.jpg`, `s422.jpg` and `mjpeg420.mov` on the card through that registration (14 new
