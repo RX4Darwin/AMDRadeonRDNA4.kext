@@ -198,6 +198,18 @@ should now be the decode time, about 20 ms here). VideoToolbox reported "hardwar
 the parked plug-in may not answer that property, not checked. Next before the poll can go: log that time, and run the
 other stills and a movie.
 
+**The other stills and a movie, 2026-12-01 10:19** (same boot and kext, Sunneva's OK). All within ±1 of ffmpeg in every
+plane, compared with `test/jpeg-compare.py`:
+- 11 stills: `s420`, `s422` (YUYV), `s444` (three planes), `grey`, `n420`/`n422`/`n444` (256x64), `ffmpeg420`, `odd`
+  (334x198), `restart` (restart markers), `mjpeg420-f0`;
+- `mjpeg420.mov`: all 30 frames (1280x720, 4:2:0).
+- `no-progressive.jpg` and `mjpeg422-f0.jpg` (ffmpeg's 4:2:2 layout, which hangs the decoder) were declined, as they should be.
+
+The kext logs its first 6 "fenced" looks per boot, and all 6 (jobs 2 to 7) found DECODE_DONE already set. No resets, no
+lost work; WindowServer stayed up and the Vulkan sessions opened and closed. The 300-frame 1080p movie and two processes at
+once were not run: comparing that movie means fetching about 900 MB. The DECODE_DONE poll is still in force, so dropping it
+needs a run without it. The fence time is still not logged.
+
 The plan's rule stands: no client JPEG test on the rig until a reliable completion is in, and then only with Sunneva's OK.
 
 ## Step 2: ImageIO (Preview, Photos, Finder, Safari): read 2026-11-29, Tahoe 26.6.2
