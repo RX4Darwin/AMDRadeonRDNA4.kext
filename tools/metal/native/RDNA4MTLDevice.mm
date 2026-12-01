@@ -748,6 +748,7 @@ static BOOL isTargetFormat(MTLPixelFormat f)
 - (void)cpuTouched;                   // the CPU may have written the surface: filled again before the next use
 @end
 static RDNA4Held *heldFor(IOSurfaceRef surface, BOOL make, RDNA4MTLDevice *device, RDNA4MTLBuffer *host);
+static BOOL isWindowServer(void);
 static BOOL appHeld(void);
 static BOOL heldOn(void);
 static char kWorkQueueKey;   // (dispatch_get_specific) set on every device's work queue
@@ -942,6 +943,73 @@ static void wrote(uint64_t lo, uint64_t hi)
 static NSError *copyRowsOnCard(RDNA4MTLDevice *device, uint64_t from, uint64_t fromPitch, uint64_t to, uint64_t toPitch, uint64_t rowBytes,
                                NSUInteger rows);
 
+// (WindowServer) The copy of an IOSurface the card cannot use in place (a row pitch other than 128-byte multiples), shared by the textures
+// it makes of the surface every frame and filled again only when the surface's seed moved: apps' GPU writes move it
+// too (surfacesWritten). Kept 2 s after the last was made.
+@interface RDNA4SharedShadow : NSObject
+@property (readonly) RDNA4MTLBuffer *memory;
+- (BOOL)stale;          // the surface's seed moved since the copy was made: the seed now noted for refreshed
+- (void)refreshed;      // the copy made (or on its way, on the card)
+@end
+
+@implementation RDNA4SharedShadow {
+	IOSurfaceRef _surface;
+	uint32_t _seed, _pending;
+	BOOL _seeded;
+}
+
+- (instancetype)initWithDevice:(RDNA4MTLDevice *)device surface:(IOSurfaceRef)surface bytes:(NSUInteger)bytes
+{
+	if (!(self = [super init]))
+		return nil;
+	if (!(_memory = [[RDNA4MTLBuffer alloc] initWithDevice:device length:bytes options:MTLResourceStorageModeShared]))
+		return nil;
+	[_memory countAsShadow];
+	_surface = (IOSurfaceRef)CFRetain(surface);
+	return self;
+}
+
+- (void)dealloc { CFRelease(_surface); }
+
+- (BOOL)stale
+{
+	@synchronized(self) {
+		_pending = IOSurfaceGetSeed(_surface);
+		return !_seeded || _pending != _seed;
+	}
+}
+
+- (void)refreshed
+{
+	@synchronized(self) {
+		_seed = _pending, _seeded = YES;
+	}
+}
+@end
+
+static RDNA4SharedShadow *sharedShadow(RDNA4MTLDevice *device, IOSurfaceRef surface, NSUInteger plane, NSUInteger rowBytes, NSUInteger height)
+{
+	static NSMutableDictionary<NSString *, NSArray *> *kept;   // {surface, plane, rows, height} -> {shadow, last use (s)}
+	static CFAbsoluteTime swept;
+	const CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+	NSString *key = [NSString stringWithFormat:@"%u %lu %lu %lu", IOSurfaceGetID(surface), (unsigned long)plane, (unsigned long)rowBytes,
+	                                           (unsigned long)height];
+	@synchronized([RDNA4SharedShadow class]) {
+		kept = kept ?: [NSMutableDictionary dictionary];
+		if (now - swept > 1) {
+			swept = now;
+			for (NSString *k in kept.allKeys)
+				if (now - [kept[k][1] doubleValue] > 2)
+					[kept removeObjectForKey:k];
+		}
+		RDNA4SharedShadow *s = kept[key][0];
+		if (!s && !(s = [[RDNA4SharedShadow alloc] initWithDevice:device surface:surface bytes:rowBytes * height]))
+			return nil;
+		kept[key] = @[ s, @(now) ];
+		return s;
+	}
+}
+
 // An IOSurface's memory mapped into the GPU, shared by the textures made of it and kept 2 s after the last was made: WindowServer makes
 // textures of the same surfaces (the displays', the windows') every frame, and each import and its free were kext calls of about 1 ms,
 // 2 s of every 5 while a window moved (2026-11-20). The import holds the surface.
@@ -1042,6 +1110,7 @@ static BOOL vramTargets(void)
 	NSUInteger _surfaceRowBytes;
 	uint32_t _shadowSeed;   // a planar surface's seed when last refreshed (_shadowSeeded)
 	BOOL _shadowSeeded;
+	RDNA4SharedShadow *_sharedShadow;   // (WindowServer, a surface it only samples) the copy all its textures of the surface use
 	RDNA4MTLTexture *_parent;   // a view's
 	NSUInteger _parentLevel, _parentSlice;    // a view's: the level and slice of _parent it starts at
 	NSHashTable<RDNA4MTLTexture *> *_views;   // its views, while they live (viewMade:): they follow it into the card's memory (moveToVram:)
@@ -1307,9 +1376,12 @@ static char gCopyKey;
 			return;
 		_shadowSeed = seed, _shadowSeeded = YES;
 	}
+	if (_sharedShadow && !_sharedShadow.stale)
+		return;
 	const uint64_t t0 = nowUs();
 	for (NSUInteger y = 0; y < _height; y++)
 		memcpy(self.bytes + y * _rowBytes, _surfaceRows + y * _surfaceRowBytes, _width * self.bpp);
+	[_sharedShadow refreshed];
 	statAdd(kStatShadowBytes, _height * _width * self.bpp);
 	statAdd(kStatShadowUs, nowUs() - t0);
 }
@@ -1329,6 +1401,9 @@ static char gCopyKey;
 	if (!on || !_surface || IOSurfaceGetPlaneCount(_surface) > 0 || (rowBytes & 3) || !self.gpuBase)
 		return NO;
 
+	if (_sharedShadow && !_sharedShadow.stale)
+		return YES;   // (as the surface's seed was when it was copied: the copy is current)
+
 	void *base = IOSurfaceGetBaseAddress(_surface);
 
 	if (!r->_surfaceImport)
@@ -1341,7 +1416,12 @@ static char gCopyKey;
 
 	statAdd(kStatShadowBytes, _height * rowBytes);
 
-	return !copyRowsOnCard(device, from, _surfaceRowBytes, self.gpuBase, _rowBytes, rowBytes, _height);
+	const BOOL copied = !copyRowsOnCard(device, from, _surfaceRowBytes, self.gpuBase, _rowBytes, rowBytes, _height);
+
+	if (copied)
+		[_sharedShadow refreshed];
+
+	return copied;
 }
 
 - (BOOL)sampleable { return !_isDepth || _depthBytes; }
@@ -1418,13 +1498,20 @@ static char gCopyKey;
 		_surfaceRowBytes = bpr;
 		_offset = 0;
 		_rowBytes = (d.width * _fm->bpp + 255) & ~(NSUInteger)255;
-		_memory = [[RDNA4MTLBuffer alloc] initWithDevice:device length:_rowBytes * d.height options:MTLResourceStorageModeShared];
+		if (isWindowServer() && !planar)
+			_sharedShadow = sharedShadow(device, surface, plane, _rowBytes, d.height);
+		_memory = _sharedShadow ? _sharedShadow.memory
+		                        : [[RDNA4MTLBuffer alloc] initWithDevice:device length:_rowBytes * d.height options:MTLResourceStorageModeShared];
 		if (!_memory) {
 			CFRelease(surface);
 			return nil;
 		}
-		[_memory keepOwner:^{ CFRelease(surface); }];
-		[_memory countAsShadow];
+		if (_sharedShadow) {
+			CFRelease(surface);   // (the shared copy holds it)
+		} else {
+			[_memory keepOwner:^{ CFRelease(surface); }];
+			[_memory countAsShadow];
+		}
 	} else {
 		_memory = importedSurface(device, surface, base, bytes);
 		CFRelease(surface);   // the import holds it
@@ -3475,6 +3562,27 @@ static void deviceIdle(RDNA4MTLDevice *device)
 	return YES;
 }
 @end
+
+// An app's IOSurfaces drawn by the card, their seeds moved (a lock and an unlock) once the draws are on the ring, before the command buffer
+// is scheduled and the app hands them to WindowServer: as a CPU writer's do. WindowServer copies a surface it cannot sample in place only
+// when its seed moved (sharedShadow): a dragged window's 11.5 MB were copied for each display at every frame, 2.5 ms of the card's
+// (2026-12-01). Not in WindowServer: its held surfaces would be filled again from their memory (RDNA4Held sync).
+static void surfacesWritten(NSSet *surfaces)
+{
+	if (isWindowServer())
+		return;
+
+	for (id s in surfaces) {
+		IOSurfaceLock((__bridge IOSurfaceRef)s, 0, NULL);
+		IOSurfaceUnlock((__bridge IOSurfaceRef)s, 0, NULL);
+	}
+}
+
+static BOOL isWindowServer(void)
+{
+	static const BOOL is = !strcmp(getprogname(), "WindowServer");
+	return is;
+}
 
 @implementation RDNA4Shared {
 	RDNA4MTLDevice *_device;
@@ -5878,6 +5986,7 @@ static void eventWait(id event, uint64_t value)
 	BOOL _waitsScheduled;  // its commit will wait until it is scheduled (commitAndWaitUntilSubmitted): submit runs it in place
 	NSMutableSet<RDNA4Held *> *_writtenHeld;   // the held surfaces among them (WindowServer)
 	BOOL _writesUnheld;                       // one of them is not held
+	NSMutableSet *_writtenSurfaces;           // the IOSurfaces themselves (their seeds moved: surfacesWritten)
 	NSMutableDictionary *_userDictionary;
 	CFMutableSetRef _holds;   // (hold:) what its encoders bound, kept until it is gone, as each draw's block kept it before
 	os_unfair_lock _holdsLock;   // (encoders of it on several threads)
@@ -6119,11 +6228,14 @@ static void eventWait(id event, uint64_t value)
 	if ([(id)texture isKindOfClass:[RDNA4MTLTexture class]] && ((RDNA4MTLTexture *)texture).onSurface) {
 		_writesSurface = YES;
 
+		// (a held one's seed stays: its VRAM copy would be taken as stale and filled again from the surface's memory, RDNA4Held sync)
 		if (RDNA4Held *held = ((RDNA4MTLTexture *)texture).held) {
 			_writtenHeld = _writtenHeld ?: [NSMutableSet set];
 			[_writtenHeld addObject:held];
 		} else {
 			_writesUnheld = YES;
+			_writtenSurfaces = _writtenSurfaces ?: [NSMutableSet set];
+			[_writtenSurfaces addObject:(__bridge id)((RDNA4MTLTexture *)texture).iosurface];
 		}
 	}
 }
@@ -6391,6 +6503,7 @@ static int64_t earlyBacklog(void)
 		if (tl)
 			RLOG(@"RDNA4MTL timeline: cb %u submitted at +%.2f ms", cbNumber, (nowUs() - started) / 1e3);
 		void (^scheduledNow)(void) = ^{
+			surfacesWritten(self->_writtenSurfaces);
 			self->_status = MTLCommandBufferStatusScheduled;
 			if (--gUnscheduled <= 0) {
 				std::lock_guard<std::mutex> hold(gScheduledLock);
