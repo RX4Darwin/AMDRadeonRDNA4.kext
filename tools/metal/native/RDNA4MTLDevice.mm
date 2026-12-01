@@ -223,6 +223,15 @@ static const char *protocolTypes(Protocol *p, SEL sel)
 
 static NSMethodSignature *missingSignature(Class cls, SEL sel)
 {
+	// Looked up once a class and selector: walking the protocols for each call was 10 % of WindowServer's main thread while a window was
+	// dragged (2026-12-01)
+	static NSMutableDictionary<NSString *, NSMethodSignature *> *known;
+	NSString *key = [NSString stringWithFormat:@"%p %p", (__bridge void *)cls, (void *)sel];
+	@synchronized ([NSMethodSignature class]) {
+		known = known ?: [NSMutableDictionary dictionary];
+		if (NSMethodSignature *sig = known[key])
+			return sig;
+	}
 	const char *types = NULL;
 	for (Class c = cls; c && !types; c = class_getSuperclass(c)) {
 		unsigned n = 0;
@@ -231,7 +240,11 @@ static NSMethodSignature *missingSignature(Class cls, SEL sel)
 			types = protocolTypes(list[i], sel);
 		free(list);
 	}
-	return [NSMethodSignature signatureWithObjCTypes:types ?: "@@:"];
+	NSMethodSignature *sig = [NSMethodSignature signatureWithObjCTypes:types ?: "@@:"];
+	@synchronized ([NSMethodSignature class]) {
+		known[key] = sig;
+	}
+	return sig;
 }
 
 static void missingCall(id obj, NSInvocation *inv)
@@ -2376,6 +2389,14 @@ static BOOL vramTargets(void)
 	NSMutableDictionary<NSNumber *, RDNA4MTLTexture *> *_depthImages;
 	uint32_t _samples;
 }
+
+// What WindowServer asks of a texture every frame, answered without the forwarding (missingCall): no heap, nothing protected or
+// accounted to another process
+- (id<MTLHeap>)heap { return nil; }
+- (NSUInteger)protectionOptions { return 0; }
+- (void)setResponsibleProcess:(int)pid { (void)pid; }
+- (void)didModifyData {}
+
 @synthesize label;
 
 - (instancetype)initDepthWithDevice:(RDNA4MTLDevice *)device descriptor:(MTLTextureDescriptor *)d
@@ -6406,6 +6427,9 @@ struct DispatchStep { uint8_t args[8 * kMaxBufferIndex + 32]; uint32_t argsLengt
 	uint32_t _groupLengths[16];
 	uint32_t _groupMask;
 }
+
+- (uint64_t)globalTraceObjectID { return 0; }   // (WindowServer's, every frame: answered without the forwarding)
+
 @synthesize label;
 
 - (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)usage
@@ -8485,6 +8509,11 @@ static BOOL drawnBeforeScheduled(void)
 	std::vector<RDNA4Copy> _stagedVramCopies;
 	NSError *_stagedVramError;
 }
+
+// (WindowServer's, every frame: answered without the forwarding) nothing protected
+- (NSUInteger)protectionOptions { return 0; }
+- (void)setProtectionOptions:(NSUInteger)options { (void)options; }
+
 + (instancetype)allocWithZone:(NSZone *)zone
 {
 	gBuffersLive++;
@@ -12137,6 +12166,7 @@ struct HeapChunk { rdna4_buffer_t buf; void *cpu; uint64_t base; bool vram = fal
 	std::vector<HeapChunk> _chunks;
 	uint64_t _committed, _taken;   // the bytes of its chunks, and of its buffers' pieces of them
 }
+
 @synthesize label;
 
 - (instancetype)initWithDevice:(RDNA4MTLDevice *)device descriptor:(MTLHeapDescriptor *)d
