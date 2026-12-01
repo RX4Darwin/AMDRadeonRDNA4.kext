@@ -6973,9 +6973,13 @@ static void abortStack(int sig)
 					n = idle = startup = 0;
 				}
 			}
-			if (_drawTimePrev && ts > _drawTimePrev && ts - _drawTimePrev < 100000000) {
-				drawTimeAdd(kind | (_drawTimeGap ? 0x80 : 0), ts - _drawTimePrev);
-				drawTimeByPipeline(name, ts - _drawTimePrev, verts);
+			// a batch's first from when the CP began it: from the draw before, its pipeline was charged the ring's idle time before the
+			// batch (WindowServer's YCbCr wallpaper draw seemed to take 4 ms, 2026-12-01)
+			const uint64_t from = (kind & kSlotBatchFirst) && began && ts >= began && began >= _drawTimePrev ? began : _drawTimePrev;
+
+			if (from && ts > from && ts - from < 100000000) {
+				drawTimeAdd(kind | (_drawTimeGap ? 0x80 : 0), ts - from);
+				drawTimeByPipeline(name, ts - from, verts);
 			}
 			_drawTimePrev = ts, _drawTimeGap = NO;
 		} else {
