@@ -116,9 +116,10 @@ constexpr uint32_t fourcc(const char *s) { return uint32_t(s[0]) << 24 | uint32_
 constexpr uint64_t kBandwidth = 7680ull * 4320 * 60;   // ponytail: AMD's per-chip number; 8K60 in pixels a second until its unit is read
 
 Engine engine, engine0;
-Function hevc, vp9, h264, h264Buddy, h264Conversion, h264Post, enc20, encH264, encHevc;
+Function hevc, vp9, h264, h264Buddy, h264Conversion, h264Post, enc20, encH264, encHevc, jpeg, jpegScaler;
 Engine *engineList[2] = { &engine, &engine0 };
-Function *functionList[9] = { &hevc, &vp9, &h264, &h264Buddy, &h264Conversion, &h264Post, &enc20, &encH264, &encHevc };
+Function *functionList[11] = { &hevc, &vp9, &h264, &h264Buddy, &h264Conversion, &h264Post, &enc20, &encH264, &encHevc, &jpeg,
+                              &jpegScaler };
 Capabilities capabilities;
 
 // A function on the VCN engine: `in` in (the bitstream, 'rawb', for a decoder), the given surface formats out, each with the word
@@ -138,7 +139,7 @@ Function decodeFunction(uint32_t kind, uint64_t sub, std::initializer_list<const
 	return f;
 }
 
-void fillCapabilities() {
+void fillCapabilities(bool vpa) {
 	engine = Engine {};
 	engine.type = 4;
 	strlcpy(engine.name, "vcn0 engine", sizeof(engine.name));
@@ -177,7 +178,14 @@ void fillCapabilities() {
 	capabilities = Capabilities {};
 	capabilities.engineCount = 2;
 	capabilities.engines = engineList;
-	capabilities.functionCount = 9;
+	// AppleVPA (ImageIO's hardware JPEG path, reached through the kext's rdna4-vpanub=1 entry, docs/jpeg-plan.md step 2): its
+	// Scheduler_JPEG::create_decode_node looks for a function of kind 1, sub-kind 0x400. A spike: listed for AppleVPA alone, to log
+	// what it asks next; nothing decodes it yet. ponytail: one capability list per process, so a process using both AppleGVA and
+	// AppleVPA sees the last Create's.
+	jpeg = decodeFunction(1, 0x400, { "420v", "420f", "2vuy", "BGRA", "NV12" });
+	// Its create_scaler_node then wants kind 2, sub-kind 0x800 (a post-processor, as H.264's kind 2, 0x10).
+	jpegScaler = decodeFunction(2, 0x800, { "420v", "420f", "2vuy", "BGRA", "NV12" }, "NV12");
+	capabilities.functionCount = vpa ? 11 : 9;
 	capabilities.functions = functionList;
 	capabilities.units[0] = kBandwidth / 0x5a000;
 }
@@ -312,6 +320,10 @@ uint64_t getContextParameters(uint64_t address) {
 		return 5;
 	for (uint32_t i = 0; i < list->count; i++) {
 		const ContextParam &p = list->params[i];
+		if (p.sub == 0x400 || (p.kind == 2 && p.sub == 0x800)) {   // (AppleVPA's JPEG decoder and scaler, the step 2 spike)
+			os_log_error(va_log(), "rdna4va: JPEG context parameter asked: kind 0x%x sub-kind 0x%llx id 0x%x", p.kind, p.sub, p.id);
+			dump("JPEG context parameter value", reinterpret_cast<uint64_t>(p.value), 64);
+		}
 		if (p.kind == 1 && p.id == 0xb && p.value)
 			*static_cast<TileInfo *>(p.value) = { 16, 16, 65536, 64, 64, 8192, 4352 };
 	}
@@ -326,6 +338,10 @@ uint64_t setContextParameters(uint64_t address) {
 		return 5;
 	for (uint32_t i = 0; i < list->count; i++) {
 		const ContextParam &p = list->params[i];
+		if (p.sub == 0x400 || (p.kind == 2 && p.sub == 0x800)) {   // (AppleVPA's JPEG decoder and scaler, the step 2 spike)
+			os_log_error(va_log(), "rdna4va: JPEG context parameter set: kind 0x%x sub-kind 0x%llx id 0x%x", p.kind, p.sub, p.id);
+			dump("JPEG context parameter value", reinterpret_cast<uint64_t>(p.value), 64);
+		}
 		if (p.kind != 0x20)
 			continue;
 		os_log_error(va_log(), "rdna4va: encode parameter %u (sub-kind 0x%llx)", p.id, p.sub);
@@ -675,9 +691,13 @@ extern "C" __attribute__((visibility("default"))) int AVD_CreateAVDAccelerator(v
 	// for good, and the kext's three were gone (2026-11-29). RADV opens with the first context (createContexts).
 	if (!videoEngineUp())
 		return 1;
-	fillCapabilities();
 	auto *caps = static_cast<Caps *>(capsOut);
-	caps->renderer = 0x1020002;
+	const bool vpa = caps->renderer >= 0x1080000;   // (AppleVPA passes the IntelAccelerator entry's renderer ID)
+	os_log_error(va_log(), "rdna4va: Create with renderer 0x%x in: %{public}s", caps->renderer,
+	             vpa ? "AppleVPA, a JPEG decode function listed" : "AppleGVA's capability list");
+	fillCapabilities(vpa);
+	if (!vpa)
+		caps->renderer = 0x1020002;
 	caps->capabilities = &capabilities;
 	caps->one = 1;
 	strlcpy(caps->name, "RDNA4AVDDriver", sizeof(caps->name));

@@ -323,9 +323,22 @@ Not built towards until 2026-12-01: Sunneva's decision (2026-11-29: step 2 is in
   `0x165e3c`, then `0x166134` with 10). Not read yet: what those functions pass to the driver. If they are Intel command
   structures (Intel's media engine), our driver would have to translate them into the card's JPEG commands; if they are
   picture parameters, the decoder we have is most of it.
-- Next step if wanted: the same boot-arg, plus a JPEG engine (kind `0x400`) added to the capability list our Create returns
-  (`tools/metal/native/RDNA4VA.mm`), logging what AppleVPA calls next and with what. Still open beyond that: whether
-  sandboxed processes (Preview, Quick Look) read the preference, and what else on the system reacts to an `IGPU@2`.
+- **Second round, 2026-12-01 11:32** (Sunneva's OK; same kext, `rdna4-vpanub=1` for one boot, the preference again, a
+  driver bundle with spike code; afterwards both removed and the verified bundle, d2ad92e, put back). Our Create now tells
+  the callers apart by the renderer ID they pass in: AppleGVA passes 0, AppleVPA the entry's 0x01080008. For AppleVPA alone it
+  lists a JPEG decoder (kind 1, sub-kind `0x400`) and, once `create_scaler_node` asked for it, a scaler (kind 2, sub-kind
+  `0x800`, its lookup at AppleVPA `0x7ff81e15c661` with `0x800`). Bundle changes took effect without a reboot (new processes
+  load the new bundle), so both rounds ran on one boot. With both listed, AppleVPA, in `iiodecode` on the 4K JPEG:
+  1. `CreateDriver`, then `CreateContexts` for the JPEG decoder (our code opened the card's Vulkan for it) and
+     `SetContextParameter` id `0xa` on it;
+  2. three scaler contexts, each set with ids 3, 1 and 2 (values that look like sizes and formats);
+  3. `GetContextParameter` id 8 on the JPEG decoder and id 5 on the scaler. We answer both with nothing filled in, and
+     AppleVPA then deletes every context and the driver without an error message. ImageIO decodes on the CPU.
+
+  So the next unknowns are what AppleVPA expects back for ids 8 and 5 (read at AppleVPA `+0x26762` and `+0x267b6`, the
+  callers), then how it submits the picture (`ScheduleAVDCommands`) and in what form. Those calls decide gate 3's size.
+  Still open: whether sandboxed processes (Preview, Quick Look) read the preference, and what else on the system reacts to
+  an `IGPU@2`. The logging (`rdna4va: JPEG context parameter ...`) stays in the driver for the next round.
 
 Tools: `userspace/video/iiodecode.m` (an image through ImageIO, the driver's decoders registered first if asked);
 AppleVPA's strings and disassembly from the Tahoe dyld cache (`Build/dsc-tahoe-26.6.2`, `ipsw dyld extract ... AppleVPA`;
