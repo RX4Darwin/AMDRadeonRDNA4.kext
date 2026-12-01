@@ -86,6 +86,32 @@
 // NSLog's %@ arguments are <private> in the unified log (WindowServer's messages were unreadable): the text, formatted, as public
 #define RLOG(...) os_log(OS_LOG_DEFAULT, "%{public}s", [NSString stringWithFormat:__VA_ARGS__].UTF8String)
 // The first `n` of a kind, logged ("RDNA4MTL trace: ..."), to see what a process (WindowServer) does with the device.
+// A diagnostic switch: the environment's, else the first line of /var/tmp/<name> (WindowServer's environment cannot be set; read when
+// the process first asks, so it takes a restart of it), else NULL. The file's value is kept for the process.
+static const char *diagEnv(const char *name)
+{
+	if (const char *env = getenv(name))
+		return env;
+
+	static std::mutex lock;
+	static std::map<std::string, std::string> read;
+	std::lock_guard<std::mutex> hold(lock);
+	auto it = read.find(name);
+
+	if (it == read.end()) {
+		char path[256], line[64] = "";
+		snprintf(path, sizeof path, "/var/tmp/%s", name);
+		if (FILE *f = fopen(path, "r")) {
+			if (!fgets(line, sizeof line, f))
+				line[0] = 0;
+			fclose(f);
+		}
+		it = read.emplace(name, line).first;
+	}
+
+	return it->second.empty() ? NULL : it->second.c_str();
+}
+
 #define RTRACE(n, ...) do { static int seen_; if (__atomic_fetch_add(&seen_, 1, __ATOMIC_RELAXED) < (n)) RLOG(@"RDNA4MTL trace: " __VA_ARGS__); } while (0)
 
 extern "C" {
@@ -5679,7 +5705,7 @@ static int64_t earlyBacklog(void)
 		uint64_t slowest = 0, slowestAt = 0;   // its longest step (a command buffer of 200 ms or more is logged: the pointer stood at times)
 		// (RDNA4_DRAWTIME) the work queue's timeline of command buffers 300 to 305: where it waited (MetalQuake, 2026-11-24)
 		static std::atomic<uint32_t> traced;
-		static const BOOL timing = getenv("RDNA4_DRAWTIME") && atoi(getenv("RDNA4_DRAWTIME")) == 1;
+		static const BOOL timing = diagEnv("RDNA4_DRAWTIME") && atoi(diagEnv("RDNA4_DRAWTIME")) == 1;
 		const uint32_t cbNumber = timing ? traced++ : 0;
 		const BOOL tl = cbNumber >= 300 && cbNumber < 306;
 		if (tl)
@@ -5736,7 +5762,7 @@ static int64_t earlyBacklog(void)
 		NSError *flushed = [device flushBatch];   // (the last batch of draws onto the ring first)
 		why = why ?: flushed;
 		// (diagnostic, RDNA4_SLOWRUN=<us>) a run of at least that long: where its time went
-		static const uint64_t slowRun = getenv("RDNA4_SLOWRUN") ? strtoull(getenv("RDNA4_SLOWRUN"), NULL, 10) : 0;
+		static const uint64_t slowRun = diagEnv("RDNA4_SLOWRUN") ? strtoull(diagEnv("RDNA4_SLOWRUN"), NULL, 10) : 0;
 		if (slowRun && nowUs() - started >= slowRun) {
 			struct BlockHead { void *isa; int flags, reserved; void *invoke; };
 			Dl_info where = {};
@@ -6724,7 +6750,7 @@ static void abortStack(int sig)
 enum { kSlotDraw = 1, kSlotRunFirst = 2, kSlotDispatch = 4, kSlotBarrier = 8, kSlotBatchFirst = 16 };
 static BOOL drawTimeOn(void)
 {
-	static const BOOL on = getenv("RDNA4_DRAWTIME") && atoi(getenv("RDNA4_DRAWTIME")) == 1;
+	static const BOOL on = diagEnv("RDNA4_DRAWTIME") && atoi(diagEnv("RDNA4_DRAWTIME")) == 1;
 	return on;
 }
 
@@ -7038,7 +7064,7 @@ static void padSlot(uint32_t *page, uint32_t n)
 {
 	// On for GL apps (Apple's renderer runs a kernel per draw: OpenMW spent over half its time in those round trips, and drew twice as
 	// much on the ring, 2026-11-23); elsewhere opt-in, not yet run under WindowServer. RDNA4_RINGDISPATCH=0 or 1 decides for a process.
-	static const char *const env = getenv("RDNA4_RINGDISPATCH");
+	static const char *const env = diagEnv("RDNA4_RINGDISPATCH");
 	const BOOL on = env ? atoi(env) == 1 : gGlPrograms.load();
 	const uint32_t user = (k->rsrc2 >> 1) & 0x1f;
 	return on && self.gfx && !(k->rsrc2 & 1) && user == ((k->properties >> 3 & 1) ? 2u : 0u) && !(k->properties & 1u << 1);
