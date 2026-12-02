@@ -408,6 +408,9 @@ public:   // (debug.rdna4_fan's handler)
 	uint8_t     mesQuantum { 10 };     // debug.rdna4_mesquantum: CP_GFX_HQD_QUANTUM DURATION of clients' MES gfx queues (0: off)
 	uint8_t     mesDepth { 0 };        // debug.rdna4_mesdepth (M4c, runtime.cpp mesHolding)
 	int         mesDepthSet(uint8_t depth);
+	void        mesBootArm();
+	static void mesBootTick(thread_call_param_t self, thread_call_param_t);
+	thread_call_t mesBootCall { nullptr };
 	uint8_t     mesAppPriority { 1 };   // debug.rdna4_mesprio: MES priority level of the queues of clients other than WindowServer
 	void mesTlbFlushLocked();
 	static uint32_t vmContextCntl();

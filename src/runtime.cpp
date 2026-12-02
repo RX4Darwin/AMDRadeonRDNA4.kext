@@ -438,6 +438,7 @@ void RDNA4Compute::publishRuntime(uint32_t stage) {
 	rtStage = stage;
 	rtReady = true;
 	IOLockUnlock(rtLock);
+	mesBootArm();   // rdna4-mes: MES and its clients' queues, at boot and after each wake (a sleep halts it)
 	if (rtService) {
 		// Wake re-bring-up keeps the original IOService and its user clients;
 		// only the hardware/runtime state was rebuilt.
@@ -4135,6 +4136,31 @@ int RDNA4Compute::gfxQ0DepthSet(int depth) {
 	IOLockUnlock(rtLock);
 	RLOG("gfx: ring 0 kept to %d IBs while queue 1 is up (debug.rdna4_gfxq0depth; 0 = not kept)", depth);
 	return 0;
+}
+
+/* rdna4-mes=<mode> (debug.rdna4_mes's modes; 6 puts every client on an MES gfx queue of its own) and rdna4-mesdepth=<n> (debug.rdna4_mesdepth):
+ * started 10 s after the runtime is up, at boot and after each wake, off the bring-up thread (mesStart refuses while bring-up runs). */
+void RDNA4Compute::mesBootArm() {
+	uint32_t mode = 0;
+	if (!PE_parse_boot_argn("rdna4-mes", &mode, sizeof(mode)) || !mode || mode > 6)
+		return;
+	if (!mesBootCall)
+		mesBootCall = thread_call_allocate(mesBootTick, this);
+	uint64_t deadline = 0;
+	clock_interval_to_deadline(10, kSecondScale, &deadline);
+	if (mesBootCall)
+		thread_call_enter_delayed(mesBootCall, deadline);
+}
+
+void RDNA4Compute::mesBootTick(thread_call_param_t self, thread_call_param_t) {
+	auto *me = static_cast<RDNA4Compute *>(self);
+	uint32_t mode = 0, depth = 0;
+	(void)PE_parse_boot_argn("rdna4-mes", &mode, sizeof(mode));
+	(void)PE_parse_boot_argn("rdna4-mesdepth", &depth, sizeof(depth));
+	const int r = me->mesStart(static_cast<int>(mode));
+	if (!r && depth)
+		(void)me->mesDepthSet(static_cast<uint8_t>(depth > 64 ? 64 : depth));
+	RLOG("mes: rdna4-mes=%u at runtime start: %s (rc %d), WindowServer's queue kept to %u IBs", mode, r ? "NOT started" : "started", r, depth);
 }
 
 int RDNA4Compute::mesDepthSet(uint8_t depth) {
