@@ -2123,17 +2123,9 @@ int RDNA4Compute::gfxQueue1Test(int mode) {
 	uint64_t ns = 0;
 	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
 
-	// 2. ring 0 still runs beside it: a register write through it, as gfxRingRestoreAfterWake proves it
-	wr(IpDiscovery::HwGc, ScratchReg0, 0xCAFEDEAD);
-	gfxRing.emit(pkt, Pm4::setUconfigReg(pkt, shAbs(ScratchReg0), 0x6F0FF0FFu));
-	gfxKick(gfxRing.wptr());
+	// 2. ring 0 still runs beside it
 	uint32_t scratch = 0;
-	for (uint32_t us = 0; us < 100000 && scratch != 0x6F0FF0FFu; us += 10) {
-		scratch = rdGc(ScratchReg0);
-		if (scratch != 0x6F0FF0FFu)
-			IODelay(10);
-	}
-	const bool ring0 = scratch == 0x6F0FF0FFu;
+	const bool ring0 = gfxRing0Answers(scratch);
 
 	grbmSelect(0, 0, 1, 0);
 	const uint32_t rptrReg = rdGc(CpGfxHqdRptr), active = rdGc(CpGfxHqdActive), status = rdGc(CpGfxHqdHqStatus0);
@@ -2149,4 +2141,21 @@ int RDNA4Compute::gfxQueue1Test(int mode) {
 
 	IOLockUnlock(rtLock);
 	return fenced && ring0 ? 0 : EIO;
+}
+
+// (rtLock held) Whether ring 0 still runs: a register write through it within 100 ms, as gfxRingRestoreAfterWake proves the ring
+// (debug.rdna4_gfxq1, debug.rdna4_mes: what they start beside it must not stop it). `scratch`: what SCRATCH_REG0 read last.
+bool RDNA4Compute::gfxRing0Answers(uint32_t &scratch) {
+	uint32_t pkt[8];
+
+	wr(IpDiscovery::HwGc, ScratchReg0, 0xCAFEDEAD);
+	gfxRing.emit(pkt, Pm4::setUconfigReg(pkt, shAbs(ScratchReg0), 0x6F0FF0FFu));
+	gfxKick(gfxRing.wptr());
+	scratch = 0;
+	for (uint32_t us = 0; us < 100000 && scratch != 0x6F0FF0FFu; us += 10) {
+		scratch = rdGc(ScratchReg0);
+		if (scratch != 0x6F0FF0FFu)
+			IODelay(10);
+	}
+	return scratch == 0x6F0FF0FFu;
 }

@@ -377,6 +377,9 @@ public:   // (debug.rdna4_fan's handler)
 	// client but WindowServer and the kext submits its gfx IBs to it.
 	int gfxQueue1Test(int mode);
 	int gfxQ0DepthSet(int depth);   // debug.rdna4_gfxq0depth
+	// debug.rdna4_mes (docs/mes-plan.md M1): 1 starts the MES pipes the PSP loaded at boot (and nothing else), 0 halts them again
+	int mesStart(int mode);
+	bool mesUp { false };           // MES started: GFXOFF held off
 	uint32_t gfxQ0DepthNow() const { return gfxQ0Depth; }
 	bool gfxQueue1Up() const { return gfxQ1Up; }
 	// rdna4-presentasync=1 (docs/gpu-parallel-plan.md): a present's copy on SDMA1, not in the gfx ring. It waits on the engine for `owner`'s gfx
@@ -1336,6 +1339,7 @@ private:
 	static void gfxPumpTick(thread_call_param_t self, thread_call_param_t);
 	void     gfxQueue1Unmap(const char *why);
 	void     gfxQueue1Kick(uint64_t wptrDwords);
+	bool     gfxRing0Answers(uint32_t &scratch);
 	GpuTimeline::Ring timeline;                            // debug.rdna4_gputimeline (timelineOn)
 	GpuTimeline::Record *timelineRecords { nullptr };
 	uint64_t tlAsked { 0 }, tlGot { 0 };                   // the submitting call's lock scope (rtSubmitGfxIb), for its record

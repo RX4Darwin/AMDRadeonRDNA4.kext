@@ -3641,6 +3641,7 @@ void RDNA4Compute::gfxClientReset() {
 	gfxClientPending = 0;
 	gfxQ1Pending = 0;
 	gfxHeldCount = gfxHeldHead = 0;
+	mesUp = false;        // (debug.rdna4_mes: a bring-up leaves MES halted, as the boot does)
 	timeline.loseAll();   // what was in the ring before never writes its stamps
 	for (RtClient &c : clients) {
 		c.gfxOutstanding = 0;

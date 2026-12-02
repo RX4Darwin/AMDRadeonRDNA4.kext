@@ -71,6 +71,10 @@ constexpr Reg CpMeCntl            { 1, 0x0803 };
 constexpr Reg CpMecRs64Cntl       { 1, 0x2904 };
 constexpr Reg CpMecRs64InstrPntr  { 1, 0x2908 };
 constexpr Reg CpMesCntl           { 1, 0x2807 };
+// debug.rdna4_mes (docs/mes-plan.md M1): MES pipe n's start address and where it runs, banked by GRBM_GFX_CNTL me 3 pipe n
+constexpr Reg CpMesPrgrmCntrStart   { 1, 0x2800 };
+constexpr Reg CpMesPrgrmCntrStartHi { 1, 0x289d };
+constexpr Reg CpMesInstrPntr        { 1, 0x2813 };
 constexpr Reg CpMe1Pipe0IntCntl   { 0, 0x1e25 };
 constexpr Reg CpMe1Pipe1IntCntl   { 0, 0x1e26 };   // gfx12 has these two only
 constexpr Reg RlcCntl             { 1, 0x4c00 };

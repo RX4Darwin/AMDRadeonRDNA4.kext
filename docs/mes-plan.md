@@ -1,0 +1,41 @@
+# MES on the RX 9070 XT: what it would take
+
+Started 2026-12-02 on `devel/gpu-timeline`, after `docs/gpu-parallel-plan.md` showed what is left of one process's wait behind another's
+in the gfx ring: the IB already running when its doorbell rings (run 5: 718 ms of kitty's 15 s). Only preemption takes that, and on GC 12
+preemption, priorities and time quanta between gfx queues are MES's: without it the CP does not switch gfx queues at IB boundaries (run 4).
+MES also resets one hung queue (`mes_v12_0_reset_hw_queue`, `CP_VMID_RESET` with the queue's bits), which hung draws need
+(`vulkan-shader-fault` notes: a hung DRAW is never ended today).
+
+amdgpu's code read for this: `mes_v12_0.c`, `gfx_v12_0.c`, `gc_12_0_0_offset.h` / `_sh_mask.h`, `v12_structs.h` (upstream master, through
+`gh api`; the session's scratchpad, not in the repo).
+
+## What is there already
+
+- **The firmware is loaded at every boot.** `amdfw.cpp` puts `gc_12_0_1_uni_mes.bin` into the PSP's list for both MES pipes (`CP_MES`,
+  `CP_MES_DATA`, `CP_MES1`, `CP_MES1_DATA`), and the boot log shows all four `LOAD_IP_FW ... (0x0)`.
+- **MES is held halted**: `CP_MES_CNTL` reads `0x40000000` (`MES_HALT`); Linux runs `0x0c000000` (`MES_PIPE0_ACTIVE | MES_PIPE1_ACTIVE`).
+- **The gfx pipe's queues can be driven by MMIO** (`debug.rdna4_gfxq1`, run 4), and ring 0 is an active queue (queue 0).
+- The kext's own KIQ path (compute HQD mode 2, off by default) writes `RLC_CP_SCHEDULERS`; MES's KIQ pipe would take that register.
+
+## amdgpu's order (PSP-loaded, unified MES)
+
+1. `mes_v12_0_kiq_setting`: `RLC_CP_SCHEDULERS` = 0x80 | me 3 << 5 | pipe 1 << 3 (MES's KIQ is MES pipe 1).
+2. `mes_v12_0_enable(true)`: for each pipe (GRBM me 3, pipe n): `CP_MES_CNTL` pipe n reset; `CP_MES_PRGRM_CNTR_START(_HI)` = the header's
+   `mes_uc_start_addr` >> 2 (bytes 56/60 of the v1 header); `CP_MES_CNTL` = the active bits of pipes 0..n. 500 us.
+3. `mes_v12_0_queue_init(KIQ pipe)`: a compute MQD and ring for me 3 pipe 1, written by MMIO (`mes_v12_0_queue_init_register`).
+4. `SET_HW_RESOURCES` and `SET_HW_RESOURCES_1` on the KIQ pipe, then the scheduler pipe's queue (pipe 0), its `SET_HW_RESOURCES` (the gfx,
+   compute and SDMA queues and the VMIDs MES may use, the GDS size, aggregated doorbells), `QUERY_SCHED_STATUS`.
+5. Queues then go through MES: `MAP_LEGACY_QUEUE` for kernel queues, `ADD_QUEUE` for user queues (each with an MQD, a context save area and
+   a shadow area, which preemption needs).
+
+## Steps here, each a card gate
+
+| step | what | gate | risk |
+|---|---|---|---|
+| M1 | start the loaded MES pipes (2 above), nothing else (`debug.rdna4_mes`) | both pipes' instruction pointers move, then settle; ring 0 and a compute queue still answer; halting it again works | MES on start may touch queues it does not own yet: the desktop's. Checked right after, and halted if anything stops |
+| M2 | MES's KIQ: step 1 and 3, then `SET_HW_RESOURCES` giving MES only queues and VMIDs the kext does not use | the API frame's completion fence comes (`mes_v12_0_submit_pkt_and_poll_completion`) | `RLC_CP_SCHEDULERS` now MES's |
+| M3 | the scheduler pipe's queue, `SET_HW_RESOURCES`, `QUERY_SCHED_STATUS` | the status answer | the MES API version must match `mes_v12_api_def.h` |
+| M4 | one gfx queue added through MES (`ADD_QUEUE`, with MQD, CSA, shadow) for the clients `debug.rdna4_gfxq1` sends to queue 1 today | the timeline: kitty no longer behind WindowServer's running IB | context save and restore on the card |
+| M5 | ring 0 and the compute queues mapped through MES; per-queue reset for hung draws | a hung `trifault` draw ended without a reboot | the desktop's own queue under MES: GFXOFF, sleep and wake with MES |
+
+Every step stays behind a sysctl or boot-arg, off by default, until its gate passed on the card.

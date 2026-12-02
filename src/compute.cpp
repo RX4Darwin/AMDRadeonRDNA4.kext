@@ -1816,7 +1816,7 @@ void RDNA4Compute::gfxOffTick(thread_call_param_t self, thread_call_param_t) {
 	uint64_t idle = 0;
 	absolutetime_to_nanoseconds(mach_absolute_time() - c->gcLastUse, &idle);
 	if (c->gcState == kGcOn && c->gcBusy == 0 && idle >= 100000000ull && !c->powerSleeping && !c->shutdownQuiesced &&
-	    !c->bringupRunning && !c->gfxQ1Up && c->rtLock && IOLockTryLock(c->rtLock)) {
+	    !c->bringupRunning && !c->gfxQ1Up && !c->mesUp && c->rtLock && IOLockTryLock(c->rtLock)) {
 		if (c->gcState == kGcOn)
 			c->gfxOffAllow();
 		IOLockUnlock(c->rtLock);
@@ -3052,6 +3052,21 @@ int gfxQ0DepthSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *re
 	return gTimelineSysctl ? gTimelineSysctl->gfxQ0DepthSet(depth) : ENODEV;
 }
 }
+// debug.rdna4_mes (root, docs/mes-plan.md M1): 1 starts the MES pipes loaded at boot, 0 halts them; reads 1 while they run
+namespace {
+int mesSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
+	int on = gTimelineSysctl && gTimelineSysctl->mesUp;
+	const int err = sysctl_handle_int(oidp, &on, 0, req);
+	if (err || !req->newptr)
+		return err;
+	if (!rdna4Root())
+		return EPERM;
+	return gTimelineSysctl ? gTimelineSysctl->mesStart(on) : ENODEV;
+}
+}
+SYSCTL_PROC(_debug, OID_AUTO, rdna4_mes, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, mesSysctl, "I",
+            "AMDRadeonRDNA4: MES (root): 1 starts the pipes the PSP loaded, 0 halts them (docs/mes-plan.md)");
+
 SYSCTL_PROC(_debug, OID_AUTO, rdna4_gfxq0depth, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, gfxQ0DepthSysctl, "I",
             "AMDRadeonRDNA4: with gfx queue 1 up, the IBs ring 0 is kept to (root; 0 = not kept)");
 
@@ -3064,6 +3079,7 @@ void RDNA4Compute::registerTimelineSysctl() {
 		sysctl_register_oid(&sysctl__debug_rdna4_gputimeline_read);
 		sysctl_register_oid(&sysctl__debug_rdna4_gfxq1);
 		sysctl_register_oid(&sysctl__debug_rdna4_gfxq0depth);
+		sysctl_register_oid(&sysctl__debug_rdna4_mes);
 	}
 }
 
@@ -4451,4 +4467,85 @@ bool RDNA4Compute::stageKernel() {
 		     *poolDw(kVaddC + 4 * (kVaddItems - 1)), ns / 1000, sentinel ? "intact" : "OVERWRITTEN");
 	publish();
 	return !bad && sentinel;
+}
+
+/*
+ * debug.rdna4_mes (docs/mes-plan.md step M1): the two MES pipes, whose firmware the PSP loads at every boot (CP_MES, CP_MES1: amdfw.cpp),
+ * started as mes_v12_0_enable(true) does with PSP loading: per pipe (me 3) a reset, the program counter's start from the firmware header
+ * (mes_uc_start_addr, bytes 56/60 of mes_firmware_header_v1_0), then the active bits. Nothing else: no queue, no SET_HW_RESOURCES. Then
+ * whether each pipe runs (its instruction pointer, five times 2 ms apart), and whether ring 0 and the boot compute queue still answer;
+ * halted again (as mes_v12_0_enable(false)) if either does not. GFXOFF is held off while it runs.
+ */
+int RDNA4Compute::mesStart(int mode) {
+	constexpr uint32_t kInvalidateIcache = 1u << 4, kPipeReset0 = 1u << 16, kPipeActive0 = 1u << 26, kHalt = 1u << 30;
+	const AmdFw::Blob mes = FW_BLOB(mes);
+
+	if (mode < 0 || mode > 1)
+		return EINVAL;
+	if (!rtLock || !poolCpu || !mes.data || mes.size < 64)
+		return ENODEV;
+
+	auto le32 = [&](uint32_t off) {
+		uint32_t v = 0;
+		memcpy(&v, mes.data + off, sizeof(v));
+		return v;
+	};
+	const uint64_t start = static_cast<uint64_t>(le32(60)) << 32 | le32(56);
+
+	IOLockLock(rtLock);
+	(void)gcEnsureAwake(0xfffffff6u);
+
+	auto halt = [&](const char *why) {
+		wr(IpDiscovery::HwGc, CpMesCntl,
+		   (rdGc(CpMesCntl) & ~(kPipeActive0 | kPipeActive0 << 1)) | kInvalidateIcache | kPipeReset0 | kPipeReset0 << 1 | kHalt);
+		mesUp = false;
+		CLOG("mes: halted (%s): CP_MES_CNTL 0x%08x", why, rdGc(CpMesCntl));
+	};
+
+	if (mode == 0) {
+		halt("asked for");
+		IOLockUnlock(rtLock);
+		return 0;
+	}
+
+	if (mesUp || gfxWedged || bringupRunning || powerSleeping) {
+		IOLockUnlock(rtLock);
+		return EBUSY;
+	}
+
+	const uint32_t before = rdGc(CpMesCntl);
+
+	for (uint32_t pipe = 0; pipe < 2; pipe++) {
+		grbmSelect(3, pipe, 0, 0);
+		wr(IpDiscovery::HwGc, CpMesCntl, rdGc(CpMesCntl) | kPipeReset0 << pipe);
+		wr(IpDiscovery::HwGc, CpMesPrgrmCntrStart, static_cast<uint32_t>(start >> 2));
+		wr(IpDiscovery::HwGc, CpMesPrgrmCntrStartHi, static_cast<uint32_t>(start >> 34));
+		wr(IpDiscovery::HwGc, CpMesCntl, kPipeActive0 | (pipe ? kPipeActive0 << 1 : 0));   // (unhalted, pipes 0..n active)
+	}
+	grbmSelect(0, 0, 0, 0);
+	IODelay(500);
+	mesUp = true;
+
+	uint32_t pc[2][5] = {};
+	for (uint32_t i = 0; i < 5; i++) {
+		for (uint32_t pipe = 0; pipe < 2; pipe++) {
+			grbmSelect(3, pipe, 0, 0);
+			pc[pipe][i] = rdGc(CpMesInstrPntr);
+		}
+		grbmSelect(0, 0, 0, 0);
+		IODelay(2000);
+	}
+
+	uint32_t scratch = 0;
+	const bool ring0 = gfxRing0Answers(scratch), compute = queueWriteTest("mes: compute queue beside MES");
+
+	CLOG("mes: started from 0x%llx (CP_MES_CNTL 0x%08x -> 0x%08x): pipe 0 pc 0x%x 0x%x 0x%x 0x%x 0x%x, pipe 1 pc 0x%x 0x%x 0x%x 0x%x 0x%x; "
+	     "ring 0 %s, compute queue %s", static_cast<unsigned long long>(start), before, rdGc(CpMesCntl), pc[0][0], pc[0][1], pc[0][2], pc[0][3],
+	     pc[0][4], pc[1][0], pc[1][1], pc[1][2], pc[1][3], pc[1][4], ring0 ? "runs" : "did NOT run", compute ? "answers" : "did NOT answer");
+
+	if (!ring0 || !compute)
+		halt(!ring0 ? "ring 0 stopped beside it" : "the compute queue stopped beside it");
+
+	IOLockUnlock(rtLock);
+	return ring0 && compute ? 0 : EIO;
 }
