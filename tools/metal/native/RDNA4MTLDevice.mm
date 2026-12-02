@@ -575,8 +575,9 @@ static BOOL resourceIdle(RDNA4MTLDevice *device, id<MTLCommandBuffer> last, BOOL
 	return YES;
 }
 
-// What the caches hold back for reuse (surfaces' imports, freed host memory) given up; NO when they held nothing. Tried once where memory
-// ran out: WindowServer's address space did with three 4K video players, and the texture it then lacked aborted it (2026-12-02).
+// What the caches hold back for reuse (surfaces' imports, video planes' copies, freed host memory) given up; NO when they held nothing.
+// Tried once where memory ran out: WindowServer's address space did with three 4K video players, and the texture it then lacked aborted
+// it (2026-12-02).
 static BOOL dropKept(rdna4_t *gpu);
 
 static bool outOfMemory(kern_return_t kr)
@@ -947,29 +948,62 @@ static NSError *copyRowsOnCard(RDNA4MTLDevice *device, uint64_t from, uint64_t f
 // it makes of the surface every frame and filled again only when the surface's seed moved: apps' GPU writes move it
 // too (surfacesWritten). Kept 2 s after the last was made.
 @interface RDNA4SharedShadow : NSObject
-@property (readonly) RDNA4MTLBuffer *memory;
+@property (readonly) RDNA4MTLBuffer *memory;   // in host memory; nil when the copy is in VRAM
+@property (readonly) uint64_t vramGpu;          // the copy in VRAM (a video plane's: filled by the card only), 0 if not
 - (BOOL)stale;          // the surface's seed moved since the copy was made: the seed now noted for refreshed
+- (BOOL)writeRows:(const uint8_t *)rows pitch:(NSUInteger)pitch count:(NSUInteger)count bytes:(NSUInteger)bytes to:(NSUInteger)toPitch;   // (VRAM) by the CPU
 - (void)refreshed;      // the copy made (or on its way, on the card)
 @end
 
 @implementation RDNA4SharedShadow {
 	IOSurfaceRef _surface;
+	RDNA4MTLDevice *_device;
+	rdna4_buffer_t _vram;
 	uint32_t _seed, _pending;
 	BOOL _seeded;
 }
 
-- (instancetype)initWithDevice:(RDNA4MTLDevice *)device surface:(IOSurfaceRef)surface bytes:(NSUInteger)bytes
+- (instancetype)initWithDevice:(RDNA4MTLDevice *)device surface:(IOSurfaceRef)surface bytes:(NSUInteger)bytes vram:(BOOL)vram
 {
 	if (!(self = [super init]))
 		return nil;
-	if (!(_memory = [[RDNA4MTLBuffer alloc] initWithDevice:device length:bytes options:MTLResourceStorageModeShared]))
+	_device = device;
+	if (vram) {   // (in host memory, as before, when VRAM cannot be had)
+		kern_return_t kr = rdna4_alloc(device.gpu, bytes, &_vram);
+
+		if (outOfMemory(kr) && dropKept(device.gpu))
+			kr = rdna4_alloc(device.gpu, bytes, &_vram);
+
+		static int logged;
+		if (kr && logged++ < 4)
+			rdna4Error([NSString stringWithFormat:@"a video plane's copy of %lu bytes in VRAM: in host memory instead", (unsigned long)bytes], kr);
+		if (kr)
+			_vram = rdna4_buffer_t {};
+	}
+	if (!_vram.handle && !(_memory = [[RDNA4MTLBuffer alloc] initWithDevice:device length:bytes options:MTLResourceStorageModeShared]))
 		return nil;
 	[_memory countAsShadow];
 	_surface = (IOSurfaceRef)CFRetain(surface);
 	return self;
 }
 
-- (void)dealloc { CFRelease(_surface); }
+- (uint64_t)vramGpu { return _vram.handle ? _vram.gpu : 0; }
+
+- (BOOL)writeRows:(const uint8_t *)rows pitch:(NSUInteger)pitch count:(NSUInteger)count bytes:(NSUInteger)bytes to:(NSUInteger)toPitch
+{
+	for (NSUInteger y = 0; y < count; y++)
+		if (rdna4_write(_device.gpu, &_vram, y * toPitch, rows + y * pitch, bytes))
+			return NO;
+	return YES;
+}
+
+- (void)dealloc
+{
+	if (_vram.handle)
+		rdna4_free(_device.gpu, &_vram);
+	if (_surface)   // (not when the init gave up)
+		CFRelease(_surface);
+}
 
 - (BOOL)stale
 {
@@ -987,15 +1021,18 @@ static NSError *copyRowsOnCard(RDNA4MTLDevice *device, uint64_t from, uint64_t f
 }
 @end
 
-static RDNA4SharedShadow *sharedShadow(RDNA4MTLDevice *device, IOSurfaceRef surface, NSUInteger plane, NSUInteger rowBytes, NSUInteger height)
+static NSMutableDictionary<NSString *, NSArray *> *gShadowsKept;   // (sharedShadow's) {surface, plane, rows, height} -> {shadow, last use (s)}
+
+static RDNA4SharedShadow *sharedShadow(RDNA4MTLDevice *device, IOSurfaceRef surface, NSUInteger plane, NSUInteger rowBytes, NSUInteger height,
+                                       BOOL vram)
 {
-	static NSMutableDictionary<NSString *, NSArray *> *kept;   // {surface, plane, rows, height} -> {shadow, last use (s)}
+	NSMutableDictionary<NSString *, NSArray *> *kept;
 	static CFAbsoluteTime swept;
 	const CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
 	NSString *key = [NSString stringWithFormat:@"%u %lu %lu %lu", IOSurfaceGetID(surface), (unsigned long)plane, (unsigned long)rowBytes,
 	                                           (unsigned long)height];
 	@synchronized([RDNA4SharedShadow class]) {
-		kept = kept ?: [NSMutableDictionary dictionary];
+		kept = gShadowsKept = gShadowsKept ?: [NSMutableDictionary dictionary];
 		if (now - swept > 1) {
 			swept = now;
 			for (NSString *k in kept.allKeys)
@@ -1003,7 +1040,7 @@ static RDNA4SharedShadow *sharedShadow(RDNA4MTLDevice *device, IOSurfaceRef surf
 					[kept removeObjectForKey:k];
 		}
 		RDNA4SharedShadow *s = kept[key][0];
-		if (!s && !(s = [[RDNA4SharedShadow alloc] initWithDevice:device surface:surface bytes:rowBytes * height]))
+		if (!s && !(s = [[RDNA4SharedShadow alloc] initWithDevice:device surface:surface bytes:rowBytes * height vram:vram]))
 			return nil;
 		kept[key] = @[ s, @(now) ];
 		return s;
@@ -1052,6 +1089,11 @@ static BOOL dropKept(rdna4_t *gpu)
 {
 	NSUInteger n = 0;
 
+	@synchronized([RDNA4SharedShadow class]) {
+		n += gShadowsKept.count;
+		[gShadowsKept removeAllObjects];
+	}
+
 	@synchronized([RDNA4MTLBuffer class]) {
 		n += gImportsKept.count;
 		[gImportsKept removeAllObjects];
@@ -1063,7 +1105,7 @@ static BOOL dropKept(rdna4_t *gpu)
 	static int logged;
 
 	if (n && logged++ < 8)
-		RLOG(@"RDNA4MTL: out of memory: kept imports and freed buffers given up");
+		RLOG(@"RDNA4MTL: out of memory: kept imports, copies and freed buffers given up");
 
 	return n > 0;
 }
@@ -1345,7 +1387,7 @@ static char gCopyKey;
 - (void)writeBack
 {
 	RDNA4MTLTexture *r = self.root;
-	if (!r->_shadowAhead || !r->_surfaceRows)
+	if (!r->_shadowAhead || !r->_surfaceRows || !r->_memory)
 		return;
 	for (NSUInteger y = 0; y < r->_height; y++)
 		memcpy((uint8_t *)r->_surfaceRows + y * r->_surfaceRowBytes, r.bytes + y * r->_rowBytes, r->_width * r.bpp);
@@ -1359,7 +1401,7 @@ static char gCopyKey;
 - (void)shadowToSurface
 {
 	RDNA4MTLTexture *r = self.root;
-	for (NSUInteger y = 0; r->_surfaceRows && y < r->_height; y++)
+	for (NSUInteger y = 0; r->_surfaceRows && r->_memory && y < r->_height; y++)
 		memcpy((uint8_t *)r->_surfaceRows + y * r->_surfaceRowBytes, r.bytes + y * r->_rowBytes, r->_width * r.bpp);
 }
 
@@ -1367,6 +1409,17 @@ static char gCopyKey;
 {
 	if (!_surfaceRows || self.root->_shadowAhead)
 		return;
+	if (!_memory) {   // a video plane's copy in VRAM, the card's refresh not possible for it: the rows through the kext
+		if (_sharedShadow && _sharedShadow.stale) {
+			static int logged;
+			if (logged++ < 4)
+				RLOG(@"RDNA4MTL: IOSurface %u plane %lu: its VRAM copy filled by the CPU (the card's refresh was not possible)",
+				     IOSurfaceGetID(_surface), (unsigned long)_plane);
+			if ([_sharedShadow writeRows:_surfaceRows pitch:_surfaceRowBytes count:_height bytes:_width * self.bpp to:_rowBytes])
+				[_sharedShadow refreshed];
+		}
+		return;
+	}
 	// A planar surface (video: the wallpaper's 4K 10-bit frame, 25 MB, copied for every command buffer while nothing changed it,
 	// 2026-11-20) again only when its seed moved: its writers are decoders, through the CPU (lock and unlock move the seed).
 	// ponytail: planar only; a surface drawn by the GPU (an app's, through the paravirtual GPU) need not move its seed.
@@ -1510,11 +1563,14 @@ static char gCopyKey;
 		_surfaceRowBytes = bpr;
 		_offset = 0;
 		_rowBytes = (d.width * _fm->bpp + 255) & ~(NSUInteger)255;
-		if (isWindowServer() && !planar)
-			_sharedShadow = sharedShadow(device, surface, plane, _rowBytes, d.height);
+		// A video plane's copy (its planes start 32 bytes in) in VRAM, shared by the textures WindowServer makes of the surface every frame
+		// and filled by the card only (refreshOnCard): in host memory each composed frame sampled the 4K wallpaper's 25 MB over PCIe, and the
+		// command buffers took 13 to 17 ms on the card while it played (2026-12-02).
+		if (isWindowServer())
+			_sharedShadow = sharedShadow(device, surface, plane, _rowBytes, d.height, planar);
 		_memory = _sharedShadow ? _sharedShadow.memory
 		                        : [[RDNA4MTLBuffer alloc] initWithDevice:device length:_rowBytes * d.height options:MTLResourceStorageModeShared];
-		if (!_memory) {
+		if (!_memory && !_sharedShadow.vramGpu) {
 			CFRelease(surface);
 			return nil;
 		}
@@ -1536,7 +1592,7 @@ static char gCopyKey;
 		else if (_memory && !planar && _fm->bpp == 4 && bytes >= (1u << 20) && appHeld())
 			_readsHeld = YES;
 	}
-	if (!_memory)
+	if (!_memory && !_sharedShadow.vramGpu)   // (a video plane's copy may be in VRAM only)
 		return nil;
 	_device = device;
 	_width = d.width;
@@ -1637,13 +1693,14 @@ static char gCopyKey;
 
 // Textures over one shadowed surface (rows the card cannot walk in place) share its copy: a later one is a view of the first that lives.
 // Each with a copy of its own, a draw through one was not seen by a sample through another in the same command buffer (the iOS Simulator's
-// GPU host, issue 51). ponytail: same size and bytes a pixel, 2D, one sample; others get a copy of their own as before.
+// GPU host, issue 51). ponytail: same size and bytes a pixel, 2D, one sample; others get a copy of their own as before. Not in WindowServer:
+// its textures of a surface share one copy already (_sharedShadow), which a view does not carry.
 + (instancetype)textureWithDevice:(RDNA4MTLDevice *)device descriptor:(MTLTextureDescriptor *)d iosurface:(IOSurfaceRef)surface plane:(NSUInteger)plane
 {
 	static NSMapTable<NSString *, RDNA4MTLTexture *> *shadowed;   // surface:plane -> its first texture, while it lives
 	NSString *key = surface ? [NSString stringWithFormat:@"%u:%lu", IOSurfaceGetID(surface), (unsigned long)plane] : nil;
 	const TextureFormat *fm = textureFormat((uint32_t)d.pixelFormat);
-	const BOOL plain = key && fm && d.textureType == MTLTextureType2D && d.sampleCount <= 1 && d.mipmapLevelCount <= 1;
+	const BOOL plain = key && fm && d.textureType == MTLTextureType2D && d.sampleCount <= 1 && d.mipmapLevelCount <= 1 && !isWindowServer();
 	@synchronized([RDNA4MTLTexture class]) {
 		shadowed = shadowed ?: [NSMapTable strongToWeakObjectsMapTable];
 		RDNA4MTLTexture *first = plain ? [shadowed objectForKey:key] : nil;
@@ -1976,7 +2033,7 @@ static char gCopyKey;
 			return shared + offset;
 	if (RDNA4Held *held = self.held)
 		return held.gpu + offset;
-	return (_vram.handle ? _vram.gpu : _memory.gpuAddress) + offset;
+	return (_sharedShadow.vramGpu ?: (_vram.handle ? _vram.gpu : _memory.gpuAddress)) + offset;
 }
 - (uint64_t)gpuBase { return [self gpuAddressOfLevel:0]; }
 - (uint8_t *)bytes
