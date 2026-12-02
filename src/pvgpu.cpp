@@ -726,6 +726,7 @@ private:
 		uint8_t hubp, otg, queued, mode;   // otg: the one hubp feeds; mode: rdna4_pvpresent when it was set up
 		uint32_t triedW, triedH;      // the frame size a mode switch was last tried for
 		uint32_t loggedW, loggedH;    // the frame size the present path last logged (one line a change of size)
+		uint32_t replaced;            // frames replaced in their buffer before they were asked for (the present statistics)
 		uint32_t copySeq;             // rdna4-presentasync: the frame's copy on SDMA1 (rtPresentCopy), 0: in the gfx ring (flipFence)
 		uint32_t scaleFence;          // rdna4-presentasync: the frame's scaling on a compute queue (rtSubmitIb), 0: not
 		bool flips;
@@ -1178,7 +1179,9 @@ RDNA4PvHost *gDisplayHost { nullptr };   // our own accelerator's (RDNA4PvHost::
 // Frames the native device keeps in VRAM (pvPresentSource): surface sid presented from the client's buffer, mapped into the host's GPU
 // address space when it is first presented (on the host's thread), the mapping dropped there too once the source is (dead).
 struct PresentSource { uint32_t sid; const void *client; uint64_t clientHandle, handle, gpu, bytes, mc; bool dead; };   // mc: its VRAM (rdna4-presentasync)
-constexpr uint32_t kPresentSources = 32;
+// (32 were too few for three 3840x2160 displays: WindowServer's frames past them were refused, written back from VRAM and copied from
+// host memory, 2.4 to 3.9 ms a frame and not 0.6: which surfaces got a place differed from boot to boot, 2026-11-29)
+constexpr uint32_t kPresentSources = 256;
 PresentSource gSources[kPresentSources];
 IOLock *gSourceLock { IOLockAlloc() };
 void hostTick(OSObject *owner, IOTimerEventSource *) {
@@ -1443,9 +1446,24 @@ IOReturn RDNA4PvHost::presentAction(OSObject *owner, void *port, void *sid, void
 
 	// (diagnostic, typing felt slow on our accelerator) per port: presents, the time in presentFrame and in the copy's wait, a line every 10 s
 	static uint64_t windowAt;
-	static struct { uint64_t count, frameNs, waitNs, worst; } stat[kScanoutPorts];
+	static struct { uint64_t count, frameNs, waitNs, worst, last; uint32_t gap[4], early; } stat[kScanoutPorts];
 	const uint64_t now = nowNs();
 	if (p < kScanoutPorts) {
+		// the time since the port's present before, in the head's frames: under 3/4, about one, up to 7/4, more (a frame shown
+		// twice or longer); and presents whose flip is asked for while the frame before was asked for but not yet shown (it never is)
+		// (the display host measures no period, vblDue is the guest's: the head's mode says it)
+		const uint32_t milliHz = h->mPortPeriodNs[p] ? 0 : PvScanout::refreshMilliHz(p);
+		const uint64_t period = h->mPortPeriodNs[p] ? h->mPortPeriodNs[p] : milliHz ? 1000000000000ull / milliHz : 16666667;
+		const uint64_t gap = stat[p].last ? from - stat[p].last : period;
+		uint64_t requested = 0, inUse = 0;
+
+		stat[p].gap[gap * 4 < period * 3 ? 0 : gap * 4 < period * 5 ? 1 : gap * 4 < period * 7 ? 2 : 3]++;
+		stat[p].last = from;
+
+		// (its copy done: a frame that waits in its buffer for the one before to be shown, flipDone)
+		if (h->mScanout[p].flips && gCompute->rtScanoutShown(h->mScanout[p].hubp, requested, inUse) && requested != inUse)
+			stat[p].early++;
+
 		stat[p].count++;
 		stat[p].frameNs += copied - from;
 		stat[p].waitNs += now - copied;
@@ -1454,9 +1472,14 @@ IOReturn RDNA4PvHost::presentAction(OSObject *owner, void *port, void *sid, void
 	if (now - windowAt >= 10000000000ull) {
 		for (uint32_t i = 0; windowAt && i < kScanoutPorts; i++)
 			if (stat[i].count)
-				pvlog("host: present: port %u: %llu in %llu s, %llu us building the copy and %llu us waiting for it on average, the longest %llu us",
+				pvlog("host: present: port %u: %llu in %llu s, %llu us building the copy and %llu us waiting for it on average, the longest %llu us; "
+				      "after under 3/4, about 1, up to 7/4 and more frames: %u/%u/%u/%u; %u waited for the one before, %u replaced unseen",
 				      i, stat[i].count, (now - windowAt) / 1000000000ull, stat[i].frameNs / stat[i].count / 1000,
-				      stat[i].waitNs / stat[i].count / 1000, stat[i].worst / 1000);
+				      stat[i].waitNs / stat[i].count / 1000, stat[i].worst / 1000, stat[i].gap[0], stat[i].gap[1], stat[i].gap[2],
+				      stat[i].gap[3], stat[i].early, h->mScanout[i].replaced);
+		for (uint32_t i = 0; i < kScanoutPorts; i++)
+			h->mScanout[i].replaced = 0;
+
 		windowAt = now;
 		memset(stat, 0, sizeof(stat));
 	}
@@ -8645,6 +8668,9 @@ bool RDNA4PvHost::presentOnCard(uint32_t port, uint32_t sid)
 
 	flipDone();   // the frame before asked for, if its copy is done: this one goes into another buffer
 
+	if (sm.flips && sm.queued)
+		sm.replaced++;
+
 	if (sm.flips && port < 8 && gCompute->rtScanoutUnderflowed(sm.hubp))
 		mPortTiming[port].underflows++;
 
@@ -9116,7 +9142,16 @@ void RDNA4PvHost::flipDone()
 	}
 
 	for (ScanoutMap &sm : mScanout) {
+		uint64_t requested = 0, inUse = 0;
+
 		if (!sm.flips || !sm.queued || !copyDone(sm))
+			continue;
+
+		// Not while the frame before is asked for and not yet shown: asked for now, this one would take its place and that one
+		// never be seen. WindowServer presents once a vertical blank, about where the HUBP takes a new address: of its 60 frames a
+		// second 5 to 11 were replaced unseen, and the one before them shown twice (2026-11-30). It waits for the next blank in
+		// its buffer (the host's tick comes back here); a frame after it goes into the same buffer.
+		if (gCompute->rtScanoutShown(sm.hubp, requested, inUse) && requested != inUse)
 			continue;
 
 		gCompute->rtScanoutFlip(sm.hubp, sm.mc[sm.queued - 1]);

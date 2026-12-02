@@ -11,6 +11,7 @@
 #include "klog.hpp"
 
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <kern/clock.h>
 #include <libkern/libkern.h>
@@ -39,6 +40,10 @@ struct Mapping {
 
 Mapping gMap[kMaxPorts];
 
+/* gMap's mappings made and dropped under it: shot (any thread) and present (the host's FIFO thread) both map a port anew when its
+ * head moved, and each reads through a mapping it retained, which the other may have replaced meanwhile. */
+IOLock *gMapLock;
+
 /* -1 not known yet, 0 the framebuffers are macOS's displays, 1 the paravirtual pipes are */
 int gHeads = -1;
 
@@ -52,25 +57,36 @@ int gShotPort;
 SYSCTL_INT(_debug, OID_AUTO, rdna4_pvshotport, CTLFLAG_RW | CTLFLAG_LOCKED, &gShotPort, 0,
 	   "AMDRadeonRDNA4: the port debug.rdna4_pvshot reads");
 
+IOMemoryMap *retainScanout(uint32_t port, PvScanout::Head &head, bool lit);
+
 int shot SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	const uint32_t port = static_cast<uint32_t>(gShotPort);
-	const Mapping *m = port < kMaxPorts ? &gMap[port] : nullptr;
 
 	if (!rdna4Root())
 		return EPERM;
 
-	if (!m || !m->map)
+	if (port >= kMaxPorts)
 		return ENOENT;
 
-	const PvScanout::Head h = m->head;
+	// A head no frame was copied into by the CPU (the card copies them), or one that changed its surface since: mapped now, to read
+	// what is in it
+	PvScanout::Head h;
+	const bool lit = PvScanout::head(port, h);
+	IOMemoryMap *map = retainScanout(port, h, lit);
+
+	if (!map)
+		return ENOENT;
+
 	const uint32_t size[2] = { h.width / 2, h.height / 2 };
-	const uint8_t *src = reinterpret_cast<const uint8_t *>(m->map->getVirtualAddress());
+	const uint8_t *src = reinterpret_cast<const uint8_t *>(map->getVirtualAddress());
 	auto *row = static_cast<uint32_t *>(IOMalloc(size[0] * 4));
 
-	if (!row)
+	if (!row) {
+		map->release();
 		return ENOMEM;
+	}
 
 	int err = SYSCTL_OUT(req, size, sizeof(size));
 
@@ -84,6 +100,7 @@ int shot SYSCTL_HANDLER_ARGS
 	}
 
 	IOFree(row, size[0] * 4);
+	map->release();
 
 	return err;
 }
@@ -123,6 +140,32 @@ uint8_t *scanout(uint32_t port, PvScanout::Head &head)
 	return reinterpret_cast<uint8_t *>(m.map->getVirtualAddress());
 }
 
+/* Head `port`'s mapping retained for the caller, who releases it after reading through it: made again first for `head` when `lit`,
+ * else the one there is (`head` then its head). Null without one. */
+IOMemoryMap *retainScanout(uint32_t port, PvScanout::Head &head, bool lit)
+{
+	Mapping &m = gMap[port];
+	IOMemoryMap *map = nullptr;
+
+	if (!gMapLock)
+		return nullptr;
+
+	IOLockLock(gMapLock);
+
+	if (lit)
+		(void)scanout(port, head);
+
+	if (m.map) {
+		map = m.map;
+		map->retain();
+		head = m.head;
+	}
+
+	IOLockUnlock(gMapLock);
+
+	return map;
+}
+
 /* How many frames a port has had, and some pixels of the last one: the corners' insides and the centre. */
 void logSamples(uint32_t port, const uint8_t *dst, const PvScanout::Head &h)
 {
@@ -151,6 +194,7 @@ uint64_t nowNs()
 
 void PvScanout::start()
 {
+	gMapLock = IOLockAlloc();   /* for the boot, as the sysctls */
 	sysctl_register_oid(&sysctl__debug_rdna4_pvheads);
 	sysctl_register_oid(&sysctl__debug_rdna4_pvshotport);
 	sysctl_register_oid(&sysctl__debug_rdna4_pvshot);
@@ -169,6 +213,7 @@ bool PvScanout::known()
 bool PvScanout::present(uint32_t port, uint32_t surface, uint32_t task)
 {
 	PvScanout::Head h;
+	IOMemoryMap *map;
 	uint8_t *dst;
 	uint64_t from;
 	uint32_t id;
@@ -177,9 +222,11 @@ bool PvScanout::present(uint32_t port, uint32_t surface, uint32_t task)
 	if (port >= kMaxPorts || !PvScanout::head(port, h))
 		return false;
 
-	dst = scanout(port, h);
-	if (!dst)
+	map = retainScanout(port, h, true);
+	if (!map)
 		return false;
+
+	dst = reinterpret_cast<uint8_t *>(map->getVirtualAddress());
 
 	Mapping &m = gMap[port];
 
@@ -198,6 +245,8 @@ bool PvScanout::present(uint32_t port, uint32_t surface, uint32_t task)
 		m.frames++;
 	else
 		m.failures++;
+
+	map->release();
 
 	return ok;
 }

@@ -259,6 +259,12 @@ bool parseDscCaps(const uint8_t dsc[16], DscCaps &out) {
 	return true;
 }
 
+bool dscDecodesRgb(const DscCaps &caps, uint8_t bpc) {
+	const uint8_t depth = bpc == 8 ? 0x02 : bpc == 10 ? 0x04 : bpc == 12 ? 0x08 : 0;
+
+	return (caps.colorFormats & 0x01) && (caps.colorDepths & depth);
+}
+
 bool pickLink(const Sink &sink, uint32_t pixelClockKHz, uint32_t bitsPerPixel, Link &out) {
 	static constexpr uint8_t rates[] = { kRbr, kHbr, kHbr2, kHbr3 };
 	const uint64_t need = static_cast<uint64_t>(pixelClockKHz) * bitsPerPixel;

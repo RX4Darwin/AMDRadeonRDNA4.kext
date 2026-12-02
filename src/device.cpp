@@ -744,6 +744,21 @@ bool RDNA4Device::dpcdWrite(uint8_t aux, uint32_t address, const uint8_t *data, 
 	return true;
 }
 
+// debug.rdna4_hpdmask (rdna4-hpdmask at boot): the hot-plug pins taken as low, bit 0 HPD1: a monitor "unplugged" and "plugged in"
+// without touching its cable, to test hot-plug (not the boot display's own pin: the firmware lit it).
+static int gHpdMask;
+SYSCTL_INT(_debug, OID_AUTO, rdna4_hpdmask, CTLFLAG_RW | CTLFLAG_LOCKED, &gHpdMask, 0,
+           "AMDRadeonRDNA4: hot-plug pins taken as low (bit 0 HPD1), to test hot-plug");
+
+static uint32_t unmaskedHpd(uint32_t hpdY)
+{
+	for (uint32_t i = 0; i < 4; i++)
+		if (gHpdMask >> i & 1)
+			hpdY &= ~(0xffu << (8 * i));
+
+	return hpdY;
+}
+
 void RDNA4Device::probeEDID() {
 	// Default-on since the AUX path was verified on hardware (2026-07-11);
 	// "rdna4-noedid=1" opts out if a sink misbehaves.
@@ -759,7 +774,8 @@ void RDNA4Device::probeEDID() {
 
 	// Hot-plug detect pin states (DC_GPIO_HPD_Y, hpd1-4 at bits 0/8/16/24):
 	// distinguishes "no monitor asserting presence" from engine failures.
-	uint32_t hpdY = regReadDmu(2, 0x28f7);
+	(void)PE_parse_boot_argn("rdna4-hpdmask", &gHpdMask, sizeof(gHpdMask));
+	uint32_t hpdY = unmaskedHpd(regReadDmu(2, 0x28f7));
 	FBLOG("edid: HPD_Y=0x%08x (hpd1=%u hpd2=%u hpd3=%u hpd4=%u)", hpdY,
 	      (hpdY >> 0) & 1, (hpdY >> 8) & 1, (hpdY >> 16) & 1, (hpdY >> 24) & 1);
 	auto hpdHigh = [&](uint8_t pin) {
@@ -782,6 +798,14 @@ void RDNA4Device::probeEDID() {
 		AtomBios::PathRecords rec {};
 		atomBios.getPathRecords(paths[i], rec);
 		uint8_t inst = rec.ddcLine;  // AUX engine / DDC line index
+
+		// (not the lit boot display's pin: its EDID is the boot framebuffer's, and without it another connector's was taken for it)
+		const bool bootPin = pipe.valid() && rec.hasHpd && rec.hpdPin == pipe.hpd;
+
+		if (!bootPin && rec.hasHpd && rec.hpdPin >= 1 && rec.hpdPin <= 4 && (gHpdMask >> (rec.hpdPin - 1) & 1)) {
+			FBLOG("edid: connector %zu: HPD%u taken as low (rdna4-hpdmask): not read", i, rec.hpdPin);
+			continue;
+		}
 
 		// A DisplayPort connector behind a passive DP++ (DP-to-HDMI)
 		// adapter carries TMDS, and the sink's DDC is on the AUX pads in
@@ -2755,6 +2779,7 @@ bool RDNA4Device::init(IOPCIDevice *pci, IOService *ownerService) {
 		gSleepTestDev = this;
 		sysctl_register_oid(&sysctl__debug_rdna4_head2sleep);
 		sysctl_register_oid(&sysctl__debug_rdna4_otghz);
+		sysctl_register_oid(&sysctl__debug_rdna4_hpdmask);
 	}
 	if (systemSleepWanted() && !sleepWakeNotifier) {
 		if (rmmio && pipe.valid() && !coldBoot)   // what a cold start after the wake compares against
@@ -3703,12 +3728,14 @@ void RDNA4Device::keepArbiter() {
 	      differ, kGopArbCount, kGopArbFirst + first, was, coldGopArb[first]);
 }
 
-// 3840x2160@144 needs DSC on four HBR3 lanes, DISPCLK raised to DML's 1384.6 MHz (raiseDispclkFor, when switched to)
-// and a console of that size for the plane Linux's table shows, on the boot pipe the table is for (docs/dsc-plan.md).
+// 3840x2160@144 needs DSC on four HBR3 lanes, a decoder that takes the table's 10 bpc RGB stream (relightBootPipe),
+// DISPCLK raised to DML's 1384.6 MHz (raiseDispclkFor, when switched to) and a console of that size for the plane
+// Linux's table shows, on the boot pipe the table is for (docs/dsc-plan.md).
 bool RDNA4Device::dscModeFits(const Edid::DetailedTiming &t) {
 	return pipe.valid() && pipe.signal == Pipe::Signal::DpSst && !pipe.otg && !pipe.hubp && !pipe.dig && !pipe.link &&
-	       pipe.hpd == 1 && bootDpLinkKnown && bootDpSink.hasDsc && bootDpSink.maxRate >= DpTrain::kHbr3 &&
-	       bootDpSink.maxLanes >= 4 && dispclkTargetKHz() && dispclkForKHz(t.pixelClockKHz) <= kDispclkCeilingKHz && fbDepth == 32 &&
+	       pipe.hpd == 1 && bootDpLinkKnown && bootDpSink.hasDsc && DpTrain::dscDecodesRgb(bootDpSink.dsc, 10) &&
+	       bootDpSink.maxRate >= DpTrain::kHbr3 && bootDpSink.maxLanes >= 4 && dispclkTargetKHz() &&
+	       dispclkForKHz(t.pixelClockKHz) <= kDispclkCeilingKHz && fbDepth == 32 &&
 	       fbWidth == t.hActive && fbHeight == t.vActive && fbRowBytes == t.hActive * 4u;
 }
 
@@ -4317,8 +4344,63 @@ bool RDNA4Device::releaseBootPipe()
 	pipe.link = Pipe::kNone;
 	pipe.hpd = 0;
 	bootReleased = true;
+	freeBootDet();
 
 	return true;
+}
+
+bool RDNA4Device::scanPosition(uint8_t otg, uint32_t &line, uint32_t &lines, uint32_t &blankStart) const
+{
+	constexpr uint32_t kOtgStatusPosition = 0x1b4a;   // OTG_VERT_COUNT [30:16]
+
+	if (otg >= Pipe::kMaxOtg)
+		return false;
+
+	const uint32_t off = otg * Pipe::Reg::kOtgStride;
+	const uint32_t position = regReadDmu(2, kOtgStatusPosition + off);
+	const uint32_t total = regReadDmu(2, Pipe::Reg::kOtgVTotal + off);
+	const uint32_t blank = regReadDmu(2, Pipe::Reg::kOtgVBlank + off);
+
+	if (position == 0xffffffff || total == 0xffffffff || blank == 0xffffffff)
+		return false;
+
+	line = position >> 16 & 0x7fff;
+	lines = (total & 0x7fff) + 1;
+	blankStart = blank & 0x7fff;
+
+	return line < lines && blankStart < lines;
+}
+
+/*
+ * The released boot pipe's plane blanked and its DET segments given back, while its timing generator still runs: a DET
+ * size is taken at the pipe's own vupdate (dcn401_wait_for_det_update), so it must be 0 there before another plane may
+ * have the segments. Without them a third 3840x2160 head has no share left (3 10 7 of 21, card, 2026-11-28).
+ */
+void RDNA4Device::freeBootDet()
+{
+	constexpr uint32_t kHubpCntl = 0x05f4;      // HUBP0_DCHUBP_CNTL: HUBP_BLANK_EN bit 0, HUBP_IN_BLANK bit 3
+	constexpr uint32_t kDet0Ctrl = 0x04bb;      // DCHUBBUB_DET0_CTRL: DET0_SIZE bits 0-4, DET0_SIZE_CURRENT bits 8-12
+
+	if (pipe.hubp >= Pipe::kMaxOtg)
+		return;
+
+	const uint32_t det = kDet0Ctrl + pipe.hubp;
+	const uint32_t had = regReadDmu(2, det) & 0x1f;
+	uint32_t now = had, blank = 0;
+
+	regWriteDmu(2, kHubpCntl + hubpOff(), regReadDmu(2, kHubpCntl + hubpOff()) | 0x1);
+
+	for (int i = 0; i < 100 && !(blank = regReadDmu(2, kHubpCntl + hubpOff()) & 0x8); i++)
+		IOSleep(1);
+
+	regWriteDmu(2, det, regReadDmu(2, det) & ~0x1fu);
+
+	for (int i = 0; i < 100 && (now = regReadDmu(2, det) >> 8 & 0x1f) != 0; i++)
+		IOSleep(1);
+
+	bootDetFreed = now == 0;
+	FBLOG("boot4k: the boot plane %s, its %u DET segments %s", blank ? "blanked" : "did NOT blank", had,
+	      bootDetFreed ? "given back" : "set to 0, not taken by the pipe after 100 ms");
 }
 
 // ---------------------------------------------------------------------------
@@ -4796,8 +4878,8 @@ bool RDNA4Device::sinkTakesUhd(uint8_t hpd, bool *y420) const
 /* Whether a pipe scans out: the boot pipe, or an extra one that is lit. */
 bool RDNA4Device::pipeInUse(uint32_t p) const
 {
-	if (p == pipe.otg)   // released too, its timing generator runs on and its plane keeps its DET (releaseBootPipe)
-		return true;
+	if (p == pipe.otg)   // released too, its timing generator runs on; its plane keeps its DET unless it could be freed
+		return !bootDetFreed;
 
 	for (const ExtraPipe &x : extra) {
 		if (x.pipe == p && x.lit)
@@ -4862,6 +4944,16 @@ uint32_t RDNA4Device::shrinkCompbuf(const Pipe2::Config &c, uint32_t others)
 uint32_t RDNA4Device::detShare(uint32_t plan, uint32_t others) const
 {
 	const uint32_t left = others < Pipe2::kDetSegmentsTotal ? Pipe2::kDetSegmentsTotal - others : 0;
+
+	// An equal share of the buffer for each display there is, as Linux gives them (7 each for three): the plan's 10 for the
+	// first two 3840x2160 heads left the third none.
+	uint32_t sinks = 0;
+
+	for (uint32_t hpdY = regReadDmu(2, 0x28f7), i = 0; i < 4; i++)   // DC_GPIO_HPD_Y: hpd1-4 at bits 0, 8, 16, 24
+		sinks += hpdY >> (8 * i) & 1;
+
+	if (sinks > 2)
+		plan = min(plan, max(Pipe2::kDetSegmentsTotal / sinks, kMinDetSegments));
 
 	if (plan <= left)
 		return plan;
@@ -4948,9 +5040,10 @@ void RDNA4Device::secondLinkBack() {
 
 uint8_t RDNA4Device::secondSinkHpd(bool orAnother) {
 	// DC_GPIO_HPD_Y: one byte per pin, HPD1 lowest (probeEDID).
-	const uint32_t hpdY = regReadDmu(2, 0x28f7);
-	if (hpdY == 0xFFFFFFFF)
+	const uint32_t raw = regReadDmu(2, 0x28f7);
+	if (raw == 0xFFFFFFFF)
 		return 0;
+	const uint32_t hpdY = unmaskedHpd(raw);
 	auto high = [&](uint8_t hpd) { return hpd && ((hpdY >> (8 * (hpd - 1))) & 1); };
 	const Pipe2::Config &now = Pipe2::config();
 	if (xp().lit && (high(now.hpd) || !orAnother))   // its own connector first

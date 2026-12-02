@@ -482,6 +482,7 @@ struct Head2 {
 	IOService       *nub { nullptr };
 	RDNA4Device     *dev { nullptr };       // once the second pipe is lit: display power goes to it
 	bool             ready { false };       // fillHead2 set the mode, surface and EDID
+	bool             blanked { false };     // its surface was cleared before the first light (head2BlankSurface)
 	Ndrv::Translator ndrv;
 	Ndrv::Surface    surface {};
 	IODeviceMemory  *vram { nullptr };      // the surface, for getVRAMRange (wrapGetVRAMRange)
@@ -500,6 +501,16 @@ struct Head2 {
 	void           (*connectProc)(OSObject *, void *) { nullptr };   // IOFramebuffer's connect interrupt handler
 	OSObject        *connectTarget { nullptr };
 	void            *connectRef { nullptr };
+	// The VBL interrupt handlers registered on its framebuffer (IOFramebuffer's own, the display pipe's): each one's slot is its
+	// interrupt reference (headVblTick)
+	struct VblHandler {
+		void    (*proc)(OSObject *, void *);
+		OSObject *target;
+		void     *ref;
+		bool      on;
+	};
+	VblHandler       vbl[4] {};
+	IOTimerEventSource *vblTimer { nullptr };
 	IOTimerEventSource *hpdTimer { nullptr };
 	bool             hpdSeen { false };     // the pin at the last poll
 	uint8_t          hpdPin { 0 };          // the pin that was last seen high
@@ -708,6 +719,27 @@ const Modes::Mode *head2BuildTable(Head2 *h, RDNA4Device &dev, size_t &n) {
 constexpr uint64_t kHeadSurfaceMaxBytes = 3840ull * 4 * 2160;
 static_assert(kHeadSurfaceMaxBytes + (2ull << 20) <= kHeadSlotBytes, "a 3840x2160 surface fits a head's slot");
 
+// A head's scanout black before it is lit the first time. It shows the surface until WindowServer's first frame, and the card's memory
+// survives a restart: the desktop of the session before came up after the boot log, then the loading screen (2026-11-29).
+void head2BlankSurface(Head2 *h) {
+	const uint64_t bytes = static_cast<uint64_t>(h->surface.rowBytes) * h->surface.height;
+
+	if (h->blanked || !h->range || !bytes || h->surface.physBase < h->rangeBase || h->surface.physBase - h->rangeBase + bytes > h->rangeLen)
+		return;
+
+	IODeviceMemory *memory = IODeviceMemory::withSubRange(h->range, h->surface.physBase - h->rangeBase, bytes);
+	IOMemoryMap *map = memory ? memory->map(kIOMapWriteCombineCache) : nullptr;
+
+	if (map) {
+		bzero(reinterpret_cast<void *>(map->getVirtualAddress()), bytes);
+		h->blanked = true;
+		HLOG(h, "the surface cleared before the head is lit (%llu bytes)", bytes);
+	}
+
+	OSSafeReleaseNULL(map);
+	OSSafeReleaseNULL(memory);
+}
+
 void head2MapSurface(Head2 *h) {
 	const uint64_t bytes = static_cast<uint64_t>(h->surface.rowBytes) * h->surface.height;
 	IODeviceMemory *old = h->vram;
@@ -749,7 +781,9 @@ void head2Init(Head2 *h, RDNA4Device &dev, const Modes::Mode *mode, size_t n) {
 	}
 	h->ndrv.init(switching ? h->table : mode, switching ? n : 1, mode->id, h->edid, h->edidLen, be);
 	h->ndrv.adaptiveSync = vrrWanted();
-	h->ndrv.hdr = hdrWanted(h->edid, h->edidLen);
+	// HDR twins only where the sink can be told (Backend::setHdr): a head has no HDR metadata packet yet, and macOS composed the LG
+	// TV's desktop for HDR10 while the TV showed it as SDR, dark and dull (2026-11-28).
+	h->ndrv.hdr = be.setHdr && hdrWanted(h->edid, h->edidLen);
 	if (gScaledOffered)
 		offerScaledOn(h);
 	for (size_t i = 0; switching && i < n; i++) {
@@ -845,8 +879,10 @@ void fillHead(Head2 *h, RDNA4Device &dev) {
 	// After the cold-boot reset nothing can light a pipe before the SMU and DMUB run: coldStartHeads does.
 	const bool lights = !offline && head2Level >= 2 && dev.isAmd;
 	h->coldPending = lights && dev.coldBoot;
-	if (lights && !dev.coldBoot)
+	if (lights && !dev.coldBoot) {
+		head2BlankSurface(h);
 		dev.lightSecondPipe(head2Level, h->surface.physBase);
+	}
 	head2Init(h, dev, mode, n);
 	h->connected = !offline;
 	tellConnected(h, h->connected);
@@ -858,10 +894,11 @@ void fillHead(Head2 *h, RDNA4Device &dev) {
 	              : "EDID of the boot display (no second sink)");
 }
 
-// With the heads as the paravirtual displays (rdna4-boot4k=0 turns it off): the boot display, which the firmware lit behind a passive DP++
-// adapter at what it carries (2560x1440), is taken over by the first head with no display of its own whose pipe has a table
-// for its connector: once the display clocks are up the firmware's stream goes down (RDNA4Device::releaseBootPipe) and that
-// head lights the connector at 3840x2160, as the port-0 paravirtual display. The head on the second connector does the same.
+// rdna4-boot4k=0 turns it off: the boot display, which the firmware lit behind a passive DP++ adapter at what it carries (2560x1440),
+// is taken over by the first head with no display of its own whose pipe has a table for its connector: once the display clocks
+// are up the firmware's stream goes down (RDNA4Device::releaseBootPipe) and that head lights the connector at 3840x2160, as the
+// port-0 display. The head on the second connector does the same. With the heads as macOS's own displays (no paravirtual GPU)
+// the boot framebuffer then reports no display, and the head's framebuffer the monitor with all of its modes.
 Head2 *pvBootHead { nullptr };
 
 void pickBootHead(RDNA4Device &dev) {
@@ -869,7 +906,7 @@ void pickBootHead(RDNA4Device &dev) {
 
 	(void)Trial::option("rdna4-boot4k", on);
 
-	if (!pvHeads || head2Level < 2 || hotplugLevel < 2 || !on)
+	if (head2Level < 2 || hotplugLevel < 2 || !on)
 		return;
 
 	for (size_t i = 0; i < headCount; i++) {
@@ -942,6 +979,7 @@ void coldStartHeads(RDNA4Device &dev) {
 		snprintf(step, sizeof(step), "cold start: head %zu lit again", h->slot + 2);
 		dev.breadcrumb(step);
 		dev.extraAuxPadsAfterPowerLoss();
+		head2BlankSurface(h);
 		dev.lightSecondPipe(head2Level, h->surface.physBase);
 		if (!pending && dev.xp().lit)
 			inMacOsMode(h->ndrv, &dev.xp().target.now);
@@ -964,6 +1002,12 @@ void fillHeads(RDNA4Device &dev) {
 	for (size_t i = 0; i < headCount; i++)
 		fillHead(heads[i], dev);
 	pickBootHead(dev);
+
+	if (pvBootHead && !pvHeads && bootState) {
+		bootState->ndrv.setConnected(false);
+		FBLOG("boot4k: the boot framebuffer reports no display: the monitor is head %zu's", pvBootHead->slot + 2);
+	}
+
 	dev.selectExtra(0);
 }
 
@@ -1030,6 +1074,7 @@ void head2Plugged(Head2 *h, uint8_t hpd) {
 		return;
 	}
 	if (!dev.xp().lit) {
+		head2BlankSurface(h);
 		dev.lightSecondPipe(head2Level, h->surface.physBase);
 	} else {
 		dev.secondPipeTo(hpd);
@@ -1219,6 +1264,109 @@ void startHead2Hotplug(Head2 *h, IOService *fb, void (*proc)(OSObject *, void *)
 	h->hpdTimer->setTimeoutMS(kHpdPollMs);
 }
 
+// A head's vertical blank as its framebuffer's VBL interrupt, on the driver's own accelerator. There is no interrupt service behind an
+// IOBootNDRV, so IOFramebuffer had no VBL at all: its shared memory's VBL time and period, which the display links time their frames
+// by, were never written. Mixxx, which paces its frames by its display link, drew 47 to 53 a second on a 60 Hz head, 13 of every
+// 60 vertical blanks without a new frame; with the head's blanks 0 to 1 (2026-11-30). The timer wakes where the timing generator's
+// vertical blank starts, read from its scan position: no interrupt of the card's is needed. rdna4-headvbl=0 turns it off, =1 on Tahoe too.
+bool gHeadVbl;   // the routes for it are all there, and our accelerator serves WindowServer
+
+void headVblTick(OSObject *owner, IOTimerEventSource *timer) {
+	Head2 *h = headFor(owner);
+
+	if (!h || !h->dev)
+		return;
+
+	const Modes::Mode *mode = h->ndrv.runningMode();
+	const uint64_t periodUs = mode && mode->refreshMilliHz ? 1000000000ull / mode->refreshMilliHz : 16667;
+	uint32_t line = 0, lines = 0, blankStart = 0;
+	uint64_t nextUs = periodUs;
+
+	if (h->connected && h->slot < RDNA4Device::kMaxExtra && h->dev->scanPosition(h->dev->extra[h->slot].pipe, line, lines, blankStart)) {
+		const uint64_t toBlankUs = static_cast<uint64_t>((blankStart + lines - line) % lines) * periodUs / lines;
+
+		// woken early (the blank is still to come): again when it does; else this is the blank
+		if (toBlankUs && toBlankUs < periodUs / 8) {
+			timer->setTimeoutUS(static_cast<UInt32>(toBlankUs));
+
+			return;
+		}
+
+		nextUs = toBlankUs ? toBlankUs : periodUs;
+	}
+
+	for (const Head2::VblHandler &v : h->vbl) {
+		if (v.proc && v.on && h->connected)
+			v.proc(v.target, v.ref);
+	}
+
+	timer->setTimeoutUS(static_cast<UInt32>(nextUs));
+}
+
+Head2::VblHandler *startHeadVbl(Head2 *h, IOService *fb, void (*proc)(OSObject *, void *), OSObject *target, void *ref) {
+	IOWorkLoop *loop = fb->getWorkLoop();
+	Head2::VblHandler *slot = nullptr;
+
+	for (Head2::VblHandler &v : h->vbl) {
+		if (!v.proc && !slot)
+			slot = &v;
+	}
+
+	if (!slot)
+		return nullptr;
+
+	if (!h->vblTimer) {
+		h->vblTimer = loop ? IOTimerEventSource::timerEventSource(fb, headVblTick) : nullptr;
+
+		if (!h->vblTimer || loop->addEventSource(h->vblTimer) != kIOReturnSuccess) {
+			HLOG(h, "vbl: no timer on the head's work loop: no VBL interrupt");
+			OSSafeReleaseNULL(h->vblTimer);
+
+			return nullptr;
+		}
+
+		h->vblTimer->setTimeoutUS(16667);
+	}
+
+	*slot = { proc, target, ref, true };
+	HLOG(h, "vbl: the head's vertical blank is a VBL interrupt of its framebuffer (handler %ld)", static_cast<long>(slot - h->vbl));
+
+	return slot;
+}
+
+Head2::VblHandler *headVblHandler(void *interruptRef) {
+	for (size_t i = 0; i < headCount; i++) {
+		for (Head2::VblHandler &v : heads[i]->vbl) {
+			if (&v == interruptRef)
+				return &v;
+		}
+	}
+
+	return nullptr;
+}
+
+mach_vm_address_t orgUnregisterInterrupt { 0 }, orgSetInterruptState { 0 };
+
+IOReturn wrapUnregisterInterrupt(void *fb, void *interruptRef) {
+	if (Head2::VblHandler *v = headVblHandler(interruptRef)) {
+		*v = {};
+
+		return kIOReturnSuccess;
+	}
+
+	return FunctionCast(wrapUnregisterInterrupt, orgUnregisterInterrupt)(fb, interruptRef);
+}
+
+IOReturn wrapSetInterruptState(void *fb, void *interruptRef, UInt32 state) {
+	if (Head2::VblHandler *v = headVblHandler(interruptRef)) {
+		v->on = state == kEnabledInterruptState;
+
+		return kIOReturnSuccess;
+	}
+
+	return FunctionCast(wrapSetInterruptState, orgSetInterruptState)(fb, interruptRef, state);
+}
+
 // IOFramebuffer registers its connect interrupt handler when it opens: by
 // then it has its work loop, which is where the polls above run. There is no
 // interrupt service behind an IOBootNDRV, so the registration fails as
@@ -1227,9 +1375,22 @@ IOReturn wrapRegisterForInterruptType(void *fb, IOSelect type, void (*proc)(OSOb
                                       OSObject *target, void *ref, void **interruptRef) {
 	const IOReturn ret = FunctionCast(wrapRegisterForInterruptType, orgRegisterForInterruptType)(
 		fb, type, proc, target, ref, interruptRef);
+	auto *service = static_cast<IOService *>(fb);
+
+	if (type == kIOFBVBLInterruptType && ret != kIOReturnSuccess && gHeadVbl && proc) {
+		Head2 *h = headFor(fb);
+		Head2::VblHandler *slot = h && h->dev ? startHeadVbl(h, service, proc, target, ref) : nullptr;
+
+		if (slot) {
+			if (interruptRef)
+				*interruptRef = slot;
+
+			return kIOReturnSuccess;
+		}
+	}
+
 	if (type != kIOFBConnectInterruptType)
 		return ret;
-	auto *service = static_cast<IOService *>(fb);
 	if (Head2 *h = headFor(fb)) {
 		if (hotplugLevel && h->ready && h->dev && !h->hpdTimer && head2Level >= 2 && h->dev->isAmd)
 			startHead2Hotplug(h, service, proc, target, ref);
@@ -1272,11 +1433,27 @@ int cursorPort(void *fb)
 	return port >= 0 && PvScanout::cursorReady(static_cast<uint32_t>(port)) ? port : -1;
 }
 
+// A framebuffer of ours WindowServer sees with nothing lit on it: one without a monitor, the boot one whose monitor a head took over, a
+// head still waiting for the display clocks. It has a hardware cursor too, one nothing shows: WindowServer takes a hardware cursor only
+// when every framebuffer has one, and with such a framebuffer shown it drew the pointer into every display's frames (2026-11-28).
+bool cursorIdle(void *fb)
+{
+	auto *service = static_cast<IOService *>(fb);
+	PvScanout::Head lit;
+
+	if (!gAccelCursor || !PvScanout::ours(service))
+		return false;
+
+	const int port = PvScanout::portOf(service);
+
+	return port < 0 || !PvScanout::head(static_cast<uint32_t>(port), lit);
+}
+
 IOReturn wrapSetCursorImage(void *fb, void *image)
 {
 	const int port = cursorPort(fb);
 	if (port < 0)
-		return FunctionCast(wrapSetCursorImage, orgSetCursorImage)(fb, image);
+		return cursorIdle(fb) ? kIOReturnSuccess : FunctionCast(wrapSetCursorImage, orgSetCursorImage)(fb, image);
 
 	IOHardwareCursorDescriptor desc {};
 	desc.majorVersion = 1;   // (AppleParavirtFramebuffer's IOFBCursorInfo)
@@ -1301,8 +1478,8 @@ IOReturn wrapSetCursorImage(void *fb, void *image)
 	}
 	if (!ok)   // IOFramebuffer draws this one itself: the plane's image before must not stay beside it (two pointers)
 		(void)PvScanout::cursorMove(static_cast<uint32_t>(port), 0, 0, false);
-	static uint32_t logged;
-	if (logged++ < 6)
+	static uint32_t logged[8];   // (the first few of each head: one head's used to use the lines up)
+	if (port < 8 && logged[port]++ < 3)
 		FBLOG("cursor: our accelerator's: port %d: image %ux%u, hot spot %u,%u: %s", port, info.cursorWidth, info.cursorHeight,
 		      info.cursorHotSpotX, info.cursorHotSpotY, ok ? "on the head's plane" : "not converted (IOFramebuffer's test, or too large)");
 	if (pixels)
@@ -1314,7 +1491,7 @@ IOReturn wrapSetCursorImage(void *fb, void *image)
 // does not have one for each head.
 IOReturn wrapFbGetAttribute(void *fb, IOSelect attribute, uintptr_t *value)
 {
-	if (attribute == kIOHardwareCursorAttribute && value && cursorPort(fb) >= 0) {
+	if (attribute == kIOHardwareCursorAttribute && value && (cursorPort(fb) >= 0 || cursorIdle(fb))) {
 		*value = 1;
 		return kIOReturnSuccess;
 	}
@@ -1371,7 +1548,7 @@ IOReturn wrapSetCursorState(void *fb, SInt32 x, SInt32 y, bool visible)
 {
 	const int port = cursorPort(fb);
 	if (port < 0)
-		return FunctionCast(wrapSetCursorState, orgSetCursorState)(fb, x, y, visible);
+		return cursorIdle(fb) ? kIOReturnSuccess : FunctionCast(wrapSetCursorState, orgSetCursorState)(fb, x, y, visible);
 	const uint32_t *hot = port < 8 ? gCursorHot[port] : gCursorHot[0];
 	const uint64_t from = mach_absolute_time();
 	const bool ok = PvScanout::cursorMove(static_cast<uint32_t>(port), x + static_cast<int32_t>(hot[0]), y + static_cast<int32_t>(hot[1]),
@@ -2412,12 +2589,28 @@ void processKext(void *, KernelPatcher &patcher, size_t index, mach_vm_address_t
 	if (second >= 2)
 		(void)Trial::option("rdna4-hotplug", hotplug);
 	PE_parse_boot_argn("rdna4-dptrain", &dptrain, sizeof(dptrain));
-	if (hotplug || dptrain) {
+
+	// (the heads' VBL handlers are taken in registerForInterruptType too: routed for them with hot-plug off)
+	// (before Tahoe only, unless asked for: on Tahoe it changes how IOFramebuffer and the display links pace, untested there)
+	uint32_t accel = 0, vblOn = getKernelVersion() < KernelVersion::Tahoe;
+
+	(void)PE_parse_boot_argn("rdna4-headvbl", &vblOn, sizeof(vblOn));
+	const bool headVbl = vblOn && Trial::bootArg("rdna4-accel", accel) && accel == 4;
+
+	if (hotplug || dptrain || headVbl) {
 		KernelPatcher::RouteRequest connect {
 			"__ZN17IONDRVFramebuffer24registerForInterruptTypeEjPFvP8OSObjectPvES1_S2_PS2_",
 			wrapRegisterForInterruptType, orgRegisterForInterruptType,
 		};
 		if (patcher.routeMultiple(index, &connect, 1, address, size)) {
+			KernelPatcher::RouteRequest vblRoutes[] {
+				{ "__ZN17IONDRVFramebuffer19unregisterInterruptEPv", wrapUnregisterInterrupt, orgUnregisterInterrupt },
+				{ "__ZN17IONDRVFramebuffer17setInterruptStateEPvj", wrapSetInterruptState, orgSetInterruptState },
+			};
+
+			gHeadVbl = headVbl && patcher.routeMultiple(index, vblRoutes, 2, address, size);
+			patcher.clearError();
+			FBLOG("vbl: the heads' vertical blanks as VBL interrupts: %s", gHeadVbl ? "on" : "off (rdna4-headvbl=0, Tahoe, no accelerator of ours, or no routes)");
 			hotplugLevel = hotplug;
 			FBLOG("hotplug: routed IONDRVFramebuffer::registerForInterruptType (rdna4-hotplug=%u, "
 			      "rdna4-dptrain=%u)", hotplug, dptrain);
@@ -2667,9 +2860,33 @@ bool PvScanout::framebufferLit(IOService *fb)
 	return false;
 }
 
+bool PvScanout::settled()
+{
+	for (size_t i = 0; i < headCount; i++) {
+		const Head2 *h = heads[i];
+
+		if (h->waitClocks || (h == pvBootHead && !h->connected) || (h->hpdSeen && !h->connected))
+			return false;
+	}
+
+	return true;
+}
+
 bool PvScanout::enabled()
 {
 	return pvHeads;
+}
+
+bool PvScanout::ours(IOService *fb)
+{
+	if (headFor(fb))
+		return true;
+
+	for (const auto &e : fbTable)
+		if (e.fb == fb)
+			return e.state && e.state == bootState;
+
+	return false;
 }
 
 // The extra heads by port (port - 1), numbered by the first count().
@@ -2704,14 +2921,28 @@ int PvScanout::portOf(IOService *fb)
 {
 	(void)PvScanout::count();   // (numbers the ports)
 	if (Head2 *h = headFor(fb)) {
+		if (h == pvBootHead)
+			return 0;
+
 		for (uint32_t i = 0; i < pvPortCount; i++)
 			if (pvPorts[i] == h)
 				return static_cast<int>(i) + 1;
+
+		// A monitor plugged in after the ports were numbered, on macOS's own displays: its head takes the next port (the
+		// paravirtual GPU's displays are fixed at its start).
+		if (!pvHeads && h->connected && pvPortCount < RDNA4Device::kMaxExtra) {
+			pvPortWidth[pvPortCount] = h->surface.width;
+			pvPortHeight[pvPortCount] = h->surface.height;
+			pvPorts[pvPortCount++] = h;
+
+			return static_cast<int>(pvPortCount);
+		}
+
 		return -1;
 	}
 	for (const auto &e : fbTable)
 		if (e.fb == fb)
-			return e.state && e.state == bootState ? 0 : -1;
+			return e.state && e.state == bootState && !pvBootHead ? 0 : -1;
 	return -1;
 }
 
@@ -2749,6 +2980,14 @@ Head2 *pvHead(uint32_t port)
 		return pvBootHead;
 
 	return port <= pvPortCount ? const_cast<Head2 *>(pvPorts[port - 1]) : nullptr;
+}
+
+uint32_t PvScanout::refreshMilliHz(uint32_t port)
+{
+	const Head2 *h = pvHead(port);
+	const Modes::Mode *mode = h ? h->ndrv.runningMode() : nullptr;
+
+	return mode ? mode->refreshMilliHz : 0;
 }
 
 // The mode of a size nearest 60 Hz in `table`.
@@ -3058,9 +3297,10 @@ bool PvScanout::edid(uint32_t port, const uint8_t *&data, size_t &len)
 // cursor only when every display has one: with port 0's alone it went on drawing the pointer into the frames (2026-11-18).
 static RDNA4Device *pvCursorDevice(uint32_t port, Head2 *&extra)
 {
-	extra = port ? pvHead(port) : nullptr;
+	// (port 0 on macOS's own displays: the head that took the boot display over, if one did; not tried as a paravirtual display)
+	extra = port || !pvHeads ? pvHead(port) : nullptr;
 
-	if (port == 0)
+	if (port == 0 && !extra)
 		return !pvBootHead && bootState && bootState->dev.supportsHardwareCursor() ? &bootState->dev : nullptr;
 
 	return extra && extra->connected && extra->dev && extra->dev->supportsHardwareCursor() ? extra->dev : nullptr;
