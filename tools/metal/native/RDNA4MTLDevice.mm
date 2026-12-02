@@ -93,8 +93,10 @@ static const char *diagEnv(const char *name)
 	if (const char *env = getenv(name))
 		return env;
 
-	static std::mutex lock;
-	static std::map<std::string, std::string> read;
+	// never destroyed: threads still commit while the process exits, and a destroyed mutex throws (screencapture crashed at its end
+	// in VideoToolbox's pixel transfer, 2026-12-02)
+	static std::mutex &lock = *new std::mutex;
+	static std::map<std::string, std::string> &read = *new std::map<std::string, std::string>;
 	std::lock_guard<std::mutex> hold(lock);
 	auto it = read.find(name);
 
