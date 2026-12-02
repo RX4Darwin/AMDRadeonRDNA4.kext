@@ -3373,6 +3373,9 @@ typedef struct { uint64_t src, dst, bytes; uint32_t pattern; } RDNA4Copy;   // G
 - (NSError *)gpuBarrier:(const RDNA4Copy *)copies count:(uint32_t)count fresh:(BOOL)fresh;   // fresh: the caches invalidated before the copies
 // A kernel on the gfx ring behind the draws before it, not waited for (GL apps, or RDNA4_RINGDISPATCH=1); NO: not one it takes (scratch, other user data)
 - (BOOL)canDispatchOnRing:(const rdna4_program_t *)k;
+// Rows copied by the bundle's rdna4_copy_plane on the gfx ring (16-byte aligned addresses and pitches); NO when that is not possible
+- (BOOL)copyRowsByKernel:(uint64_t)from pitch:(uint64_t)fromPitch to:(uint64_t)to pitch:(uint64_t)toPitch rowBytes:(uint64_t)rowBytes
+                    rows:(NSUInteger)rows error:(NSError **)why;
 - (NSError *)dispatchOnRing:(const rdna4_program_t *)k groups:(const uint32_t[3])groups size:(const uint32_t[3])size args:(const uint8_t *)args length:(uint32_t)argsLength
                      indices:(RDNA4IndexJob)job;
 - (BOOL)indicesOnCpu:(RDNA4MTLComputePipeline *)k job:(const RDNA4IndexJob &)j;
@@ -3385,6 +3388,11 @@ static NSError *copyRowsOnCard(RDNA4MTLDevice *device, uint64_t from, uint64_t f
 	enum { kBatch = (RDNA4_TRIRUN_PAGE / 4 - 64) / 7 };   // (what a barrier's IB page holds: 7 dwords a copy, room for its idle barrier)
 	RDNA4Copy copies[kBatch];
 	NSError *why = nil;
+
+	// By a kernel where it can: the CP's DMA read a video plane from host memory at 1 to 3.5 GB/s, a 4K 10-bit wallpaper's 17 MB luma plane
+	// in 5 to 17 ms of the card's time for every frame, half of what WindowServer had of the card while it played (2026-12-02).
+	if ([device copyRowsByKernel:from pitch:fromPitch to:to pitch:toPitch rowBytes:rowBytes rows:rows error:&why])
+		return why;
 
 	// Rows as far apart on both sides (a video plane and its copy): one span, the gaps between rows with it. A copy a row of a 3840x2160
 	// picture's 3240 rows held VideoToolbox's pixel transfer behind the gfx ring (2026-12-02).
@@ -7173,6 +7181,8 @@ RDNA4_ANSWER_MISSING
 	BOOL _drawTimeGap;           // a dispatch or barrier slot since it
 	rdna4_program_t _resolve[2], _mipPlanes, _copyPlane;
 	rdna4_buffer_t _gfxScratch;     // the draws' scratch ring (gfxScratch), made at the first draw whose shaders use scratch
+	RDNA4MTLBuffer *_copyLayouts;   // rdna4_copy_plane's layouts, a ring of kCopyLayouts (the kernel reads its layout by address)
+	uint32_t _copyLayoutNext;
 	rdna4_program_t _fsr[2];   // easu, rcas (upscale:into:)
 	rdna4_buffer_t _fsrMid;    // EASU's output, RCAS's input: the largest drawable upscaled so far
 }
@@ -7632,6 +7642,41 @@ static void padSlot(uint32_t *page, uint32_t n)
 - (const rdna4_program_t *)copyPlaneKernel
 {
 	return [self planeProgram:&_copyPlane named:"rdna4_copy_plane"];
+}
+
+// Twice the ring's slots: a layout comes round again only after its copy's slot was taken again, which waits for that copy to be done (a
+// layout is written before its own copy takes a slot, hence the margin). With 256, copies queued at the wallpaper animation's start read
+// layouts rewritten under them (a display tinted red for half a second, 2026-12-02).
+enum { kCopyLayouts = 2 * kSlots };
+
+- (BOOL)copyRowsByKernel:(uint64_t)from pitch:(uint64_t)fromPitch to:(uint64_t)to pitch:(uint64_t)toPitch rowBytes:(uint64_t)rowBytes
+                    rows:(NSUInteger)rows error:(NSError **)why
+{
+	static const BOOL on = !diagEnv("RDNA4_KERNELCOPY") || atoi(diagEnv("RDNA4_KERNELCOPY"));
+	const rdna4_program_t *k = on && !((from | to | fromPitch | toPitch | rowBytes) & 15) && rows ? [self copyPlaneKernel] : NULL;
+	const uint32_t user = k ? (k->rsrc2 >> 1) & 0x1f : 0;
+
+	if (!k || !self.gfx || (k->rsrc2 & 1) || user != ((k->properties >> 3 & 1) ? 2u : 0u) || (k->properties & 1u << 1))
+		return NO;
+
+	uint32_t *layout = NULL;
+	uint64_t layoutGpu = 0;
+
+	@synchronized(self) {
+		_copyLayouts = _copyLayouts ?: [[RDNA4MTLBuffer alloc] initWithDevice:self length:kCopyLayouts * 16 options:MTLResourceStorageModeShared];
+		if (!_copyLayouts)
+			return NO;
+		const uint32_t at = _copyLayoutNext++ % kCopyLayouts;
+		layout = (uint32_t *)_copyLayouts.contents + 4 * at;
+		layoutGpu = _copyLayouts.gpuAddress + 16 * at;
+	}
+
+	layout[0] = (uint32_t)(rowBytes / 16), layout[1] = (uint32_t)rows, layout[2] = (uint32_t)(fromPitch / 16), layout[3] = (uint32_t)(toPitch / 16);
+	const uint32_t size[3] = { 64, 1, 1 }, groups[3] = { (layout[0] + 63) / 64, layout[1], 1 };
+	const struct { uint64_t buffers[3]; uint32_t dims[6]; uint64_t textures; } args =
+	    { { from, to, layoutGpu }, { 64, 1, 1, layout[0], layout[1], 1 }, 0 };
+	*why = [self dispatchOnRing:k groups:groups size:size args:(const uint8_t *)&args length:sizeof args indices:RDNA4IndexJob {}];
+	return YES;
 }
 
 - (const rdna4_program_t *)planeProgram:(rdna4_program_t *)program named:(const char *)name
