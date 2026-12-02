@@ -1282,7 +1282,7 @@ private:
 	bool vmBootSelfTest();
 	bool vmSharedBootTest();           // the same proof without a queue inside a client address space (vmshared.cpp)
 	// Sparse page tables (rdna4-vmshared=2): a multi-level tree, pages backed on demand.
-	static constexpr uint32_t kSparseShadowMax = 8192;        // wired 4 KiB shadow pages over all clients (32 MiB)
+	static constexpr uint32_t kSparseShadowMax = 32768;       // wired 4 KiB shadow pages over all clients (128 MiB, made on use)
 	uint32_t sparseShadowPages { 0 };
 	static bool sparseAllocChunk(void *ctx, uint64_t &off);
 	static void sparseFreeChunk(void *ctx, uint64_t off);
