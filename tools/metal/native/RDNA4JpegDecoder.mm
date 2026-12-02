@@ -5,6 +5,7 @@
 
 #include <IOKit/IOKitLib.h>
 #include <mach/mach.h>
+#include <mach/mach_time.h>
 #include <os/log.h>
 
 #include <mutex>
@@ -217,7 +218,16 @@ bool Decoder::reserve(Buffer &b, uint64_t bytes) {
 	return true;
 }
 
+// Milliseconds since `t` (mach_absolute_time).
+static double msSince(uint64_t t) {
+	static mach_timebase_info_data_t tb;
+	if (!tb.denom)
+		mach_timebase_info(&tb);
+	return double(mach_absolute_time() - t) * tb.numer / tb.denom / 1e6;
+}
+
 bool Decoder::decode(const jpeg::Image &image, IOSurfaceRef out) {
+	const uint64_t t0 = mach_absolute_time();
 	const Layout l = layout(image);
 	const uint32_t streamBytes = uint32_t(align(image.stream.size(), 128));   // (the decoder's size alignment; padded with zeros)
 	if (l.bytes > kMaxBuffer || streamBytes > kMaxBuffer)
@@ -231,6 +241,8 @@ bool Decoder::decode(const jpeg::Image &image, IOSurfaceRef out) {
 	memset(stream_.cpu + image.stream.size(), 0, streamBytes - image.stream.size());
 	const std::vector<uint32_t> cmd = decodeCommand(stream_.va, streamBytes, picture_.va, l);
 	memcpy(ib_.cpu, cmd.data(), cmd.size() * 4);
+	const double copiedIn = msSince(t0);
+	const uint64_t t1 = mach_absolute_time();
 
 	struct { n48n_cs_in h; n48n_cs_ib ib; } cs {};
 	cs.h = { N48N_ABI_VERSION, dev.ctx, 1, 0, 0, 0, 0 };
@@ -246,6 +258,8 @@ bool Decoder::decode(const jpeg::Image &image, IOSurfaceRef out) {
 			reopenLocked();
 		return false;
 	}
+	const double submitted = msSince(t1);
+	const uint64_t t2 = mach_absolute_time();
 	// Polled, the sleeping done here: a wait with a timeout sleeps in the kext with its runtime lock held (n48nkext.cpp,
 	// N48nBackend::pause), and every other client's call, WindowServer's included, waits behind it (card, 2026-11-29: the
 	// desktop stalled while pictures the kext never saw finish were waited for). Timeout 0 returns at once and still
@@ -266,6 +280,8 @@ bool Decoder::decode(const jpeg::Image &image, IOSurfaceRef out) {
 		return false;
 	}
 
+	const double decoded = msSince(t2);
+	const uint64_t t3 = mach_absolute_time();
 	if (IOSurfaceLock(out, 0, nullptr) != kIOReturnSuccess)
 		return false;
 	const uint32_t w = image.width, h = image.height;
@@ -297,6 +313,10 @@ bool Decoder::decode(const jpeg::Image &image, IOSurfaceRef out) {
 		break;
 	}
 	IOSurfaceUnlock(out, 0, nullptr);
+	static int timed;
+	if (timed++ < 8)   // (the first pictures of a process: where a picture's time goes)
+		LOG("%ux%u: buffers and copy in %.2f ms, submit %.2f ms, card %.2f ms (polled each 1 ms), copy out %.2f ms", image.width,
+		    image.height, copiedIn, submitted, decoded, msSince(t3));
 	return true;
 }
 
