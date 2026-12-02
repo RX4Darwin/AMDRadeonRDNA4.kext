@@ -2537,7 +2537,32 @@ uint64_t RDNA4Compute::vaTake(RtClient &c, uint64_t bytes)
 		return va;
 	}
 
+	vaFull(c, bits, granules, size);
+
 	return 0;
+}
+
+// (why a buffer got no VA: WindowServer's 4 GiB ran out with three 4K video players, and the texture it then lacked aborted it, 2026-12-02)
+void RDNA4Compute::vaFull(const RtClient &c, const uint64_t *bits, uint64_t granules, uint64_t size)
+{
+	static uint32_t logged;
+	uint64_t used = 0, run = 0, largest = 0;
+
+	if (logged >= 8)
+		return;
+
+	logged++;
+
+	for (uint64_t g = 0; g < granules; g++) {
+		const bool taken = bits[g / 64] >> (g % 64) & 1;
+
+		used += taken;
+		run = taken ? 0 : run + 1;
+		largest = run > largest ? run : largest;
+	}
+
+	RLOG("vmid %u: no VA for %llu bytes: %llu of %llu MiB taken, the largest free run %llu MiB", c.vmid, size, used >> 4, granules >> 4,
+	     largest >> 4);
 }
 
 // A freed buffer's VA back to the client.
@@ -2643,6 +2668,10 @@ IOReturn RDNA4Compute::rtImportHost(const void *owner, task_t task, uint64_t add
 	if (!memory)
 		return kIOReturnNoMemory;
 	if ((r = memory->prepare()) != kIOReturnSuccess) {
+		static uint32_t logged;
+
+		if (logged++ < 8)
+			RLOG("vmid %u: import of %llu bytes: wiring failed (0x%x)", vmClientFor(owner) ? vmClientFor(owner)->vmid : 0, rounded, r);
 		memory->release();
 		return r;
 	}
@@ -2787,6 +2816,11 @@ IOReturn RDNA4Compute::mapHostLocked(const void *owner, IOMemoryDescriptor *memo
 	    b.va + rounded < b.va || b.va + rounded > GpuVm::kVaEnd ||
 	    !vmMapHost(*c, b.va, pageBuses, rounded,
                 (flags & RDNA4_HOST_EXECUTABLE) != 0, (flags & RDNA4_HOST_READ_ONLY) != 0)) {
+		static uint32_t logged;
+
+		if (logged++ < 8)
+			RLOG("vmid %u: host buffer of %llu bytes: %s (VA 0x%llx)", c->vmid, rounded, !b.hostUser ? "no user address" : !b.va ? "no VA"
+			     : "the page tables did not take it", b.va);
 		if (pageBuses)
 			IOFree(pageBuses, pageCount * sizeof(uint64_t));
 		if (b.va) {
