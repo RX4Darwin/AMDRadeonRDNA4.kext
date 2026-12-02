@@ -3053,7 +3053,8 @@ int gfxQ0DepthSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *re
 }
 }
 // debug.rdna4_mes (root, docs/mes-plan.md): 1 starts the MES pipes loaded at boot (M1), 2 also brings up MES's KIQ and sends it
-// SET_HW_RESOURCES (M2), 3 also its scheduler pipe's queue, SET_HW_RESOURCES and a status query (M3), 0 halts them; reads 1 while they run
+// SET_HW_RESOURCES (M2), 3 also its scheduler pipe's queue, SET_HW_RESOURCES and a status query (M3), 4 also a gfx queue added through MES for a test
+// client, which runs a fence and is removed again (M4a), 0 halts them; reads 1 while they run
 namespace {
 int mesSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
 	int on = gTimelineSysctl && gTimelineSysctl->mesUp;
@@ -3066,7 +3067,7 @@ int mesSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
 }
 }
 SYSCTL_PROC(_debug, OID_AUTO, rdna4_mes, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, mesSysctl, "I",
-            "AMDRadeonRDNA4: MES (root): 1 starts the pipes the PSP loaded, 2 also its KIQ with SET_HW_RESOURCES, 3 also its scheduler queue, 0 halts (docs/mes-plan.md)");
+            "AMDRadeonRDNA4: MES (root): 1 starts the pipes the PSP loaded, 2 also its KIQ with SET_HW_RESOURCES, 3 also its scheduler queue, 4 also a test gfx queue through it, 0 halts (docs/mes-plan.md)");
 
 SYSCTL_PROC(_debug, OID_AUTO, rdna4_gfxq0depth, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, gfxQ0DepthSysctl, "I",
             "AMDRadeonRDNA4: with gfx queue 1 up, the IBs ring 0 is kept to (root; 0 = not kept)");
@@ -4481,10 +4482,21 @@ int RDNA4Compute::mesStart(int mode) {
 	constexpr uint32_t kPipeReset0 = 1u << 16, kPipeActive0 = 1u << 26;
 	const AmdFw::Blob mes = FW_BLOB(mes);
 
-	if (mode < 0 || mode > 3)
+	if (mode < 0 || mode > 4)
 		return EINVAL;
 	if (!rtLock || !poolCpu || !mes.data || mes.size < 64)
 		return ENODEV;
+	if (mode == 4 && vmShared != 2)
+		return ENOTSUP;   // (the test queue's VMID is pinned in the VMID pool)
+
+	// M4: the test queue's process, a kext-owned client with its own page table (opened before rtLock, which rtOpen takes)
+	static char uqOwner;
+	if (mode == 4 && rtOpen(&uqOwner) != kIOReturnSuccess)
+		return ENOMEM;
+	struct ReleaseOwner {
+		RDNA4Compute *self; bool on;
+		~ReleaseOwner() { if (on) self->rtRelease(&uqOwner); }
+	} releaseOwner { this, mode == 4 };
 
 	auto le32 = [&](uint32_t off) {
 		uint32_t v = 0;
@@ -4505,6 +4517,21 @@ int RDNA4Compute::mesStart(int mode) {
 	if (mesUp || gfxWedged || bringupRunning || powerSleeping) {
 		IOLockUnlock(rtLock);
 		return EBUSY;
+	}
+
+	// M4: a VMID pinned for MES (the pool never grants it while pinned), flushed, named in the scheduler's SET_HW_RESOURCES
+	if (mode == 4) {
+		RtClient *c = clientFor(&uqOwner);
+		Vmid::Grant g;
+		const uintptr_t pinOwner = reinterpret_cast<uintptr_t>(&mesVmidMask);
+		if (!c || vmPool.pin(pinOwner, c->rootPhys, 0, g) != Vmid::Result::Ok || !vmInvalidate(g.vmid, "mes: pinned for MES")) {
+			uint32_t v = 0;
+			(void)vmPool.forget(pinOwner, true, v);
+			IOLockUnlock(rtLock);
+			return EBUSY;
+		}
+		(void)vmPool.flushComplete(pinOwner, g.vmid, g.flushSeq);
+		mesVmidMask = 1u << g.vmid;
 	}
 
 	// M2: the RLC told MES's KIQ is pipe 1 of MES (mes_v12_0_kiq_setting), before MES runs
@@ -4542,17 +4569,20 @@ int RDNA4Compute::mesStart(int mode) {
 
 	const bool kiq = mode < 2 || mesKiqStartLocked();
 	const bool sched = mode < 3 || (kiq && mesSchedStartLocked());
+	const bool uq = mode < 4 || (sched && mesUserQueueTestLocked(&uqOwner));
 	uint32_t scratch = 0;
 	const bool ring0 = gfxRing0Answers(scratch), compute = queueWriteTest("mes: compute queue beside MES");
 
 	const char *what = "pipes only";
 	if (mode >= 2)
-		what = !kiq ? "its KIQ did NOT answer" : mode == 2 ? "its KIQ took SET_HW_RESOURCES" : sched ? "its scheduler answered its status query" : "its scheduler did NOT come up";
+		what = !kiq ? "its KIQ did NOT answer" : mode == 2 ? "its KIQ took SET_HW_RESOURCES" : !sched ? "its scheduler did NOT come up" :
+		       mode == 3 ? "its scheduler answered its status query" : uq ? "a gfx queue it mapped ran a fence" : "its gfx queue did NOT run";
 	CLOG("mes: %s: ring 0 %s, compute queue %s", what, ring0 ? "runs" : "did NOT run", compute ? "answers" : "did NOT answer");
 
-	const bool ok = kiq && sched && ring0 && compute;
+	const bool ok = kiq && sched && uq && ring0 && compute;
 	if (!ok)
-		mesHaltLocked(!kiq ? "its KIQ did not answer" : !sched ? "its scheduler did not come up" : !ring0 ? "ring 0 stopped beside it" : "the compute queue stopped beside it");
+		mesHaltLocked(!kiq ? "its KIQ did not answer" : !sched ? "its scheduler did not come up" : !uq ? "its gfx queue did not run" :
+		              !ring0 ? "ring 0 stopped beside it" : "the compute queue stopped beside it");
 
 	IOLockUnlock(rtLock);
 	return ok ? 0 : EIO;

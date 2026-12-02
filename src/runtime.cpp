@@ -912,17 +912,21 @@ bool RDNA4Compute::vmTableSync(RtClient &c, uint32_t offset, uint32_t bytes) {
 	return true;
 }
 
-bool RDNA4Compute::vmContextInit(RtClient &c) {
-	if (c.vmid < 1 || c.vmid > 15 || !c.rootPhys)
-		return false;
-	const uint32_t n = c.vmid - 1;
+// GCVM_CONTEXTn_CNTL for a client's VMID (also what MES is told to write for the VMIDs it hands out: ADD_QUEUE vm_context_cntl)
+uint32_t RDNA4Compute::vmContextCntl() {
 	// W42 (Linux ground truth): GCVM_CONTEXT1..15_CNTL read 0x03fffc07 under amdgpu: the fault-enable defaults are bits 10..25 (16 bits;
 	// the header names only 10..23, bits 24-25 are reset defaults Linux keeps through its read-modify-write). Ours wrote 0x00fffc07.
 	const uint32_t faultDefaults = ((1u << 16) - 1) << 10;
 	// GC 12's layout: enable 0, depth [2:1], block size [7:4], RETRY_PERMISSION_OR_INVALID_PAGE_FAULT 8 (left 0, as
 	// amdgpu has it on this card: a fault is final), the fault enables from 10 (gc_12_0_0_sh_mask.h).
-	const uint32_t cntl = kVmCtxEnable | (GpuVm::kDepth << 1) |
-		((GpuVm::kBlockSize - 9) << 4) | faultDefaults;
+	return kVmCtxEnable | (GpuVm::kDepth << 1) | ((GpuVm::kBlockSize - 9) << 4) | faultDefaults;
+}
+
+bool RDNA4Compute::vmContextInit(RtClient &c) {
+	if (c.vmid < 1 || c.vmid > 15 || !c.rootPhys)
+		return false;
+	const uint32_t n = c.vmid - 1;
+	const uint32_t cntl = vmContextCntl();
 	wr(IpDiscovery::HwGc, Reg { 0, GcCtx1Cntl.dword + n }, cntl);
 	wr(IpDiscovery::HwGc, Reg { 0, GcCtx1PtBaseLo.dword + 2 * n },
 	   static_cast<uint32_t>(GpuVm::encodePde(c.rootPhys, GpuVm::kValid, 0)));

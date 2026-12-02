@@ -392,6 +392,11 @@ public:   // (debug.rdna4_fan's handler)
 	bool     mesSchedUp { false };
 	uint64_t mesWptr[2] {};         // per MES pipe, dwords, never wraps
 	uint32_t mesVersion[2] {};      // per MES pipe: CP_MES_GP3_LO once its queue is up
+	// M4 (debug.rdna4_mes=4): a gfx queue added through MES for a kext-owned test client (its own page table, process `owner`), on a
+	// VMID the pool pins for MES (mesVmidMask) until MES is halted
+	bool mesUserQueueTestLocked(const void *owner);
+	uint32_t mesVmidMask { 0 };
+	static uint32_t vmContextCntl();
 	uint32_t mesSchedulersBefore { 0 };   // RLC_CP_SCHEDULERS before MES's KIQ took it
 	bool     mesSchedulersTaken { false };
 	uint32_t gfxQ0DepthNow() const { return gfxQ0Depth; }
@@ -442,6 +447,19 @@ private:
 	static constexpr uint32_t kMesResource1    = 0x8000;                   // 8 KiB
 	static constexpr uint32_t kMesPipeBytes    = 0xa000;
 	static constexpr uint32_t mesArea(uint32_t pipe) { return kMesOffset + (pipe ? 0 : 0x10000); }
+	// M4's test queue (mes.cpp mesUserQueueTestLocked), past both pipes' areas: what the queue's process sees (ring, read and write
+	// pointers, firmware work area, fence page, register shadow: mapped into the test client's VA) and what only MES and the CP see
+	// (MQD, process and gang context)
+	static constexpr uint32_t kMesUq           = kMesOffset + 0x20000;
+	static constexpr uint32_t kMesUqRing       = kMesUq;                   // 4 KiB
+	static constexpr uint32_t kMesUqRptr       = kMesUq + 0x1000;          // write pointer at + 0x40
+	static constexpr uint32_t kMesUqCsa        = kMesUq + 0x2000;          // MQD_FWWORKAREA_SIZE 484
+	static constexpr uint32_t kMesUqFence      = kMesUq + 0x3000;
+	static constexpr uint32_t kMesUqShadow     = kMesUq + 0x4000;          // MQD_SHADOW_BASE_SIZE 73728
+	static constexpr uint32_t kMesUqMqd        = kMesUq + 0x16000;         // v12_gfx_mqd
+	static constexpr uint32_t kMesUqProcCtx    = kMesUq + 0x17000;
+	static constexpr uint32_t kMesUqGangCtx    = kMesUq + 0x18000;
+	static constexpr uint32_t kMesUqEnd        = kMesUq + 0x19000;
 	static constexpr uint32_t kSdmaFenceOffset = kSdmaTestOffset + 0x40;    // FENCE target
 	static constexpr uint32_t kFillOffset     = 16u << 20;            // CONST_FILL target
 	static constexpr uint32_t kFillBytes      = 1u << 20;

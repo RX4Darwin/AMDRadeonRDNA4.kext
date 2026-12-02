@@ -26,6 +26,8 @@ static_assert(sizeof(MESAPI_SET_HW_RESOURCES) == API_FRAME_SIZE_IN_DWORDS * 4, "
 static_assert(sizeof(MESAPI_SET_HW_RESOURCES_1) == API_FRAME_SIZE_IN_DWORDS * 4, "an API frame is 64 dwords");
 static_assert(sizeof(MESAPI__ADD_QUEUE) == API_FRAME_SIZE_IN_DWORDS * 4, "an API frame is 64 dwords");
 static_assert(sizeof(MESAPI__QUERY_MES_STATUS) == API_FRAME_SIZE_IN_DWORDS * 4, "an API frame is 64 dwords");
+static_assert(sizeof(MESAPI__REMOVE_QUEUE) == API_FRAME_SIZE_IN_DWORDS * 4, "an API frame is 64 dwords");
+static_assert(offsetof(v12_gfx_mqd, cp_gfx_hqd_active) == 130 * 4 && offsetof(v12_gfx_mqd, fence_address_lo) == 510 * 4, "the gfx MQD as its header lays it out");
 static_assert(offsetof(v12_compute_mqd, reserved_184) == 184 * 4, "the MQD's fields where the header's comments put them");
 static_assert(offsetof(v12_compute_mqd, cp_hqd_quantum) == 135 * 4, "the MQD's fields where the header's comments put them");
 
@@ -174,7 +176,8 @@ bool RDNA4Compute::mesSchedStartLocked() {
  * (rtLock held) mes_v12_0_set_hw_resources and _1 for one pipe. The scheduler pipe (0) also gets what it may schedule on, only what the
  * kext does not use: gfx queues 2-7 (ring 0 is queue 0, debug.rdna4_gfxq1 queue 1), no compute queue (the boot queue, the self-tests' and
  * the two shared queues hold most of the MEC's 2 x 4; amdgpu's mask would be 0xc), no SDMA queue (the kext's present copies and the
- * DMA engine use both), no VMID (the pool hands out 1-15), GDS 0 (GFX 12 has none; amdgpu sets no gds_size for it). The aggregated
+ * DMA engine use both), only the VMID pinned for MES (mesVmidMask, M4; none before: the pool hands out 1-15), GDS 0 (GFX 12 has none;
+ * amdgpu sets no gds_size for it). The aggregated
  * doorbells point at dwords past every kernel doorbell here, as amdgpu's do (db_start_dw_offset + 2 i); nothing programs them yet.
  */
 bool RDNA4Compute::mesHwResourcesLocked(uint32_t pipe) {
@@ -192,6 +195,7 @@ bool RDNA4Compute::mesHwResourcesLocked(uint32_t pipe) {
 	r.header.dwsize = API_FRAME_SIZE_IN_DWORDS;
 	if (pipe == 0) {
 		r.gfx_hqd_mask[0] = 0xfc;
+		r.vmid_mask_gfxhub = mesVmidMask;
 		for (uint32_t i = 0; i < AMD_PRIORITY_NUM_LEVELS; i++)
 			r.aggregated_doorbells[i] = 0x400 + 2 * i;
 	}
@@ -224,6 +228,151 @@ bool RDNA4Compute::mesHwResourcesLocked(uint32_t pipe) {
 	r1.cleaner_shader_fence_mc_addr = poolMc(area + kMesResource1);
 
 	return mesApiLocked(pipe, &r1, sizeof(r1), offsetof(MESAPI_SET_HW_RESOURCES_1, api_status), "SET_HW_RESOURCES_1");
+}
+
+/*
+ * (rtLock held, MES's scheduler up with mesVmidMask) Step M4a: one gfx queue added through MES for the kext-owned test client `owner`, as
+ * amdgpu's user queues are (mes_userq_mqd_create, gfx_v12_0_gfx_mqd_init, mes_userq_map -> mes_v12_0_add_hw_queue): the ring, its read
+ * and write pointers, the firmware work area, the register shadow and a fence page mapped into the client's VA, the MQD and the process
+ * and gang contexts in the pool (MES and the CP read them by MC address). Then a WRITE_DATA and a RELEASE_MEM through it, to the client's
+ * VA, and REMOVE_QUEUE. The gate: the fence comes, so MES mapped the queue on a gfx HQD, gave it the VMID and the page table it was told.
+ */
+bool RDNA4Compute::mesUserQueueTestLocked(const void *owner) {
+	RtClient *c = clientFor(owner);
+	if (!c || !hasTables(*c) || !mesVmidMask)
+		return false;
+
+	constexpr uint32_t kRingBytes = 0x1000, kShadowBytes = 73728, kTestValue = 0x600df00d;   // (MQD_SHADOW_BASE_SIZE)
+	static_assert(kMesUqMqd - kMesUqShadow >= kShadowBytes && kMesUqShadow - kMesUqRing == 0x4000, "the test queue's pages as laid out");
+	const uint32_t vmid = static_cast<uint32_t>(__builtin_ctz(mesVmidMask)), db = kMesUqDoorbellDword;
+
+	for (uint32_t off = kMesUq; off < kMesUqEnd; off += 4)
+		*poolDw(off) = 0;
+	flushHdp();
+
+	const uint64_t va = c->nextVa, ringVa = va, rptrVa = va + 0x1000, wptrVa = rptrVa + 0x40, csaVa = va + 0x2000, fenceVa = va + 0x3000;
+	const uint64_t shadowVa = va + 0x4000;
+	c->nextVa += kMesUqMqd - kMesUq;
+	if (!vmMap(*c, ringVa, poolMc(kMesUqRing), kRingBytes, true) ||
+	    !vmMap(*c, rptrVa, poolMc(kMesUqRptr), kMesUqMqd - kMesUqRptr, false)) {   // pointers, work area, fence, shadow
+		CLOG("mes: user queue: mapping its pages into the test client failed");
+		return false;
+	}
+
+	// gfx_v12_0_gfx_mqd_init for a user queue (kernel_queue false: RB_NON_PRIV, no KMD_QUEUE)
+	const uint64_t mqdMc = poolMc(kMesUqMqd);
+	uint32_t bufsz = 0;
+	while ((4u << (bufsz + 1)) < kRingBytes)
+		bufsz++;
+
+	v12_gfx_mqd m {};
+	m.cp_mqd_base_addr = static_cast<uint32_t>(mqdMc) & 0xfffffffc;
+	m.cp_mqd_base_addr_hi = static_cast<uint32_t>(mqdMc >> 32);
+	m.cp_gfx_mqd_control = 0x100;          // PRIV_STATE 1, VMID 0, CACHE_POLICY 0
+	m.cp_gfx_hqd_vmid = 0;
+	m.cp_gfx_hqd_queue_priority = 0;
+	m.cp_gfx_hqd_quantum = 0x0a01;         // the default: QUANTUM_EN, duration 10
+	m.cp_gfx_hqd_base = static_cast<uint32_t>(ringVa >> 8);
+	m.cp_gfx_hqd_base_hi = static_cast<uint32_t>(ringVa >> 40);
+	m.cp_gfx_hqd_rptr_addr = static_cast<uint32_t>(rptrVa) & 0xfffffffc;
+	m.cp_gfx_hqd_rptr_addr_hi = static_cast<uint32_t>(rptrVa >> 32) & 0xffff;
+	m.cp_rb_wptr_poll_addr_lo = static_cast<uint32_t>(wptrVa) & 0xfffffffc;
+	m.cp_rb_wptr_poll_addr_hi = static_cast<uint32_t>(wptrVa >> 32) & 0xffff;
+	m.cp_gfx_hqd_cntl = 0x00f00000u | bufsz | ((bufsz - 2) << 8) | (1u << 15);   // default, RB_BUFSZ, RB_BLKSZ, RB_NON_PRIV
+	m.cp_rb_doorbell_control = ((db << 2) & 0x0ffffffc) | kCpRbDoorbellEn;
+	m.cp_gfx_hqd_rptr = 0;
+	m.cp_gfx_hqd_active = 1;
+	m.shadow_base_lo = static_cast<uint32_t>(shadowVa);
+	m.shadow_base_hi = static_cast<uint32_t>(shadowVa >> 32);
+	m.fw_work_area_base_lo = static_cast<uint32_t>(csaVa);
+	m.fw_work_area_base_hi = static_cast<uint32_t>(csaVa >> 32);
+	m.fence_address_lo = static_cast<uint32_t>(fenceVa + 0x100);
+	m.fence_address_hi = static_cast<uint32_t>((fenceVa + 0x100) >> 32);
+
+	const uint32_t *dw = reinterpret_cast<const uint32_t *>(&m);
+	for (size_t i = 0; i < sizeof(m) / 4; i++)
+		poolDw(kMesUqMqd)[i] = dw[i];
+	flushHdp();
+
+	const uint32_t ctx = vmid - 1;
+	const uint32_t baseBefore = rdGc(Reg { 0, GcCtx1PtBaseLo.dword + 2 * ctx });
+
+	// mes_userq_map -> mes_v12_0_add_hw_queue
+	MESAPI__ADD_QUEUE q;
+	memset(&q, 0, sizeof(q));
+	q.header.type = MES_API_TYPE_SCHEDULER;
+	q.header.opcode = MES_SCH_API_ADD_QUEUE;
+	q.header.dwsize = API_FRAME_SIZE_IN_DWORDS;
+	q.process_id = c->pasid;
+	q.page_table_base_addr = GpuVm::encodePde(c->rootPhys, GpuVm::kValid, 0);
+	q.process_va_start = 0;
+	q.process_va_end = (GpuVm::kVaEnd >> 12) - 1;
+	q.process_quantum = 100000;   // 10 ms, as amdgpu
+	q.process_context_addr = poolMc(kMesUqProcCtx);
+	q.gang_quantum = 10000;       // 1 ms
+	q.gang_context_addr = poolMc(kMesUqGangCtx);
+	q.inprocess_gang_priority = AMD_PRIORITY_LEVEL_NORMAL;
+	q.gang_global_priority_level = AMD_PRIORITY_LEVEL_NORMAL;
+	q.doorbell_offset = db;
+	q.mqd_addr = mqdMc;
+	q.wptr_addr = poolMc(kMesUqRptr + 0x40);   // the write pointer's MC address (MES API 2 on)
+	q.queue_type = MES_QUEUE_TYPE_GFX;
+	q.vm_context_cntl = vmContextCntl();
+	q.gds_size = kRingBytes >> 2;              // (the queue size, which amdgpu passes here)
+
+	if (!mesApiLocked(0, &q, sizeof(q), offsetof(MESAPI__ADD_QUEUE, api_status), "ADD_QUEUE (gfx user queue)"))
+		return false;
+
+	char hqds[96] = {};
+	size_t at = 0;
+	for (uint32_t hq = 0; hq < 8; hq++) {
+		grbmSelect(0, 0, hq, 0);
+		const uint32_t active = rdGc(CpGfxHqdActive);
+		if (active & 1)
+			at += static_cast<size_t>(snprintf(hqds + at, sizeof(hqds) - at, " q%u(vmid %u, base 0x%x)", hq, rdGc(CpGfxHqdVmid) & 0xf,
+			                                   rdGc(CpGfxHqdBase)));
+		if (at >= sizeof(hqds))
+			break;
+	}
+	grbmSelect(0, 0, 0, 0);
+	CLOG("mes: user queue: VMID %u page table base 0x%08x -> 0x%08x (asked 0x%08x), active gfx HQDs:%s", vmid, baseBefore,
+	     rdGc(Reg { 0, GcCtx1PtBaseLo.dword + 2 * ctx }), static_cast<uint32_t>(q.page_table_base_addr), hqds);
+
+	// WRITE_DATA and RELEASE_MEM to the client's fence page, through its VA
+	uint32_t pkt[16];
+	uint32_t n = Pm4::writeData(pkt, fenceVa, kTestValue);
+	n += Pm4::releaseMem(pkt + n, fenceVa + 8, 1);
+	for (uint32_t i = 0; i < n; i++)
+		*poolDw(kMesUqRing + i * 4) = pkt[i];
+	*poolDw(kMesUqRptr + 0x40) = n;
+	*poolDw(kMesUqRptr + 0x44) = 0;
+	flushHdp();
+	{ GcAccess g(*this, 0xdb000000u | db); if (g.ok) doorbells[db / 2] = n; }
+
+	const uint64_t t0 = mach_absolute_time();
+	uint64_t ns = 0;
+	while (*poolDw(kMesUqFence + 8) != 1 && ns < 200000000ull) {
+		IODelay(20);
+		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+	}
+	const bool ran = *poolDw(kMesUqFence + 8) == 1 && *poolDw(kMesUqFence) == kTestValue;
+	CLOG("mes: user queue: WRITE_DATA + RELEASE_MEM %s after %llu us (data 0x%08x, fence %u, rptr report 0x%x)", ran ? "DONE" : "NOT done",
+	     ns / 1000, *poolDw(kMesUqFence), *poolDw(kMesUqFence + 8), *poolDw(kMesUqRptr));
+	if (!ran)
+		logGcFault("mes: user queue");
+
+	// mes_userq_unmap -> mes_v12_0_remove_hw_queue
+	MESAPI__REMOVE_QUEUE r;
+	memset(&r, 0, sizeof(r));
+	r.header.type = MES_API_TYPE_SCHEDULER;
+	r.header.opcode = MES_SCH_API_REMOVE_QUEUE;
+	r.header.dwsize = API_FRAME_SIZE_IN_DWORDS;
+	r.doorbell_offset = db;
+	r.gang_context_addr = poolMc(kMesUqGangCtx);
+	r.queue_type = MES_QUEUE_TYPE_GFX;
+
+	const bool removed = mesApiLocked(0, &r, sizeof(r), offsetof(MESAPI__REMOVE_QUEUE, api_status), "REMOVE_QUEUE (gfx user queue)");
+	return ran && removed;
 }
 
 /*
@@ -286,6 +435,23 @@ void RDNA4Compute::mesHaltLocked(const char *why) {
 		wr(IpDiscovery::HwGc, CpHqdActive, 0);
 		grbmSelect(0, 0, 0, 0);
 		up = false;
+	}
+	// a gfx queue MES left on the pipe (a failed REMOVE_QUEUE): dequeued, as nothing schedules it any more. Queues 0 and 1 are the kext's.
+	for (uint32_t hq = 2; hq < 8; hq++) {
+		grbmSelect(0, 0, hq, 0);
+		if (rdGc(CpGfxHqdActive) & 1) {
+			wr(IpDiscovery::HwGc, CpGfxHqdDequeueRequest, 1);
+			for (uint32_t us = 0; us < 10000 && (rdGc(CpGfxHqdActive) & 1); us += 10)
+				IODelay(10);
+			CLOG("mes: halt: gfx queue %u was still active, dequeued: ACTIVE now 0x%x", hq, rdGc(CpGfxHqdActive));
+			wr(IpDiscovery::HwGc, CpGfxHqdDequeueRequest, 0);
+		}
+	}
+	grbmSelect(0, 0, 0, 0);
+	if (mesVmidMask) {   // the VMID back to the pool, whose next grant of it rewrites its context and flushes it
+		uint32_t vmid = 0;
+		(void)vmPool.forget(reinterpret_cast<uintptr_t>(&mesVmidMask), true, vmid);
+		mesVmidMask = 0;
 	}
 	if (mesSchedulersTaken) {
 		wr(IpDiscovery::HwGc, RlcCpSchedulers, mesSchedulersBefore);

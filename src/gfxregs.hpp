@@ -584,6 +584,7 @@ constexpr uint32_t kCpRbDoorbellRangeMask = 0x00000ffc;
 // gfx_v12_0 sets ring->doorbell_index = doorbell_index.gfx_ring0 << 1.
 constexpr uint32_t kGfxDoorbellDword      = 0x08B * 2;
 constexpr uint32_t kGfxQ1DoorbellDword    = 0x08C * 2;   // AMDGPU_NAVI10_DOORBELL_GFX_RING1: gfx queue 1 (debug.rdna4_gfxq1)
+constexpr uint32_t kMesUqDoorbellDword    = 0x08D * 2;   // the gfx queue debug.rdna4_mes=4 adds through MES (inside CP_RB_DOORBELL_RANGE)
 constexpr uint32_t kGfxMaxHwContexts      = 8;          // gfx.config.max_hw_contexts
 // Read-only: NUM_SHADER_ENGINES [22:19] = log2(SEs), as gfx_v12_0 reads it.
 constexpr Reg GbAddrConfig        { 0, 0x13de };
