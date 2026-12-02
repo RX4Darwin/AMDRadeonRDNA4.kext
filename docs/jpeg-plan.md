@@ -405,6 +405,30 @@ Not built towards until 2026-12-01: Sunneva's decision (2026-11-29: step 2 is in
     own work. 720p stills never reached the driver (AppleVPA leaves them to the CPU).
   - Not tried: 4:2:2, 4:4:4 and greyscale through AppleVPA (which surface format it gives them), thumbnails (the scaler),
     sandboxed processes (Preview, Quick Look) and the preference.
+- **Where the time goes, 2026-12-02 17:01** (Sunneva: "Continue"; one boot with `rdna4-vpanub=1` and the preference on kext
+  `ba438d64`, a bundle from `next` 7b78962 with timing logs; afterwards both removed and the previous bundle back). The 4K 4:2:0
+  still through ImageIO, 8 decodes each way: **83.8 ms a decode through the card, 16.7 ms on the CPU.** Our command's share,
+  logged per picture (`rdna4va: jpeg: ... copy out`):
+
+  | step | time |
+  |---|---|
+  | parse (`jpeg::parse`) | 1.5 to 2.0 ms |
+  | the decoder's buffers and the stream's copy in | about 8 ms |
+  | submit | 0.1 ms |
+  | the card's decode, polled each 1 ms | 14 to 21 ms, mostly about 20 |
+  | copy out into AppleVPA's IOSurface | 6.3 to 7.8 ms |
+  | **the whole command** | **35 to 38 ms** |
+
+  The other ~48 ms of each decode are AppleVPA, CMPhoto and ImageIO around it. CPU time for 20 decodes, by `/usr/bin/time`:
+  through the card 0.42 s user and 0.72 s system (1.56 s wall); on the CPU 0.23 s user and 0.08 s system (0.33 s wall).
+- **Conclusion: on this machine ImageIO's hardware path loses to the CPU in both time and CPU load**, and cannot win on time
+  even without any overhead: the card's decode of this picture alone (about 20 ms) is longer than ImageIO's whole CPU decode
+  (17 ms, many cores). What could still be cut is ours and AppleVPA's overhead: the 8 ms before submit (likely the decoder's
+  buffers made again for each picture), the copy out (the card could write into the IOSurface's own memory), and the 1 ms
+  polling. That would lower CPU load, but most of the 48 ms outside our code would stay. My recommendation: stop step 2 here.
+  The VideoToolbox motion-JPEG path (step 1) is where the card helps, for many frames and long movies. Keep
+  `rdna4-vpanub=1` and AppleVPA's JPEG commands as they are, off by default and documented, in case a slower CPU or a future
+  AppleVPA changes the numbers.
 
 Tools: `userspace/video/iiodecode.m` (an image through ImageIO, the driver's decoders registered first if asked);
 AppleVPA's strings and disassembly from the Tahoe dyld cache (`Build/dsc-tahoe-26.6.2`, `ipsw dyld extract ... AppleVPA`;
