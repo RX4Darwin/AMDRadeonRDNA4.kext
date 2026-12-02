@@ -1380,7 +1380,10 @@ static char gCopyKey;
 
 // An IOSurface's rows copied into its copy by the card, on the gfx ring before the draw that samples it: by the CPU it was 1 to 1.3 s of
 // WindowServer's work queue in 5 s while a window was dragged (5 to 7 GB, the window's surface copied for each display it was on), ahead of
-// the frame's draws, and Mixxx's frames came late (2026-12-01). RDNA4_REFRESHONCARD=0: by the CPU as before.
+// the frame's draws, and Mixxx's frames came late (2026-12-01). Video planes too (their surfaces' planes start 32 bytes in, off the 256
+// the card's images need): VideoToolbox's pixel transfer of each 3840x2160 picture spent three quarters of the work queue in the CPU's
+// copy, and the wallpapers' 240 frames/s video decoded at about 80 (2026-12-02). As the CPU's refresh, a plane only when its seed moved.
+// RDNA4_REFRESHONCARD=0: by the CPU as before.
 - (BOOL)refreshOnCard:(RDNA4MTLDevice *)device
 {
 	static const BOOL on = !getenv("RDNA4_REFRESHONCARD") || atoi(getenv("RDNA4_REFRESHONCARD"));
@@ -1390,11 +1393,17 @@ static char gCopyKey;
 	if (!_surfaceRows || r->_shadowAhead)
 		return YES;
 
-	if (!on || !_surface || IOSurfaceGetPlaneCount(_surface) > 0 || (rowBytes & 3) || !self.gpuBase)
+	if (!on || !_surface || (rowBytes & 3) || !self.gpuBase)
 		return NO;
 
 	if (_sharedShadow && !_sharedShadow.stale)
 		return YES;   // (as the surface's seed was when it was copied: the copy is current)
+
+	const BOOL planar = IOSurfaceGetPlaneCount(_surface) > 0;
+	const uint32_t seed = planar ? IOSurfaceGetSeed(_surface) : 0;
+
+	if (planar && _shadowSeeded && seed == _shadowSeed)
+		return YES;
 
 	void *base = IOSurfaceGetBaseAddress(_surface);
 
@@ -1412,6 +1421,9 @@ static char gCopyKey;
 
 	if (copied)
 		[_sharedShadow refreshed];
+
+	if (copied && planar)
+		_shadowSeed = seed, _shadowSeeded = YES;
 
 	return copied;
 }
