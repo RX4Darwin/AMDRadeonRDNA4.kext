@@ -62,6 +62,7 @@
 @interface NSObject (RDNA4MetalPrivate)
 - (id)newSerializedDescriptor;   // MTLVertexDescriptorInternal's (Metal.framework)
 @end
+#include <os/lock.h>
 #include <malloc/malloc.h>
 #include <CommonCrypto/CommonDigest.h>
 #include <mach-o/dyld.h>
@@ -3708,6 +3709,7 @@ typedef NSError * (^RDNA4Op)(void);   // a recorded step: the work queue runs th
 // (WindowServer ran the kext's runtime out of buffers); returns the chunk, the data at *offset in it
 - (id<MTLBuffer>)stage:(const void *)bytes length:(NSUInteger)length offset:(NSUInteger *)offset;
 - (void)recordDraw:(RDNA4Op)op;   // a draw: submitted behind the draws before it, not waited for
+- (void)hold:(id)object;          // `object` kept until the command buffer is gone (a draw's buffers and textures)
 // Shadowed textures over buffers made current now, once a command buffer (a window's many draws: one copy): Core Animation unmaps that
 // memory once the frame is committed (the GPU's wired pages stay; a CPU copy read from the unmapped range afterwards crashed WindowServer,
 // 2026-11-20). Returns those over IOSurfaces, to be made current when the step runs, as before: the surface is retained, and refreshed at
@@ -3749,7 +3751,7 @@ typedef NSError * (^RDNA4Op)(void);   // a recorded step: the work queue runs th
 - (void)useHeap:(id<MTLHeap>)heap { }   // (its buffers are memory of the process, as any)
 - (void)useHeaps:(const id<MTLHeap> __unsafe_unretained[])heaps count:(NSUInteger)count { }
 
-- (void)setTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i { if (i < 16) _textures[i] = t; }
+- (void)setTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i { if (i < 16) { _textures[i] = t; [_commandBuffer hold:t]; } }
 - (void)setSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i { if (i < 16) _samplers[i] = s; }
 - (void)setTextures:(const id<MTLTexture> __unsafe_unretained[])t withRange:(NSRange)r
 {
@@ -3783,6 +3785,8 @@ typedef NSError * (^RDNA4Op)(void);   // a recorded step: the work queue runs th
 {
 	if (index >= kMaxBufferIndex)
 		return;
+	if (_bound[index] != buffer)
+		[_commandBuffer hold:buffer];   // (kept by the command buffer, as a draw's: hold:)
 	_bound[index] = buffer;
 	_addresses[index] = buffer ? buffer.gpuAddress + offset : 0;
 }
@@ -3834,14 +3838,10 @@ typedef NSError * (^RDNA4Op)(void);   // a recorded step: the work queue runs th
 		const uint32_t sizes[6] = { (uint32_t)groupSize.width, (uint32_t)groupSize.height, (uint32_t)groupSize.depth,
 			                        (uint32_t)grid.width,      (uint32_t)grid.height,      (uint32_t)grid.depth };
 		memcpy(p + 8 * n, sizes, sizeof sizes);
-		RDNA4MTLComputePipeline *pipeline = _pipeline;
-		NSMutableArray *held = [NSMutableArray array];   // the bound buffers and textures, kept until the dispatch ran
-		for (int i = 0; i < kMaxBufferIndex; i++)
-			if (_bound[i])
-				[held addObject:_bound[i]];
+		RDNA4MTLComputePipeline *pipeline = _pipeline;   // (its bound buffers and textures kept by the command buffer: hold:)
 		// the textures and samplers: a table of their own (T# n at RDNA4_MTLC_TABLE_TEXTURES + 32 n, S# n at RDNA4_MTLC_TABLE_SAMPLERS + 16 n), its
 		// address after the sizes in the kernargs (air2amdgpu.cpp); shadowed IOSurfaces copied in before the dispatch
-		NSMutableArray<RDNA4MTLTexture *> *shadowed = [NSMutableArray array], *kernelTextures = [NSMutableArray array];
+		NSMutableArray<RDNA4MTLTexture *> *shadowed = nil, *kernelTextures = nil;
 		uint8_t table[0x400] = {};
 		BOOL anyTexture = NO;
 		for (int i = 0; i < 16; i++) {
@@ -3849,10 +3849,9 @@ typedef NSError * (^RDNA4Op)(void);   // a recorded step: the work queue runs th
 			if ([(id)_textures[i] isKindOfClass:[RDNA4MTLTexture class]] && ((RDNA4MTLTexture *)_textures[i]).sampleable) {
 				RDNA4MTLTexture *t = (RDNA4MTLTexture *)_textures[i];
 				[t descriptor:(uint32_t *)(table + RDNA4_MTLC_TABLE_TEXTURES + 32 * i)];
-				[held addObject:t];
-				[kernelTextures addObject:t];
+				[kernelTextures ?: (kernelTextures = [NSMutableArray array]) addObject:t];
 				if (t.shadowed)
-					[shadowed addObject:t];
+					[shadowed ?: (shadowed = [NSMutableArray array]) addObject:t];
 				anyTexture = YES;
 			}
 			if ([(id)_samplers[i] isKindOfClass:[RDNA4MTLSamplerState class]]) {
@@ -3863,10 +3862,10 @@ typedef NSError * (^RDNA4Op)(void);   // a recorded step: the work queue runs th
 		for (RDNA4MTLTexture *t in _used) {
 			if ([kernelTextures containsObject:t])
 				continue;
-			[held addObject:t];
-			[kernelTextures addObject:t];
+			[_commandBuffer hold:t];
+			[kernelTextures ?: (kernelTextures = [NSMutableArray array]) addObject:t];
 			if (t.shadowed)
-				[shadowed addObject:t];
+				[shadowed ?: (shadowed = [NSMutableArray array]) addObject:t];
 		}
 		for (RDNA4MTLTexture *t in kernelTextures)   // (any it can reach: which it writes is not known here)
 			[_commandBuffer writesTo:t];
@@ -3883,8 +3882,7 @@ typedef NSError * (^RDNA4Op)(void);   // a recorded step: the work queue runs th
 			id<MTLBuffer> t = [self.device newBufferWithBytes:table length:sizeof table options:MTLResourceStorageModeShared];
 			const uint64_t at = t.gpuAddress;
 			memcpy(p + 8 * n + 24, &at, 8);
-			if (t)
-				[held addObject:t];
+			[_commandBuffer hold:t];
 		}
 		RDNA4MTLDevice *device = (RDNA4MTLDevice *)self.device;
 		NSArray<RDNA4MTLTexture *> *late = [_commandBuffer refreshShadows:shadowed];   // (see the draw's)
@@ -3916,7 +3914,6 @@ typedef NSError * (^RDNA4Op)(void);   // a recorded step: the work queue runs th
 				}
 			}
 			[_commandBuffer recordDraw:^NSError * {
-				(void)held;
 				const uint64_t t0 = nowUs();
 				if ([device indicesOnCpu:pipeline job:job]) {
 					statAdd(kStatIndexCpu, 1);
@@ -3943,7 +3940,6 @@ typedef NSError * (^RDNA4Op)(void);   // a recorded step: the work queue runs th
 			rdna4_program_t prog = pipeline.program;
 			const uint32_t g[3] = { (uint32_t)groups.width, (uint32_t)groups.height, (uint32_t)groups.depth };
 			const uint32_t s[3] = { (uint32_t)groupSize.width, (uint32_t)groupSize.height, (uint32_t)groupSize.depth };
-			(void)held;
 			[cb refreshLate:late];
 			BOOL synced = NO;
 			for (RDNA4MTLTexture *t in kernelTextures) {
@@ -4187,8 +4183,8 @@ RDNA4_ANSWER_MISSING
 	_depthState = [(id)state isKindOfClass:[RDNA4MTLDepthStencilState class]] ? (RDNA4MTLDepthStencilState *)state : nil;
 }
 
-- (void)setVertexTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i { if (i < kMaxTextures) _textures[0][i] = t; }
-- (void)setFragmentTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i { if (i < kMaxTextures) _textures[1][i] = t; }
+- (void)setVertexTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i { if (i < kMaxTextures) { _textures[0][i] = t; [_commandBuffer hold:t]; } }
+- (void)setFragmentTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i { if (i < kMaxTextures) { _textures[1][i] = t; [_commandBuffer hold:t]; } }
 - (void)setVertexSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i { if (i < kStageTextures) _samplers[0][i] = s; }
 - (void)setFragmentSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i { if (i < kStageTextures) _samplers[1][i] = s; }
 // several at once (MetalQuake's status bar: answered as missing, its textures were never bound, 2026-11-21)
@@ -4269,6 +4265,8 @@ RDNA4_ANSWER_MISSING
 		RLOG(@"RDNA4MTL: buffer index %lu: only 0-%d so far", (unsigned long)index, kTableBuffers - 1);
 		return;
 	}
+	if (_bound[stage][index] != buffer)
+		[_commandBuffer hold:buffer];
 	_bound[stage][index] = buffer;
 	_addresses[stage][index] = buffer ? buffer.gpuAddress + offset : 0;
 }
@@ -4397,17 +4395,14 @@ RDNA4_ANSWER_MISSING
 			            .scissor = { (uint32_t)_scissor.x, (uint32_t)_scissor.y, (uint32_t)_scissor.width, (uint32_t)_scissor.height } };
 		memcpy(d.blendColour, _blendColour, sizeof d.blendColour);
 		memcpy(d.table, _addresses, sizeof d.table);
-		NSMutableArray *held = [NSMutableArray array];   // what the draw uses, kept until it ran
-		NSMutableArray<RDNA4MTLTexture *> *shadowed = [NSMutableArray array];   // read through copies made current before the draw
-		NSMutableArray *reads = [NSMutableArray array];   // {stage, slot, texture}: what the draw samples
+		// (what it uses is kept by the command buffer: its buffers and textures when bound, hold:, the rest below)
+		NSMutableArray<RDNA4MTLTexture *> *shadowed = nil;   // read through copies made current before the draw
+		NSMutableArray *reads = nil;   // {stage, slot, texture}: what the draw samples
 		const BOOL wantsLevels = _pipeline && ((_pipeline.vs[7] | _pipeline.ps[7]) >> 16 & 1);
 		NSMutableData *levelT = wantsLevels ? [NSMutableData dataWithLength:2 * 7 * 16 * 32] : nil;
 		const BOOL wantsHandles = _pipeline && (([_pipeline texturesOf:0] | [_pipeline texturesOf:1]) & RDNA4_MTLC_TXRD_HANDLES);
 		NSMutableData *handles = wantsHandles ? [NSMutableData dataWithLength:2 * kHandleTextures * 8] : nil;
 		for (int st = 0; st < 2; st++) {
-			for (int i = 0; i < kTableBuffers; i++)
-				if (_bound[st][i])
-					[held addObject:_bound[st][i]];
 			// the textures its shaders use only: one left bound by an earlier draw is not read, made current, waited for or copied (Core
 			// Animation's target, left bound, was a copy of it for every draw of Vfx / Xc, 2026-11-20)
 			const uint32_t uses = _pipeline ? [_pipeline texturesOf:st] : 0xffff;
@@ -4418,9 +4413,8 @@ RDNA4_ANSWER_MISSING
 					for (NSUInteger l = 1; levelT && i < kStageTextures && l < 8; l++)   // (the helper refuses levels of textures 16-30)
 						[t descriptor:(uint32_t *)((uint8_t *)levelT.mutableBytes + ((st * 7 + (l - 1)) * 16 + i) * 32) level:l];
 					if (t.shadowed)
-						[shadowed addObject:t];
-					[held addObject:t];
-					[reads addObject:@[ @(st), @(i), t ]];
+						[shadowed ?: (shadowed = [NSMutableArray array]) addObject:t];
+					[reads ?: (reads = [NSMutableArray array]) addObject:@[ @(st), @(i), t ]];
 				}
 				if (i < kStageTextures && [(id)_samplers[st][i] isKindOfClass:[RDNA4MTLSamplerState class]])
 					memcpy(d.samplers[st][i], ((RDNA4MTLSamplerState *)_samplers[st][i]).words, 16);
@@ -4433,23 +4427,20 @@ RDNA4_ANSWER_MISSING
 				if (!t || !t.sampleable)
 					continue;
 				if (t.shadowed)
-					[shadowed addObject:t];
-				[held addObject:t];
-				[reads addObject:@[ @(st), @(i), t ]];
+					[shadowed ?: (shadowed = [NSMutableArray array]) addObject:t];
+				[reads ?: (reads = [NSMutableArray array]) addObject:@[ @(st), @(i), t ]];
 			}
 		}
-		if (handles)
-			[held addObject:handles];
 		if (indexBuffer) {
 			d.indexGpu = indexBuffer.gpuAddress + indexOffset;
 			d.indexBytes = indexType == MTLIndexTypeUInt32 ? 4 : 2;
-			[held addObject:indexBuffer];
+			[_commandBuffer hold:indexBuffer];
 		}
 		if (_depthState && (_depth || _stencil)) {
 			RDNA4MTLTexture *z = _depth ?: _stencil;
 			d.depthWidth = (uint32_t)z.width;
 			d.depthHeight = (uint32_t)z.height;
-			[held addObject:z];
+			[_commandBuffer hold:z];
 		}
 		// Z on only when it tests or writes something (the PV host's rule): with Z on, compare always and no write, a 4x pass's stencil writes
 		// were lost in a pattern of 8x16-pixel tiles (mtlprobe nativestencil, 2026-11-20)
@@ -4465,7 +4456,7 @@ RDNA4_ANSWER_MISSING
 			d.stencilReadMask = _depthState.readMask;
 			d.stencilWriteMask = _depthState.writeMask;
 			d.stencilRef = _stencilRef;
-			[held addObject:_stencil];
+			[_commandBuffer hold:_stencil];
 		}
 		// The attachment it goes into, as the PV host's runDraw: the one other than 0 the fragment shader writes (its header's bits 28-30), or of
 		// several it writes (bits 20-27) the first the pipeline writes (its mask) and the pass has a texture for.
@@ -4482,17 +4473,17 @@ RDNA4_ANSWER_MISSING
 		RDNA4MTLTexture *depthTarget = _depth;   // (drewDepth: once the draw ran)
 		// The other attachments it writes (Unity's deferred G-buffer: four), each a draw of its own after it into that attachment
 		// (RDNA4_MTLC_TABLE_ATTACHMENT picks the value the shader exports). ponytail: a draw a target instead of the colour block's MRTs.
-		NSMutableArray<NSNumber *> *more = [NSMutableArray array];
-		NSMutableArray<RDNA4MTLTexture *> *moreTargets = [NSMutableArray array];
+		NSMutableArray<NSNumber *> *more = nil;
+		NSMutableArray<RDNA4MTLTexture *> *moreTargets = nil;
 		// (a layered draw: once a layer, into that layer of each attachment; ponytail: the depth attachment's layer 0 for all)
 		const NSUInteger layers = pipeline && (pipeline.vs[7] >> 18 & 1) && _layered[d.attachment] ? _layerCount : 0;
-		NSMutableArray *layerOf = [NSMutableArray array];   // {texture, level} of each attachment of a layered draw, or NSNull
-		for (uint32_t k = 0; k < 8; k++)
-			[layerOf addObject:layers && _layered[k] ? @[ _layered[k], @(_layeredLevel[k]) ] : (id)[NSNull null]];
+		NSMutableArray *layerOf = layers ? [NSMutableArray arrayWithCapacity:8] : nil;   // {texture, level} of each attachment, or NSNull
+		for (uint32_t k = 0; layers && k < 8; k++)
+			[layerOf addObject:_layered[k] ? @[ _layered[k], @(_layeredLevel[k]) ] : (id)[NSNull null]];
 		for (uint32_t k = d.attachment + 1; k < 8; k++)
 			if ((writes >> k & 1) && [pipeline blendOf:k][9] && _targets[k]) {
-				[more addObject:@(k)];
-				[moreTargets addObject:_targets[k]];
+				[more ?: (more = [NSMutableArray array]) addObject:@(k)];
+				[moreTargets ?: (moreTargets = [NSMutableArray array]) addObject:_targets[k]];
 			}
 		// A pass of depth (and stencil) only (Unity's shadow maps): as if into a stand-in of the depth's size, colour not written. Refused
 		// before: "a draw without ... a colour attachment", and the command buffer's later work with it (Daggerfall Unity, 2026-11-22).
@@ -4546,12 +4537,12 @@ RDNA4_ANSWER_MISSING
 		// buffer. A texture of a surface another texture or the CPU had drawn, drawn into with load (Core Animation's partial repaints of
 		// Safari's tiles), put its old copy, zeros, over the surface around what it drew: black under the menus (2026-11-22).
 		if (target.shadowed && target.iosurface && ![shadowed containsObject:target])
-			[shadowed addObject:target];
+			[shadowed ?: (shadowed = [NSMutableArray array]) addObject:target];
 		NSArray<RDNA4MTLTexture *> *late = [_commandBuffer refreshShadows:shadowed];
 		RDNA4MTLCommandBuffer *cb = _commandBuffer;
 		[_commandBuffer recordDraw:^NSError * {
-			(void)held;
 			(void)levelT;
+			(void)handles;
 			[cb refreshLate:late];
 			// As the PV host: a texture an earlier draw still in flight draws into is read after those draws (a barrier on the card), and the
 			// draw's own target, read as a texture (Core Animation's backdrops), is read from a copy the card makes (the PV host's staged copy);
@@ -4624,7 +4615,7 @@ RDNA4_ANSWER_MISSING
 			const uint64_t t0 = nowUs();
 			// attachment k's texture for layer l of a layered draw, else `plain`
 			auto layerTarget = [&](uint32_t k, NSUInteger l, RDNA4MTLTexture *plain) -> RDNA4MTLTexture * {
-				NSArray *of = layerOf[k];
+				NSArray *of = layerOf ? layerOf[k] : nil;
 				return [of isKindOfClass:[NSArray class]] ? [(RDNA4MTLTexture *)of[0] level:[of[1] unsignedIntegerValue] slice:l] : plain;
 			};
 			for (NSUInteger l = 0; l < MAX(layers, (NSUInteger)1) && !why; l++) {
@@ -5064,6 +5055,8 @@ static void eventWait(id event, uint64_t value)
 	NSMutableSet<RDNA4Held *> *_writtenHeld;   // the held surfaces among them (WindowServer)
 	BOOL _writesUnheld;                       // one of them is not held
 	NSMutableDictionary *_userDictionary;
+	CFMutableSetRef _holds;   // (hold:) what its encoders bound, kept until it is gone, as each draw's block kept it before
+	os_unfair_lock _holdsLock;   // (encoders of it on several threads)
 	id<MTLBuffer> _chunk;   // set*Bytes data (stage:)
 	NSUInteger _chunkUsed;
 	_Atomic MTLCommandBufferStatus _status;
@@ -5076,7 +5069,30 @@ static void eventWait(id event, uint64_t value)
 	gBuffersLive++;
 	return [super allocWithZone:zone];
 }
-- (void)dealloc { gBuffersLive--; }
+- (void)dealloc
+{
+	gBuffersLive--;
+	if (_holds)
+		CFRelease(_holds);
+}
+
+// What a draw recorded into it uses, kept as long as its recorded steps are (all its life): once each, by pointer. Each draw kept the
+// buffers and textures it bound in arrays of its own, 92000 draws a second in OpenMW: half its render thread's time in our encoder,
+// most of that those arrays (2026-12-02).
+- (void)hold:(id)object
+{
+	if (!object)
+		return;
+	os_unfair_lock_lock(&_holdsLock);
+	if (!_holds) {
+		CFSetCallBacks callbacks = kCFTypeSetCallBacks;
+		callbacks.equal = NULL;
+		callbacks.hash = NULL;
+		_holds = CFSetCreateMutable(kCFAllocatorDefault, 0, &callbacks);
+	}
+	CFSetAddValue(_holds, (__bridge const void *)object);
+	os_unfair_lock_unlock(&_holdsLock);
+}
 @synthesize label;
 
 - (instancetype)initWithQueue:(RDNA4MTLCommandQueue *)queue
@@ -5190,10 +5206,10 @@ static void eventWait(id event, uint64_t value)
 }
 - (NSArray<RDNA4MTLTexture *> *)refreshShadows:(NSArray<RDNA4MTLTexture *> *)shadowed
 {
-	NSMutableArray<RDNA4MTLTexture *> *late = [NSMutableArray array];
+	NSMutableArray<RDNA4MTLTexture *> *late = nil;
 	for (RDNA4MTLTexture *t in shadowed) {
 		if (t.iosurface) {
-			[late addObject:t];
+			[late ?: (late = [NSMutableArray array]) addObject:t];
 			continue;
 		}
 		if (!_refreshed)
@@ -6955,6 +6971,10 @@ static void padSlot(uint32_t *page, uint32_t n)
 	if (!d->depthOnly && !unformatted && format != t.pixelFormat)
 		return rdna4Error([NSString stringWithFormat:@"the pipeline's colour attachment %u format %lu is not the target's %lu", d->attachment,
 		                                             (unsigned long)format, (unsigned long)t.pixelFormat], 0);
+	// (RDNA4_NODRAW, a measurement) the draw dropped before it is built: what the app makes of a frame without this path's CPU and card time
+	static const BOOL noDraw = getenv("RDNA4_NODRAW") != nullptr;
+	if (noDraw)
+		return nil;
 	static uint32_t ib[RDNA4_TRIRUN_PAGE / 4];   // built here and copied into the slot's pages: draws are made on the work queue only
 	static uint64_t misc[kMiscBytes / 8];
 	// A GL app's draws into the same targets overlap on the card: each used to wait for everything before it and flush the caches behind
