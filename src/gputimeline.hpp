@@ -26,6 +26,7 @@ enum : uint8_t {
 	kPooled = 8,       // a submission with a VMID from the pool (rdna4-vmshared=2)
 	kQueue1 = 16,      // a submission to gfx queue 1 (debug.rdna4_gfxq1), not ring 0
 	kMes = 32,         // a submission to the client's own MES gfx queue (debug.rdna4_mes=5/6)
+	kN48n = 64,        // a Vulkan (RADV, N48N) submission, written into ring 0 by n48nkext.cpp
 };
 
 // The readout's record: 72 bytes, as tools/rig/gpu-timeline.py unpacks it ("<5Q3IH2B16s").
