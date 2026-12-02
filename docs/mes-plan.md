@@ -39,3 +39,15 @@ amdgpu's code read for this: `mes_v12_0.c`, `gfx_v12_0.c`, `gc_12_0_0_offset.h` 
 | M5 | ring 0 and the compute queues mapped through MES; per-queue reset for hung draws | a hung `trifault` draw ended without a reboot | the desktop's own queue under MES: GFXOFF, sleep and wake with MES |
 
 Every step stays behind a sysctl or boot-arg, off by default, until its gate passed on the card.
+
+## M1 on the card (2026-12-02, kext D82A53ED, c1a9c46)
+
+`debug.rdna4_mes=1`, half a minute after login, the desktop running: `CP_MES_CNTL` 0x40000000 -> **0x0c000000**, Linux's value; the start
+address from the header 0xfffffffff0005000; both pipes' instruction pointers at **0x77d4** from the first sample (0.5 ms after
+the start) to the last (8 ms): they ran from the start and wait in one place, as a scheduler with no queue would (an idle loop is the likely
+reading, not proven). Ring 0 ran a register write beside it, the boot compute queue a WRITE_DATA; a 5 s glass drag beside it made 297 moves
+(60 a second), both displays presented; `=0` halted it again (`CP_MES_CNTL` 0x40030000). No new fault in the log (the 0x0d3d and 0x40d5c
+lines are the boot's own, as before).
+
+**Gate met.** Next, M2: `RLC_CP_SCHEDULERS` for MES's KIQ pipe, its queue by MMIO, and `SET_HW_RESOURCES` with queues and VMIDs the kext does
+not use (`mes_v12_api_def.h` for the frame layouts and the API version check).
