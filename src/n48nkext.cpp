@@ -809,9 +809,14 @@ IOReturn RDNA4Compute::n48nCall(const void *owner, uint32_t selector, IOExternal
 				break;
 			if (look[0] == N48N_SEQ_LAST && scalars >= 3)
 				look[0] = a->scalarOutput[2];   // "the last emitted at entry", not work another thread submits meanwhile
+			// The first 2 ms looked at every 25 us: the video engine's work and the copies of a picture take a millisecond or two each,
+			// and a millisecond's sleep for each of a frame's waits held 4K HEVC at 80 frames/s (2026-12-02).
 			const uint32_t gen = bringupGen;
 			IOLockUnlock(rtLock);
-			IOSleep(1);
+			if (now - start < 2000000)
+				IODelay(25);
+			else
+				IOSleep(1);
 			IOLockLock(rtLock);
 			if (n48nOf(owner) != s || !rtReady || powerSleeping || bringupGen != gen)
 				break;
