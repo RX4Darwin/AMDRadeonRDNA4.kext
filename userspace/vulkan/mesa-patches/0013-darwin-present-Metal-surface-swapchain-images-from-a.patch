@@ -1,0 +1,172 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Sunneva N. Mariu" <sunnevanattsol@gmail.com>
+Date: Wed, 2 Dec 2026 22:39:56 +0000
+Subject: [PATCH] darwin: present Metal-surface swapchain images from a thread
+
+Generated-by: LLM
+---
+ src/vulkan/wsi/wsi_common_metal.c | 95 ++++++++++++++++++++++++++++++-
+ 1 file changed, 93 insertions(+), 2 deletions(-)
+
+diff --git a/src/vulkan/wsi/wsi_common_metal.c b/src/vulkan/wsi/wsi_common_metal.c
+index b28d668..1bda217 100644
+--- a/src/vulkan/wsi/wsi_common_metal.c
++++ b/src/vulkan/wsi/wsi_common_metal.c
+@@ -9,6 +9,7 @@
+ #include "vk_util.h"
+ 
+ #include "util/cnd_monotonic.h"
++#include "c11/threads.h"
+ #include "util/timespec.h"
+ #include "util/u_vector.h"
+ 
+@@ -343,6 +344,8 @@ wsi_metal_surface_get_present_rectangles(VkIcdSurfaceBase *surface,
+ struct wsi_metal_image {
+    struct wsi_image base;
+    CAMetalDrawable *drawable;
++   CAMetalDrawable *pending;
++   bool busy;
+ };
+ 
+ struct wsi_metal_present_info {
+@@ -369,6 +372,15 @@ struct wsi_metal_swapchain {
+ 
+    uint32_t current_image_index;
+ 
++   thrd_t present_thread;
++   mtx_t present_mutex;
++   cnd_t present_cond;
++   bool present_thread_running;
++   bool present_stop;
++   uint32_t present_head;
++   uint32_t present_count;
++   uint32_t *present_queue;
++
+    /* VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR */
+    bool opaque_composition;
+ 
+@@ -608,11 +620,20 @@ wsi_metal_swapchain_acquire_next_image(struct wsi_swapchain *wsi_chain,
+    clock_gettime(CLOCK_MONOTONIC, &start_time);
+    timespec_add(&end_time, &rel_timeout, &start_time);
+ 
++   const uint32_t next = chain->current_image_index % chain->base.image_count;
++   if (chain->present_thread_running) {
++      mtx_lock(&chain->present_mutex);
++      while (chain->images[next].busy)
++         cnd_wait(&chain->present_cond, &chain->present_mutex);
++      mtx_unlock(&chain->present_mutex);
++   }
++
+    while (1) {
+       /* Try to acquire an drawable. Unfortunately we might block for up to 1 second. */
+       CAMetalDrawable *drawable = wsi_metal_layer_acquire_drawable(chain->surface->pLayer);
+       if (drawable) {
+-         uint32_t i = (chain->current_image_index++) % chain->base.image_count;
++         uint32_t i = next;
++         chain->current_image_index++;
+          struct wsi_metal_image *image = &chain->images[i];
+          *image_index = i;
+          image->drawable = drawable;
+@@ -711,7 +732,16 @@ wsi_metal_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
+          present_id);
+    }
+ 
+-   if (wsi_metal_cpu(wsi_chain->wsi)) {
++   if (chain->present_thread_running) {
++      mtx_lock(&chain->present_mutex);
++      image->busy = true;
++      image->pending = image->drawable;
++      image->drawable = NULL;
++      chain->present_queue[(chain->present_head + chain->present_count) % chain->base.image_count] = image_index;
++      chain->present_count++;
++      cnd_broadcast(&chain->present_cond);
++      mtx_unlock(&chain->present_mutex);
++   } else if (wsi_metal_cpu(wsi_chain->wsi)) {
+       if (!wsi_chain->wsi->sw)
+          wsi_chain->wsi->WaitForFences(wsi_chain->device, 1, &wsi_chain->fences[image_index], true, ~0ull);
+       wsi_metal_layer_blit_and_present(chain->blit_context,
+@@ -730,6 +760,37 @@ wsi_metal_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
+    return is_optimal ? VK_SUCCESS : VK_SUBOPTIMAL_KHR;
+ }
+ 
++static int
++wsi_metal_present_thread(void *data)
++{
++   struct wsi_metal_swapchain *chain = data;
++
++   mtx_lock(&chain->present_mutex);
++   while (1) {
++      while (!chain->present_count && !chain->present_stop)
++         cnd_wait(&chain->present_cond, &chain->present_mutex);
++      if (!chain->present_count)
++         break;
++
++      const uint32_t index = chain->present_queue[chain->present_head];
++      chain->present_head = (chain->present_head + 1) % chain->base.image_count;
++      chain->present_count--;
++      struct wsi_metal_image *image = &chain->images[index];
++      mtx_unlock(&chain->present_mutex);
++
++      chain->base.wsi->WaitForFences(chain->base.device, 1, &chain->base.fences[index], true, ~0ull);
++      wsi_metal_layer_blit_and_present(chain->blit_context, &image->pending, image->base.cpu_map,
++                                       chain->extent.width, chain->extent.height,
++                                       image->base.row_pitches[0]);
++
++      mtx_lock(&chain->present_mutex);
++      image->busy = false;
++      cnd_broadcast(&chain->present_cond);
++   }
++   mtx_unlock(&chain->present_mutex);
++   return 0;
++}
++
+ static VkResult
+ wsi_metal_swapchain_wait_for_present(struct wsi_swapchain *wsi_chain,
+                                      uint64_t waitValue,
+@@ -853,6 +914,17 @@ wsi_metal_swapchain_destroy(struct wsi_swapchain *wsi_chain,
+    struct wsi_metal_swapchain *chain =
+       (struct wsi_metal_swapchain *)wsi_chain;
+ 
++   if (chain->present_thread_running) {
++      mtx_lock(&chain->present_mutex);
++      chain->present_stop = true;
++      cnd_broadcast(&chain->present_cond);
++      mtx_unlock(&chain->present_mutex);
++      thrd_join(chain->present_thread, NULL);
++      cnd_destroy(&chain->present_cond);
++      mtx_destroy(&chain->present_mutex);
++      vk_free(pAllocator, chain->present_queue);
++   }
++
+    for (uint32_t i = 0; i < chain->base.image_count; i++) {
+       struct wsi_metal_image *image = &chain->images[i];
+       if (image->drawable) {
+@@ -985,6 +1057,25 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+    if (is_sw_driver)
+       chain->blit_context = wsi_create_metal_layer_blit_context();
+ 
++   if (is_sw_driver && !wsi_device->sw && !getenv("MESA_METAL_SYNC_PRESENT")) {
++      chain->present_queue = vk_zalloc(pAllocator, num_images * sizeof(uint32_t), 8,
++                                       VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
++      if (chain->present_queue && mtx_init(&chain->present_mutex, mtx_plain) == thrd_success) {
++         if (cnd_init(&chain->present_cond) == thrd_success) {
++            if (thrd_create(&chain->present_thread, wsi_metal_present_thread, chain) == thrd_success)
++               chain->present_thread_running = true;
++            else
++               cnd_destroy(&chain->present_cond);
++         }
++         if (!chain->present_thread_running)
++            mtx_destroy(&chain->present_mutex);
++      }
++      if (!chain->present_thread_running) {
++         vk_free(pAllocator, chain->present_queue);
++         chain->present_queue = NULL;
++      }
++   }
++
+    *swapchain_out = &chain->base;
+ 
+    return VK_SUCCESS;
+-- 
+2.55.0
+
