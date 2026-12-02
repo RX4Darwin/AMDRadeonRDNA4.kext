@@ -77,11 +77,18 @@ struct Locked {
 
 // A buffer in system memory, and where the card finds each of its pages.
 struct SystemMemory {
-	IOBufferMemoryDescriptor *memory;
-	IODMACommand             *dma;
-	uint64_t                 *pageBus;
-	uint64_t                  pages;
+	IOMemoryDescriptor *memory;    // the kernel's buffer (allocSystem), or the client's own range (importSystem)
+	IODMACommand       *dma;
+	uint64_t           *pageBus;
+	uint64_t            pages;
+	bool                wired;     // prepared here: completed before it goes
 };
+
+// The kernel's own buffer of `s`, which the CPU reaches here; null for the client's pages.
+void *kernelBytes(const SystemMemory *s) {
+	// (by `wired`, set for imports only: OSDynamicCast's IOBufferMemoryDescriptor::metaClass import kept OpenCore from loading the kext)
+	return s->memory && !s->wired ? static_cast<IOBufferMemoryDescriptor *>(s->memory)->getBytesNoCopy() : nullptr;
+}
 
 void release(SystemMemory *s) {
 	if (s->dma) {
@@ -90,6 +97,8 @@ void release(SystemMemory *s) {
 	}
 	if (s->pageBus)
 		IOFree(s->pageBus, s->pages * sizeof(uint64_t));
+	if (s->wired)
+		(void)s->memory->complete();
 	OSSafeReleaseNULL(s->memory);
 	IOFree(s, sizeof(*s));
 }
@@ -133,6 +142,7 @@ constexpr uint32_t kViews = N48N_MAX_BOS;
 struct RDNA4Compute::N48nState {
 	RDNA4Compute *compute;
 	const void  *owner;
+	task_t       task;           // the client's process (BoImportHost's pages are in it)
 	uint32_t     vmid;           // its address space: the lowest of 8 to 15 no client of the runtime holds (vmidUsed)
 	uint64_t     copyTestPage;   // pool offset of the copy test's command page; 0 until the first test
 	uint64_t     fencePage;      // pool offset of the dword the graphics queue reports finished work in
@@ -200,8 +210,27 @@ struct N48nBackend {
 			release(s);
 			return false;
 		}
-		bzero(s->memory->getBytesNoCopy(), bytes);   // it goes to a process: nothing of the kernel's in it
-		out = N48N::Memory { reinterpret_cast<uint64_t>(s), 0, true, true, false, 0 };
+		bzero(kernelBytes(s), bytes);   // it goes to a process: nothing of the kernel's in it
+		out = N48N::Memory { reinterpret_cast<uint64_t>(s), 0, true, true, false, 0, false };
+		return true;
+	}
+
+	// BoImportHost: the client's pages wired where they are, the card writing into them directly. VideoToolbox's decoder (the VA
+	// driver) wrote each 3840x2160 picture into its output surface by the CPU, over half of a frame's time: the 240 frames/s of the
+	// wallpapers' videos came out at about 70 (2026-12-02). RADV advertises VK_EXT_external_memory_host from ABI 1.9 on.
+	static bool importSystem(void *context, uint64_t address, uint64_t bytes, N48N::Memory &out) {
+		auto *s = static_cast<SystemMemory *>(IOMalloc(sizeof(SystemMemory)));
+		if (!s)
+			return false;
+		*s = SystemMemory {};
+		s->pages = bytes / kPage;
+		s->memory = IOMemoryDescriptor::withAddressRange(address, bytes, kIODirectionInOut, me(context).task);
+		s->wired = s->memory && s->memory->prepare(kIODirectionInOut) == kIOReturnSuccess;
+		if (!s->wired || !mapForCard(s)) {
+			release(s);
+			return false;
+		}
+		out = N48N::Memory { reinterpret_cast<uint64_t>(s), 0, true, false, false, 0, true };
 		return true;
 	}
 
@@ -323,8 +352,7 @@ struct N48nBackend {
 	static bool jpeg(void *context) { return of(context).jpegReady; }
 	static bool load(void *context, const N48N::Memory &m, uint64_t offset, void *out, uint64_t bytes) {
 		if (m.system) {
-			auto *s = reinterpret_cast<SystemMemory *>(m.token);
-			const void *p = s->memory ? s->memory->getBytesNoCopy() : nullptr;
+			const void *p = kernelBytes(reinterpret_cast<SystemMemory *>(m.token));
 			if (!p)
 				return false;
 			memcpy(out, static_cast<const uint8_t *>(p) + offset, bytes);
@@ -379,8 +407,8 @@ struct N48nBackend {
 	static void pause(void *) { IOSleep(1); }
 	static void store(void *context, const N48N::Memory &m, uint64_t offset, uint64_t value) {
 		if (m.system) {
-			auto *s = reinterpret_cast<SystemMemory *>(m.token);
-			memcpy(static_cast<uint8_t *>(s->memory->getBytesNoCopy()) + offset, &value, sizeof(value));
+			if (void *p = kernelBytes(reinterpret_cast<SystemMemory *>(m.token)))
+				memcpy(static_cast<uint8_t *>(p) + offset, &value, sizeof(value));
 		} else if (m.cpuVisible) {
 			*reinterpret_cast<volatile uint64_t *>(of(context).poolCpu + m.token + offset) = value;
 		}
@@ -482,6 +510,7 @@ struct N48nBackend {
 		b.context = c;
 		b.allocVram = allocVram;
 		b.allocSystem = allocSystem;
+		b.importSystem = importSystem;
 		b.free = free;
 		b.systemPage = systemPage;
 		b.tables = VmTree::Pages { c, tableAlloc, tableFree, tableEntries };
@@ -575,7 +604,7 @@ RDNA4Compute::N48nState *RDNA4Compute::n48nOf(const void *owner) const {
 	return nullptr;
 }
 
-IOReturn RDNA4Compute::n48nOpen(const void *owner) {
+IOReturn RDNA4Compute::n48nOpen(const void *owner, task_t task) {
 	if (!rtLock)
 		return kIOReturnNotReady;
 	Locked g(rtLock);
@@ -597,6 +626,7 @@ IOReturn RDNA4Compute::n48nOpen(const void *owner) {
 	if (!s)
 		return kIOReturnNoMemory;
 	bzero(s, sizeof(*s));
+	s->task = task;
 	uint32_t vmid = 8;
 	if (vmShared == 2) {
 		// The runtime hands address spaces out per job from its pool (vmPool, the default): one pinned for the session, never stolen,
@@ -900,6 +930,7 @@ public:
 	RDNA4Compute *compute;
 	IOReturn      opened;        // what the open came to, for newUserClient to hand to the caller
 	bool          privileged;    // root: every call; else the console user (rdna4-client-policy): kLocalCalls only
+	task_t        task;          // its process
 
 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
 	IOReturn clientClose() APPLE_KEXT_OVERRIDE;
@@ -916,7 +947,7 @@ bool RDNA4VulkanClient::start(IOService *provider) {
 		opened = kIOReturnNotReady;
 		return false;
 	}
-	opened = svc->compute->n48nOpen(this);
+	opened = svc->compute->n48nOpen(this, task);
 	if (opened == kIOReturnSuccess)
 		compute = svc->compute;
 	return opened == kIOReturnSuccess;
@@ -976,6 +1007,7 @@ IOReturn n48nClient(IOService *provider, task_t owningTask, void *securityID, OS
 	if (!client)
 		return kIOReturnNoMemory;
 	client->privileged = privileged;
+	client->task = owningTask;
 	if (!client->initWithTask(owningTask, securityID, N48N_UC_TYPE, properties) || !client->attach(provider)) {
 		client->release();
 		return kIOReturnNoResources;
