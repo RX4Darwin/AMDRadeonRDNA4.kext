@@ -19,7 +19,10 @@ namespace PtPages {
 
 constexpr uint32_t kPageBytes = 0x1000;
 constexpr uint32_t kChunkPages = 16;                  // one 64 KiB heap granule
-constexpr uint32_t kMaxPages = 2048;                  // backed pages one client may hold (mode 2): about 4 GiB of VA at one PT page per 2 MiB
+// Backed pages one client may hold (mode 2), at one PT page per 2 MiB: the 16 GiB of a sparse client's VA. Pages are never freed while a client is
+// open, so this bounds the widest its VA ever was: at 2048 (4 GiB) WindowServer's ran out with three 4K video players, the textures it then
+// lacked aborted it (2026-12-02).
+constexpr uint32_t kMaxPages = 8192;
 constexpr uint32_t kMaxChunks = kMaxPages / kChunkPages * 2;   // slack: a chunk can be partly used for a long time
 
 struct Backend {
@@ -60,7 +63,7 @@ private:
 // Insert-only hash from a 64-bit key to a dense page id (clients never free a page-table page while they are open, so nothing is ever removed).
 class Directory {
 public:
-	static constexpr uint32_t kCapacity = 4096;          // twice kMaxPages: at most half full
+	static constexpr uint32_t kCapacity = 2 * kMaxPages;   // at most half full
 	void init();
 	int find(uint64_t key) const;                        // id, or -1
 	bool insert(uint64_t key, uint16_t id);
