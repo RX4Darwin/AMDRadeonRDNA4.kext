@@ -145,6 +145,26 @@ for it would hold up every client's compute jobs on that queue), then `scale.cl`
   the Lenovo's up to 255) **with either path**, the same in the same boot (`debug.rdna4_presentasync` 1, 0, 1): it is older than this work, in
   the scaled frames or in their grab, and needs a look by eye.
 
+### What is left of kitty's waiting, and what could take it away (run 3's data)
+
+Of kitty's 2131 ms queued in run 3's 15 s, **1400 ms were behind WindowServer IBs that had not started yet when kitty's doorbell rang**, and 731
+ms behind one that was already running (the decoder splits this now). WindowServer's IBs take 0.41 ms of GPU at the median, 1.58 ms at the
+90th percentile, 6.3 ms at most; when kitty's IB found 3 or more submissions in the ring it queued 1.6 to 2.5 ms.
+
+- The part behind **work already running** (a third) only goes with preemption: mid-IB switching needs MES (and a context save area).
+- The part behind **work not started yet** (two thirds) goes if a short IB from another process may go ahead of queued ones. Two ways:
+  - **A scheduler in the kext**: the ring kept shallow (one or two IBs in it), the rest held per client in the kext and fed in by a timer or
+    each runtime call, another process's IB ahead of WindowServer's queued ones. Costs: without end-of-pipe interrupts the feeding is polled
+    (bubbles in the ring between IBs, a little GPU lost), fences are handed out before the IB is in the ring, a client's buffers must not go
+    while an IB of its waits in the kext, and cross-process order changes (an IB may now run before another process's earlier one: safe for
+    what WindowServer composes after it, to be checked for anything that relied on ring order).
+  - **A second gfx queue**: GC 12 has one gfx pipe with 8 hardware gfx queues (`gfx_v12_0_sw_init`: `num_queue_per_pipe = 8`), each with a
+    priority and a time quantum (`CP_GFX_HQD_QUEUE_PRIORITY`, `CP_GFX_HQD_QUANTUM`); the CP chooses between active queues at IB boundaries.
+    amdgpu maps them without MES only through the KIQ (`gfx_v12_0_kiq_map_queues`, engine 4, a `v12_gfx_mqd`; its "async gfx ring" path),
+    and then the first ring too: our ring 0 is a bare `CP_RB0` (`docs/linux-groundtruth-diff.md`), which amdgpu does not mix with mapped
+    queues. No feeding, no bubbles, and WindowServer's queue could take the high priority; but it is a new bring-up of the gfx queue the whole
+    desktop runs on, which earlier notes call "the full fix, not a safe bring-up tweak", and per-VMID compute HQDs did not work without MES.
+
 ## Next steps, in the order the numbers decide
 
 1. **The lock**: runtime calls that do not touch the ring (imports, allocations, frees, the resolve wait) should not hold `rtLock` across
@@ -152,7 +172,7 @@ for it would hold up every client's compute jobs on that queue), then `scale.cl`
 2. **Interrupts for fences**: the gfx ring's end-of-pipe interrupt through the IH ring (`src/ih.cpp`, now behind `rdna4-ih`) wakes waiters
    instead of 1 ms polls.
 3. **Work off the gfx ring**: resolves, index-fix compute jobs, present copies and write-backs on compute queues (ME1, 8 HQDs) or SDMA, where
-   they run beside the draws.
+   they run beside the draws. Present copies and scaling: done (`rdna4-presentasync`, runs 2 and 3).
 4. **A scheduler in the kext**: per-client queues fed into a shallow ring, WindowServer's IBs first, so a busy app cannot push the desktop
    back by more than one IB.
 5. **App window surfaces in VRAM**, as WindowServer's are.

@@ -76,7 +76,7 @@ def who(r):
 
 
 def analyse(recs):
-    """per process sums, and who waited behind whom (ns)"""
+    """per process sums, who waited behind whom, behind work already running or started later, the lock's waits and holds (ns)"""
     subs = sorted((r for r in recs if not r["flags"] & LOCK and r["flags"] & DONE), key=lambda r: r["gpu_end"])
     locks = [r for r in recs if r["flags"] & LOCK]
     prev_end = None
@@ -87,6 +87,7 @@ def analyse(recs):
 
     per = defaultdict(lambda: defaultdict(float))
     behind_gpu = defaultdict(float)    # (waiting process, process whose GPU work it waited behind) -> ns
+    behind_kind = defaultdict(lambda: [0.0, 0.0])   # waiting process -> [behind work already running at its doorbell, behind work started later]
     behind_lock = defaultdict(float)   # (waiting process, holder at line) -> ns
     lost = defaultdict(int)
     for r in recs:
@@ -113,7 +114,9 @@ def analyse(recs):
                 break
             if o is r or o["own"][1] <= lo:
                 continue
-            behind_gpu[(who(r), who(o))] += min(hi, o["own"][1]) - max(lo, o["own"][0])
+            overlap = min(hi, o["own"][1]) - max(lo, o["own"][0])
+            behind_gpu[(who(r), who(o))] += overlap
+            behind_kind[who(r)][0 if o["own"][0] < lo else 1] += overlap
     # what a submit's lock wait was behind: lock holds that overlapped it
     for r in subs:
         lo, hi = r["entered"], r["locked"]
@@ -131,7 +134,7 @@ def analyse(recs):
         s[1] += h["locked"] - h["entered"]
         s[2] += held
         s[3] = max(s[3], held)
-    return per, behind_gpu, behind_lock, lock_lines, lost, subs
+    return per, behind_gpu, behind_kind, behind_lock, lock_lines, lost, subs
 
 
 def span(recs):
@@ -140,7 +143,7 @@ def span(recs):
 
 
 def report(recs, dropped, out=sys.stdout):
-    per, behind_gpu, behind_lock, lock_lines, lost, subs = analyse(recs)
+    per, behind_gpu, kind, behind_lock, lock_lines, lost, subs = analyse(recs)
     secs = span(recs) / 1e9
     ms = lambda ns: ns / 1e6
     out.write("%d records over %.2f s (%d submissions, %d lock records), %d dropped unread\n\n" %
@@ -158,6 +161,10 @@ def report(recs, dropped, out=sys.stdout):
         out.write("\nqueued behind other processes' GPU work (ms in all):\n")
         for (a, b), ns in sorted(behind_gpu.items(), key=lambda kv: -kv[1])[:20]:
             out.write("  %-24s behind %-24s %9.1f\n" % (a[:24], b[:24], ms(ns)))
+        out.write("\nof that, behind work already running at the doorbell (only preemption avoids it) / behind work that started later\n"
+                  "(a scheduler or a second queue could let it go first), ms:\n")
+        for a, (running, later) in sorted(kind.items(), key=lambda kv: -sum(kv[1])):
+            out.write("  %-24s %9.1f / %9.1f\n" % (a[:24], ms(running), ms(later)))
     if behind_lock:
         out.write("\nwaited for the runtime's lock while (ms in all):\n")
         for (a, b), ns in sorted(behind_lock.items(), key=lambda kv: -kv[1])[:20]:
@@ -225,7 +232,8 @@ def selftest():
     loaded, dropped = load([blob])
     assert dropped == 3 and len(loaded) == 5
     assert abs(loaded[0]["gpu_start"] - loaded[0]["kicked"]) < 1, "the GPU clock placed by the shortest pickup"
-    per, behind_gpu, behind_lock, lock_lines, lost, subs = analyse(loaded)
+    per, behind_gpu, kind, behind_lock, lock_lines, lost, subs = analyse(loaded)
+    assert abs(kind["WindowServer[200]"][0] - 3520000) < 1 and kind["WindowServer[200]"][1] == 0, kind["WindowServer[200]"]
     assert per["Mixxx[300]"]["n"] == 2 and per["WindowServer[200]"]["n"] == 1
     assert abs(per["WindowServer[200]"]["queued"] - 3520000) < 1, per["WindowServer[200]"]["queued"]
     assert abs(per["WindowServer[200]"]["gpu"] - 1000000) < 1
