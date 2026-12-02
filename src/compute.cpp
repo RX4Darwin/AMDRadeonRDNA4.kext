@@ -3052,7 +3052,8 @@ int gfxQ0DepthSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *re
 	return gTimelineSysctl ? gTimelineSysctl->gfxQ0DepthSet(depth) : ENODEV;
 }
 }
-// debug.rdna4_mes (root, docs/mes-plan.md M1): 1 starts the MES pipes loaded at boot, 0 halts them; reads 1 while they run
+// debug.rdna4_mes (root, docs/mes-plan.md): 1 starts the MES pipes loaded at boot (M1), 2 also brings up MES's KIQ and sends it
+// SET_HW_RESOURCES (M2), 0 halts them; reads 1 while they run
 namespace {
 int mesSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
 	int on = gTimelineSysctl && gTimelineSysctl->mesUp;
@@ -3065,7 +3066,7 @@ int mesSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
 }
 }
 SYSCTL_PROC(_debug, OID_AUTO, rdna4_mes, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, mesSysctl, "I",
-            "AMDRadeonRDNA4: MES (root): 1 starts the pipes the PSP loaded, 0 halts them (docs/mes-plan.md)");
+            "AMDRadeonRDNA4: MES (root): 1 starts the pipes the PSP loaded, 2 also its KIQ with SET_HW_RESOURCES, 0 halts (docs/mes-plan.md)");
 
 SYSCTL_PROC(_debug, OID_AUTO, rdna4_gfxq0depth, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, gfxQ0DepthSysctl, "I",
             "AMDRadeonRDNA4: with gfx queue 1 up, the IBs ring 0 is kept to (root; 0 = not kept)");
@@ -4477,10 +4478,10 @@ bool RDNA4Compute::stageKernel() {
  * halted again (as mes_v12_0_enable(false)) if either does not. GFXOFF is held off while it runs.
  */
 int RDNA4Compute::mesStart(int mode) {
-	constexpr uint32_t kInvalidateIcache = 1u << 4, kPipeReset0 = 1u << 16, kPipeActive0 = 1u << 26, kHalt = 1u << 30;
+	constexpr uint32_t kPipeReset0 = 1u << 16, kPipeActive0 = 1u << 26;
 	const AmdFw::Blob mes = FW_BLOB(mes);
 
-	if (mode < 0 || mode > 1)
+	if (mode < 0 || mode > 2)
 		return EINVAL;
 	if (!rtLock || !poolCpu || !mes.data || mes.size < 64)
 		return ENODEV;
@@ -4495,15 +4496,8 @@ int RDNA4Compute::mesStart(int mode) {
 	IOLockLock(rtLock);
 	(void)gcEnsureAwake(0xfffffff6u);
 
-	auto halt = [&](const char *why) {
-		wr(IpDiscovery::HwGc, CpMesCntl,
-		   (rdGc(CpMesCntl) & ~(kPipeActive0 | kPipeActive0 << 1)) | kInvalidateIcache | kPipeReset0 | kPipeReset0 << 1 | kHalt);
-		mesUp = false;
-		CLOG("mes: halted (%s): CP_MES_CNTL 0x%08x", why, rdGc(CpMesCntl));
-	};
-
 	if (mode == 0) {
-		halt("asked for");
+		mesHaltLocked("asked for");
 		IOLockUnlock(rtLock);
 		return 0;
 	}
@@ -4511,6 +4505,13 @@ int RDNA4Compute::mesStart(int mode) {
 	if (mesUp || gfxWedged || bringupRunning || powerSleeping) {
 		IOLockUnlock(rtLock);
 		return EBUSY;
+	}
+
+	// M2: the RLC told MES's KIQ is pipe 1 of MES (mes_v12_0_kiq_setting), before MES runs
+	if (mode == 2) {
+		mesSchedulersBefore = rdGc(RlcCpSchedulers);
+		mesSchedulersTaken = true;
+		wr(IpDiscovery::HwGc, RlcCpSchedulers, (mesSchedulersBefore & 0xffffff00u) | (3u << 5) | (1u << 3) | 0x80);
 	}
 
 	const uint32_t before = rdGc(CpMesCntl);
@@ -4535,17 +4536,22 @@ int RDNA4Compute::mesStart(int mode) {
 		grbmSelect(0, 0, 0, 0);
 		IODelay(2000);
 	}
+	CLOG("mes: started from 0x%llx (CP_MES_CNTL 0x%08x -> 0x%08x): pipe 0 pc 0x%x 0x%x 0x%x 0x%x 0x%x, pipe 1 pc 0x%x 0x%x 0x%x 0x%x 0x%x",
+	     static_cast<unsigned long long>(start), before, rdGc(CpMesCntl), pc[0][0], pc[0][1], pc[0][2], pc[0][3], pc[0][4], pc[1][0],
+	     pc[1][1], pc[1][2], pc[1][3], pc[1][4]);
 
+	const bool kiq = mode != 2 || mesKiqStartLocked();
 	uint32_t scratch = 0;
 	const bool ring0 = gfxRing0Answers(scratch), compute = queueWriteTest("mes: compute queue beside MES");
 
-	CLOG("mes: started from 0x%llx (CP_MES_CNTL 0x%08x -> 0x%08x): pipe 0 pc 0x%x 0x%x 0x%x 0x%x 0x%x, pipe 1 pc 0x%x 0x%x 0x%x 0x%x 0x%x; "
-	     "ring 0 %s, compute queue %s", static_cast<unsigned long long>(start), before, rdGc(CpMesCntl), pc[0][0], pc[0][1], pc[0][2], pc[0][3],
-	     pc[0][4], pc[1][0], pc[1][1], pc[1][2], pc[1][3], pc[1][4], ring0 ? "runs" : "did NOT run", compute ? "answers" : "did NOT answer");
+	const char *what = "pipes only";
+	if (mode == 2)
+		what = kiq ? "its KIQ took SET_HW_RESOURCES" : "its KIQ did NOT answer";
+	CLOG("mes: %s: ring 0 %s, compute queue %s", what, ring0 ? "runs" : "did NOT run", compute ? "answers" : "did NOT answer");
 
-	if (!ring0 || !compute)
-		halt(!ring0 ? "ring 0 stopped beside it" : "the compute queue stopped beside it");
+	if (!kiq || !ring0 || !compute)
+		mesHaltLocked(!kiq ? "its KIQ did not answer" : !ring0 ? "ring 0 stopped beside it" : "the compute queue stopped beside it");
 
 	IOLockUnlock(rtLock);
-	return ring0 && compute ? 0 : EIO;
+	return kiq && ring0 && compute ? 0 : EIO;
 }

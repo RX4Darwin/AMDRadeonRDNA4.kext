@@ -75,6 +75,9 @@ constexpr Reg CpMesCntl           { 1, 0x2807 };
 constexpr Reg CpMesPrgrmCntrStart   { 1, 0x2800 };
 constexpr Reg CpMesPrgrmCntrStartHi { 1, 0x289d };
 constexpr Reg CpMesInstrPntr        { 1, 0x2813 };
+constexpr Reg CpMesGp3Lo            { 1, 0x2849 };   // a MES pipe's firmware version, once its queue is up (mes_v12_0_queue_init)
+// AMDGPU_NAVI10_DOORBELL_MES_RING1 (0x00C) in 64-bit doorbell dwords: MES's KIQ pipe (debug.rdna4_mes=2), inside the MEC doorbell range
+constexpr uint32_t kMesKiqDoorbellDword = 0x00C * 2;
 constexpr Reg CpMe1Pipe0IntCntl   { 0, 0x1e25 };
 constexpr Reg CpMe1Pipe1IntCntl   { 0, 0x1e26 };   // gfx12 has these two only
 constexpr Reg RlcCntl             { 1, 0x4c00 };
