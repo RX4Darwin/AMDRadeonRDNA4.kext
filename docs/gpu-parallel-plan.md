@@ -66,7 +66,44 @@ attribution); all in `make test`.
 
 ## Measurements
 
-(Card runs go here: Mixxx or kitty drawing while `~/rdna4/wmove.app --args 20 glass` drags a glass window, per process: lock, queued, gpu.)
+### Run 1: Tahoe 26.6.2, 2026-12-02, kext E488FB49 (fc7caf6)
+
+The rig: Samsung 4K (DP, boot display, 2560x1440 "looks like") and Lenovo 1080p (HDMI), native desktop on our accelerator. Four phases read
+one after the other (`tools/rig/gpu-timeline-run.sh`, records in `~/rdna4/gputimeline/` on the rig): the desktop idle 5 s; a glass
+window dragged 15 s (`wmove.app --args 15 glass`, 896 moves); kitty scrolling without end (`sh -c 'while :; do ls -la /usr/bin; done'`)
+10 s; kitty scrolling while the window is dragged 15 s (895 moves). No record was dropped or lost.
+
+Per submission, ms on average (`gpu %`: the process's own GPU time over the span):
+
+| phase | process | submissions | lock | submit | queued | gpu | total | worst | gpu % |
+|---|---|---|---|---|---|---|---|---|---|
+| idle | WindowServer | 394 | 0.000 | 0.050 | 0.220 | 0.301 | 0.573 | 4.4 | 2.4 |
+| drag | WindowServer | 9182 | 0.000 | 0.023 | 0.516 | 0.575 | 1.120 | 5.2 | 34.8 |
+| drag | kext (present copies) | 978 | 0.000 | 0.010 | 0.132 | 0.367 | 0.511 | 0.7 | 2.4 |
+| kitty | WindowServer | 3520 | 0.000 | 0.022 | 0.135 | 0.313 | 0.471 | 4.5 | 11.0 |
+| kitty | kitty | 3898 | 0.000 | 0.014 | 0.118 | 0.138 | 0.270 | 2.9 | 5.4 |
+| both | WindowServer | 11781 | 0.000 | 0.018 | 0.581 | 0.583 | 1.187 | 5.3 | 45.3 |
+| both | kitty | 4833 | 0.000 | 0.012 | **0.531** | 0.140 | 0.685 | 3.7 | 4.4 |
+| both | kext (present copies) | 1303 | 0.000 | 0.010 | 0.134 | 0.367 | 0.537 | 0.9 | 3.2 |
+
+What kitty's submissions waited behind on the ring while the window was dragged, in 15 s: WindowServer's GPU work 1952 ms, the kext's
+present copies 294 ms, its own earlier work 123 ms. For the lock, in the same 15 s: 0.1 ms.
+
+What this says, for this machine:
+
+- **The ring, not the lock.** No submission waited for `rtLock` measurably (0.000 ms on average in every phase). kitty's IBs waited 4.5 times
+  longer in the ring with the drag on (0.531 ms against 0.118 ms) for 0.140 ms of their own work, almost all of it behind WindowServer's
+  composition passes. The GPU was busy about half the time (WindowServer 45 %, kitty 4 %, the present copies 3 %): the waits are an
+  in-order queue, not a full GPU. A second gfx queue, or a scheduler that lets a short IB go ahead, attacks exactly this (steps 4 and 6).
+- **The present copies** (kernel_task: the kext's copies of WindowServer's frames to the scanout) are 0.37 ms of GPU each on the gfx ring
+  and cost kitty 294 ms of waiting in 15 s: moving them to SDMA (step 3) is the cheapest ring fix.
+- **The lock's long holders** are allocation and import paths and the sensors: WindowServer's `rtAlloc` (646 holds in 15 s, up to 2.1
+  ms), `rtFree` (786, up to 5.6 ms), `rtImportHost` (up to 4.9 ms), and `statisticsSample` from AMD Power Gadget and RDNA4Gadget (up to 3.3
+  ms a sample). Here they delayed only the kext's own frame-done checks (`rtGfxFenceDone`, 42 ms of waiting in 15 s, which delays
+  flips) and WindowServer itself; with more GPU clients they are what step 1 of the list below would remove.
+
+Not measured yet: Mixxx (no audio device on the rig), Sequoia, three 4K displays (Jan's machine: WindowServer's share will be far higher),
+compute submissions (resolves).
 
 ## Next steps, in the order the numbers decide
 
