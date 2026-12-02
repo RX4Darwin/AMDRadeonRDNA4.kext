@@ -3330,6 +3330,14 @@ static NSError *copyRowsOnCard(RDNA4MTLDevice *device, uint64_t from, uint64_t f
 	RDNA4Copy copies[kBatch];
 	NSError *why = nil;
 
+	// Rows as far apart on both sides (a video plane and its copy): one span, the gaps between rows with it. A copy a row of a 3840x2160
+	// picture's 3240 rows held VideoToolbox's pixel transfer behind the gfx ring (2026-12-02).
+	if (fromPitch == toPitch && rows) {
+		const RDNA4Copy span = { from, to, (rows - 1) * fromPitch + rowBytes };
+
+		return [device gpuBarrier:&span count:1];
+	}
+
 	for (NSUInteger y = 0; y < rows && !why; y += kBatch) {
 		const uint32_t n = (uint32_t)MIN((NSUInteger)kBatch, rows - y);
 
