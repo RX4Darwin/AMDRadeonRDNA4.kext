@@ -388,6 +388,7 @@ public:   // (debug.rdna4_fan's handler)
 	bool mesHwResourcesLocked(uint32_t pipe);
 	bool mesApiLocked(uint32_t pipe, void *frame, size_t bytes, size_t statusAt, const char *what);
 	void mesHaltLocked(const char *why);
+	void mesCntlHaltLocked();
 	bool     mesKiqUp { false };
 	bool     mesSchedUp { false };
 	uint64_t mesWptr[2] {};         // per MES pipe, dwords, never wraps

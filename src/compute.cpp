@@ -4489,14 +4489,12 @@ int RDNA4Compute::mesStart(int mode) {
 	if (mode == 4 && vmShared != 2)
 		return ENOTSUP;   // (the test queue's VMID is pinned in the VMID pool)
 
-	// M4: the test queue's process, a kext-owned client with its own page table (opened before rtLock, which rtOpen takes)
+	// M4: the test queue's process, a kext-owned client with its own page table, opened once MES runs (below)
 	static char uqOwner;
-	if (mode == 4 && rtOpen(&uqOwner) != kIOReturnSuccess)
-		return ENOMEM;
 	struct ReleaseOwner {
 		RDNA4Compute *self; bool on;
 		~ReleaseOwner() { if (on) self->rtRelease(&uqOwner); }
-	} releaseOwner { this, mode == 4 };
+	} releaseOwner { this, false };
 
 	auto le32 = [&](uint32_t off) {
 		uint32_t v = 0;
@@ -4519,21 +4517,6 @@ int RDNA4Compute::mesStart(int mode) {
 		return EBUSY;
 	}
 
-	// M4: a VMID pinned for MES (the pool never grants it while pinned), flushed, named in the scheduler's SET_HW_RESOURCES
-	if (mode == 4) {
-		RtClient *c = clientFor(&uqOwner);
-		Vmid::Grant g;
-		const uintptr_t pinOwner = reinterpret_cast<uintptr_t>(&mesVmidMask);
-		if (!c || vmPool.pin(pinOwner, c->rootPhys, 0, g) != Vmid::Result::Ok || !vmInvalidate(g.vmid, "mes: pinned for MES")) {
-			uint32_t v = 0;
-			(void)vmPool.forget(pinOwner, true, v);
-			IOLockUnlock(rtLock);
-			return EBUSY;
-		}
-		(void)vmPool.flushComplete(pinOwner, g.vmid, g.flushSeq);
-		mesVmidMask = 1u << g.vmid;
-	}
-
 	// M2: the RLC told MES's KIQ is pipe 1 of MES (mes_v12_0_kiq_setting), before MES runs
 	if (mode >= 2) {
 		mesSchedulersBefore = rdGc(RlcCpSchedulers);
@@ -4541,31 +4524,61 @@ int RDNA4Compute::mesStart(int mode) {
 		wr(IpDiscovery::HwGc, RlcCpSchedulers, (mesSchedulersBefore & 0xffffff00u) | (3u << 5) | (1u << 3) | 0x80);
 	}
 
-	const uint32_t before = rdGc(CpMesCntl);
-
-	for (uint32_t pipe = 0; pipe < 2; pipe++) {
-		grbmSelect(3, pipe, 0, 0);
-		wr(IpDiscovery::HwGc, CpMesCntl, rdGc(CpMesCntl) | kPipeReset0 << pipe);
-		wr(IpDiscovery::HwGc, CpMesPrgrmCntrStart, static_cast<uint32_t>(start >> 2));
-		wr(IpDiscovery::HwGc, CpMesPrgrmCntrStartHi, static_cast<uint32_t>(start >> 34));
-		wr(IpDiscovery::HwGc, CpMesCntl, kPipeActive0 | (pipe ? kPipeActive0 << 1 : 0));   // (unhalted, pipes 0..n active)
-	}
-	grbmSelect(0, 0, 0, 0);
-	IODelay(500);
-	mesUp = true;
-
+	// Started from a clean halt (mes_v12_0_enable(false): pipes reset, instruction cache invalidated), never from the bare HALT the
+	// kext leaves at bring-up: from that, the pipes never ran on four boots of 2026-12-02 (pointers at 0/1, firmware version 0; all with
+	// mode 4, whose code before this point is the same as mode 3's: why those boots and not M1-M3's is not known), while a start after
+	// the halt in the same boot ran, and the first boot with this order passed. Once more if the pipes still do not run.
 	uint32_t pc[2][5] = {};
-	for (uint32_t i = 0; i < 5; i++) {
+	for (uint32_t attempt = 1; attempt <= 2; attempt++) {
+		mesCntlHaltLocked();
+		const uint32_t before = rdGc(CpMesCntl);
+
 		for (uint32_t pipe = 0; pipe < 2; pipe++) {
 			grbmSelect(3, pipe, 0, 0);
-			pc[pipe][i] = rdGc(CpMesInstrPntr);
+			wr(IpDiscovery::HwGc, CpMesCntl, rdGc(CpMesCntl) | kPipeReset0 << pipe);
+			wr(IpDiscovery::HwGc, CpMesPrgrmCntrStart, static_cast<uint32_t>(start >> 2));
+			wr(IpDiscovery::HwGc, CpMesPrgrmCntrStartHi, static_cast<uint32_t>(start >> 34));
+			wr(IpDiscovery::HwGc, CpMesCntl, kPipeActive0 | (pipe ? kPipeActive0 << 1 : 0));   // (unhalted, pipes 0..n active)
 		}
 		grbmSelect(0, 0, 0, 0);
-		IODelay(2000);
+		IODelay(500);
+		mesUp = true;
+
+		for (uint32_t i = 0; i < 5; i++) {
+			for (uint32_t pipe = 0; pipe < 2; pipe++) {
+				grbmSelect(3, pipe, 0, 0);
+				pc[pipe][i] = rdGc(CpMesInstrPntr);
+			}
+			grbmSelect(0, 0, 0, 0);
+			IODelay(2000);
+		}
+		CLOG("mes: started from 0x%llx (attempt %u, CP_MES_CNTL 0x%08x -> 0x%08x): pipe 0 pc 0x%x 0x%x 0x%x 0x%x 0x%x, pipe 1 pc 0x%x 0x%x 0x%x "
+		     "0x%x 0x%x", static_cast<unsigned long long>(start), attempt, before, rdGc(CpMesCntl), pc[0][0], pc[0][1], pc[0][2], pc[0][3],
+		     pc[0][4], pc[1][0], pc[1][1], pc[1][2], pc[1][3], pc[1][4]);
+		if (pc[0][4] > 1 && pc[1][4] > 1)   // (not running: the pointers sit at 0 and 1)
+			break;
 	}
-	CLOG("mes: started from 0x%llx (CP_MES_CNTL 0x%08x -> 0x%08x): pipe 0 pc 0x%x 0x%x 0x%x 0x%x 0x%x, pipe 1 pc 0x%x 0x%x 0x%x 0x%x 0x%x",
-	     static_cast<unsigned long long>(start), before, rdGc(CpMesCntl), pc[0][0], pc[0][1], pc[0][2], pc[0][3], pc[0][4], pc[1][0],
-	     pc[1][1], pc[1][2], pc[1][3], pc[1][4]);
+
+	// M4: the test client opened (rtOpen takes rtLock: let go for it) and a VMID pinned for MES (the pool never grants it while pinned),
+	// flushed, named in the scheduler's SET_HW_RESOURCES
+	if (mode == 4) {
+		IOLockUnlock(rtLock);
+		releaseOwner.on = rtOpen(&uqOwner) == kIOReturnSuccess;
+		IOLockLock(rtLock);
+
+		RtClient *c = releaseOwner.on && mesUp ? clientFor(&uqOwner) : nullptr;
+		Vmid::Grant g;
+		const uintptr_t pinOwner = reinterpret_cast<uintptr_t>(&mesVmidMask);
+		if (!c || vmPool.pin(pinOwner, c->rootPhys, 0, g) != Vmid::Result::Ok || !vmInvalidate(g.vmid, "mes: pinned for MES")) {
+			uint32_t v = 0;
+			(void)vmPool.forget(pinOwner, true, v);
+			mesHaltLocked("no VMID could be pinned for it");
+			IOLockUnlock(rtLock);
+			return EBUSY;
+		}
+		(void)vmPool.flushComplete(pinOwner, g.vmid, g.flushSeq);
+		mesVmidMask = 1u << g.vmid;
+	}
 
 	const bool kiq = mode < 2 || mesKiqStartLocked();
 	const bool sched = mode < 3 || (kiq && mesSchedStartLocked());

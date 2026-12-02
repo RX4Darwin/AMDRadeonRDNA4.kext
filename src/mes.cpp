@@ -420,12 +420,17 @@ bool RDNA4Compute::mesApiLocked(uint32_t pipe, void *frame, size_t bytes, size_t
 	return ok;
 }
 
-// (rtLock held) MES halted as mes_v12_0_enable(false) does; its KIQ queue let go and RLC_CP_SCHEDULERS back to what it was before it
-void RDNA4Compute::mesHaltLocked(const char *why) {
+// (rtLock held) CP_MES_CNTL as mes_v12_0_enable(false) writes it: both pipes inactive and reset, the instruction cache invalidated, halted
+void RDNA4Compute::mesCntlHaltLocked() {
 	constexpr uint32_t kInvalidateIcache = 1u << 4, kPipeReset0 = 1u << 16, kPipeActive0 = 1u << 26, kHalt = 1u << 30;
 
 	wr(IpDiscovery::HwGc, CpMesCntl,
 	   (rdGc(CpMesCntl) & ~(kPipeActive0 | kPipeActive0 << 1)) | kInvalidateIcache | kPipeReset0 | kPipeReset0 << 1 | kHalt);
+}
+
+// (rtLock held) MES halted; its queues let go and RLC_CP_SCHEDULERS back to what it was before it
+void RDNA4Compute::mesHaltLocked(const char *why) {
+	mesCntlHaltLocked();
 
 	for (uint32_t pipe = 0; pipe < 2; pipe++) {
 		bool &up = pipe ? mesKiqUp : mesSchedUp;
