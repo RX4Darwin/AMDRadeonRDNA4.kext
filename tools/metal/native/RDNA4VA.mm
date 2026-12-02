@@ -270,6 +270,7 @@ struct Context { uint32_t width, height, at18, at10; void *decoder; uint64_t sub
                  bool encode = false; std::unique_ptr<enc::Encoder> encoder;
                  std::unique_ptr<rdna4jpeg::Decoder> jpeg;   // AppleVPA's JPEG decoder function (sub-kind 0x400)
                  uint32_t ringAt = 0;   // encode (AppleGVAHEVCEncoder): where the next picture goes in the bitstream buffer
+                 uint32_t kind = 0;     // the function's kind: a sub-kind alone is not unique (HEVC's decoder and JPEG's scaler are 0x800)
 };
 
 uint64_t createContexts(uint64_t initAddress) {
@@ -299,6 +300,7 @@ uint64_t createContexts(uint64_t initAddress) {
 		                        *reinterpret_cast<const uint32_t *>(f + 0x18), *reinterpret_cast<const uint32_t *>(f + 0x10),
 		                        nullptr, *reinterpret_cast<const uint64_t *>(f + 8) };
 		const uint32_t kind = *reinterpret_cast<const uint32_t *>(f);
+		c->kind = kind;
 		if (kind == 1 && c->sub == hevc.sub)
 			c->decoder = hevcDecoderCreate();
 		if (kind == 1 && c->sub == vp9.sub)
@@ -574,7 +576,7 @@ uint64_t scheduleCommands(Driver *driver, uint64_t listAddress, uint64_t refcons
 		// the picture in (4K 4:2:0: '420f'). Decoded when the surface is the size and format our decoder writes for that image, else
 		// refused, and AppleVPA leaves it to the CPU. ponytail: the scaler (for smaller outputs) is not run; a command that needs it
 		// gets the decoder's picture only.
-		if (context && (context->sub == jpegDecoder.sub || context->sub == jpegScaler.sub)) {
+		if (context && ((context->kind == 1 && context->sub == jpegDecoder.sub) || (context->kind == 2 && context->sub == jpegScaler.sub))) {
 			const BitstreamPool *pool = driver ? &driver->pools[0] : nullptr;
 			const uint64_t surfaceWord = data ? readWord(reinterpret_cast<uint64_t>(data)) : 0;
 			IOSurfaceRef out = isSurfaceObject(surfaceWord) ? reinterpret_cast<IOSurfaceRef>(surfaceWord) : nullptr;
