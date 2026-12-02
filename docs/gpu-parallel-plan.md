@@ -105,9 +105,9 @@ What this says, for this machine:
 Not measured yet: Mixxx (no audio device on the rig), Sequoia, three 4K displays (Jan's machine: WindowServer's share will be far higher),
 compute submissions (resolves).
 
-### Run 2: the present copies on SDMA1 (rdna4-presentsdma=1), 2026-12-02, kext E1620B6E (a2d3dd3)
+### Run 2: the present copies on SDMA1 (rdna4-presentasync=1), 2026-12-02, kext E1620B6E (a2d3dd3)
 
-The same four phases, the same displays, boot-args plus `rdna4-presentsdma=1`. SDMA1 came up at the boot (`sdma1: queue 0 for the presents'
+The same four phases, the same displays, boot-args plus `rdna4-presentasync=1`. SDMA1 came up at the boot (`sdma1: queue 0 for the presents'
 copies ... WRITE_LINEAR landed`), and the Lenovo's frames went through it: its present IBs, 71 dwords of idle barrier and CP DMA in run 1, are
 2-dword NOPs now (47 in the drag's 15 s), each followed by its copy on SDMA1. The present still waits for its copy before WindowServer draws
 into the surface again: 0.18 to 0.22 ms a frame on the Lenovo, as before (0.19 to 0.23 ms). No copy timed out; the Lenovo's scanout read back
@@ -120,6 +120,30 @@ kitty queued 0.536 ms per IB with the drag on (0.531 in run 1), 369 ms of it beh
 
 For the measurement the 4K display needs a mode WindowServer draws at the panel's size (3840x2160, or "looks like 1920x1080"), or the scale pass
 has to leave the gfx ring too (a compute queue: it is a dispatch already).
+
+### Run 3: scaled frames on a compute queue too (rdna4-presentasync=1), 2026-12-02, kexts 7B160971 (c45c5fa) and B49989BD (b5cfe2c)
+
+A scaled frame now takes the same road as a copied one: a NOP IB in the gfx ring, its fence waited for on the CPU (a compute queue waiting
+for it would hold up every client's compute jobs on that queue), then `scale.cl` on the host's compute queue into the flip buffer
+(`presentByCompute`). `debug.rdna4_presentasync` switches between the two paths in a running boot.
+
+| phase | kext's present IBs in the gfx ring | their GPU time each | kitty queued per IB | kitty behind the kext's IBs | kitty behind WindowServer |
+|---|---|---|---|---|---|
+| run 1 (all in the ring) | 1303 | 0.367 ms | 0.531 ms | 294 ms | 1952 ms |
+| run 3 (rdna4-presentasync=1) | 1276 | **0.002 ms** | 0.528 ms | **none** | 2029 ms |
+
+(the "both" phase, 15 s of kitty scrolling while a glass window is dragged; 891 moves.)
+
+- **The present work is off the gfx ring**: the kext's IBs there are NOPs now, 0.0 % of the GPU against 3.1 %, and kitty waited behind them
+  not at all (294 ms in run 1). The presents still finish before WindowServer may draw into their surfaces: 0.52 to 0.57 ms a frame on the 4K
+  display (the CPU's wait for the frame's draws, then the scaling), no copy or scaling ever late.
+- **kitty did not get faster**: its IBs queue 0.528 ms each as before, now behind WindowServer's own composition (2029 ms in 15 s). The
+  present IBs were a small part of the ring's queue; the queue is WindowServer's. What helps kitty is a ring that lets a short IB go ahead
+  of a long one, or a second one (steps 4 and 6).
+- **Pictures**: the 4K display's frames, grabbed after the compute queue's scaling (`debug.rdna4_pvframe`, which now follows that path),
+  have every window, the menu bar, kitty's text and the Dock; the Lenovo's (SDMA1) likewise. The 4K frames read dim (no channel above 148,
+  the Lenovo's up to 255) **with either path**, the same in the same boot (`debug.rdna4_presentasync` 1, 0, 1): it is older than this work, in
+  the scaled frames or in their grab, and needs a look by eye.
 
 ## Next steps, in the order the numbers decide
 
