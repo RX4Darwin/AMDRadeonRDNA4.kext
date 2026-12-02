@@ -1185,6 +1185,7 @@ private:
 		char     proc[17] {};
 	};
 	uint64_t vaTake(RtClient &c, uint64_t bytes);
+	void vaFull(const RtClient &c, const uint64_t *bits, uint64_t granules, uint64_t size);
 	uint64_t *vaBitsOf(RtClient &c);
 	void vaGive(RtClient &c, uint64_t va, uint64_t bytes);
 	bool scratchFor(RtClient &c, const void *owner, const CodeObj::Kernel &k, Launch &l);
