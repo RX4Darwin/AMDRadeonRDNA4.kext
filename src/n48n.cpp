@@ -376,15 +376,14 @@ uint32_t Client::mapping(const n48n_gem_va &v) {
 	bool ok = true;
 	if (!b) {
 		constexpr uint64_t leaf = GpuVm::kPrt | GpuVm::kSnooped | GpuVm::kSystem;
-		for (uint64_t i = 0; ok && i < pages; i++)
-			ok = VmTree::map(be.tables, rootPage, va + i * kPage, 0, 1, leaf);
+		ok = VmTree::mapWith(be.tables, rootPage, va, pages, leaf, [](uint64_t) { return 0ull; });
 	} else if (!b->memory.system) {
 		ok = VmTree::map(be.tables, rootPage, va, b->memory.physical + v.offset_in_bo, pages,
 		                 leafFlags(v.flags, b->uncached, false));
 	} else {
 		const uint64_t leaf = leafFlags(v.flags, b->uncached, true), first = v.offset_in_bo / kPage;
-		for (uint64_t i = 0; ok && i < pages; i++)
-			ok = VmTree::map(be.tables, rootPage, va + i * kPage, be.systemPage(be.context, b->memory, first + i), 1, leaf);
+		ok = VmTree::mapWith(be.tables, rootPage, va, pages, leaf,
+		                     [&](uint64_t i) { return be.systemPage(be.context, b->memory, first + i); });
 	}
 	if (!ok) {
 		// The range is empty now, as after a CLEAR.
