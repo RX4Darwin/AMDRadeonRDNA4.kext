@@ -1968,7 +1968,7 @@ bool RDNA4Compute::stageGfxDraw() {
  * written directly, with the values amdgpu's MQD carries (gfx_v12_0_gfx_mqd_init), as the kext's compute queues are. Ring 0 stays the bare
  * CP_RB0 it is. A first experiment: whether such a queue runs at all beside ring 0 (rtLock held throughout).
  */
-bool RDNA4Compute::gfxQueue1Map(bool setMapped, bool high, bool quantum) {
+bool RDNA4Compute::gfxQueue1Map(bool setMapped, bool high, bool quantum, bool shortQuantum) {
 	constexpr uint32_t kCntlDefault = 0x00f00000, kKmdQueue = 1u << 29;   // regCP_GFX_HQD_CNTL_DEFAULT, KMD_QUEUE
 	constexpr uint32_t kMqdControl = 0x100, kQuantum = 0x0a01;            // PRIV_STATE 1, VMID 0; QUANTUM_EN, duration 10 (the defaults)
 
@@ -1992,6 +1992,19 @@ bool RDNA4Compute::gfxQueue1Map(bool setMapped, bool high, bool quantum) {
 	while ((4u << (bufsz + 1)) < kGfxQ1RingSize)
 		bufsz++;
 
+	// Ring 0's queue as the queue manager sees it (queue 0 of pipe 0): a bare CP_RB0, or an active queue it arbitrates against queue 1?
+	grbmSelect(0, 0, 0, 0);
+	GLOG("queue 0 (ring 0): ACTIVE 0x%x MAPPED 0x%x PRIORITY 0x%x QUANTUM 0x%08x QUE_MGR_CONTROL 0x%08x HQ_STATUS0 0x%08x CNTL 0x%08x",
+	     rdGc(CpGfxHqdActive), rdGc(CpGfxHqdMapped), rdGc(CpGfxHqdQueuePriority), rdGc(CpGfxHqdQuantum), rdGc(CpGfxHqdQueMgrControl),
+	     rdGc(CpGfxHqdHqStatus0), rdGc(CpGfxHqdCntl));
+
+	uint32_t quantumValue = kQuantum;   // QUANTUM_EN with DURATION 10, the default
+
+	if (!quantum)
+		quantumValue &= ~1u;
+	else if (shortQuantum)
+		quantumValue = 0x0101;   // QUANTUM_EN with DURATION 1
+
 	const uint64_t mqd = poolMc(kGfxQ1MqdOffset), ring = poolMc(kGfxQ1RingOffset) >> 8;
 	const uint64_t rptr = poolMc(kGfxQ1RptrOffset), wptr = poolMc(kGfxQ1WptrOffset);
 
@@ -2002,7 +2015,7 @@ bool RDNA4Compute::gfxQueue1Map(bool setMapped, bool high, bool quantum) {
 	wr(IpDiscovery::HwGc, CpGfxMqdControl, kMqdControl);
 	wr(IpDiscovery::HwGc, CpGfxHqdVmid, 0);
 	wr(IpDiscovery::HwGc, CpGfxHqdQueuePriority, high ? 1 : 0);
-	wr(IpDiscovery::HwGc, CpGfxHqdQuantum, quantum ? kQuantum : kQuantum & ~1u);
+	wr(IpDiscovery::HwGc, CpGfxHqdQuantum, quantumValue);
 	wr(IpDiscovery::HwGc, CpGfxHqdBase, static_cast<uint32_t>(ring));
 	wr(IpDiscovery::HwGc, CpGfxHqdBaseHi, static_cast<uint32_t>(ring >> 32));
 	wr(IpDiscovery::HwGc, CpGfxHqdRptrAddr, static_cast<uint32_t>(rptr) & ~3u);
@@ -2079,14 +2092,14 @@ int RDNA4Compute::gfxQueue1Test(int mode) {
 		return EBUSY;
 	}
 
-	if (mode < 1 || mode > 6) {
+	if (mode < 1 || mode > 7) {
 		IOLockUnlock(rtLock);
 		return EINVAL;
 	}
 
-	const bool setMapped = mode == 3, high = mode == 4 || mode == 5, quantum = mode != 5 && mode != 6;
+	const bool setMapped = mode == 3, high = mode == 4 || mode == 5 || mode == 7, quantum = mode != 5 && mode != 6, shortQuantum = mode == 7;
 
-	if (!gfxQueue1Map(setMapped, high, quantum)) {
+	if (!gfxQueue1Map(setMapped, high, quantum, shortQuantum)) {
 		GLOG("queue 1: did NOT become active");
 		IOLockUnlock(rtLock);
 		return EIO;

@@ -372,7 +372,8 @@ public:   // (debug.rdna4_fan's handler)
 	uint64_t rtLockPaused { 0 };   // (Locked, pauseUnlocked) the current rtLock scope's pauses, mach_absolute_time units
 	void registerTimelineSysctl();
 	// debug.rdna4_gfxq1 (gfxring.cpp): 1 map and test queue 1 (low priority, quantum on) and keep it, 2 the same and unmap after, 3 like 1 writing
-	// MAPPED too, 4 like 1 at high priority, 5 high priority without the quantum, 6 low priority without it; 0 unmap. While it is up every
+	// MAPPED too, 4 like 1 at high priority, 5 high priority without the quantum, 6 low priority without it, 7 high with the shortest quantum;
+	// 0 unmap. While it is up every
 	// client but WindowServer and the kext submits its gfx IBs to it.
 	int gfxQueue1Test(int mode);
 	bool gfxQueue1Up() const { return gfxQ1Up; }
@@ -1310,7 +1311,7 @@ private:
 	uint32_t gfxQ1PoolSeq { 0 };
 	static constexpr uint32_t kGfxQ1Domain = Vmid::kDomainGfx + 1;   // the VMID pool's fence domain for queue 1
 	static constexpr uint32_t kGfxQ1MaxPending = 96;                 // 37 dwords each with the timeline's stamps: 3552 of its 4096
-	bool     gfxQueue1Map(bool setMapped, bool high, bool quantum);
+	bool     gfxQueue1Map(bool setMapped, bool high, bool quantum, bool shortQuantum);
 	void     gfxQueue1Unmap(const char *why);
 	void     gfxQueue1Kick(uint64_t wptrDwords);
 	GpuTimeline::Ring timeline;                            // debug.rdna4_gputimeline (timelineOn)
