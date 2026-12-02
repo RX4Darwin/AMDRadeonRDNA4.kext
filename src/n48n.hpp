@@ -39,6 +39,8 @@ constexpr uint32_t kSuccess = 0, kNoMemory = 0xe00002bd, kNoResources = 0xe00002
 
 // Per-client limits, the ones their kext and Mesa's stand-in use.
 constexpr uint64_t kSystemCap = 512ull << 20, kSystemMaxBuffer = 64ull << 20;
+// The caller's own memory (BoImportHost): a buffer at most, and all of a client's at most (apart from kSystemCap).
+constexpr uint64_t kImportMaxBuffer = 64ull << 20, kImportCap = 2ull << 30;
 constexpr uint32_t kMaxMaps = 4096;
 constexpr uint64_t kVaFirst = 0x10000, kVaBits = 48;
 // Work that makes no progress for this long is lost (amdgpu gives its graphics queue the same 10 s): the call
@@ -54,6 +56,7 @@ struct Memory {
 	bool     cpuVisible;   // the CPU can map it
 	bool     high;         // VRAM from the pool the CPU cannot reach
 	uint64_t scanout;      // the address a display reads it by; 0 = it cannot be shown
+	bool     imported;     // the client's own pages (BoImportHost), wired: not the CPU's through the kext, nor a display's
 };
 
 struct Pools { uint64_t visibleTotal, visibleFree, highTotal, highFree; };
@@ -71,6 +74,8 @@ struct Backend {
 	// `bytes` are whole pages. VRAM the CPU can reach comes zeroed, and so does system memory.
 	bool     (*allocVram)(void *context, uint64_t bytes, uint64_t align, bool highAllowed, Memory &out);
 	bool     (*allocSystem)(void *context, uint64_t bytes, Memory &out);
+	// `bytes` (whole pages) of the client's own address space at `address`, wired for the card. May be null: no imports.
+	bool     (*importSystem)(void *context, uint64_t address, uint64_t bytes, Memory &out);
 	void     (*free)(void *context, const Memory &m, uint64_t bytes);
 	uint64_t (*systemPage)(void *context, const Memory &m, uint64_t page);   // GPU-physical address of one page
 	VmTree::Pages tables;
@@ -141,6 +146,7 @@ private:
 	uint32_t vmid { 0 }, build { 0 }, gcVersion { 0 };
 	uint64_t rootPage { 0 };
 	uint64_t systemUsed { 0 };
+	uint64_t importedBytes { 0 };
 	Buffer   buffers[N48N_MAX_BOS] {};
 	Map      maps[kMaxMaps] {};
 	bool     contexts[N48N_MAX_CTX + 1] {};
@@ -163,6 +169,7 @@ private:
 
 	uint32_t create(const n48n_gem_create_in &in, uint64_t *out);
 	uint32_t release(uint32_t handle);
+	uint32_t import(const uint64_t *in, uint64_t *out);
 	uint32_t mapping(const n48n_gem_va &v);
 	uint32_t context(const n48n_ctx &in, n48n_ctx &out);
 	void     info(n48n_info &out);
