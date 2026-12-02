@@ -105,8 +105,15 @@ uint32_t nextFence(uint32_t previous) {
 constexpr uint64_t kCopyChunk = 4ull << 20;   // wired at a time
 constexpr uint32_t kCodePad = 0x100;          // zeroed past the image: instruction prefetch
 
+}   // namespace
+
+// debug.rdna4_gputimeline's runtime (gfxClientReset sets it): Locked reports rtLock's long waits and holds to it
+RDNA4Compute *gTimelineCompute { nullptr };
+
+namespace {
+
 // The runtime's lock, held for a scope. Held or waited for 50 ms or more: logged with the line that took it (the pointer stood for a second
-// at times, 2026-11-20: who holds the lock that long).
+// at times, 2026-11-20: who holds the lock that long). With the timeline on, a wait or hold of 50 us or more is a lock record there.
 struct Locked {
 	IOLock *l;
 	int line;
@@ -114,8 +121,13 @@ struct Locked {
 	explicit Locked(IOLock *lock, int at = __builtin_LINE()) : l(lock), line(at), asked(mach_absolute_time()) {
 		IOLockLock(l);
 		got = mach_absolute_time();
+		if (RDNA4Compute *t = gTimelineCompute)
+			t->rtLockPaused = 0;
 	}
 	~Locked() {
+		RDNA4Compute *t = gTimelineCompute;
+		if (t && t->timelineOn && l == t->runtimeLock())
+			t->timelineLock(line, asked, got, mach_absolute_time(), t->rtLockPaused);
 		IOLockUnlock(l);
 		uint64_t held = 0, waited = 0;
 		absolutetime_to_nanoseconds(mach_absolute_time() - got, &held);
@@ -3623,6 +3635,7 @@ void RDNA4Compute::gfxClientReset() {
 	gfxWedged = false;
 	gfxParked = false;
 	gfxClientPending = 0;
+	timeline.loseAll();   // what was in the ring before never writes its stamps
 	for (RtClient &c : clients) {
 		c.gfxOutstanding = 0;
 		if (c.gfxFenceCpu)
@@ -3631,6 +3644,13 @@ void RDNA4Compute::gfxClientReset() {
 	}
 	if (rtLock)
 		IOLockUnlock(rtLock);
+	if (!gTimelineCompute) {   // the first bring-up: debug.rdna4_gputimeline from now on
+		uint32_t on = 0;
+		gTimelineCompute = this;
+		registerTimelineSysctl();
+		if (PE_parse_boot_argn("rdna4-gputimeline", &on, sizeof(on)) && on)
+			RLOG("gputimeline: rdna4-gputimeline=%u: %s", on, timelineSet(true) ? "NOT on (no memory)" : "on from the boot");
+	}
 }
 
 // The valid waves of every shader array by program counter, three times 1 ms apart: a PC that stays is where a hung shader stands. Read
@@ -3818,6 +3838,77 @@ void RDNA4Compute::gfxClientWedge(const char *why) {
 	for (RtClient &c : clients)
 		c.gfxOutstanding = 0;
 	gfxClientPending = 0;
+	timeline.loseAll();
+}
+
+/* debug.rdna4_gputimeline (docs/gpu-parallel-plan.md). The records are allocated the first time it is turned on and kept. */
+int RDNA4Compute::timelineSet(bool on) {
+	constexpr size_t kBytes = sizeof(GpuTimeline::Record) * kTimelineRecords;
+
+	if (!rtLock || !poolCpu)
+		return ENODEV;
+
+	if (on && !timelineRecords) {
+		auto *records = static_cast<GpuTimeline::Record *>(IOMalloc(kBytes));
+		if (!records)
+			return ENOMEM;
+		bzero(records, kBytes);
+		IOLockLock(rtLock);
+		if (!timelineRecords) {
+			timelineRecords = records;
+			records = nullptr;
+			timeline.init(timelineRecords, kTimelineRecords, reinterpret_cast<volatile uint64_t *>(poolCpu + kGfxTimelineOffset));
+		}
+		IOLockUnlock(rtLock);
+		if (records)
+			IOFree(records, kBytes);
+	}
+
+	IOLockLock(rtLock);
+	timelineOn = on && timelineRecords;
+	IOLockUnlock(rtLock);
+	RLOG("gputimeline: %s (%u records, gfx submissions in the ring at most %u)", timelineOn ? "on" : "off", kTimelineRecords, gfxPendingCap());
+
+	return 0;
+}
+
+size_t RDNA4Compute::timelineRead(GpuTimeline::Record *out, size_t max, uint64_t &dropped) {
+	dropped = 0;
+
+	if (!rtLock)
+		return 0;
+
+	IOLockLock(rtLock);
+	const size_t n = timelineRecords ? timeline.drain(out, max, dropped) : 0;
+	IOLockUnlock(rtLock);
+
+	return n;
+}
+
+void RDNA4Compute::timelineLock(int line, uint64_t asked, uint64_t got, uint64_t released, uint64_t paused) {
+	uint64_t waited = 0, held = 0;
+
+	const uint64_t span = released - got;
+	absolutetime_to_nanoseconds(got - asked, &waited);
+	absolutetime_to_nanoseconds(span - (paused < span ? paused : span), &held);   // (the hold less the scope's pauses)
+
+	if (waited < 50000 && held < 50000)
+		return;
+
+	GpuTimeline::Record *r = timeline.beginLock();
+
+	if (!r)
+		return;
+
+	uint64_t pausedNs = 0;
+	absolutetime_to_nanoseconds(paused, &pausedNs);
+	r->entered = asked;
+	r->locked = got;
+	r->kicked = released;
+	r->pid = static_cast<uint32_t>(proc_selfpid());
+	proc_selfname(r->name, sizeof(r->name));
+	r->fence = static_cast<uint32_t>(line);
+	r->dwords = static_cast<uint32_t>(pausedNs / 1000);   // (a lock record: microseconds the scope let the lock go in between)
 }
 
 /* Append IB + fence for `c`: the caller has checked the state (gfxClientReady, or the bring-up self-test) and the IB's ownership/range.
@@ -3828,7 +3919,7 @@ IOReturn RDNA4Compute::gfxClientEmit(RtClient &c, uint64_t ibVa, uint32_t dwords
 		return kIOReturnNoResources;
 	for (RtClient &o : clients)
 		gfxClientRetire(o);
-	if (c.gfxOutstanding >= kMaxGfxIbOutstanding || gfxClientPending >= kMaxGfxOutstanding)
+	if (c.gfxOutstanding >= kMaxGfxIbOutstanding || gfxClientPending >= gfxPendingCap())
 		return kIOReturnBusy;
 	/* The VMID's shader memory state, as the compute path and gfx_v12_0_init_compute_vmid set it (boot already does it for VMIDs 8-15).
 	 * rdna4-vmshared=2: the VMID comes from the pool, bound to this client's tables for this job. */
@@ -3842,20 +3933,46 @@ IOReturn RDNA4Compute::gfxClientEmit(RtClient &c, uint64_t ibVa, uint32_t dwords
 	grbmSelect(0, 0, 0, 0);
 	const uint32_t value = nextFence(c.gfxFence);
 	uint32_t pkt[8];
-	if (!gfxRing.emit(pkt, Pm4::contextControl(pkt, 0x80000000u, 0x80000000u)) ||
+	// The timeline (debug.rdna4_gputimeline): the GPU clock when the CP reaches this submission and once its work is done, into its slot
+	uint32_t slot = 0;
+	const uint32_t ahead = gfxClientPending;
+	GpuTimeline::Record *rec = timelineOn ? timeline.beginSubmit(slot) : nullptr;
+	const uint64_t stamps = poolMc(kGfxTimelineOffset + slot * GpuTimeline::kSlotBytes);
+	if ((rec && !gfxRing.emit(pkt, Pm4::copyDataTimestamp(pkt, stamps))) ||
+	    !gfxRing.emit(pkt, Pm4::contextControl(pkt, 0x80000000u, 0x80000000u)) ||
 	    !gfxRing.emit(pkt, Pm4::indirectBufferGfx(pkt, ibVa, dwords, ibVmid)) ||
-	    !gfxRing.emit(pkt, Pm4::releaseMem(pkt, c.gfxFenceMc, value)))
+	    !gfxRing.emit(pkt, Pm4::releaseMem(pkt, c.gfxFenceMc, value))) {
+		timeline.abandon(rec);
 		return kIOReturnNoResources;
+	}
 	if (pooled) {
 		/* The pool must know this VMID has work in flight on the gfx ring: a ring-level fence (the ring's own, kGfxFenceOffset, in order) after
 		 * the client's: the VMID is not rebound for another client until it is reached. */
 		const uint32_t domainSeq = ++gfxFence;
-		if (!gfxRing.emit(pkt, Pm4::releaseMem(pkt, poolMc(kGfxFenceOffset), domainSeq)))
+		if (!gfxRing.emit(pkt, Pm4::releaseMem(pkt, poolMc(kGfxFenceOffset), domainSeq))) {
+			timeline.abandon(rec);
 			return kIOReturnNoResources;
+		}
 		vmPool.noteSubmit(ibVmid, kGfxDomain, domainSeq);
 	}
+	if (rec && !gfxRing.emit(pkt, Pm4::releaseMemTimestamp(pkt, stamps + 8)))
+		timeline.abandon(rec);
 	c.gfxFence = value;
 	gfxKick(gfxRing.wptr());   // its HDP flush makes the ring's packets visible to the CP too (amdgpu #9, done from the CPU side)
+	if (rec) {
+		const uint64_t now = mach_absolute_time();
+		rec->entered = tlAsked ? tlAsked : now;
+		rec->locked = tlGot ? tlGot : now;
+		rec->kicked = now;
+		rec->pid = static_cast<uint32_t>(proc_selfpid());
+		proc_selfname(rec->name, sizeof(rec->name));
+		rec->fence = value;
+		rec->dwords = dwords;
+		rec->ahead = static_cast<uint16_t>(ahead);
+		rec->vmid = static_cast<uint8_t>(ibVmid);
+		rec->flags |= pooled ? GpuTimeline::kPooled : 0;
+	}
+	tlAsked = tlGot = 0;
 	c.gfxFences[c.gfxOutstanding++] = value;
 	gfxClientPending++;
 	fence = value;
@@ -3869,9 +3986,11 @@ IOReturn RDNA4Compute::gfxClientEmit(RtClient &c, uint64_t ibVa, uint32_t dwords
  * when the waiting client was closed meanwhile (its slot is free or another owner's: what the caller held of it is stale), or when the
  * hardware went to sleep in it (waitAborted set, as a requested sleep ends a wait). */
 bool RDNA4Compute::pauseUnlocked(const RtClient &c, const void *owner) {
+	const uint64_t from = mach_absolute_time();
 	IOLockUnlock(rtLock);
 	IOSleep(1);
 	IOLockLock(rtLock);
+	rtLockPaused += mach_absolute_time() - from;
 
 	if (powerSleeping)
 		waitAborted = true;
@@ -3955,6 +4074,8 @@ void RDNA4Compute::gfxClientDrain(RtClient &c, const char *why) {
 
 IOReturn RDNA4Compute::rtSubmitGfxIb(const void *owner, uint64_t ibVa, uint64_t dwords, uint64_t flags, uint64_t &fence) {
 	Locked g(rtLock);
+	tlAsked = g.asked;   // (the timeline's record of it: gfxClientEmit)
+	tlGot = g.got;
 	IdleUse idle(this, "submit-gfx");          // P2: a synchronous client operation (no-op unless rdna4-gfxidle=1)
 	checkPresentationTimeoutLocked();
 	const IOReturn state = ownerStateLocked(owner);

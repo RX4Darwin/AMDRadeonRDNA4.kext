@@ -56,6 +56,7 @@ namespace N48N { struct Ib; }   // n48n.hpp
 #include "flip.hpp"
 #include "gfxregs.hpp"
 #include "gpuheap.hpp"
+#include "gputimeline.hpp"
 #include "hostrefusals.hpp"
 #include "gpuvmtable.hpp"
 #include "ih.hpp"
@@ -362,6 +363,17 @@ public:   // (debug.rdna4_fan's handler)
 	void pmSurveyNow() { gfxPmSurvey("on request (debug.rdna4_pmsurvey)", false); }   // GC power state into the log
 	void gfxOffDescribe(char *out, size_t size) const;   // debug.rdna4_gfxoff
 	void fanLimits(char *out, size_t size);      // the board's limits, for reading debug.rdna4_fan_limits
+	// debug.rdna4_gputimeline (compute.cpp, docs/gpu-parallel-plan.md): the timeline of the gfx submissions and of rtLock's long waits
+	// and holds. timelineSet allocates the records the first time; timelineRead hands out the complete ones since the last read.
+	int timelineSet(bool on);
+	size_t timelineRead(GpuTimeline::Record *out, size_t max, uint64_t &dropped);
+	// (runtime.cpp's Locked, with rtLock held) `paused`: how long the scope let the lock go in pauseUnlocked (a fence wait's sleeps)
+	void timelineLock(int line, uint64_t asked, uint64_t got, uint64_t released, uint64_t paused);
+	uint64_t rtLockPaused { 0 };   // (Locked, pauseUnlocked) the current rtLock scope's pauses, mach_absolute_time units
+	void registerTimelineSysctl();
+	IOLock *runtimeLock() const { return rtLock; }
+	bool timelineOn { false };
+	static constexpr uint32_t kTimelineRecords = 32768;   // 2.25 MiB, about 20 s of a busy desktop
 private:
 	bool uploadOverdrive();                      // odCur with odMask to the SMU (TransferTableDram2Smu)
 	bool readOverdrive();                        // (logOverdrive) the tables read and logged
@@ -514,6 +526,7 @@ private:
 	static constexpr uint32_t kGfxFenceOffset = kGfxRptrOffset + 0x80;   // RELEASE_MEM target
 	static constexpr uint32_t kGfxTestOffset  = kGfxRptrOffset + 0xc0;   // WRITE_DATA targets
 	static constexpr uint32_t kGfxCsbOffset   = kGfxOffset + 0x5000;     // clear-state buffer
+	static constexpr uint32_t kGfxTimelineOffset = kGfxOffset + 0x8000;  // GpuTimeline::kSlots stamp pairs (8 KiB): free pool space between the CSB and the IBs
 	static constexpr uint32_t kGfxCsbMax      = 0x1000;
 	static constexpr uint32_t kGfxIbOffset    = kGfxOffset + 0x10000;    // indirect buffers
 	// G3, the first draw (stageGfxDraw, after the runtime: its GE rings come
@@ -1253,6 +1266,12 @@ private:
 	bool     gfxWedged { false };                          // a client gfx IB timed out: the gfx ring is given up until the next bring-up
 	bool     gfxParked { false };                          // gfxPark halted PFP/ME (probe boots)
 	uint32_t gfxClientPending { 0 };                       // client submissions not yet retired, all clients
+	GpuTimeline::Ring timeline;                            // debug.rdna4_gputimeline (timelineOn)
+	GpuTimeline::Record *timelineRecords { nullptr };
+	uint64_t tlAsked { 0 }, tlGot { 0 };                   // the submitting call's lock scope (rtSubmitGfxIb), for its record
+	// Submissions the ring may hold: with the timeline on, each also has 14 dwords of stamps, and 64 of 37 fit the 2816 dwords n48n
+	// leaves the clients (n48nkext.cpp)
+	uint32_t gfxPendingCap() const { return timelineOn ? kMaxGfxOutstanding / 2 : kMaxGfxOutstanding; }
 	IOReturn gfxClientReady() const;                       // kIOReturnSuccess when a client may use the ring now
 	void     gfxClientRetire(RtClient &client);
 	IOReturn gfxClientEmit(RtClient &client, uint64_t ibVa, uint32_t dwords, uint32_t &fence);

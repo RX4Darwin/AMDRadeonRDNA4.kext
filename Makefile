@@ -352,10 +352,14 @@ $(HOST)/test-w12k-pm4: test/test-w12k-pm4.cpp src/pm4.cpp src/pm4.hpp
 	@mkdir -p $(HOST)
 	$(CXX) -std=c++17 -Wall -Wextra -Isrc test/test-w12k-pm4.cpp src/pm4.cpp -o $@
 
+$(HOST)/test-gputimeline: test/test-gputimeline.cpp src/gputimeline.cpp src/gputimeline.hpp
+	@mkdir -p $(HOST)
+	$(CXX) -std=c++17 -Wall -Wextra -Isrc test/test-gputimeline.cpp src/gputimeline.cpp -o $@
+
 check-isa:
 	bash test/check-isa.sh
 
-test: $(ATOMDUMP) $(PVSTREAM_TEST) $(PVDRAW_TEST) $(FSR1_TEST) $(DMUBLOAD_TEST) $(DSC_TEST) $(HOST)/test-gfx12tri $(HOST)/test-gfx12tricol $(HOST)/test-w12k-pm4
+test: $(ATOMDUMP) $(PVSTREAM_TEST) $(PVDRAW_TEST) $(FSR1_TEST) $(DMUBLOAD_TEST) $(DSC_TEST) $(HOST)/test-gfx12tri $(HOST)/test-gfx12tricol $(HOST)/test-w12k-pm4 $(HOST)/test-gputimeline
 	@if [ -f $(ROM) ]; then echo "$(ATOMDUMP) $(ROM)"; $(ATOMDUMP) $(ROM); else echo "$(ATOMDUMP)   (no $(ROM))"; $(ATOMDUMP); fi
 	$(PVSTREAM_TEST)
 	$(PVDRAW_TEST)
@@ -365,6 +369,8 @@ test: $(ATOMDUMP) $(PVSTREAM_TEST) $(PVDRAW_TEST) $(FSR1_TEST) $(DMUBLOAD_TEST) 
 	$(HOST)/test-gfx12tri
 	$(HOST)/test-gfx12tricol
 	$(HOST)/test-w12k-pm4
+	$(HOST)/test-gputimeline
+	python3 -I tools/rig/gpu-timeline.py --selftest
 	sh test/test-efi.sh
 	bash test/check-isa.sh
 

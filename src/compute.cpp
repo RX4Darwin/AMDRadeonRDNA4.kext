@@ -2972,6 +2972,68 @@ SYSCTL_PROC(_debug, OID_AUTO, rdna4_pmsurvey, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG
             "AMDRadeonRDNA4: read to log the GC power survey (GRBM, CP, RLC, gating, HQDs, SMU)");
 }
 
+// debug.rdna4_gputimeline: 1 turns the timeline of gfx submissions and rtLock waits on (root), 0 off; debug.rdna4_gputimeline_read hands out
+// what it recorded since the last read (root; GpuTimeline::Header, then the records; tools/rig/gpu-timeline.py decodes it).
+namespace {
+RDNA4Compute *gTimelineSysctl;
+
+int timelineOnSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
+	int on = gTimelineSysctl && gTimelineSysctl->timelineOn;
+	const int err = sysctl_handle_int(oidp, &on, 0, req);
+	if (err || !req->newptr)
+		return err;
+	if (!rdna4Root())
+		return EPERM;
+	return gTimelineSysctl ? gTimelineSysctl->timelineSet(on != 0) : ENODEV;
+}
+
+int timelineReadSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+	constexpr size_t kBytes = sizeof(GpuTimeline::Header) + sizeof(GpuTimeline::Record) * RDNA4Compute::kTimelineRecords;
+
+	if (!rdna4Root())
+		return EPERM;
+	if (!gTimelineSysctl)
+		return ENODEV;
+	if (req->oldptr == USER_ADDR_NULL) {   // sysctl(8) asks the size first: nothing is drained for that
+		req->oldidx = kBytes;
+		return 0;
+	}
+
+	auto *buffer = static_cast<uint8_t *>(IOMalloc(kBytes));
+	if (!buffer)
+		return ENOMEM;
+
+	auto *header = reinterpret_cast<GpuTimeline::Header *>(buffer);
+	auto *records = reinterpret_cast<GpuTimeline::Record *>(buffer + sizeof(GpuTimeline::Header));
+	const size_t room = (req->oldlen > sizeof(GpuTimeline::Header) ? req->oldlen - sizeof(GpuTimeline::Header) : 0) / sizeof(GpuTimeline::Record);
+	uint64_t dropped = 0;
+	const size_t n = gTimelineSysctl->timelineRead(records, room < RDNA4Compute::kTimelineRecords ? room : RDNA4Compute::kTimelineRecords, dropped);
+	mach_timebase_info_data_t timebase {};
+	clock_timebase_info(&timebase);
+	*header = { GpuTimeline::kMagic, 1, sizeof(GpuTimeline::Record), static_cast<uint32_t>(n), dropped, timebase.numer, timebase.denom,
+	            GpuTimeline::kGpuHz, RDNA4Compute::kTimelineRecords };
+	const int err = SYSCTL_OUT(req, buffer, sizeof(GpuTimeline::Header) + n * sizeof(GpuTimeline::Record));
+	IOFree(buffer, kBytes);
+
+	return err;
+}
+}
+
+SYSCTL_PROC(_debug, OID_AUTO, rdna4_gputimeline, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, timelineOnSysctl, "I",
+            "AMDRadeonRDNA4: 1 records a timeline of the gfx submissions and of the runtime lock's long waits and holds (root to change)");
+SYSCTL_PROC(_debug, OID_AUTO, rdna4_gputimeline_read, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, timelineReadSysctl, "S",
+            "AMDRadeonRDNA4: the timeline's records since the last read (root; tools/rig/gpu-timeline.py)");
+
+void RDNA4Compute::registerTimelineSysctl() {
+	static bool done;
+	if (!done) {
+		done = true;
+		gTimelineSysctl = this;
+		sysctl_register_oid(&sysctl__debug_rdna4_gputimeline);
+		sysctl_register_oid(&sysctl__debug_rdna4_gputimeline_read);
+	}
+}
+
 void RDNA4Compute::registerFanSysctl() {
 	static bool done;
 	if (!done) {

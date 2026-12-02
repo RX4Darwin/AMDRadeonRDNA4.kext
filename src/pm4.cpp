@@ -85,6 +85,32 @@ uint32_t releaseMem(uint32_t *out, uint64_t addr, uint32_t seq, bool interrupt) 
 	return 8;
 }
 
+uint32_t copyDataTimestamp(uint32_t *out, uint64_t addr) {
+	constexpr uint32_t kSrcTimestamp = 9, kDstMemory = 5, kCount64 = 1u << 16;   // sid.h COPY_DATA_TIMESTAMP, COPY_DATA_DST_MEM, COUNT_SEL
+
+	out[0] = header(OpCopyData, 4);
+	out[1] = kSrcTimestamp | (kDstMemory << 8) | kCount64 | kWriteConfirm;
+	out[2] = 0;
+	out[3] = 0;
+	out[4] = static_cast<uint32_t>(addr) & ~7u;
+	out[5] = static_cast<uint32_t>(addr >> 32);
+	return 6;
+}
+
+uint32_t releaseMemTimestamp(uint32_t *out, uint64_t addr) {
+	constexpr uint32_t kBottomOfPipeTs = 0x28, kDataTimestamp = 3u << 29;   // V_028A90_BOTTOM_OF_PIPE_TS, EOP_DATA_SEL_TIMESTAMP
+
+	out[0] = header(OpReleaseMem, 6);
+	out[1] = kBottomOfPipeTs | kReleaseEventIndex5;
+	out[2] = kDataTimestamp;
+	out[3] = static_cast<uint32_t>(addr) & ~7u;
+	out[4] = static_cast<uint32_t>(addr >> 32);
+	out[5] = 0;
+	out[6] = 0;
+	out[7] = 0;
+	return 8;
+}
+
 uint32_t setShReg(uint32_t *out, uint32_t reg, const uint32_t *values, uint32_t n) {
 	out[0] = header(OpSetShReg, n);
 	out[1] = reg - kShStart;

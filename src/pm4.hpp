@@ -81,6 +81,12 @@ uint32_t setContextRegs(uint32_t *out, uint32_t offset, const uint32_t *values, 
 // order on the ring, so it reports the state the CP itself holds at that point of the stream.
 uint32_t copyDataRegToMem(uint32_t *out, uint32_t regDword, uint64_t addr);
 uint32_t releaseMem(uint32_t *out, uint64_t addr, uint32_t seq, bool interrupt = false);
+// The GPU clock (64 bits) to `addr` when the CP reaches this packet: RADV's top-of-pipe timestamp (radv_write_timestamp: COPY_DATA from
+// COPY_DATA_TIMESTAMP, 64-bit count, write confirm). 6 dwords.
+uint32_t copyDataTimestamp(uint32_t *out, uint64_t addr);
+// The GPU clock (64 bits) to `addr` once everything before it is done: RADV's bottom-of-pipe timestamp (RELEASE_MEM of BOTTOM_OF_PIPE_TS,
+// event index 5, DATA_SEL 3, no cache action, no interrupt). 8 dwords.
+uint32_t releaseMemTimestamp(uint32_t *out, uint64_t addr);
 // `n` consecutive SH registers from absolute dword `reg` (0x2c00..0x2fff).
 uint32_t setShReg(uint32_t *out, uint32_t reg, const uint32_t *values, uint32_t n);
 uint32_t dispatchDirect(uint32_t *out, uint32_t x, uint32_t y, uint32_t z, uint32_t initiator);
