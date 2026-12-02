@@ -3951,7 +3951,12 @@ IOReturn RDNA4Compute::gfxClientEmit(RtClient &c, uint64_t ibVa, uint32_t dwords
 	}
 	// M4b (debug.rdna4_mes=5/6): a gfx queue of its own on MES, taken once nothing of it is outstanding elsewhere (its IBs stay in order)
 	if (mesClients && c.mesSlot < 0 && !c.gfxOutstanding && !c.gfxIsKernel && (c.gfxQueue == 1 || mesClients == 2) && c.shared) {
-		for (uint32_t slot = 1; slot < kMesUqSlots; slot++)   // (slot 0: M4a's test)
+		/* No more processes on MES than it has VMIDs: past that MES shares a VMID between processes, and whether it flushes the TLB
+		 * when it does is not known here (a stale entry reaches another process's memory). The rest stay on ring 0. */
+		uint32_t onMes = 0;
+		for (uint32_t slot = 1; slot < kMesUqSlots; slot++)
+			onMes += mesSlotOwner[slot] != nullptr;
+		for (uint32_t slot = 1; slot < kMesUqSlots && onMes < static_cast<uint32_t>(__builtin_popcount(mesVmidMask)); slot++)   // (slot 0: M4a's test)
 			if (!mesSlotOwner[slot]) {
 				(void)mesQueueAddLocked(c, slot);
 				break;
@@ -4001,6 +4006,13 @@ IOReturn RDNA4Compute::gfxEmitNow(RtClient &c, uint64_t ibVa, uint32_t dwords, u
 	if (!onMes && !ibVmid)
 		return kIOReturnBusy;
 	const bool pooled = !onMes && c.shared && vmShared == 2;
+	/* An MES queue's VMID never passes the pool's grab, where a client's removed PTEs are flushed (tlb_seq): flushed here instead before its
+	 * next IB, whatever path removed them. Without, a VA freed and given again could reach the old page through a stale TLB entry: a
+	 * pmap_page_protect panic in another process while OpenMW ran on its MES queue (2026-12-02), most likely that. */
+	if (onMes && c.mesTlbSeq != c.tlbSeq) {
+		mesTlbFlushLocked();
+		c.mesTlbSeq = c.tlbSeq;
+	}
 	if (!onMes) {
 		grbmSelect(0, 0, 0, ibVmid);
 		wr(IpDiscovery::HwGc, ShMemConfig, kShMemConfigDefault);
