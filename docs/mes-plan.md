@@ -110,3 +110,57 @@ Found on the way:
 Next, M4b: the clients `debug.rdna4_gfxq1` routes to queue 1 today each get an MES gfx queue of their own (their page table, a VMID MES
 hands out from a pinned set, the ring and shadow in their VA), with their IBs and fences on it; needs `CP_UNMAPPED_DOORBELL` once there
 are more queues than MES keeps mapped, and the restart fixed before it can be left on.
+
+## Restart in one boot (2026-12-02, 1f67749)
+
+Restarting MES after `=0` left its KIQ silent. Three things, each found on the card:
+- **The queues' read pointers outlive a halt** (the KIQ's read 0xc0 after a run) and go back to 0 after GFXOFF powered the GC down in
+  between (60 s idle). A ring that starts again at 0 behind a read pointer of 0xc0, or goes on at 0x180 where the hardware says 0, is
+  never answered. Each start now reads both pipes' `CP_HQD_PQ_RPTR` and goes on from there: in the rings, the write pointers the
+  queues poll, and the scheduler queue's MQD (`cp_hqd_pq_rptr`, `cp_hqd_pq_wptr`), which MES maps it from.
+- **MES's firmware is loaded again through the PSP** (`LOAD_IP_FW` of `CP_MES`, `CP_MES_DATA`, `CP_MES1`, `CP_MES1_DATA`) before any
+  start after the first, as amdgpu does on resume; alone it did not help, kept because it is amdgpu's way.
+- A system sleep halts MES first.
+
+Card: 4, halt, 3, halt in a row, and 4, halt, 60 s idle, 3: all answered.
+
+## M4b on the card (2026-12-02, kext 62472A25, 1f67749)
+
+`debug.rdna4_mes=5`: every client but WindowServer and the kext gets a gfx queue of its own on MES at its next IB with nothing of it
+outstanding elsewhere; `=6`: WindowServer too. Seven queue slots (16 KiB ring each; slot 0 is M4a's test) in the pool's 9-10 MiB window;
+three VMIDs pinned for MES, with the kext's `SH_MEM_CONFIG`/`BASES`, flushed when such a client removes PTEs. On an MES queue every
+address in the ring is the client's VA (fence, timeline stamps mapped there). Two things the card showed:
+- **`INHERIT_VMID` in the IB packet** (pfp `INDIRECT_BUFFER` dword 3 bit 22, `cp_pm4_table_data_gfx12.json`; Mesa sets it on user
+  queues): without it the CP fetched kitty's IB with VMID 0 (fault 0x9b2 at the IB's own VA).
+- **No register shadow**: with `shadow_base` set, the queue's registers start from the zeroed shadow (Mesa sends a preamble IB of the
+  base state on a new user queue) and Finder's first IB hung half way; MES could not take the queue off (`REMOVE_QUEUE` error
+  0x81000301) nor `RESET` it (0x81000800), and the hung queue held the whole gfx pipe, ring 0 too (reboot). Without a shadow the queues
+  run on the state the pipe holds, as amdgpu's kernel gfx queues do and as the clients' IBs do on ring 0.
+
+With both: WindowServer, Finder and kitty on their own MES queues, kitty's queue coming and going as it opened and closed, every one
+removed at the halt; drags 895-896 moves in 15 s in every phase; the desktop drawn right (screenshot). **No gain with equal priorities**:
+MES runs the queues one at a time (in mode 6 no kitty IB overlapped a WindowServer IB on the GPU; on ring 0 1354 of 4751 did, the ring's
+own pipelining), and kitty's queueing stayed at 0.52 ms a submission (base 0.54).
+
+Open: a hung client IB on an MES queue cannot be ended yet (amdgpu resets the whole gfx pipe for those: `amdgpu_gfx_reset_mes_gfx`).
+
+## M4c: priorities and quanta (2026-12-02)
+
+Mode 6, the timeline's "both" phase (glass drag + kitty scrolling), kitty's queueing a submission and how it splits (behind WindowServer
+work already running at kitty's doorbell / behind WindowServer work that started later, ms in 15 s):
+
+| run | kitty queued | running / started later |
+|---|---|---|
+| ring 0 (base) | 0.537 ms | 743 / 1423 |
+| mode 6, all normal | 0.518 ms | 774 / 1341 |
+| apps' MES priority 2, 3 (`debug.rdna4_mesprio`) | 0.556, 0.548 ms | 809 / 1444, 802 / 1487 |
+| and the apps' HQD priority 1 (as amdgpu's high-priority gfx ring) | 0.556, 0.532 ms | 809 / 1444, 788 / 1377 |
+| quantum duration 1 instead of 10 (`debug.rdna4_mesquantum`), priority 1 / 3 | 0.522, 0.517 ms | 778 / 1376, 756 / 1350 |
+
+None of them lets kitty go before WindowServer's work that came after it: without a register shadow the pipe does not preempt a queue
+(nothing to save its registers to), so it runs them in turn whatever their priority. `debug.rdna4_messhadow=1` gives new queues their shadow
+again, now with `INHERIT_VMID` (the first shadow run lacked it); its card run is next.
+
+**`CP_UNMAPPED_DOORBELL` is needed**: without it a client whose idle queue MES had unmapped rang a doorbell nobody caught, and its IB was
+never run (Finder, three runs: `IB wait` timeouts, the queue taken off with an IB outstanding). With it (enabled at the scheduler's start
+as `mes_v12_0_hw_init` does, restored at the halt) no timeout in the next runs.

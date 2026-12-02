@@ -3070,6 +3070,62 @@ int mesSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
 SYSCTL_PROC(_debug, OID_AUTO, rdna4_mes, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, mesSysctl, "I",
             "AMDRadeonRDNA4: MES (root): 1 starts the pipes the PSP loaded, 2 also its KIQ with SET_HW_RESOURCES, 3 also its scheduler queue, 4 also a test gfx queue through it, 5/6 clients on MES queues, 0 halts (docs/mes-plan.md)");
 
+// debug.rdna4_mesprio (root, M4c): the MES priority level (0 low .. 4 realtime; 1 normal, the default) of the gfx queues M4b gives
+// clients other than WindowServer, from the next one added (WindowServer's stays normal)
+namespace {
+int mesPrioSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
+	int prio = gTimelineSysctl ? gTimelineSysctl->mesAppPriority : 1;
+	const int err = sysctl_handle_int(oidp, &prio, 0, req);
+	if (err || !req->newptr)
+		return err;
+	if (!rdna4Root())
+		return EPERM;
+	if (prio < 0 || prio > 4)
+		return EINVAL;
+	if (gTimelineSysctl)
+		gTimelineSysctl->mesAppPriority = static_cast<uint8_t>(prio);
+	return 0;
+}
+}
+SYSCTL_PROC(_debug, OID_AUTO, rdna4_mesprio, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, mesPrioSysctl, "I",
+            "AMDRadeonRDNA4: MES priority of clients' gfx queues other than WindowServer's (root; 0-4, 1 normal)");
+// debug.rdna4_mesquantum (root, M4c): CP_GFX_HQD_QUANTUM's DURATION for the clients' MES gfx queues added from now (0: no quantum; 10 the
+// default)
+namespace {
+int mesQuantumSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
+	int q = gTimelineSysctl ? gTimelineSysctl->mesQuantum : 10;
+	const int err = sysctl_handle_int(oidp, &q, 0, req);
+	if (err || !req->newptr)
+		return err;
+	if (!rdna4Root())
+		return EPERM;
+	if (q < 0 || q > 255)
+		return EINVAL;
+	if (gTimelineSysctl)
+		gTimelineSysctl->mesQuantum = static_cast<uint8_t>(q);
+	return 0;
+}
+}
+// debug.rdna4_messhadow (root, M4c): 1 gives the clients' MES gfx queues added from now a register shadow (what preemption saves to)
+namespace {
+int mesShadowSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
+	int on = gTimelineSysctl ? gTimelineSysctl->mesShadow : 0;
+	const int err = sysctl_handle_int(oidp, &on, 0, req);
+	if (err || !req->newptr)
+		return err;
+	if (!rdna4Root())
+		return EPERM;
+	if (gTimelineSysctl)
+		gTimelineSysctl->mesShadow = on ? 1 : 0;
+	return 0;
+}
+}
+SYSCTL_PROC(_debug, OID_AUTO, rdna4_messhadow, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, mesShadowSysctl, "I",
+            "AMDRadeonRDNA4: register shadow for clients' MES gfx queues (root; 0 off, 1 on)");
+
+SYSCTL_PROC(_debug, OID_AUTO, rdna4_mesquantum, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, mesQuantumSysctl, "I",
+            "AMDRadeonRDNA4: quantum duration of clients' MES gfx queues (root; 0 off, 10 default)");
+
 SYSCTL_PROC(_debug, OID_AUTO, rdna4_gfxq0depth, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, gfxQ0DepthSysctl, "I",
             "AMDRadeonRDNA4: with gfx queue 1 up, the IBs ring 0 is kept to (root; 0 = not kept)");
 
@@ -3083,6 +3139,9 @@ void RDNA4Compute::registerTimelineSysctl() {
 		sysctl_register_oid(&sysctl__debug_rdna4_gfxq1);
 		sysctl_register_oid(&sysctl__debug_rdna4_gfxq0depth);
 		sysctl_register_oid(&sysctl__debug_rdna4_mes);
+		sysctl_register_oid(&sysctl__debug_rdna4_mesprio);
+		sysctl_register_oid(&sysctl__debug_rdna4_mesquantum);
+		sysctl_register_oid(&sysctl__debug_rdna4_messhadow);
 	}
 }
 

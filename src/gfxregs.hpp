@@ -75,7 +75,8 @@ constexpr Reg CpMesCntl           { 1, 0x2807 };
 constexpr Reg CpMesPrgrmCntrStart   { 1, 0x2800 };
 constexpr Reg CpMesPrgrmCntrStartHi { 1, 0x289d };
 constexpr Reg CpMesInstrPntr        { 1, 0x2813 };
-constexpr Reg CpMesGp3Lo            { 1, 0x2849 };   // a MES pipe's firmware version, once its queue is up (mes_v12_0_queue_init)
+constexpr Reg CpMesGp3Lo            { 1, 0x2849 };
+constexpr Reg CpUnmappedDoorbell    { 1, 0x0880 };   // ENABLE [0], PROC_LSB [12:8]: MES handles doorbells no HQD catches (M4b)   // a MES pipe's firmware version, once its queue is up (mes_v12_0_queue_init)
 // AMDGPU_NAVI10_DOORBELL_MES_RING0/1 (0x00B, 0x00C) in 64-bit doorbell dwords: MES's scheduler and KIQ pipes (debug.rdna4_mes), inside
 // the MEC doorbell range
 constexpr uint32_t kMesDoorbellDword[2] = { 0x00B * 2, 0x00C * 2 };

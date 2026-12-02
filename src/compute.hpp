@@ -402,6 +402,11 @@ public:   // (debug.rdna4_fan's handler)
 	// M4b (debug.rdna4_mes=5/6): clients' gfx IBs on MES gfx queues of their own; 1 = every client but WindowServer and the kext, 2 = and
 	// WindowServer too
 	uint8_t     mesClients { 0 };
+	uint32_t    mesUnmappedDoorbellBefore { 0 };
+	bool        mesUnmappedDoorbellTaken { false };
+	uint8_t     mesShadow { 0 };       // debug.rdna4_messhadow: the clients' MES gfx queues get a register shadow
+	uint8_t     mesQuantum { 10 };     // debug.rdna4_mesquantum: CP_GFX_HQD_QUANTUM DURATION of clients' MES gfx queues (0: off)
+	uint8_t     mesAppPriority { 1 };   // debug.rdna4_mesprio: MES priority level of the queues of clients other than WindowServer
 	void mesTlbFlushLocked();
 	static uint32_t vmContextCntl();
 	uint32_t mesSchedulersBefore { 0 };   // RLC_CP_SCHEDULERS before MES's KIQ took it

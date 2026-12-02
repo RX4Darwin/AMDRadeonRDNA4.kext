@@ -150,6 +150,12 @@ bool RDNA4Compute::mesKiqStartLocked() {
  * 0 is ring 0's), both for user queues (M4).
  */
 bool RDNA4Compute::mesSchedStartLocked() {
+	/* mes_v12_0_enable_unmapped_doorbell_handling, before the scheduler queue as mes_v12_0_hw_init: a doorbell of a queue MES has unmapped
+	 * (an idle one) goes to MES, which maps it again. Without, such a client's IB was never run (Finder, 2026-12-02). PROC_LSB 0xd as
+	 * amdgpu sets it. */
+	mesUnmappedDoorbellBefore = rdGc(CpUnmappedDoorbell);
+	mesUnmappedDoorbellTaken = true;
+	wr(IpDiscovery::HwGc, CpUnmappedDoorbell, (mesUnmappedDoorbellBefore & ~0x1f00u) | (0xdu << 8) | 1u);
 	mesMqdWrite(0);
 
 	MESAPI__ADD_QUEUE q;
@@ -285,8 +291,11 @@ bool RDNA4Compute::mesQueueAddLocked(RtClient &c, uint32_t slot) {
 	m.cp_mqd_base_addr_hi = static_cast<uint32_t>(mqdMc >> 32);
 	m.cp_gfx_mqd_control = 0x100;          // PRIV_STATE 1, VMID 0, CACHE_POLICY 0
 	m.cp_gfx_hqd_vmid = 0;
-	m.cp_gfx_hqd_queue_priority = 0;
-	m.cp_gfx_hqd_quantum = 0x0a01;         // the default: QUANTUM_EN, duration 10
+	// The gfx pipe's own arbitration between its queues (amdgpu sets 1 for its high-priority gfx ring): MES's priority level alone did not
+	// let a client's queue go before WindowServer's work that came later (2026-12-02)
+	const bool windowServer = c.gfxQueue == 0 && !c.gfxIsKernel;
+	m.cp_gfx_hqd_queue_priority = !windowServer && mesAppPriority >= AMD_PRIORITY_LEVEL_MEDIUM ? 1 : 0;
+	m.cp_gfx_hqd_quantum = mesQuantum ? (static_cast<uint32_t>(mesQuantum) << 8) | 1u : 0;   // QUANTUM_EN, DURATION (10 the default)
 	m.cp_gfx_hqd_base = static_cast<uint32_t>(ringVa >> 8);
 	m.cp_gfx_hqd_base_hi = static_cast<uint32_t>(ringVa >> 40);
 	m.cp_gfx_hqd_rptr_addr = static_cast<uint32_t>(rptrVa) & 0xfffffffc;
@@ -297,10 +306,13 @@ bool RDNA4Compute::mesQueueAddLocked(RtClient &c, uint32_t slot) {
 	m.cp_rb_doorbell_control = ((db << 2) & 0x0ffffffc) | kCpRbDoorbellEn;
 	m.cp_gfx_hqd_rptr = 0;
 	m.cp_gfx_hqd_active = 1;
-	// No register shadow: with one, the queue's registers start from its zeroed shadow (Mesa sends a preamble of the base state first), and
-	// a client's IBs, made for ring 0's state, hung in the middle (Finder, 2026-12-02). Without, the queue runs on the state the pipe holds,
-	// as amdgpu's kernel gfx queues do and as the clients' IBs do on ring 0.
-	(void)shadowVa;
+	// The register shadow (debug.rdna4_messhadow): what the CP saves a preempted queue's registers to and loads them from. Off by default:
+	// the queue then runs on the state the pipe holds, as amdgpu's kernel gfx queues do and as the clients' IBs do on ring 0. Its first run
+	// on the card hung Finder's first IB, but without INHERIT_VMID, which alone faulted kitty's (2026-12-02).
+	if (mesShadow) {
+		m.shadow_base_lo = static_cast<uint32_t>(shadowVa);
+		m.shadow_base_hi = static_cast<uint32_t>(shadowVa >> 32);
+	}
 	m.fw_work_area_base_lo = static_cast<uint32_t>(csaVa);
 	m.fw_work_area_base_hi = static_cast<uint32_t>(csaVa >> 32);
 	m.fence_address_lo = static_cast<uint32_t>(fenceVa + 0x100);
@@ -326,7 +338,7 @@ bool RDNA4Compute::mesQueueAddLocked(RtClient &c, uint32_t slot) {
 	q.gang_quantum = 10000;       // 1 ms
 	q.gang_context_addr = poolMc(area + kMesUqGangCtx);
 	q.inprocess_gang_priority = AMD_PRIORITY_LEVEL_NORMAL;
-	q.gang_global_priority_level = AMD_PRIORITY_LEVEL_NORMAL;
+	q.gang_global_priority_level = windowServer ? AMD_PRIORITY_LEVEL_NORMAL : static_cast<MES_AMD_PRIORITY_LEVEL>(mesAppPriority);
 	q.doorbell_offset = db;
 	q.mqd_addr = mqdMc;
 	q.wptr_addr = poolMc(area + kMesUqRptr + 0x40);   // the write pointer's MC address (MES API 2 on)
@@ -342,8 +354,8 @@ bool RDNA4Compute::mesQueueAddLocked(RtClient &c, uint32_t slot) {
 	c.mesSlot = static_cast<int8_t>(slot);
 	c.mesVa = va;
 	c.mesWptrDw = 0;
-	CLOG("mes: gfx queue slot %u for client PASID %u (%s): doorbell 0x%x, its VA 0x%llx", slot, c.pasid, c.proc[0] ? c.proc : "?", db,
-	     static_cast<unsigned long long>(va));
+	CLOG("mes: gfx queue slot %u for client PASID %u (%s): doorbell 0x%x, its VA 0x%llx, priority %u", slot, c.pasid, c.proc[0] ? c.proc : "?",
+	     db, static_cast<unsigned long long>(va), static_cast<unsigned>(q.gang_global_priority_level));
 	return true;
 }
 
@@ -549,6 +561,10 @@ void RDNA4Compute::mesHaltLocked(const char *why) {
 			(void)vmPool.forget(reinterpret_cast<uintptr_t>(&mesVmidMask) + i, true, vmid);
 		}
 		mesVmidMask = 0;
+	}
+	if (mesUnmappedDoorbellTaken) {
+		wr(IpDiscovery::HwGc, CpUnmappedDoorbell, mesUnmappedDoorbellBefore);
+		mesUnmappedDoorbellTaken = false;
 	}
 	if (mesSchedulersTaken) {
 		wr(IpDiscovery::HwGc, RlcCpSchedulers, mesSchedulersBefore);
