@@ -62,6 +62,7 @@
 @interface NSObject (RDNA4MetalPrivate)
 - (id)newSerializedDescriptor;   // MTLVertexDescriptorInternal's (Metal.framework)
 @end
+#include <memory>
 #include <os/lock.h>
 #include <malloc/malloc.h>
 #include <CommonCrypto/CommonDigest.h>
@@ -264,6 +265,8 @@ static void antiLagPace(id<MTLCommandBuffer> presenting);   // (Anti-Lag, at the
 
 @interface RDNA4MTLBuffer : NSObject <MTLBuffer>
 - (instancetype)initWithDevice:(RDNA4MTLDevice *)device length:(NSUInteger)length options:(MTLResourceOptions)options;
+// (memory the caller writes before the card reads any of it: not zeroed first)
+- (instancetype)initWithDevice:(RDNA4MTLDevice *)device length:(NSUInteger)length options:(MTLResourceOptions)options zeroed:(BOOL)zeroed;
 // The caller's own page-aligned memory (newBufferWithBytesNoCopy:, an IOSurface's), mapped into the GPU (rdna4_import_host), not copied.
 - (instancetype)initWithDevice:(RDNA4MTLDevice *)device bytesNoCopy:(void *)pointer length:(NSUInteger)length options:(MTLResourceOptions)options
                    deallocator:(void (^)(void *, NSUInteger))deallocator;
@@ -346,7 +349,7 @@ void allocTrace(NSUInteger length, int change)
 	RLOG(@"RDNA4MTL: buffer %d of %lu bytes (live by length%@):%@", made, (unsigned long)length, lengths, stack);
 }
 
-bool poolTake(rdna4_t *gpu, uint64_t bytes, rdna4_buffer_t *buf, void **cpu)
+bool poolTake(rdna4_t *gpu, uint64_t bytes, rdna4_buffer_t *buf, void **cpu, bool zero = true)
 {
 	std::vector<Pooled> freed;
 	bool found = false;
@@ -363,7 +366,7 @@ bool poolTake(rdna4_t *gpu, uint64_t bytes, rdna4_buffer_t *buf, void **cpu)
 			}
 	}
 	poolFree(freed);
-	if (found)
+	if (found && zero)
 		memset(*cpu, 0, bytes);
 	return found;
 }
@@ -418,7 +421,7 @@ constexpr uint64_t kSlabBytes = 1ull << 20, kSlabMax = 16384;
 std::mutex gSlabLock;
 std::map<uint64_t, std::vector<SlabPiece>> gSlabFree;   // by the pieces' size
 
-bool slabTake(rdna4_t *gpu, uint64_t bytes, rdna4_buffer_t *buf, void **cpu)
+bool slabTake(rdna4_t *gpu, uint64_t bytes, rdna4_buffer_t *buf, void **cpu, bool zero = true)
 {
 	SlabPiece piece {};
 	{
@@ -452,7 +455,8 @@ bool slabTake(rdna4_t *gpu, uint64_t bytes, rdna4_buffer_t *buf, void **cpu)
 
 	*buf = { 0, piece.at, bytes };
 	*cpu = piece.cpu;
-	memset(*cpu, 0, bytes);
+	if (zero)
+		memset(*cpu, 0, bytes);
 
 	return true;
 }
@@ -476,12 +480,13 @@ void slabPut(rdna4_t *gpu, rdna4_buffer_t buf, void *cpu)
 	gSlabFree[buf.bytes].push_back({ gpu, buf.gpu, cpu });
 }
 
-kern_return_t allocHostBuffer(rdna4_t *gpu, uint64_t bytes, rdna4_buffer_t *buf, void **cpu)
+// `zero`: handed out zeroed, as new memory is; not for memory the caller writes all of before the card reads it (staging chunks)
+kern_return_t allocHostBuffer(rdna4_t *gpu, uint64_t bytes, rdna4_buffer_t *buf, void **cpu, bool zero = true)
 {
-	if (bytes <= kSlabMax && slabTake(gpu, bytes, buf, cpu))
+	if (bytes <= kSlabMax && slabTake(gpu, bytes, buf, cpu, zero))
 		return KERN_SUCCESS;
 
-	if (poolTake(gpu, bytes, buf, cpu))
+	if (poolTake(gpu, bytes, buf, cpu, zero))
 		return KERN_SUCCESS;
 	kern_return_t kr = rdna4_alloc_host(gpu, bytes, buf, cpu);
 	if (kr == kIOReturnNoResources && poolPurge(gpu))
@@ -542,12 +547,17 @@ static void deviceIdle(RDNA4MTLDevice *device);   // (below: the device's work q
 
 - (instancetype)initWithDevice:(RDNA4MTLDevice *)device length:(NSUInteger)length options:(MTLResourceOptions)options
 {
+	return [self initWithDevice:device length:length options:options zeroed:YES];
+}
+
+- (instancetype)initWithDevice:(RDNA4MTLDevice *)device length:(NSUInteger)length options:(MTLResourceOptions)options zeroed:(BOOL)zeroed
+{
 	if (!(self = [super init]) || !device.gpu)
 		return nil;
 	const uint64_t bytes = ((length ?: 1) + 4095) & ~4095ull;
 	const StatTime timed { kStatAllocUs };
 	statAdd(kStatAllocs, 1), statAdd(kStatAllocBytes, bytes);
-	const kern_return_t kr = allocHostBuffer(device.gpu, bytes, &_buf, &_cpu);
+	const kern_return_t kr = allocHostBuffer(device.gpu, bytes, &_buf, &_cpu, zeroed);
 	if (kr) {
 		rdna4Error([NSString stringWithFormat:@"a buffer of %lu bytes", (unsigned long)length], kr);
 		if (kr == kIOReturnNoResources)
@@ -3817,6 +3827,9 @@ typedef NSError * (^RDNA4Op)(void);   // a recorded step: the work queue runs th
 
 - (void)record:(MTLSize)groups groupSize:(MTLSize)groupSize grid:(MTLSize)grid
 {
+	static const BOOL noEncode = getenv("RDNA4_NOENCODE") != nullptr;   // (see the draw's)
+	if (noEncode)
+		return;
 	// what it autoreleases freed here: OpenSceneGraph draws on a thread that never drains a pool, and the draws' kept buffers
 	// (staging chunks, kernel tables) piled up in it until the client's host quota ran out (OpenMW, 2026-11-22)
 	@autoreleasepool {
@@ -4007,6 +4020,10 @@ RDNA4_ANSWER_MISSING
 @interface RDNA4MTLRenderEncoder : NSObject <MTLRenderCommandEncoder>
 - (instancetype)initWithCommandBuffer:(RDNA4MTLCommandBuffer *)commandBuffer pass:(MTLRenderPassDescriptor *)pass;
 @end
+
+// A recorded draw, made once and shared with the step that runs it: the draw, and the textures it samples (kept by the command buffer).
+struct DrawRead { uint32_t stage, slot; __unsafe_unretained RDNA4MTLTexture *texture; };
+struct DrawStep { RDNA4Draw d; std::vector<DrawRead> reads; };
 
 @implementation RDNA4MTLRenderEncoder {
 	RDNA4MTLCommandBuffer *_commandBuffer;
@@ -4384,21 +4401,33 @@ RDNA4_ANSWER_MISSING
 {
 	// what it autoreleases freed here: OpenSceneGraph draws on a thread that never drains a pool, and the draws' kept buffers
 	// (staging chunks, kernel tables) piled up in it until the client's host quota ran out (OpenMW, 2026-11-22)
+	// (RDNA4_NOENCODE, a measurement) the draw counted and dropped as it is encoded: what the app and Apple's GL layer make of a frame
+	// without this driver's per-draw work on their thread
+	static const BOOL noEncode = getenv("RDNA4_NOENCODE") != nullptr;
+	if (noEncode) {
+		statAdd(kStatDraws, 1);
+		return;
+	}
 	@autoreleasepool {
 		const StatTime timed { kStatRecordUs };
 		id<MTLBuffer> indirect = _indirect;   // an indirect draw's arguments: read when it runs (written on the card by then, below)
 		const NSUInteger indirectOffset = _indirectOffset;
-		RDNA4Draw d = { .type = (uint32_t)type, .start = (uint32_t)start, .count = (uint32_t)count, .instances = (uint32_t)instances,
-			            .baseInstance = (uint32_t)baseInstance,
-			            .viewport = { (float)_viewport.originX, (float)_viewport.originY, (float)_viewport.width, (float)_viewport.height },
-			            .depthRange = { (float)_viewport.znear, (float)_viewport.zfar },
-			            .scissor = { (uint32_t)_scissor.x, (uint32_t)_scissor.y, (uint32_t)_scissor.width, (uint32_t)_scissor.height } };
+		// Made once, zeroed, and shared with the step that runs it (not built on the stack and copied into the block, 3 KB twice a draw)
+		const std::shared_ptr<DrawStep> step = std::make_shared<DrawStep>();
+		RDNA4Draw &d = step->d;
+		const uint32_t *pipelineVs = _pipeline ? _pipeline.vs : nullptr, *pipelinePs = _pipeline ? _pipeline.ps : nullptr;
+		d.type = (uint32_t)type, d.start = (uint32_t)start, d.count = (uint32_t)count, d.instances = (uint32_t)instances;
+		d.baseInstance = (uint32_t)baseInstance;
+		d.viewport[0] = (float)_viewport.originX, d.viewport[1] = (float)_viewport.originY;
+		d.viewport[2] = (float)_viewport.width, d.viewport[3] = (float)_viewport.height;
+		d.depthRange[0] = (float)_viewport.znear, d.depthRange[1] = (float)_viewport.zfar;
+		d.scissor[0] = (uint32_t)_scissor.x, d.scissor[1] = (uint32_t)_scissor.y;
+		d.scissor[2] = (uint32_t)_scissor.width, d.scissor[3] = (uint32_t)_scissor.height;
 		memcpy(d.blendColour, _blendColour, sizeof d.blendColour);
 		memcpy(d.table, _addresses, sizeof d.table);
 		// (what it uses is kept by the command buffer: its buffers and textures when bound, hold:, the rest below)
 		NSMutableArray<RDNA4MTLTexture *> *shadowed = nil;   // read through copies made current before the draw
-		NSMutableArray *reads = nil;   // {stage, slot, texture}: what the draw samples
-		const BOOL wantsLevels = _pipeline && ((_pipeline.vs[7] | _pipeline.ps[7]) >> 16 & 1);
+		const BOOL wantsLevels = _pipeline && ((pipelineVs[7] | pipelinePs[7]) >> 16 & 1);
 		NSMutableData *levelT = wantsLevels ? [NSMutableData dataWithLength:2 * 7 * 16 * 32] : nil;
 		const BOOL wantsHandles = _pipeline && (([_pipeline texturesOf:0] | [_pipeline texturesOf:1]) & RDNA4_MTLC_TXRD_HANDLES);
 		NSMutableData *handles = wantsHandles ? [NSMutableData dataWithLength:2 * kHandleTextures * 8] : nil;
@@ -4414,7 +4443,7 @@ RDNA4_ANSWER_MISSING
 						[t descriptor:(uint32_t *)((uint8_t *)levelT.mutableBytes + ((st * 7 + (l - 1)) * 16 + i) * 32) level:l];
 					if (t.shadowed)
 						[shadowed ?: (shadowed = [NSMutableArray array]) addObject:t];
-					[reads ?: (reads = [NSMutableArray array]) addObject:@[ @(st), @(i), t ]];
+					step->reads.push_back({ (uint32_t)st, (uint32_t)i, t });
 				}
 				if (i < kStageTextures && [(id)_samplers[st][i] isKindOfClass:[RDNA4MTLSamplerState class]])
 					memcpy(d.samplers[st][i], ((RDNA4MTLSamplerState *)_samplers[st][i]).words, 16);
@@ -4428,7 +4457,7 @@ RDNA4_ANSWER_MISSING
 					continue;
 				if (t.shadowed)
 					[shadowed ?: (shadowed = [NSMutableArray array]) addObject:t];
-				[reads ?: (reads = [NSMutableArray array]) addObject:@[ @(st), @(i), t ]];
+				step->reads.push_back({ (uint32_t)st, (uint32_t)i, t });
 			}
 		}
 		if (indexBuffer) {
@@ -4461,7 +4490,7 @@ RDNA4_ANSWER_MISSING
 		// The attachment it goes into, as the PV host's runDraw: the one other than 0 the fragment shader writes (its header's bits 28-30), or of
 		// several it writes (bits 20-27) the first the pipeline writes (its mask) and the pass has a texture for.
 		RDNA4MTLRenderPipeline *pipeline = _pipeline;
-		const uint32_t attr = pipeline ? pipeline.ps[7] : 0, writes = attr >> 20 & 0xff;
+		const uint32_t attr = pipeline ? pipelinePs[7] : 0, writes = attr >> 20 & 0xff;
 		d.attachment = attr >> 28 & 7;
 		for (uint32_t k = 0; k < 8; k++)
 			if ((writes >> k & 1) && [pipeline blendOf:k][9] && _targets[k]) {
@@ -4476,7 +4505,7 @@ RDNA4_ANSWER_MISSING
 		NSMutableArray<NSNumber *> *more = nil;
 		NSMutableArray<RDNA4MTLTexture *> *moreTargets = nil;
 		// (a layered draw: once a layer, into that layer of each attachment; ponytail: the depth attachment's layer 0 for all)
-		const NSUInteger layers = pipeline && (pipeline.vs[7] >> 18 & 1) && _layered[d.attachment] ? _layerCount : 0;
+		const NSUInteger layers = pipeline && (pipelineVs[7] >> 18 & 1) && _layered[d.attachment] ? _layerCount : 0;
 		NSMutableArray *layerOf = layers ? [NSMutableArray arrayWithCapacity:8] : nil;   // {texture, level} of each attachment, or NSNull
 		for (uint32_t k = 0; layers && k < 8; k++)
 			[layerOf addObject:_layered[k] ? @[ _layered[k], @(_layeredLevel[k]) ] : (id)[NSNull null]];
@@ -4547,7 +4576,7 @@ RDNA4_ANSWER_MISSING
 			// As the PV host: a texture an earlier draw still in flight draws into is read after those draws (a barrier on the card), and the
 			// draw's own target, read as a texture (Core Animation's backdrops), is read from a copy the card makes (the PV host's staged copy);
 			// read in place while drawn, WindowServer's first native frames hung the gfx ring (2026-11-20).
-			RDNA4Draw dd = d;
+			RDNA4Draw &dd = step->d;   // (run once: changed in place)
 			static const BOOL tinyScissor = getenv("RDNA4_TINYSCISSOR") != nullptr;   // (diagnostic) a pixel a draw: what the card's shading costs
 			if (tinyScissor)
 				dd.scissor[2] = dd.scissor[3] = dd.covered[2] = dd.covered[3] = 1;
@@ -4568,8 +4597,8 @@ RDNA4_ANSWER_MISSING
 					return nil;
 			}
 			NSError *why = [target.held sync];
-			for (NSUInteger i = 0; i < reads.count && !why; i++) {
-				RDNA4Held *read = ((RDNA4MTLTexture *)reads[i][2]).held;
+			for (size_t i = 0; i < step->reads.size() && !why; i++) {
+				RDNA4Held *read = step->reads[i].texture.held;
 
 				why = [read sync];
 			}
@@ -4577,8 +4606,8 @@ RDNA4_ANSWER_MISSING
 				return why;
 			BOOL barrier = NO;
 			RDNA4MTLTexture *fresh = nil;   // the target, copied before this draw
-			for (NSArray *r in reads) {
-				RDNA4MTLTexture *t = r[2];
+			for (const DrawRead &r : step->reads) {
+				RDNA4MTLTexture *t = r.texture;
 				if (t != target && [device drawnInFlight:t])
 					barrier = YES;
 				if (t == target) {
@@ -4590,7 +4619,7 @@ RDNA4_ANSWER_MISSING
 					if (!copy)
 						return rdna4Error(@"a draw reading its own target: no copy of it", 0);
 					fresh = target;
-					[copy descriptor:dd.textures[[r[0] intValue]][[r[1] intValue]]];
+					[copy descriptor:dd.textures[r.stage][r.slot]];
 				}
 			}
 			uint64_t ranges[kWrittenRanges][2];
@@ -5057,6 +5086,7 @@ static void eventWait(id event, uint64_t value)
 	NSMutableDictionary *_userDictionary;
 	CFMutableSetRef _holds;   // (hold:) what its encoders bound, kept until it is gone, as each draw's block kept it before
 	os_unfair_lock _holdsLock;   // (encoders of it on several threads)
+	__unsafe_unretained id _holdRecent[64];   // (hold:) what it took last, by pointer: set once taken, so a match is in _holds
 	id<MTLBuffer> _chunk;   // set*Bytes data (stage:)
 	NSUInteger _chunkUsed;
 	_Atomic MTLCommandBufferStatus _status;
@@ -5083,6 +5113,9 @@ static void eventWait(id event, uint64_t value)
 {
 	if (!object)
 		return;
+	const uintptr_t recent = ((uintptr_t)(__bridge const void *)object >> 4) & 63;
+	if (_holdRecent[recent] == object)   // (the same buffers and textures bound draw after draw)
+		return;
 	os_unfair_lock_lock(&_holdsLock);
 	if (!_holds) {
 		CFSetCallBacks callbacks = kCFTypeSetCallBacks;
@@ -5091,6 +5124,7 @@ static void eventWait(id event, uint64_t value)
 		_holds = CFSetCreateMutable(kCFAllocatorDefault, 0, &callbacks);
 	}
 	CFSetAddValue(_holds, (__bridge const void *)object);
+	_holdRecent[recent] = object;
 	os_unfair_lock_unlock(&_holdsLock);
 }
 @synthesize label;
@@ -5161,7 +5195,9 @@ static void eventWait(id event, uint64_t value)
 
 - (id<MTLBuffer>)stage:(const void *)bytes length:(NSUInteger)length offset:(NSUInteger *)offset
 {
-	enum { kChunk = 256 << 10, kAlone = 64 << 10 };
+	// A command buffer's first chunk small (a slab piece, no kext call), the next ones large; neither zeroed: what it hands out it writes.
+	// Each command buffer zeroed a new 256 KiB chunk: OpenMW makes about 4000 a second, 1 GB/s of memset on its render thread (2026-12-02).
+	enum { kFirstChunk = 16 << 10, kChunk = 256 << 10, kAlone = 64 << 10 };
 	// bytes NULL: zeros (Apple's GL-on-Metal renderer sets a program's uniforms so when it has none to give: OpenMW's first frame
 	// crashed in this memcpy, 2026-11-22)
 	if (length > kAlone) {
@@ -5169,8 +5205,9 @@ static void eventWait(id event, uint64_t value)
 		return bytes ? [self.device newBufferWithBytes:bytes length:length options:MTLResourceStorageModeShared]
 		             : [self.device newBufferWithLength:length options:MTLResourceStorageModeShared];
 	}
-	if (!_chunk || _chunkUsed + length > kChunk) {
-		_chunk = [self.device newBufferWithLength:kChunk options:MTLResourceStorageModeShared];
+	if (!_chunk || _chunkUsed + length > _chunk.length) {
+		const NSUInteger size = !_chunk && length <= kFirstChunk ? kFirstChunk : kChunk;
+		_chunk = [[RDNA4MTLBuffer alloc] initWithDevice:(RDNA4MTLDevice *)self.device length:size options:MTLResourceStorageModeShared zeroed:NO];
 		_chunkUsed = 0;
 	}
 	*offset = _chunkUsed;
@@ -6702,6 +6739,8 @@ static void padSlot(uint32_t *page, uint32_t n)
 
 - (uint64_t)spareBuffer
 {
+	if (_spare.gpu)   // (asked for each dispatch: not its T# built each time)
+		return _spare.gpu;
 	uint32_t t[8];
 	[self spareImage:t];   // makes it
 	return _spare.gpu;
