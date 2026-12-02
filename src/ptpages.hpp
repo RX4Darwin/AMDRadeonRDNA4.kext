@@ -99,7 +99,7 @@ public:
 	bool get(const Host &h, uint32_t level, uint64_t key, bool create, Page &out);
 	void markDirty(uint32_t id) { if (id < kMaxPages) dirtyBits[id >> 3] |= static_cast<uint8_t>(1u << (id & 7)); }
 	// The next page whose shadow still has to go to VRAM; false when none. The flag stays set until clean(): a failed sync loses nothing.
-	bool nextDirty(uint32_t &id, uint64_t *&shadowPage, uint64_t &heapOffset) const;
+	bool nextDirty(uint32_t &id, uint64_t *&shadowPage, uint64_t &heapOffset, uint32_t from = 0) const;   // (the first at or after `from`)
 	void clean(uint32_t id) { if (id < kMaxPages) dirtyBits[id >> 3] &= static_cast<uint8_t>(~(1u << (id & 7))); }
 	uint32_t pages() const { return table.pages(); }
 	uint32_t chunksHeld() const { return table.chunksHeld(); }
