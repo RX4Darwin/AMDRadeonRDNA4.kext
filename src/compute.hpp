@@ -389,6 +389,8 @@ public:   // (debug.rdna4_fan's handler)
 	bool mesApiLocked(uint32_t pipe, void *frame, size_t bytes, size_t statusAt, const char *what);
 	void mesHaltLocked(const char *why);
 	void mesCntlHaltLocked();
+	bool mesReloadLocked();
+	bool mesRan { false };          // MES was started this boot (a later start loads its firmware again first)
 	bool     mesKiqUp { false };
 	bool     mesSchedUp { false };
 	uint64_t mesWptr[2] {};         // per MES pipe, dwords, never wraps
@@ -397,6 +399,10 @@ public:   // (debug.rdna4_fan's handler)
 	// VMID the pool pins for MES (mesVmidMask) until MES is halted
 	bool mesUserQueueTestLocked(const void *owner);
 	uint32_t mesVmidMask { 0 };
+	// M4b (debug.rdna4_mes=5/6): clients' gfx IBs on MES gfx queues of their own; 1 = every client but WindowServer and the kext, 2 = and
+	// WindowServer too
+	uint8_t     mesClients { 0 };
+	void mesTlbFlushLocked();
 	static uint32_t vmContextCntl();
 	uint32_t mesSchedulersBefore { 0 };   // RLC_CP_SCHEDULERS before MES's KIQ took it
 	bool     mesSchedulersTaken { false };
@@ -448,19 +454,26 @@ private:
 	static constexpr uint32_t kMesResource1    = 0x8000;                   // 8 KiB
 	static constexpr uint32_t kMesPipeBytes    = 0xa000;
 	static constexpr uint32_t mesArea(uint32_t pipe) { return kMesOffset + (pipe ? 0 : 0x10000); }
-	// M4's test queue (mes.cpp mesUserQueueTestLocked), past both pipes' areas: what the queue's process sees (ring, read and write
-	// pointers, firmware work area, fence page, register shadow: mapped into the test client's VA) and what only MES and the CP see
-	// (MQD, process and gang context)
+	// MES gfx queues (mes.cpp): eight slots past both pipes' areas, up to 10 MiB. Each: what the queue's process sees (ring, read and write
+	// pointers, firmware work area, a fence page, register shadow: mapped into that client's VA with the timeline's stamps after them) and
+	// what only MES and the CP see (MQD, process and gang context). Slot 0 is also M4a's test queue (debug.rdna4_mes=4).
 	static constexpr uint32_t kMesUq           = kMesOffset + 0x20000;
-	static constexpr uint32_t kMesUqRing       = kMesUq;                   // 4 KiB
-	static constexpr uint32_t kMesUqRptr       = kMesUq + 0x1000;          // write pointer at + 0x40
-	static constexpr uint32_t kMesUqCsa        = kMesUq + 0x2000;          // MQD_FWWORKAREA_SIZE 484
-	static constexpr uint32_t kMesUqFence      = kMesUq + 0x3000;
-	static constexpr uint32_t kMesUqShadow     = kMesUq + 0x4000;          // MQD_SHADOW_BASE_SIZE 73728
-	static constexpr uint32_t kMesUqMqd        = kMesUq + 0x16000;         // v12_gfx_mqd
-	static constexpr uint32_t kMesUqProcCtx    = kMesUq + 0x17000;
-	static constexpr uint32_t kMesUqGangCtx    = kMesUq + 0x18000;
-	static constexpr uint32_t kMesUqEnd        = kMesUq + 0x19000;
+	static constexpr uint32_t kMesUqSlots      = 8;
+	static constexpr uint32_t kMesUqStride     = 0x1c000;
+	static constexpr uint32_t kMesUqRingSize   = 0x4000;                   // 128 submissions of at most 29 dwords
+	static constexpr uint32_t kMesUqRing       = 0;
+	static constexpr uint32_t kMesUqRptr       = 0x4000;                   // write pointer at + 0x40
+	static constexpr uint32_t kMesUqCsa        = 0x5000;                   // MQD_FWWORKAREA_SIZE 484
+	static constexpr uint32_t kMesUqFence      = 0x6000;
+	static constexpr uint32_t kMesUqShadow     = 0x7000;                   // MQD_SHADOW_BASE_SIZE 73728
+	static constexpr uint32_t kMesUqMqd        = 0x19000;                  // v12_gfx_mqd; the VA's timeline stamps here instead (8 KiB)
+	static constexpr uint32_t kMesUqProcCtx    = 0x1a000;
+	static constexpr uint32_t kMesUqGangCtx    = 0x1b000;
+	static constexpr uint32_t kMesUqVaBytes    = kMesUqMqd + 0x2000;
+	static constexpr uint32_t mesUqArea(uint32_t slot) { return kMesUq + slot * kMesUqStride; }
+	static_assert(kMesUq + kMesUqSlots * kMesUqStride <= (10u << 20), "the MES queue slots stay below the video engine's pool area");
+	const void *mesSlotOwner[kMesUqSlots] {};   // M4b: whose queue each slot holds
+	Pm4::Queue  mesRing[kMesUqSlots];
 	static constexpr uint32_t kSdmaFenceOffset = kSdmaTestOffset + 0x40;    // FENCE target
 	static constexpr uint32_t kFillOffset     = 16u << 20;            // CONST_FILL target
 	static constexpr uint32_t kFillBytes      = 1u << 20;
@@ -1124,6 +1137,10 @@ private:
 		uint8_t  gfxQueue { 0 };          // debug.rdna4_gfxq1: the gfx queue it submits to while queue 1 is up (1: not WindowServer or the kext)
 		bool     gfxQueueChosen { false };
 		bool     gfxOnQ1 { false };       // its outstanding gfx IBs are on queue 1 (all of them: a client stays on one queue)
+		bool     gfxIsKernel { false };   // the kext's own submissions (kernel_task)
+		int8_t   mesSlot { -1 };          // M4b: its MES gfx queue's slot (-1: none; its IBs go to ring 0 or queue 1)
+		uint64_t mesVa { 0 };             // where that queue's pages are in its VA
+		uint64_t mesWptrDw { 0 };
 		uint64_t *tableShadow { nullptr };
 		Pm4::Queue pm4;
 		bool active { false };
@@ -1384,6 +1401,11 @@ private:
 	bool     gfxHolding() const { return gfxQ1Up && gfxQ0Depth; }
 	uint32_t gfxRing0Depth() const { return gfxClientPending - gfxQ1Pending - gfxHeldCount; }   // (after the clients' retire)
 	IOReturn gfxEmitNow(RtClient &c, uint64_t ibVa, uint32_t dwords, uint32_t value, bool onQ1, const GfxHeld *held);
+	// (mes.cpp, rtLock held) M4b: a client's MES gfx queue in slot `slot` (its pages mapped into its VA, ADD_QUEUE), its removal (REMOVE_QUEUE;
+	// its IBs drained first by the caller), and its doorbell
+	bool mesQueueAddLocked(RtClient &c, uint32_t slot);
+	void mesQueueRemoveLocked(RtClient &c, const char *why);
+	void mesQueueKickLocked(RtClient &c);
 	void     gfxPump();
 	void     gfxPumpArm();
 	static void gfxPumpTick(thread_call_param_t self, thread_call_param_t);

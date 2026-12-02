@@ -826,6 +826,8 @@ void RDNA4Compute::vmUnmap(RtClient &c, uint64_t va, uint64_t bytes, bool deferS
 		GpuVmTable::treeUnmap(tree, va, end);
 		if (!deferSparseSync && !sparseSync(c))
 			RLOG("vmid %u: page-table unmap sync failed", c.vmid);
+		if (!deferSparseSync && c.mesSlot >= 0)
+			mesTlbFlushLocked();   // M4b: MES's VMIDs are not flushed at a pool grab
 		return;
 	}
 	PtCtx ctx { this, &c };
@@ -944,6 +946,8 @@ bool RDNA4Compute::vmContextInit(RtClient &c) {
 bool RDNA4Compute::vmInvalidateOwned(RtClient &c, const char *tag) {
 	if (vmShared != 2)
 		return vmInvalidate(c.vmid, tag);
+	if (c.mesSlot >= 0)
+		mesTlbFlushLocked();
 	bool ok = true;
 	for (uint32_t v = Vmid::kFirst; v <= Vmid::kLast; v++)
 		if (vmPool.ownerOf(v) == reinterpret_cast<uintptr_t>(&c))
@@ -3940,15 +3944,25 @@ IOReturn RDNA4Compute::gfxClientEmit(RtClient &c, uint64_t ibVa, uint32_t dwords
 	if (!c.gfxQueueChosen) {
 		char name[32] = {};
 		proc_selfname(name, sizeof(name));
-		c.gfxQueue = strcmp(name, "WindowServer") && strcmp(name, "kernel_task") ? 1 : 0;
+		c.gfxIsKernel = !strcmp(name, "kernel_task");
+		c.gfxQueue = strcmp(name, "WindowServer") && !c.gfxIsKernel ? 1 : 0;
 		c.gfxQueueChosen = true;
 	}
-	const bool onQ1 = gfxQ1Up && c.gfxQueue == 1 && (c.gfxOnQ1 || !c.gfxOutstanding);
+	// M4b (debug.rdna4_mes=5/6): a gfx queue of its own on MES, taken once nothing of it is outstanding elsewhere (its IBs stay in order)
+	if (mesClients && c.mesSlot < 0 && !c.gfxOutstanding && !c.gfxIsKernel && (c.gfxQueue == 1 || mesClients == 2) && c.shared) {
+		for (uint32_t slot = 1; slot < kMesUqSlots; slot++)   // (slot 0: M4a's test)
+			if (!mesSlotOwner[slot]) {
+				(void)mesQueueAddLocked(c, slot);
+				break;
+			}
+	}
+	const bool onMes = c.mesSlot >= 0;
+	const bool onQ1 = !onMes && gfxQ1Up && c.gfxQueue == 1 && (c.gfxOnQ1 || !c.gfxOutstanding);
 	if (onQ1 && gfxQ1Pending >= kGfxQ1MaxPending)
 		return kIOReturnBusy;
 	const uint32_t value = nextFence(c.gfxFence);
 
-	if (!onQ1 && gfxHolding() && (gfxHeldCount || gfxRing0Depth() >= gfxQ0Depth)) {   // debug.rdna4_gfxq0depth: held, fed in by gfxPump
+	if (!onQ1 && !onMes && gfxHolding() && (gfxHeldCount || gfxRing0Depth() >= gfxQ0Depth)) {   // debug.rdna4_gfxq0depth: held, fed in by gfxPump
 		GfxHeld &h = gfxHeld[(gfxHeldHead + gfxHeldCount) % kMaxGfxOutstanding];
 		const uint64_t now = mach_absolute_time();
 		h = { c.owner, ibVa, tlAsked ? tlAsked : now, tlGot ? tlGot : now, static_cast<uint32_t>(&c - clients), dwords, value,
@@ -3974,27 +3988,38 @@ IOReturn RDNA4Compute::gfxClientEmit(RtClient &c, uint64_t ibVa, uint32_t dwords
 /* (rtLock held) `c`'s IB into ring 0 or queue 1 now with fence `value`: from gfxClientEmit, or from gfxPump for one it held (`held`: who
  * submitted it, for the timeline). The caller does the client's bookkeeping. */
 IOReturn RDNA4Compute::gfxEmitNow(RtClient &c, uint64_t ibVa, uint32_t dwords, uint32_t value, bool onQ1, const GfxHeld *held) {
-	Pm4::Queue &ring = onQ1 ? gfxRing1 : gfxRing;
+	/* M4b: on the client's own MES queue every address is a VA of the client's (the queue runs in the VMID MES gave its process), the
+	 * IB's VMID field is not used, and there is no pool VMID to take. */
+	const bool onMes = c.mesSlot >= 0;
+	Pm4::Queue &ring = onMes ? mesRing[c.mesSlot] : onQ1 ? gfxRing1 : gfxRing;
 	/* The VMID's shader memory state, as the compute path and gfx_v12_0_init_compute_vmid set it (boot already does it for VMIDs 8-15).
 	 * rdna4-vmshared=2: the VMID comes from the pool, bound to this client's tables for this job. */
-	const uint32_t ibVmid = vmidForSubmit(c);
-	if (!ibVmid)
+	const uint32_t ibVmid = onMes ? 0 : vmidForSubmit(c);
+	if (!onMes && !ibVmid)
 		return kIOReturnBusy;
-	const bool pooled = c.shared && vmShared == 2;
-	grbmSelect(0, 0, 0, ibVmid);
-	wr(IpDiscovery::HwGc, ShMemConfig, kShMemConfigDefault);
-	wr(IpDiscovery::HwGc, ShMemBases, kShMemBasesDefault);
-	grbmSelect(0, 0, 0, 0);
+	const bool pooled = !onMes && c.shared && vmShared == 2;
+	if (!onMes) {
+		grbmSelect(0, 0, 0, ibVmid);
+		wr(IpDiscovery::HwGc, ShMemConfig, kShMemConfigDefault);
+		wr(IpDiscovery::HwGc, ShMemBases, kShMemBasesDefault);
+		grbmSelect(0, 0, 0, 0);
+	}
 	uint32_t pkt[8];
 	// The timeline (debug.rdna4_gputimeline): the GPU clock when the CP reaches this submission and once its work is done, into its slot
 	uint32_t slot = 0;
 	const uint32_t ahead = gfxClientPending - (held ? gfxHeldCount + 1 : 0);
 	GpuTimeline::Record *rec = timelineOn ? timeline.beginSubmit(slot) : nullptr;
-	const uint64_t stamps = poolMc(kGfxTimelineOffset + slot * GpuTimeline::kSlotBytes);
+	const uint64_t stamps = onMes ? c.mesVa + kMesUqMqd + slot * GpuTimeline::kSlotBytes
+	                              : poolMc(kGfxTimelineOffset + slot * GpuTimeline::kSlotBytes);
+	const uint64_t fenceAddr = onMes ? c.fenceVa + kGfxFenceSlot : c.gfxFenceMc;
+	uint32_t ib[4];
+	(void)Pm4::indirectBufferGfx(ib, ibVa, dwords, ibVmid);
+	if (onMes)
+		ib[3] |= 1u << 22;   // INHERIT_VMID (pfp's INDIRECT_BUFFER, cp_pm4_table_data_gfx12.json): the queue's VMID, else VMID 0 fetches it (kitty, 2026-12-02)
 	if ((rec && !ring.emit(pkt, Pm4::copyDataTimestamp(pkt, stamps))) ||
 	    !ring.emit(pkt, Pm4::contextControl(pkt, 0x80000000u, 0x80000000u)) ||
-	    !ring.emit(pkt, Pm4::indirectBufferGfx(pkt, ibVa, dwords, ibVmid)) ||
-	    !ring.emit(pkt, Pm4::releaseMem(pkt, c.gfxFenceMc, value))) {
+	    !ring.emit(ib, 4) ||
+	    !ring.emit(pkt, Pm4::releaseMem(pkt, fenceAddr, value))) {
 		timeline.abandon(rec);
 		return kIOReturnNoResources;
 	}
@@ -4010,7 +4035,9 @@ IOReturn RDNA4Compute::gfxEmitNow(RtClient &c, uint64_t ibVa, uint32_t dwords, u
 	}
 	if (rec && !ring.emit(pkt, Pm4::releaseMemTimestamp(pkt, stamps + 8)))
 		timeline.abandon(rec);
-	if (onQ1) {
+	if (onMes) {
+		mesQueueKickLocked(c);
+	} else if (onQ1) {
 		gfxQ1Pending++;
 		gfxQueue1Kick(ring.wptr());
 	} else {
@@ -4034,7 +4061,7 @@ IOReturn RDNA4Compute::gfxEmitNow(RtClient &c, uint64_t ibVa, uint32_t dwords, u
 		rec->dwords = dwords;
 		rec->ahead = static_cast<uint16_t>(ahead);
 		rec->vmid = static_cast<uint8_t>(ibVmid);
-		rec->flags |= (pooled ? GpuTimeline::kPooled : 0) | (onQ1 ? GpuTimeline::kQueue1 : 0);
+		rec->flags |= (pooled ? GpuTimeline::kPooled : 0) | (onQ1 ? GpuTimeline::kQueue1 : 0) | (onMes ? GpuTimeline::kMes : 0);
 	}
 	if (value <= 64 || !(value % 4096))   // the paravirtual host submits one a draw: a line each was hundreds a second
 		RLOG("vmid %u: submitted unprivileged gfx IB VA 0x%llx, %u dwords, gfx fence %u", ibVmid, ibVa, dwords, value);
@@ -4179,6 +4206,13 @@ bool RDNA4Compute::gfxClientWait(RtClient &c, uint32_t fence, uint32_t timeoutMs
 	     kStillMs, why);
 	/* The wait is over for the caller either way. Everything of this client's on the ring is ended with it: its newest fence coming
 	 * through is what says the ring runs again. */
+	if (c.mesSlot >= 0) {
+		/* M4b: its own MES queue, not the ring: MES takes the queue off (preempting what runs on it); what was on it is given up */
+		mesQueueRemoveLocked(c, why);
+		gfxClientPending = gfxClientPending >= c.gfxOutstanding ? gfxClientPending - c.gfxOutstanding : 0;
+		c.gfxOutstanding = 0;
+		return false;
+	}
 	const uint32_t newest = c.gfxOutstanding ? c.gfxFences[c.gfxOutstanding - 1] : fence;
 	if (gfxRingRelease(c.vmid, c.gfxFenceCpu, newest, why))
 		gfxClientRetire(c);
@@ -4548,6 +4582,8 @@ void RDNA4Compute::rtRelease(const void *owner) {
 
 	if (gfxBusy)
 		gfxClientDrain(*c, "client close");   // W12k: before its buffers and page tables go away
+	if (c)
+		mesQueueRemoveLocked(*c, "client close");   // M4b: its MES queue, before its page tables go
 
 	// The jobs on a shared compute queue too, before the buffers they use go (they were waited for after it, and a job still running
 	// wrote memory given to the next owner)
@@ -4727,6 +4763,10 @@ void RDNA4Compute::powerWillSleep() {
 	rtReady = false;
 	powerSleeping = true;
 	resumePending = false;
+	if (mesUp)
+		mesHaltLocked("system sleep");
+	mesRan = false;                 // (the wake loads MES's firmware again and resets its queues)
+	mesWptr[0] = mesWptr[1] = 0;
 	RLOG("power: quiesce begin (runtime not ready)");
 	gcWake(0xfffffffdu);        // P7: lift GFXOFF explicitly first (every GC access below would wake it anyway); a clean log and no sleeping GC under the drain
 	// Calls serialize on rtLock, so no dispatch or SDMA fence can still be

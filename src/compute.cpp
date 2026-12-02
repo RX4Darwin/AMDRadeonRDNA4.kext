@@ -3054,7 +3054,8 @@ int gfxQ0DepthSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *re
 }
 // debug.rdna4_mes (root, docs/mes-plan.md): 1 starts the MES pipes loaded at boot (M1), 2 also brings up MES's KIQ and sends it
 // SET_HW_RESOURCES (M2), 3 also its scheduler pipe's queue, SET_HW_RESOURCES and a status query (M3), 4 also a gfx queue added through MES for a test
-// client, which runs a fence and is removed again (M4a), 0 halts them; reads 1 while they run
+// client, which runs a fence and is removed again (M4a), 5 then every client but WindowServer and the kext gets an MES gfx queue of its own,
+// 6 WindowServer too (M4b), 0 halts them; reads 1 while they run
 namespace {
 int mesSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
 	int on = gTimelineSysctl && gTimelineSysctl->mesUp;
@@ -3067,7 +3068,7 @@ int mesSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
 }
 }
 SYSCTL_PROC(_debug, OID_AUTO, rdna4_mes, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, mesSysctl, "I",
-            "AMDRadeonRDNA4: MES (root): 1 starts the pipes the PSP loaded, 2 also its KIQ with SET_HW_RESOURCES, 3 also its scheduler queue, 4 also a test gfx queue through it, 0 halts (docs/mes-plan.md)");
+            "AMDRadeonRDNA4: MES (root): 1 starts the pipes the PSP loaded, 2 also its KIQ with SET_HW_RESOURCES, 3 also its scheduler queue, 4 also a test gfx queue through it, 5/6 clients on MES queues, 0 halts (docs/mes-plan.md)");
 
 SYSCTL_PROC(_debug, OID_AUTO, rdna4_gfxq0depth, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, gfxQ0DepthSysctl, "I",
             "AMDRadeonRDNA4: with gfx queue 1 up, the IBs ring 0 is kept to (root; 0 = not kept)");
@@ -4471,6 +4472,26 @@ bool RDNA4Compute::stageKernel() {
 	return !bad && sentinel;
 }
 
+// (rtLock held, MES halted) MES's four images (both pipes' code and data) into the TMR again through the PSP, as stageGfx loaded them
+bool RDNA4Compute::mesReloadLocked() {
+	const AmdFw::GfxBlobs blobs { FW_BLOB(sdma), FW_BLOB(pfp), FW_BLOB(me), FW_BLOB(mec), FW_BLOB(mes), FW_BLOB(imu), FW_BLOB(rlc) };
+	AmdFw::GfxImage img[AmdFw::kMaxGfxImages];
+	const uint32_t n = AmdFw::buildGfxImages(blobs, img, AmdFw::kMaxGfxImages, nullptr);
+	uint32_t loaded = 0;
+
+	for (uint32_t i = 0; i < n; i++) {
+		if (strncmp(img[i].name, "CP_MES", 6))
+			continue;
+		Psp::Response resp;
+		const Psp::Result r = psp.loadIpFw(img[i].payload, img[i].pspType, resp);
+		CLOG("mes: LOAD_IP_FW %s again: %s (0x%x)", img[i].name, r.what, r.value);
+		if (!r.ok)
+			return false;
+		loaded++;
+	}
+	return loaded == 4;
+}
+
 /*
  * debug.rdna4_mes (docs/mes-plan.md step M1): the two MES pipes, whose firmware the PSP loads at every boot (CP_MES, CP_MES1: amdfw.cpp),
  * started as mes_v12_0_enable(true) does with PSP loading: per pipe (me 3) a reset, the program counter's start from the firmware header
@@ -4482,12 +4503,12 @@ int RDNA4Compute::mesStart(int mode) {
 	constexpr uint32_t kPipeReset0 = 1u << 16, kPipeActive0 = 1u << 26;
 	const AmdFw::Blob mes = FW_BLOB(mes);
 
-	if (mode < 0 || mode > 4)
+	if (mode < 0 || mode > 6)
 		return EINVAL;
 	if (!rtLock || !poolCpu || !mes.data || mes.size < 64)
 		return ENODEV;
-	if (mode == 4 && vmShared != 2)
-		return ENOTSUP;   // (the test queue's VMID is pinned in the VMID pool)
+	if (mode >= 4 && vmShared != 2)
+		return ENOTSUP;   // (MES's VMIDs are pinned in the VMID pool)
 
 	// M4: the test queue's process, a kext-owned client with its own page table, opened once MES runs (below)
 	static char uqOwner;
@@ -4531,6 +4552,14 @@ int RDNA4Compute::mesStart(int mode) {
 	uint32_t pc[2][5] = {};
 	for (uint32_t attempt = 1; attempt <= 2; attempt++) {
 		mesCntlHaltLocked();
+		// A start after an earlier one this boot: MES's data memory still holds that run's state, and its KIQ then never answered
+		// (2026-12-02). amdgpu never restarts MES without the PSP loading it again (resume, reset): so here too.
+		if (mesRan && !mesReloadLocked()) {
+			mesHaltLocked("its firmware did not load again");
+			IOLockUnlock(rtLock);
+			return EIO;
+		}
+		mesRan = true;
 		const uint32_t before = rdGc(CpMesCntl);
 
 		for (uint32_t pipe = 0; pipe < 2; pipe++) {
@@ -4559,37 +4588,49 @@ int RDNA4Compute::mesStart(int mode) {
 			break;
 	}
 
-	// M4: the test client opened (rtOpen takes rtLock: let go for it) and a VMID pinned for MES (the pool never grants it while pinned),
-	// flushed, named in the scheduler's SET_HW_RESOURCES
-	if (mode == 4) {
+	// M4: the test client opened (rtOpen takes rtLock: let go for it) and VMIDs pinned for MES (the pool never grants them while pinned:
+	// one for M4a's test, three for M4b's clients), flushed, given the shader memory state the kext gives its own (gfxEmitNow), named in
+	// the scheduler's SET_HW_RESOURCES
+	if (mode >= 4) {
 		IOLockUnlock(rtLock);
 		releaseOwner.on = rtOpen(&uqOwner) == kIOReturnSuccess;
 		IOLockLock(rtLock);
 
 		RtClient *c = releaseOwner.on && mesUp ? clientFor(&uqOwner) : nullptr;
-		Vmid::Grant g;
-		const uintptr_t pinOwner = reinterpret_cast<uintptr_t>(&mesVmidMask);
-		if (!c || vmPool.pin(pinOwner, c->rootPhys, 0, g) != Vmid::Result::Ok || !vmInvalidate(g.vmid, "mes: pinned for MES")) {
-			uint32_t v = 0;
-			(void)vmPool.forget(pinOwner, true, v);
-			mesHaltLocked("no VMID could be pinned for it");
+		const uint32_t want = mode == 4 ? 1 : 3;
+		for (uint32_t i = 0; c && i < want; i++) {
+			Vmid::Grant g;
+			const uintptr_t pinOwner = reinterpret_cast<uintptr_t>(&mesVmidMask) + i;
+			if (vmPool.pin(pinOwner, c->rootPhys, 0, g) != Vmid::Result::Ok || !vmInvalidate(g.vmid, "mes: pinned for MES"))
+				break;
+			(void)vmPool.flushComplete(pinOwner, g.vmid, g.flushSeq);
+			mesVmidMask |= 1u << g.vmid;
+			grbmSelect(0, 0, 0, g.vmid);
+			wr(IpDiscovery::HwGc, ShMemConfig, kShMemConfigDefault);
+			wr(IpDiscovery::HwGc, ShMemBases, kShMemBasesDefault);
+			grbmSelect(0, 0, 0, 0);
+		}
+		if (__builtin_popcount(mesVmidMask) != static_cast<int>(want)) {
+			mesHaltLocked("its VMIDs could not be pinned");
 			IOLockUnlock(rtLock);
 			return EBUSY;
 		}
-		(void)vmPool.flushComplete(pinOwner, g.vmid, g.flushSeq);
-		mesVmidMask = 1u << g.vmid;
+		CLOG("mes: VMIDs pinned for MES: mask 0x%04x", mesVmidMask);
 	}
 
 	const bool kiq = mode < 2 || mesKiqStartLocked();
 	const bool sched = mode < 3 || (kiq && mesSchedStartLocked());
 	const bool uq = mode < 4 || (sched && mesUserQueueTestLocked(&uqOwner));
+	if (mode >= 5 && uq)
+		mesClients = static_cast<uint8_t>(mode - 4);   // M4b: clients' gfx IBs onto MES queues of their own from their next one
 	uint32_t scratch = 0;
 	const bool ring0 = gfxRing0Answers(scratch), compute = queueWriteTest("mes: compute queue beside MES");
 
 	const char *what = "pipes only";
 	if (mode >= 2)
 		what = !kiq ? "its KIQ did NOT answer" : mode == 2 ? "its KIQ took SET_HW_RESOURCES" : !sched ? "its scheduler did NOT come up" :
-		       mode == 3 ? "its scheduler answered its status query" : uq ? "a gfx queue it mapped ran a fence" : "its gfx queue did NOT run";
+		       mode == 3 ? "its scheduler answered its status query" : !uq ? "its gfx queue did NOT run" :
+		       mode == 4 ? "a gfx queue it mapped ran a fence" : mode == 5 ? "clients but WindowServer get MES gfx queues" : "every client gets an MES gfx queue";
 	CLOG("mes: %s: ring 0 %s, compute queue %s", what, ring0 ? "runs" : "did NOT run", compute ? "answers" : "did NOT answer");
 
 	const bool ok = kiq && sched && uq && ring0 && compute;
