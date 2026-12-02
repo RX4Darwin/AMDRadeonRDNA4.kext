@@ -1822,7 +1822,7 @@ void RDNA4Compute::gfxOffTick(thread_call_param_t self, thread_call_param_t) {
 	uint64_t idle = 0;
 	absolutetime_to_nanoseconds(mach_absolute_time() - c->gcLastUse, &idle);
 	if (c->gcState == kGcOn && c->gcBusy == 0 && idle >= 100000000ull && !c->powerSleeping && !c->shutdownQuiesced &&
-	    !c->bringupRunning && c->gfxOffLate < kGfxOffLateMax && c->rtLock && IOLockTryLock(c->rtLock)) {
+	    !c->bringupRunning && c->gfxOffLate < kGfxOffLateMax && !c->gfxQ1Up && !c->mesUp && c->rtLock && IOLockTryLock(c->rtLock)) {
 		if (c->gcState == kGcOn)
 			c->gfxOffAllow();
 		IOLockUnlock(c->rtLock);
@@ -2978,6 +2978,199 @@ SYSCTL_PROC(_debug, OID_AUTO, rdna4_pmsurvey, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG
             "AMDRadeonRDNA4: read to log the GC power survey (GRBM, CP, RLC, gating, HQDs, SMU)");
 }
 
+// debug.rdna4_gputimeline: 1 turns the timeline of gfx submissions and rtLock waits on (root), 0 off; debug.rdna4_gputimeline_read hands out
+// what it recorded since the last read (root; GpuTimeline::Header, then the records; tools/rig/gpu-timeline.py decodes it).
+namespace {
+RDNA4Compute *gTimelineSysctl;
+
+int timelineOnSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
+	int on = gTimelineSysctl && gTimelineSysctl->timelineOn;
+	const int err = sysctl_handle_int(oidp, &on, 0, req);
+	if (err || !req->newptr)
+		return err;
+	if (!rdna4Root())
+		return EPERM;
+	return gTimelineSysctl ? gTimelineSysctl->timelineSet(on != 0) : ENODEV;
+}
+
+int timelineReadSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+	constexpr size_t kBytes = sizeof(GpuTimeline::Header) + sizeof(GpuTimeline::Record) * RDNA4Compute::kTimelineRecords;
+
+	if (!rdna4Root())
+		return EPERM;
+	if (!gTimelineSysctl)
+		return ENODEV;
+	if (req->oldptr == USER_ADDR_NULL) {   // sysctl(8) asks the size first: nothing is drained for that
+		req->oldidx = kBytes;
+		return 0;
+	}
+
+	auto *buffer = static_cast<uint8_t *>(IOMalloc(kBytes));
+	if (!buffer)
+		return ENOMEM;
+
+	auto *header = reinterpret_cast<GpuTimeline::Header *>(buffer);
+	auto *records = reinterpret_cast<GpuTimeline::Record *>(buffer + sizeof(GpuTimeline::Header));
+	const size_t room = (req->oldlen > sizeof(GpuTimeline::Header) ? req->oldlen - sizeof(GpuTimeline::Header) : 0) / sizeof(GpuTimeline::Record);
+	uint64_t dropped = 0;
+	const size_t n = gTimelineSysctl->timelineRead(records, room < RDNA4Compute::kTimelineRecords ? room : RDNA4Compute::kTimelineRecords, dropped);
+	mach_timebase_info_data_t timebase {};
+	clock_timebase_info(&timebase);
+	*header = { GpuTimeline::kMagic, 1, sizeof(GpuTimeline::Record), static_cast<uint32_t>(n), dropped, timebase.numer, timebase.denom,
+	            GpuTimeline::kGpuHz, RDNA4Compute::kTimelineRecords };
+	const int err = SYSCTL_OUT(req, buffer, sizeof(GpuTimeline::Header) + n * sizeof(GpuTimeline::Record));
+	IOFree(buffer, kBytes);
+
+	return err;
+}
+}
+
+SYSCTL_PROC(_debug, OID_AUTO, rdna4_gputimeline, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, timelineOnSysctl, "I",
+            "AMDRadeonRDNA4: 1 records a timeline of the gfx submissions and of the runtime lock's long waits and holds (root to change)");
+SYSCTL_PROC(_debug, OID_AUTO, rdna4_gputimeline_read, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, timelineReadSysctl, "S",
+            "AMDRadeonRDNA4: the timeline's records since the last read (root; tools/rig/gpu-timeline.py)");
+
+// debug.rdna4_gfxq1 (gfxring.cpp gfxQueue1Test, root): 1 maps gfx queue 1 and tests it beside ring 0, 2 the same and unmaps it after, 3 like
+// 1 writing CP_GFX_HQD_MAPPED too, 0 unmaps it; reads 1 while it is up
+namespace {
+int gfxQ1Sysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
+	int mode = gTimelineSysctl && gTimelineSysctl->gfxQueue1Up();
+	const int err = sysctl_handle_int(oidp, &mode, 0, req);
+	if (err || !req->newptr)
+		return err;
+	if (!rdna4Root())
+		return EPERM;
+	return gTimelineSysctl ? gTimelineSysctl->gfxQueue1Test(mode) : ENODEV;
+}
+}
+SYSCTL_PROC(_debug, OID_AUTO, rdna4_gfxq1, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, gfxQ1Sysctl, "I",
+            "AMDRadeonRDNA4: gfx queue 1 beside ring 0 (root): 1 map and test, 2 test and unmap, 3 like 1 with MAPPED, 0 unmap");
+
+// debug.rdna4_gfxq0depth (root): with gfx queue 1 up, ring 0 kept to that many IBs (1 to 16), the rest held in the kext; 0 = not kept
+namespace {
+int gfxQ0DepthSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
+	int depth = gTimelineSysctl ? static_cast<int>(gTimelineSysctl->gfxQ0DepthNow()) : 0;
+	const int err = sysctl_handle_int(oidp, &depth, 0, req);
+	if (err || !req->newptr)
+		return err;
+	if (!rdna4Root())
+		return EPERM;
+	return gTimelineSysctl ? gTimelineSysctl->gfxQ0DepthSet(depth) : ENODEV;
+}
+}
+// debug.rdna4_mes (root, docs/mes-plan.md): 1 starts the MES pipes loaded at boot (M1), 2 also brings up MES's KIQ and sends it
+// SET_HW_RESOURCES (M2), 3 also its scheduler pipe's queue, SET_HW_RESOURCES and a status query (M3), 4 also a gfx queue added through MES for a test
+// client, which runs a fence and is removed again (M4a), 5 then every client but WindowServer and the kext gets an MES gfx queue of its own,
+// 6 WindowServer too (M4b), 0 halts them; reads 1 while they run
+namespace {
+int mesSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
+	int on = gTimelineSysctl && gTimelineSysctl->mesUp;
+	const int err = sysctl_handle_int(oidp, &on, 0, req);
+	if (err || !req->newptr)
+		return err;
+	if (!rdna4Root())
+		return EPERM;
+	return gTimelineSysctl ? gTimelineSysctl->mesStart(on) : ENODEV;
+}
+}
+SYSCTL_PROC(_debug, OID_AUTO, rdna4_mes, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, mesSysctl, "I",
+            "AMDRadeonRDNA4: MES (root): 1 starts the pipes the PSP loaded, 2 also its KIQ with SET_HW_RESOURCES, 3 also its scheduler queue, 4 also a test gfx queue through it, 5/6 clients on MES queues, 0 halts (docs/mes-plan.md)");
+
+// debug.rdna4_mesprio (root, M4c): the MES priority level (0 low .. 4 realtime; 1 normal, the default) of the gfx queues M4b gives
+// clients other than WindowServer, from the next one added (WindowServer's stays normal)
+namespace {
+int mesPrioSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
+	int prio = gTimelineSysctl ? gTimelineSysctl->mesAppPriority : 1;
+	const int err = sysctl_handle_int(oidp, &prio, 0, req);
+	if (err || !req->newptr)
+		return err;
+	if (!rdna4Root())
+		return EPERM;
+	if (prio < 0 || prio > 4)
+		return EINVAL;
+	if (gTimelineSysctl)
+		gTimelineSysctl->mesAppPriority = static_cast<uint8_t>(prio);
+	return 0;
+}
+}
+SYSCTL_PROC(_debug, OID_AUTO, rdna4_mesprio, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, mesPrioSysctl, "I",
+            "AMDRadeonRDNA4: MES priority of clients' gfx queues other than WindowServer's (root; 0-4, 1 normal)");
+// debug.rdna4_mesquantum (root, M4c): CP_GFX_HQD_QUANTUM's DURATION for the clients' MES gfx queues added from now (0: no quantum; 10 the
+// default)
+namespace {
+int mesQuantumSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
+	int q = gTimelineSysctl ? gTimelineSysctl->mesQuantum : 10;
+	const int err = sysctl_handle_int(oidp, &q, 0, req);
+	if (err || !req->newptr)
+		return err;
+	if (!rdna4Root())
+		return EPERM;
+	if (q < 0 || q > 255)
+		return EINVAL;
+	if (gTimelineSysctl)
+		gTimelineSysctl->mesQuantum = static_cast<uint8_t>(q);
+	return 0;
+}
+}
+// debug.rdna4_messhadow (root, M4c): 1 gives the clients' MES gfx queues added from now a register shadow (what preemption saves to)
+namespace {
+int mesShadowSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
+	int on = gTimelineSysctl ? gTimelineSysctl->mesShadow : 0;
+	const int err = sysctl_handle_int(oidp, &on, 0, req);
+	if (err || !req->newptr)
+		return err;
+	if (!rdna4Root())
+		return EPERM;
+	if (gTimelineSysctl)
+		gTimelineSysctl->mesShadow = on ? 1 : 0;
+	return 0;
+}
+}
+SYSCTL_PROC(_debug, OID_AUTO, rdna4_messhadow, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, mesShadowSysctl, "I",
+            "AMDRadeonRDNA4: register shadow for clients' MES gfx queues (root; 0 off, 1 on)");
+
+// debug.rdna4_mesdepth (root, M4c): WindowServer's MES gfx queue kept to this many IBs (0: not kept), the rest held in the kext
+namespace {
+int mesDepthSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
+	int d = gTimelineSysctl ? gTimelineSysctl->mesDepth : 0;
+	const int err = sysctl_handle_int(oidp, &d, 0, req);
+	if (err || !req->newptr)
+		return err;
+	if (!rdna4Root())
+		return EPERM;
+	if (d < 0 || d > 64)
+		return EINVAL;
+	if (gTimelineSysctl)
+		gTimelineSysctl->mesDepthSet(static_cast<uint8_t>(d));
+	return 0;
+}
+}
+SYSCTL_PROC(_debug, OID_AUTO, rdna4_mesdepth, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, mesDepthSysctl, "I",
+            "AMDRadeonRDNA4: IBs WindowServer's MES gfx queue is kept to (root; 0 = not kept)");
+
+SYSCTL_PROC(_debug, OID_AUTO, rdna4_mesquantum, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, mesQuantumSysctl, "I",
+            "AMDRadeonRDNA4: quantum duration of clients' MES gfx queues (root; 0 off, 10 default)");
+
+SYSCTL_PROC(_debug, OID_AUTO, rdna4_gfxq0depth, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, gfxQ0DepthSysctl, "I",
+            "AMDRadeonRDNA4: with gfx queue 1 up, the IBs ring 0 is kept to (root; 0 = not kept)");
+
+void RDNA4Compute::registerTimelineSysctl() {
+	static bool done;
+	if (!done) {
+		done = true;
+		gTimelineSysctl = this;
+		sysctl_register_oid(&sysctl__debug_rdna4_gputimeline);
+		sysctl_register_oid(&sysctl__debug_rdna4_gputimeline_read);
+		sysctl_register_oid(&sysctl__debug_rdna4_gfxq1);
+		sysctl_register_oid(&sysctl__debug_rdna4_gfxq0depth);
+		sysctl_register_oid(&sysctl__debug_rdna4_mes);
+		sysctl_register_oid(&sysctl__debug_rdna4_mesprio);
+		sysctl_register_oid(&sysctl__debug_rdna4_mesquantum);
+		sysctl_register_oid(&sysctl__debug_rdna4_mesdepth);
+		sysctl_register_oid(&sysctl__debug_rdna4_messhadow);
+	}
+}
+
 void RDNA4Compute::registerFanSysctl() {
 	static bool done;
 	if (!done) {
@@ -3418,7 +3611,103 @@ bool RDNA4Compute::stageSdma() {
 	put("FillBadDwords", bad);
 	put("FillGuardsIntact", guards);
 	publish();
+
+	uint32_t presentAsync = 0;
+	sdma1Up = !bad && guards && PE_parse_boot_argn("rdna4-presentasync", &presentAsync, sizeof(presentAsync)) && presentAsync && sdma1Start();
+
 	return !bad && guards;
+}
+
+/* rdna4-presentasync=1 (docs/gpu-parallel-plan.md): SDMA1 queue 0 for the presents' copies, so they leave the gfx ring and a copy waiting on the
+ * engine for its frame does not hold up the runtime's own DMA on SDMA0. Its MCU was unhalted with SDMA0's (sdmaStartMcus). */
+bool RDNA4Compute::sdma1Start() {
+	const uint32_t status = rdGc(sdma(1, SdmaStatusReg));
+
+	if (status == kBad || !(status & kSdmaUcodeInitDone)) {
+		CLOG("sdma1: status 0x%08x (ucode init NOT done): presents keep their copies in the gfx ring", status);
+		return false;
+	}
+
+	// As SDMA0's (stageSdma, P7): after a wake without a power loss the engine keeps its 64-bit pointers, which only grow
+	uint64_t startPtr = 0;
+	if (resumePending) {
+		const uint32_t rl = rdGc(sdma(1, SdmaQ0RbRptr)), rh = rdGc(sdma(1, SdmaQ0RbRptrHi));
+		const uint32_t wl = rdGc(sdma(1, SdmaQ0RbWptr)), wh = rdGc(sdma(1, SdmaQ0RbWptrHi));
+		if (rl != kBad && rh != kBad && wl != kBad && wh != kBad) {
+			const uint64_t rp = (static_cast<uint64_t>(rh) << 32) | rl, wp = (static_cast<uint64_t>(wh) << 32) | wl;
+			startPtr = (rp > wp ? rp : wp) & ~3ull;
+		}
+	}
+
+	if (!sdma1Ring.init(poolDw(kSdma1RingOffset), poolMc(kSdma1RingOffset), kSdma1RingSize, startPtr))
+		return false;
+
+	*poolDw(kSdma1RptrOffset) = static_cast<uint32_t>(startPtr);
+	*poolDw(kSdma1RptrOffset + 4) = static_cast<uint32_t>(startPtr >> 32);
+	*poolDw(kSdma1TestOffset) = 0xCAFEDEAD;
+	*poolDw(kSdma1FenceOffset) = sdma1Seq;   // (after a wake: the copies before it count as done)
+	*poolDw(kSdma1WptrOffset) = static_cast<uint32_t>(startPtr);
+	*poolDw(kSdma1WptrOffset + 4) = static_cast<uint32_t>(startPtr >> 32);
+	flushHdp();
+	sdma1QueueInit(startPtr);
+
+	uint32_t pkt[8];
+	sdma1Ring.emit(pkt, Sdma::writeDword(pkt, poolMc(kSdma1TestOffset), 0xDEADBEEF));
+	sdma1Kick(sdma1Ring.wptr());
+
+	bool landed = false;
+	for (uint32_t ms = 0; ms < 200 && !landed; ms++) {
+		landed = *poolDw(kSdma1TestOffset) == 0xDEADBEEF;
+		if (!landed)
+			IOSleep(1);
+	}
+
+	CLOG("sdma1: queue 0 for the presents' copies (rdna4-presentasync=1), from 0x%llx: WRITE_LINEAR %s", static_cast<unsigned long long>(startPtr),
+	     landed ? "landed" : "did NOT land: presents keep their copies in the gfx ring");
+
+	return landed;
+}
+
+// sdmaQueueInit's sequence for SDMA1, without a doorbell: the RB_WPTR registers kick it (sdma1Kick).
+void RDNA4Compute::sdma1QueueInit(uint64_t startPtr) {
+	const uint64_t ring = poolMc(kSdma1RingOffset), wpoll = poolMc(kSdma1WptrOffset), rwb = poolMc(kSdma1RptrOffset);
+	uint32_t rb = rdGc(sdma(1, SdmaQ0RbCntl));
+
+	rb = (rb & ~(kSdmaRbSizeMask | kSdmaRbEnable)) | (sdma1Ring.sizeLog2Dwords() << kSdmaRbSizeShift) | kSdmaRbPriv;
+	wr(IpDiscovery::HwGc, sdma(1, SdmaQ0RbCntl), rb);
+	wr(IpDiscovery::HwGc, sdma(1, SdmaQ0RbRptr), static_cast<uint32_t>(startPtr));
+	wr(IpDiscovery::HwGc, sdma(1, SdmaQ0RbRptrHi), static_cast<uint32_t>(startPtr >> 32));
+	wr(IpDiscovery::HwGc, sdma(1, SdmaQ0RbWptr), static_cast<uint32_t>(startPtr));
+	wr(IpDiscovery::HwGc, sdma(1, SdmaQ0RbWptrHi), static_cast<uint32_t>(startPtr >> 32));
+	wr(IpDiscovery::HwGc, sdma(1, SdmaQ0WptrPollLo), static_cast<uint32_t>(wpoll));
+	wr(IpDiscovery::HwGc, sdma(1, SdmaQ0WptrPollHi), static_cast<uint32_t>(wpoll >> 32));
+	wr(IpDiscovery::HwGc, sdma(1, SdmaQ0RptrAddrHi), static_cast<uint32_t>(rwb >> 32));
+	wr(IpDiscovery::HwGc, sdma(1, SdmaQ0RptrAddrLo), static_cast<uint32_t>(rwb) & ~3u);
+
+	rb = (rb | kSdmaRbRptrWriteback | kSdmaRbMcuWptrPoll) & ~kSdmaRbWptrPoll;
+	wr(IpDiscovery::HwGc, sdma(1, SdmaQ0RbBase), static_cast<uint32_t>(ring >> 8));
+	wr(IpDiscovery::HwGc, sdma(1, SdmaQ0RbBaseHi), static_cast<uint32_t>(ring >> 40));
+	wr(IpDiscovery::HwGc, sdma(1, SdmaQ0MinorPtrUpd), 1);
+	wr(IpDiscovery::HwGc, sdma(1, SdmaQ0RbWptr), static_cast<uint32_t>(startPtr));
+	wr(IpDiscovery::HwGc, sdma(1, SdmaQ0RbWptrHi), static_cast<uint32_t>(startPtr >> 32));
+	wr(IpDiscovery::HwGc, sdma(1, SdmaQ0Doorbell), rdGc(sdma(1, SdmaQ0Doorbell)) & ~kSdmaDoorbellEnable);
+	wr(IpDiscovery::HwGc, sdma(1, SdmaQ0MinorPtrUpd), 0);
+
+	wr(IpDiscovery::HwGc, sdma(1, SdmaWatchdogCntl), (rdGc(sdma(1, SdmaWatchdogCntl)) & ~kSdmaWatchdogHangMask) | 1);
+	wr(IpDiscovery::HwGc, sdma(1, SdmaUtcl1Cntl),
+	   (rdGc(sdma(1, SdmaUtcl1Cntl)) & ~(kSdmaUtcl1RespMask | kSdmaUtcl1RedoMask)) | (3u << 9) | 9);
+	wr(IpDiscovery::HwGc, sdma(1, SdmaUtcl1Page), (rdGc(sdma(1, SdmaUtcl1Page)) & kSdmaUtcl1PagePolicyKeep) | kSdmaUtcl1PagePolicy);
+	wr(IpDiscovery::HwGc, sdma(1, SdmaMcuCntl), rdGc(sdma(1, SdmaMcuCntl)) & ~(kSdmaMcuHalt | kSdmaMcuReset));
+
+	wr(IpDiscovery::HwGc, sdma(1, SdmaQ0RbCntl), rb | kSdmaRbEnable);
+}
+
+void RDNA4Compute::sdma1Kick(uint64_t wptrBytes) {
+	*poolDw(kSdma1WptrOffset) = static_cast<uint32_t>(wptrBytes);
+	*poolDw(kSdma1WptrOffset + 4) = static_cast<uint32_t>(wptrBytes >> 32);
+	flushHdp();
+	wr(IpDiscovery::HwGc, sdma(1, SdmaQ0RbWptr), static_cast<uint32_t>(wptrBytes));
+	wr(IpDiscovery::HwGc, sdma(1, SdmaQ0RbWptrHi), static_cast<uint32_t>(wptrBytes >> 32));
 }
 
 // ---------------------------------------------------------------------------
@@ -4266,4 +4555,174 @@ bool RDNA4Compute::stageKernel() {
 		     *poolDw(kVaddC + 4 * (kVaddItems - 1)), ns / 1000, sentinel ? "intact" : "OVERWRITTEN");
 	publish();
 	return !bad && sentinel;
+}
+
+// (rtLock held, MES halted) MES's four images (both pipes' code and data) into the TMR again through the PSP, as stageGfx loaded them
+bool RDNA4Compute::mesReloadLocked() {
+	const AmdFw::GfxBlobs blobs { FW_BLOB(sdma), FW_BLOB(pfp), FW_BLOB(me), FW_BLOB(mec), FW_BLOB(mes), FW_BLOB(imu), FW_BLOB(rlc) };
+	AmdFw::GfxImage img[AmdFw::kMaxGfxImages];
+	const uint32_t n = AmdFw::buildGfxImages(blobs, img, AmdFw::kMaxGfxImages, nullptr);
+	uint32_t loaded = 0;
+
+	for (uint32_t i = 0; i < n; i++) {
+		if (strncmp(img[i].name, "CP_MES", 6))
+			continue;
+		Psp::Response resp;
+		const Psp::Result r = psp.loadIpFw(img[i].payload, img[i].pspType, resp);
+		CLOG("mes: LOAD_IP_FW %s again: %s (0x%x)", img[i].name, r.what, r.value);
+		if (!r.ok)
+			return false;
+		loaded++;
+	}
+	return loaded == 4;
+}
+
+/*
+ * debug.rdna4_mes (docs/mes-plan.md step M1): the two MES pipes, whose firmware the PSP loads at every boot (CP_MES, CP_MES1: amdfw.cpp),
+ * started as mes_v12_0_enable(true) does with PSP loading: per pipe (me 3) a reset, the program counter's start from the firmware header
+ * (mes_uc_start_addr, bytes 56/60 of mes_firmware_header_v1_0), then the active bits. Nothing else: no queue, no SET_HW_RESOURCES. Then
+ * whether each pipe runs (its instruction pointer, five times 2 ms apart), and whether ring 0 and the boot compute queue still answer;
+ * halted again (as mes_v12_0_enable(false)) if either does not. GFXOFF is held off while it runs.
+ */
+int RDNA4Compute::mesStart(int mode) {
+	constexpr uint32_t kPipeReset0 = 1u << 16, kPipeActive0 = 1u << 26;
+	const AmdFw::Blob mes = FW_BLOB(mes);
+
+	if (mode < 0 || mode > 6)
+		return EINVAL;
+	if (!rtLock || !poolCpu || !mes.data || mes.size < 64)
+		return ENODEV;
+	if (mode >= 4 && vmShared != 2)
+		return ENOTSUP;   // (MES's VMIDs are pinned in the VMID pool)
+
+	// M4: the test queue's process, a kext-owned client with its own page table, opened once MES runs (below)
+	static char uqOwner;
+	struct ReleaseOwner {
+		RDNA4Compute *self; bool on;
+		~ReleaseOwner() { if (on) self->rtRelease(&uqOwner); }
+	} releaseOwner { this, false };
+
+	auto le32 = [&](uint32_t off) {
+		uint32_t v = 0;
+		memcpy(&v, mes.data + off, sizeof(v));
+		return v;
+	};
+	const uint64_t start = static_cast<uint64_t>(le32(60)) << 32 | le32(56);
+
+	IOLockLock(rtLock);
+	(void)gcEnsureAwake(0xfffffff6u);
+
+	if (mode == 0) {
+		mesHaltLocked("asked for");
+		IOLockUnlock(rtLock);
+		return 0;
+	}
+
+	if (mesUp || gfxWedged || bringupRunning || powerSleeping) {
+		IOLockUnlock(rtLock);
+		return EBUSY;
+	}
+
+	// M2: the RLC told MES's KIQ is pipe 1 of MES (mes_v12_0_kiq_setting), before MES runs
+	if (mode >= 2) {
+		mesSchedulersBefore = rdGc(RlcCpSchedulers);
+		mesSchedulersTaken = true;
+		wr(IpDiscovery::HwGc, RlcCpSchedulers, (mesSchedulersBefore & 0xffffff00u) | (3u << 5) | (1u << 3) | 0x80);
+	}
+
+	// Started from a clean halt (mes_v12_0_enable(false): pipes reset, instruction cache invalidated), never from the bare HALT the
+	// kext leaves at bring-up: from that, the pipes never ran on four boots of 2026-12-02 (pointers at 0/1, firmware version 0; all with
+	// mode 4, whose code before this point is the same as mode 3's: why those boots and not M1-M3's is not known), while a start after
+	// the halt in the same boot ran, and the first boot with this order passed. Once more if the pipes still do not run.
+	uint32_t pc[2][5] = {};
+	for (uint32_t attempt = 1; attempt <= 2; attempt++) {
+		mesCntlHaltLocked();
+		// A start after an earlier one this boot: MES's data memory still holds that run's state, and its KIQ then never answered
+		// (2026-12-02). amdgpu never restarts MES without the PSP loading it again (resume, reset): so here too.
+		if (mesRan && !mesReloadLocked()) {
+			mesHaltLocked("its firmware did not load again");
+			IOLockUnlock(rtLock);
+			return EIO;
+		}
+		mesRan = true;
+		const uint32_t before = rdGc(CpMesCntl);
+
+		for (uint32_t pipe = 0; pipe < 2; pipe++) {
+			grbmSelect(3, pipe, 0, 0);
+			wr(IpDiscovery::HwGc, CpMesCntl, rdGc(CpMesCntl) | kPipeReset0 << pipe);
+			wr(IpDiscovery::HwGc, CpMesPrgrmCntrStart, static_cast<uint32_t>(start >> 2));
+			wr(IpDiscovery::HwGc, CpMesPrgrmCntrStartHi, static_cast<uint32_t>(start >> 34));
+			wr(IpDiscovery::HwGc, CpMesCntl, kPipeActive0 | (pipe ? kPipeActive0 << 1 : 0));   // (unhalted, pipes 0..n active)
+		}
+		grbmSelect(0, 0, 0, 0);
+		IODelay(500);
+		mesUp = true;
+
+		for (uint32_t i = 0; i < 5; i++) {
+			for (uint32_t pipe = 0; pipe < 2; pipe++) {
+				grbmSelect(3, pipe, 0, 0);
+				pc[pipe][i] = rdGc(CpMesInstrPntr);
+			}
+			grbmSelect(0, 0, 0, 0);
+			IODelay(2000);
+		}
+		CLOG("mes: started from 0x%llx (attempt %u, CP_MES_CNTL 0x%08x -> 0x%08x): pipe 0 pc 0x%x 0x%x 0x%x 0x%x 0x%x, pipe 1 pc 0x%x 0x%x 0x%x "
+		     "0x%x 0x%x", static_cast<unsigned long long>(start), attempt, before, rdGc(CpMesCntl), pc[0][0], pc[0][1], pc[0][2], pc[0][3],
+		     pc[0][4], pc[1][0], pc[1][1], pc[1][2], pc[1][3], pc[1][4]);
+		if (pc[0][4] > 1 && pc[1][4] > 1)   // (not running: the pointers sit at 0 and 1)
+			break;
+	}
+
+	// M4: the test client opened (rtOpen takes rtLock: let go for it) and VMIDs pinned for MES (the pool never grants them while pinned:
+	// one for M4a's test, three for M4b's clients), flushed, given the shader memory state the kext gives its own (gfxEmitNow), named in
+	// the scheduler's SET_HW_RESOURCES
+	if (mode >= 4) {
+		IOLockUnlock(rtLock);
+		releaseOwner.on = rtOpen(&uqOwner) == kIOReturnSuccess;
+		IOLockLock(rtLock);
+
+		RtClient *c = releaseOwner.on && mesUp ? clientFor(&uqOwner) : nullptr;
+		const uint32_t want = mode == 4 ? 1 : 3;
+		for (uint32_t i = 0; c && i < want; i++) {
+			Vmid::Grant g;
+			const uintptr_t pinOwner = reinterpret_cast<uintptr_t>(&mesVmidMask) + i;
+			if (vmPool.pin(pinOwner, c->rootPhys, 0, g) != Vmid::Result::Ok || !vmInvalidate(g.vmid, "mes: pinned for MES"))
+				break;
+			(void)vmPool.flushComplete(pinOwner, g.vmid, g.flushSeq);
+			mesVmidMask |= 1u << g.vmid;
+			grbmSelect(0, 0, 0, g.vmid);
+			wr(IpDiscovery::HwGc, ShMemConfig, kShMemConfigDefault);
+			wr(IpDiscovery::HwGc, ShMemBases, kShMemBasesDefault);
+			grbmSelect(0, 0, 0, 0);
+		}
+		if (__builtin_popcount(mesVmidMask) != static_cast<int>(want)) {
+			mesHaltLocked("its VMIDs could not be pinned");
+			IOLockUnlock(rtLock);
+			return EBUSY;
+		}
+		CLOG("mes: VMIDs pinned for MES: mask 0x%04x", mesVmidMask);
+	}
+
+	const bool kiq = mode < 2 || mesKiqStartLocked();
+	const bool sched = mode < 3 || (kiq && mesSchedStartLocked());
+	const bool uq = mode < 4 || (sched && mesUserQueueTestLocked(&uqOwner));
+	if (mode >= 5 && uq)
+		mesClients = static_cast<uint8_t>(mode - 4);   // M4b: clients' gfx IBs onto MES queues of their own from their next one
+	uint32_t scratch = 0;
+	const bool ring0 = gfxRing0Answers(scratch), compute = queueWriteTest("mes: compute queue beside MES");
+
+	const char *what = "pipes only";
+	if (mode >= 2)
+		what = !kiq ? "its KIQ did NOT answer" : mode == 2 ? "its KIQ took SET_HW_RESOURCES" : !sched ? "its scheduler did NOT come up" :
+		       mode == 3 ? "its scheduler answered its status query" : !uq ? "its gfx queue did NOT run" :
+		       mode == 4 ? "a gfx queue it mapped ran a fence" : mode == 5 ? "clients but WindowServer get MES gfx queues" : "every client gets an MES gfx queue";
+	CLOG("mes: %s: ring 0 %s, compute queue %s", what, ring0 ? "runs" : "did NOT run", compute ? "answers" : "did NOT answer");
+
+	const bool ok = kiq && sched && uq && ring0 && compute;
+	if (!ok)
+		mesHaltLocked(!kiq ? "its KIQ did not answer" : !sched ? "its scheduler did not come up" : !uq ? "its gfx queue did not run" :
+		              !ring0 ? "ring 0 stopped beside it" : "the compute queue stopped beside it");
+
+	IOLockUnlock(rtLock);
+	return ok ? 0 : EIO;
 }

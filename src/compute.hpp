@@ -56,6 +56,7 @@ namespace N48N { struct Ib; }   // n48n.hpp
 #include "flip.hpp"
 #include "gfxregs.hpp"
 #include "gpuheap.hpp"
+#include "gputimeline.hpp"
 #include "hostrefusals.hpp"
 #include "gpuvmtable.hpp"
 #include "ih.hpp"
@@ -362,6 +363,70 @@ public:   // (debug.rdna4_fan's handler)
 	void pmSurveyNow() { gfxPmSurvey("on request (debug.rdna4_pmsurvey)", false); }   // GC power state into the log
 	void gfxOffDescribe(char *out, size_t size) const;   // debug.rdna4_gfxoff
 	void fanLimits(char *out, size_t size);      // the board's limits, for reading debug.rdna4_fan_limits
+	// debug.rdna4_gputimeline (compute.cpp, docs/gpu-parallel-plan.md): the timeline of the gfx submissions and of rtLock's long waits
+	// and holds. timelineSet allocates the records the first time; timelineRead hands out the complete ones since the last read.
+	int timelineSet(bool on);
+	size_t timelineRead(GpuTimeline::Record *out, size_t max, uint64_t &dropped);
+	// (runtime.cpp's Locked, with rtLock held) `paused`: how long the scope let the lock go in pauseUnlocked (a fence wait's sleeps)
+	void timelineLock(int line, uint64_t asked, uint64_t got, uint64_t released, uint64_t paused);
+	uint64_t rtLockPaused { 0 };   // (Locked, pauseUnlocked) the current rtLock scope's pauses, mach_absolute_time units
+	void registerTimelineSysctl();
+	// debug.rdna4_gfxq1 (gfxring.cpp): 1 map and test queue 1 (low priority, quantum on) and keep it, 2 the same and unmap after, 3 like 1 writing
+	// MAPPED too, 4 like 1 at high priority, 5 high priority without the quantum, 6 low priority without it, 7 high with the shortest quantum;
+	// 0 unmap. While it is up every
+	// client but WindowServer and the kext submits its gfx IBs to it.
+	int gfxQueue1Test(int mode);
+	int gfxQ0DepthSet(int depth);   // debug.rdna4_gfxq0depth
+	// debug.rdna4_mes (docs/mes-plan.md M1): 1 starts the MES pipes the PSP loaded at boot (and nothing else), 0 halts them again
+	int mesStart(int mode);
+	bool mesUp { false };           // MES started: GFXOFF held off
+	// (mes.cpp, rtLock held) M2: MES's KIQ queue and its SET_HW_RESOURCES; M3: the scheduler pipe's queue, mapped through the KIQ, with its
+	// SET_HW_RESOURCES and a status query; halting MES (its queues down, RLC_CP_SCHEDULERS back)
+	bool mesKiqStartLocked();
+	bool mesSchedStartLocked();
+	void mesMqdWrite(uint32_t pipe);
+	bool mesHwResourcesLocked(uint32_t pipe);
+	bool mesApiLocked(uint32_t pipe, void *frame, size_t bytes, size_t statusAt, const char *what);
+	void mesHaltLocked(const char *why);
+	void mesCntlHaltLocked();
+	bool mesReloadLocked();
+	bool mesRan { false };          // MES was started this boot (a later start loads its firmware again first)
+	bool     mesKiqUp { false };
+	bool     mesSchedUp { false };
+	uint64_t mesWptr[2] {};         // per MES pipe, dwords, never wraps
+	uint32_t mesVersion[2] {};      // per MES pipe: CP_MES_GP3_LO once its queue is up
+	// M4 (debug.rdna4_mes=4): a gfx queue added through MES for a kext-owned test client (its own page table, process `owner`), on a
+	// VMID the pool pins for MES (mesVmidMask) until MES is halted
+	bool mesUserQueueTestLocked(const void *owner);
+	uint32_t mesVmidMask { 0 };
+	// M4b (debug.rdna4_mes=5/6): clients' gfx IBs on MES gfx queues of their own; 1 = every client but WindowServer and the kext, 2 = and
+	// WindowServer too
+	uint8_t     mesClients { 0 };
+	uint32_t    mesUnmappedDoorbellBefore { 0 };
+	bool        mesUnmappedDoorbellTaken { false };
+	uint8_t     mesShadow { 0 };       // debug.rdna4_messhadow: the clients' MES gfx queues get a register shadow
+	uint8_t     mesQuantum { 10 };     // debug.rdna4_mesquantum: CP_GFX_HQD_QUANTUM DURATION of clients' MES gfx queues (0: off)
+	uint8_t     mesDepth { 0 };        // debug.rdna4_mesdepth (M4c, runtime.cpp mesHolding)
+	int         mesDepthSet(uint8_t depth);
+	bool        mesQueueResetMmioLocked(uint32_t db);
+	void        mesBootArm();
+	static void mesBootTick(thread_call_param_t self, thread_call_param_t);
+	thread_call_t mesBootCall { nullptr };
+	uint8_t     mesAppPriority { 1 };   // debug.rdna4_mesprio: MES priority level of the queues of clients other than WindowServer
+	void mesTlbFlushLocked();
+	static uint32_t vmContextCntl();
+	uint32_t mesSchedulersBefore { 0 };   // RLC_CP_SCHEDULERS before MES's KIQ took it
+	bool     mesSchedulersTaken { false };
+	uint32_t gfxQ0DepthNow() const { return gfxQ0Depth; }
+	bool gfxQueue1Up() const { return gfxQ1Up; }
+	// rdna4-presentasync=1 (docs/gpu-parallel-plan.md): a present's copy on SDMA1, not in the gfx ring. It waits on the engine for `owner`'s gfx
+	// fence `after` (the frame's draws done and written back), copies `bytes` from VRAM at `srcMc` to `dstMc`, and fences `seq`.
+	IOReturn rtPresentCopy(const void *owner, uint32_t after, uint64_t srcMc, uint64_t dstMc, uint64_t bytes, uint32_t &seq);
+	bool rtPresentCopyDone(uint32_t seq) const;
+	bool presentCopyReady() const { return sdma1Up; }
+	IOLock *runtimeLock() const { return rtLock; }
+	bool timelineOn { false };
+	static constexpr uint32_t kTimelineRecords = 32768;   // 2.25 MiB, about 20 s of a busy desktop
 private:
 	bool uploadOverdrive();                      // odCur with odMask to the SMU (TransferTableDram2Smu)
 	bool readOverdrive();                        // (logOverdrive) the tables read and logged
@@ -376,6 +441,50 @@ private:
 	static constexpr uint32_t kSdmaRptrOffset = kSdmaRingOffset + 0x1000;   // rptr writeback
 	static constexpr uint32_t kSdmaWptrOffset = kSdmaRptrOffset + 0x40;     // wptr poll copy
 	static constexpr uint32_t kSdmaTestOffset = kSdmaRingOffset + 0x2000;   // WRITE target
+	// rdna4-presentasync=1: SDMA1 queue 0 for the presents' copies alone (docs/gpu-parallel-plan.md), its own ring, pointers and fence
+	static constexpr uint32_t kSdma1RingOffset  = kSdmaRingOffset + 0x10000;   // 16 KiB ring
+	static constexpr uint32_t kSdma1RingSize    = 0x4000;
+	static constexpr uint32_t kSdma1RptrOffset  = kSdma1RingOffset + 0x4000;  // rptr writeback
+	static constexpr uint32_t kSdma1WptrOffset  = kSdma1RptrOffset + 0x40;    // wptr poll copy
+	static constexpr uint32_t kSdma1TestOffset  = kSdma1RptrOffset + 0x80;    // WRITE target
+	static constexpr uint32_t kSdma1FenceOffset = kSdma1RptrOffset + 0xc0;    // FENCE target: the last present copy done
+	// debug.rdna4_mes=2/3 (docs/mes-plan.md M2, M3): each MES pipe's queue in free pool space at 9 MiB (the KIQ, pipe 1, at kMesOffset, the
+	// scheduler, pipe 0, 64 KiB on): its ring, MQD, EOP buffer and pointers, what SET_HW_RESOURCES points MES at; one completion fence for
+	// the API frames (one frame at a time)
+	static constexpr uint32_t kMesOffset       = 9u << 20;
+	static constexpr uint32_t kMesApiFence     = kMesOffset + 0x6080;     // 64 bits: low 1 = done, else the high half says why
+	static constexpr uint32_t kMesRingSize     = 0x4000;
+	// within a pipe's area
+	static constexpr uint32_t kMesRing         = 0;                        // 16 KiB
+	static constexpr uint32_t kMesMqd          = 0x4000;                   // v12_compute_mqd
+	static constexpr uint32_t kMesEop          = 0x5000;                   // MES_EOP_SIZE 2048
+	static constexpr uint32_t kMesRptr         = 0x6000;
+	static constexpr uint32_t kMesWptr         = 0x6040;
+	static constexpr uint32_t kMesQueryFence   = 0x60c0;
+	static constexpr uint32_t kMesSchCtx       = 0x7000;                   // 4 KiB
+	static constexpr uint32_t kMesResource1    = 0x8000;                   // 8 KiB
+	static constexpr uint32_t kMesPipeBytes    = 0xa000;
+	static constexpr uint32_t mesArea(uint32_t pipe) { return kMesOffset + (pipe ? 0 : 0x10000); }
+	// MES gfx queues (mes.cpp): eight slots past both pipes' areas, up to 10 MiB. Each: what the queue's process sees (ring, read and write
+	// pointers, firmware work area, a fence page, register shadow: mapped into that client's VA with the timeline's stamps after them) and
+	// what only MES and the CP see (MQD, process and gang context). Slot 0 is also M4a's test queue (debug.rdna4_mes=4).
+	static constexpr uint32_t kMesUq           = kMesOffset + 0x20000;
+	static constexpr uint32_t kMesUqSlots      = 8;
+	static constexpr uint32_t kMesUqStride     = 0x1c000;
+	static constexpr uint32_t kMesUqRingSize   = 0x4000;                   // 128 submissions of at most 29 dwords
+	static constexpr uint32_t kMesUqRing       = 0;
+	static constexpr uint32_t kMesUqRptr       = 0x4000;                   // write pointer at + 0x40
+	static constexpr uint32_t kMesUqCsa        = 0x5000;                   // MQD_FWWORKAREA_SIZE 484
+	static constexpr uint32_t kMesUqFence      = 0x6000;
+	static constexpr uint32_t kMesUqShadow     = 0x7000;                   // MQD_SHADOW_BASE_SIZE 73728
+	static constexpr uint32_t kMesUqMqd        = 0x19000;                  // v12_gfx_mqd; the VA's timeline stamps here instead (8 KiB)
+	static constexpr uint32_t kMesUqProcCtx    = 0x1a000;
+	static constexpr uint32_t kMesUqGangCtx    = 0x1b000;
+	static constexpr uint32_t kMesUqVaBytes    = kMesUqMqd + 0x2000;
+	static constexpr uint32_t mesUqArea(uint32_t slot) { return kMesUq + slot * kMesUqStride; }
+	static_assert(kMesUq + kMesUqSlots * kMesUqStride <= (10u << 20), "the MES queue slots stay below the video engine's pool area");
+	const void *mesSlotOwner[kMesUqSlots] {};   // M4b: whose queue each slot holds
+	Pm4::Queue  mesRing[kMesUqSlots];
 	static constexpr uint32_t kSdmaFenceOffset = kSdmaTestOffset + 0x40;    // FENCE target
 	static constexpr uint32_t kFillOffset     = 16u << 20;            // CONST_FILL target
 	static constexpr uint32_t kFillBytes      = 1u << 20;
@@ -411,6 +520,12 @@ private:
 	bool sdmaQueueInit();
 	uint64_t sdmaStartPtr { 0 };             // P7: the SDMA ring's 64-bit pointers after a wake without power loss (0 at boot and after a real power loss)
 	void sdmaKick(uint64_t wptrBytes);
+	Sdma::Ring sdma1Ring;               // rdna4-presentasync=1: SDMA1 queue 0, the presents' copies (rtPresentCopy)
+	bool       sdma1Up { false };
+	uint32_t   sdma1Seq { 0 };          // the last present copy queued
+	void sdma1QueueInit(uint64_t startPtr);   // the queue, as sdmaQueueInit's for SDMA0 without its doorbell
+	bool sdma1Start();                  // (stageSdma) the queue up and a test write landed
+	void sdma1Kick(uint64_t wptrBytes);
 	bool sdmaDoorbell { false };        // kick SDMA0 through its doorbell (amdgpu's way)
 	Sdma::Ring sdmaRing;                // SDMA0 queue 0: stage 4, then the runtime's DMA
 	uint32_t   sdmaFence { 0 };         // last FENCE value written by SDMA
@@ -514,6 +629,16 @@ private:
 	static constexpr uint32_t kGfxFenceOffset = kGfxRptrOffset + 0x80;   // RELEASE_MEM target
 	static constexpr uint32_t kGfxTestOffset  = kGfxRptrOffset + 0xc0;   // WRITE_DATA targets
 	static constexpr uint32_t kGfxCsbOffset   = kGfxOffset + 0x5000;     // clear-state buffer
+	static constexpr uint32_t kGfxTimelineOffset = kGfxOffset + 0x8000;  // GpuTimeline::kSlots stamp pairs (8 KiB): free pool space between the CSB and the IBs
+	// debug.rdna4_gfxq1: gfx queue 1 of pipe 0 (docs/gpu-parallel-plan.md), in the rest of that free space: its MQD, pointers, test words, ring
+	static constexpr uint32_t kGfxQ1MqdOffset   = kGfxOffset + 0xA000;   // 4 KiB (v12_gfx_mqd: 512 dwords)
+	static constexpr uint32_t kGfxQ1RptrOffset  = kGfxOffset + 0xB000;
+	static constexpr uint32_t kGfxQ1WptrOffset  = kGfxQ1RptrOffset + 0x40;
+	static constexpr uint32_t kGfxQ1TestOffset  = kGfxQ1RptrOffset + 0x80;
+	static constexpr uint32_t kGfxQ1FenceOffset = kGfxQ1RptrOffset + 0xc0;
+	static constexpr uint32_t kGfxQ1RingOffset  = kGfxOffset + 0xC000;   // 16 KiB, up to the IBs at + 0x10000
+	static constexpr uint32_t kGfxQ1RingSize    = 0x4000;
+	static constexpr uint32_t kGfxQ1PoolFenceOffset = kGfxQ1RptrOffset + 0x100;   // queue 1's ring-level fence: the VMID pool's domain 3
 	static constexpr uint32_t kGfxCsbMax      = 0x1000;
 	static constexpr uint32_t kGfxIbOffset    = kGfxOffset + 0x10000;    // indirect buffers
 	// G3, the first draw (stageGfxDraw, after the runtime: its GE rings come
@@ -853,7 +978,8 @@ public:
 	IOReturn rtMapVram(const void *owner, uint64_t barPhys, uint64_t bytes, uint64_t &handle, uint64_t &gpu);
 	// `client`'s VRAM buffer `clientHandle` mapped into `owner`'s GPU address space too (the paravirtual host presenting the native Metal
 	// device's frames): a handle of `owner`'s (freed with rtFree, the VRAM stays the client's), its VA and bytes.
-	IOReturn rtMapClientVram(const void *owner, const void *client, uint64_t clientHandle, uint64_t &handle, uint64_t &gpu, uint64_t &bytes);
+	IOReturn rtMapClientVram(const void *owner, const void *client, uint64_t clientHandle, uint64_t &handle, uint64_t &gpu, uint64_t &bytes,
+	                         uint64_t *mc = nullptr);   // mc: its VRAM's MC address (rtPresentCopy)
 	IOReturn mapMcLocked(const void *owner, uint64_t mc, uint64_t bytes, uint64_t &handle, uint64_t &gpu);
 	// The paravirtual displays' frames flipped at vblank (pvgpu.cpp, presentOnCard): the HUBP showing a head's scanout at `barPhys` and
 	// the scanout's MC address; a VRAM runtime buffer's MC address (0 for another); a flip requested; what the HUBP was asked to show
@@ -878,6 +1004,7 @@ public:
 	IOReturn rtSubmitGfxIb(const void *owner, uint64_t ibVa, uint64_t dwords, uint64_t flags, uint64_t &fence);
 	IOReturn rtWaitGfxFence(const void *owner, uint32_t fence, uint32_t timeoutMs, uint64_t &ns);
 	bool rtGfxFenceDone(const void *owner, uint32_t fence);   // without waiting: whether the card has written `fence` yet
+	bool rtFenceDone(const void *owner, uint32_t fence);      // ... the same for a compute IB's fence (rtSubmitIb)
 	IOReturn rtPresent(const void *owner, uint64_t handle, uint64_t offset,
 	                   uint64_t &geometry, uint64_t &pitch);
 	IOReturn rtPresentAsync(const void *owner, uint64_t handle, uint64_t offset,
@@ -1021,6 +1148,13 @@ private:
 		uint32_t gfxFence { 0 };
 		uint32_t gfxFences[kMaxGfxIbOutstanding] {};
 		uint32_t gfxOutstanding { 0 };
+		uint8_t  gfxQueue { 0 };          // debug.rdna4_gfxq1: the gfx queue it submits to while queue 1 is up (1: not WindowServer or the kext)
+		bool     gfxQueueChosen { false };
+		bool     gfxOnQ1 { false };       // its outstanding gfx IBs are on queue 1 (all of them: a client stays on one queue)
+		bool     gfxIsKernel { false };   // the kext's own submissions (kernel_task)
+		int8_t   mesSlot { -1 };          // M4b: its MES gfx queue's slot (-1: none; its IBs go to ring 0 or queue 1)
+		uint64_t mesVa { 0 };             // where that queue's pages are in its VA
+		uint64_t mesWptrDw { 0 };
 		uint64_t *tableShadow { nullptr };
 		Pm4::Queue pm4;
 		bool active { false };
@@ -1256,6 +1390,51 @@ private:
 	bool     gfxWedged { false };                          // a client gfx IB timed out: the gfx ring is given up until the next bring-up
 	bool     gfxParked { false };                          // gfxPark halted PFP/ME (probe boots)
 	uint32_t gfxClientPending { 0 };                       // client submissions not yet retired, all clients
+	Pm4::Queue gfxRing1;                                   // debug.rdna4_gfxq1: gfx queue 1 of pipe 0, mapped by MMIO (gfxQueue1Map)
+	bool     gfxQ1Up { false };                            // ... active: GFXOFF held off (its registers would not come back)
+	uint32_t gfxQ1Seq { 0 };
+	uint32_t gfxQ1Pending { 0 };                           // client submissions on queue 1 not yet retired (at most kGfxQ1MaxPending)
+	uint32_t gfxQ1PoolSeq { 0 };
+	static constexpr uint32_t kGfxQ1Domain = Vmid::kDomainGfx + 1;   // the VMID pool's fence domain for queue 1
+	static constexpr uint32_t kGfxQ1MaxPending = 96;                 // 37 dwords each with the timeline's stamps: 3552 of its 4096
+	bool     gfxQueue1Map(bool setMapped, bool high, bool quantum, bool shortQuantum);
+	// debug.rdna4_gfxq0depth (with queue 1 up): ring 0 kept shallow, so it runs empty often and the CP takes queue 1's waiting IB each time
+	// (run 4: it does not switch queues otherwise). Ring 0's IBs (WindowServer's, the kext's presents: in one order) wait in gfxHeld past
+	// that many in the ring; gfxPump feeds them in at each submit, fence check and wait, and from a 100 us thread call while any wait.
+	struct GfxHeld {
+		const void *owner;
+		uint64_t ibVa, asked, got;
+		uint32_t slot, dwords, fence, pid;
+		char name[16];
+	};
+	GfxHeld  gfxHeld[kMaxGfxOutstanding] {};
+	uint32_t gfxHeldHead { 0 }, gfxHeldCount { 0 };
+	uint32_t gfxQ0Depth { 0 };                             // 0: off
+	thread_call_t gfxPumpCall { nullptr };
+	bool     gfxPumpArmed { false };
+	bool     gfxHolding() const { return gfxQ1Up && gfxQ0Depth; }
+	// M4c (debug.rdna4_mesdepth): WindowServer's own MES queue kept to that many IBs, the rest held in the same FIFO (which then holds
+	// nothing else: ring 0's holding needs queue 1, which mode 6 does not use), so other clients' queues get the pipe between its IBs
+	bool     mesHolding(const RtClient &c) const { return mesDepth && !gfxHolding() && c.mesSlot >= 0 && c.gfxQueue == 0 && !c.gfxIsKernel; }
+	uint32_t gfxRing0Depth() const { return gfxClientPending - gfxQ1Pending - gfxHeldCount; }   // (after the clients' retire)
+	IOReturn gfxEmitNow(RtClient &c, uint64_t ibVa, uint32_t dwords, uint32_t value, bool onQ1, const GfxHeld *held);
+	// (mes.cpp, rtLock held) M4b: a client's MES gfx queue in slot `slot` (its pages mapped into its VA, ADD_QUEUE), its removal (REMOVE_QUEUE;
+	// its IBs drained first by the caller), and its doorbell
+	bool mesQueueAddLocked(RtClient &c, uint32_t slot);
+	void mesQueueRemoveLocked(RtClient &c, const char *why);
+	void mesQueueKickLocked(RtClient &c);
+	void     gfxPump();
+	void     gfxPumpArm();
+	static void gfxPumpTick(thread_call_param_t self, thread_call_param_t);
+	void     gfxQueue1Unmap(const char *why);
+	void     gfxQueue1Kick(uint64_t wptrDwords);
+	bool     gfxRing0Answers(uint32_t &scratch);
+	GpuTimeline::Ring timeline;                            // debug.rdna4_gputimeline (timelineOn)
+	GpuTimeline::Record *timelineRecords { nullptr };
+	uint64_t tlAsked { 0 }, tlGot { 0 };                   // the submitting call's lock scope (rtSubmitGfxIb), for its record
+	// Submissions the ring may hold: with the timeline on, each also has 14 dwords of stamps, and 64 of 37 fit the 2816 dwords n48n
+	// leaves the clients (n48nkext.cpp)
+	uint32_t gfxPendingCap() const { return timelineOn ? kMaxGfxOutstanding / 2 : kMaxGfxOutstanding; }
 	IOReturn gfxClientReady() const;                       // kIOReturnSuccess when a client may use the ring now
 	void     gfxClientRetire(RtClient &client);
 	IOReturn gfxClientEmit(RtClient &client, uint64_t ibVa, uint32_t dwords, uint32_t &fence);

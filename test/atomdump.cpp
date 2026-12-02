@@ -4223,6 +4223,10 @@ static int testSdmaPackets() {
 	                  "sdma: COPY_LINEAR %08x %08x", p[0], p[1]);
 	failures += check(Sdma::trap(p) == Sdma::kTrapDwords && p[0] == 0x00000006 && p[1] == 0,
 	                  "sdma: TRAP %08x %08x", p[0], p[1]);
+	// rdna4-presentasync: a present's copy waits for the frame's gfx fence (POLL_REGMEM 8, FUNC >= at bit 28, MEM_POLL bit 31)
+	failures += check(Sdma::pollMemAtLeast(p, a + 0x43, 9) == Sdma::kPollDwords && p[0] == 0xd0000008 && p[1] == 0x09002040 &&
+	                  p[2] == 0x80 && p[3] == 9 && p[4] == 0xffffffff && p[5] == 0x0fff0004,
+	                  "sdma: POLL_REGMEM %08x %08x %08x %08x %08x %08x", p[0], p[1], p[2], p[3], p[4], p[5]);
 	// A command buffer run in another address space (SDMA_OP_INDIRECT 4, the VMID at bit 16, the buffer 32-byte
 	// aligned), and the padding that makes the packet end on an 8-dword boundary of the ring.
 	bool padded = true;

@@ -30,6 +30,7 @@
 //
 
 #include "compute.hpp"
+#include <sys/errno.h>
 #include "klog.hpp"
 #include "trial.hpp"
 #include "gfx12_draw.h"
@@ -109,6 +110,7 @@ bool RDNA4Compute::gfxCsbInit() {
 
 // gfx_v12_0_cp_gfx_resume for ring 0 of pipe 0, then gfx_v12_0_cp_gfx_start.
 bool RDNA4Compute::gfxRingResume() {
+	gfxQ1Up = false;   // (debug.rdna4_gfxq1: a bring-up or a GFXOFF wake took queue 1's registers with it)
 	if (!gfxRing.init(poolDw(kGfxRingOffset), poolMc(kGfxRingOffset), kGfxRingSize))
 		return false;
 	for (uint32_t off = 0; off < kGfxRingSize; off += 4)
@@ -1957,4 +1959,203 @@ bool RDNA4Compute::stageGfxDraw() {
 		gfxDumpVa0("after all draws");   // W37 #2
 	gfxQueueEvidence("after draw");
 	return base.ok;
+}
+
+/*
+ * debug.rdna4_gfxq1 (docs/gpu-parallel-plan.md): gfx queue 1 of pipe 0, so that another process's IBs need not wait in ring 0 behind
+ * WindowServer's. GC 12 has 8 gfx queues on its one gfx pipe, each with a priority and a time quantum; the CP chooses between the active ones
+ * at IB boundaries. amdgpu maps them only through MES or the KIQ (gfx_v12_0_kiq_map_queues, a v12_gfx_mqd); here queue 1's registers are
+ * written directly, with the values amdgpu's MQD carries (gfx_v12_0_gfx_mqd_init), as the kext's compute queues are. Ring 0 stays the bare
+ * CP_RB0 it is. A first experiment: whether such a queue runs at all beside ring 0 (rtLock held throughout).
+ */
+bool RDNA4Compute::gfxQueue1Map(bool setMapped, bool high, bool quantum, bool shortQuantum) {
+	constexpr uint32_t kCntlDefault = 0x00f00000, kKmdQueue = 1u << 29;   // regCP_GFX_HQD_CNTL_DEFAULT, KMD_QUEUE
+	constexpr uint32_t kMqdControl = 0x100, kQuantum = 0x0a01;            // PRIV_STATE 1, VMID 0; QUANTUM_EN, duration 10 (the defaults)
+
+	if (!gfxRing1.init(poolDw(kGfxQ1RingOffset), poolMc(kGfxQ1RingOffset), kGfxQ1RingSize))
+		return false;
+
+	for (uint32_t off = 0; off < kGfxQ1RingSize; off += 4)
+		*poolDw(kGfxQ1RingOffset + off) = 0;
+	for (uint32_t off = 0; off < 0x1000; off += 4)
+		*poolDw(kGfxQ1MqdOffset + off) = 0;
+	*poolDw(kGfxQ1RptrOffset) = 0;
+	*poolDw(kGfxQ1WptrOffset) = 0;
+	*poolDw(kGfxQ1WptrOffset + 4) = 0;
+	*poolDw(kGfxQ1TestOffset) = 0xCAFEDEAD;
+	*poolDw(kGfxQ1FenceOffset) = 0;
+	*poolDw(kGfxQ1PoolFenceOffset) = gfxQ1PoolSeq;   // (the pool's domain 3: whatever it waited for counts as done)
+	gfxQ1Pending = 0;
+	flushHdp();
+
+	uint32_t bufsz = 0;   // as CP_GFX_HQD_CNTL wants it: order_base_2(queue bytes / 4) - 1
+	while ((4u << (bufsz + 1)) < kGfxQ1RingSize)
+		bufsz++;
+
+	// Ring 0's queue as the queue manager sees it (queue 0 of pipe 0): a bare CP_RB0, or an active queue it arbitrates against queue 1?
+	grbmSelect(0, 0, 0, 0);
+	GLOG("queue 0 (ring 0): ACTIVE 0x%x MAPPED 0x%x PRIORITY 0x%x QUANTUM 0x%08x QUE_MGR_CONTROL 0x%08x HQ_STATUS0 0x%08x CNTL 0x%08x",
+	     rdGc(CpGfxHqdActive), rdGc(CpGfxHqdMapped), rdGc(CpGfxHqdQueuePriority), rdGc(CpGfxHqdQuantum), rdGc(CpGfxHqdQueMgrControl),
+	     rdGc(CpGfxHqdHqStatus0), rdGc(CpGfxHqdCntl));
+
+	uint32_t quantumValue = kQuantum;   // QUANTUM_EN with DURATION 10, the default
+
+	if (!quantum)
+		quantumValue &= ~1u;
+	else if (shortQuantum)
+		quantumValue = 0x0101;   // QUANTUM_EN with DURATION 1
+
+	const uint64_t mqd = poolMc(kGfxQ1MqdOffset), ring = poolMc(kGfxQ1RingOffset) >> 8;
+	const uint64_t rptr = poolMc(kGfxQ1RptrOffset), wptr = poolMc(kGfxQ1WptrOffset);
+
+	grbmSelect(0, 0, 1, 0);
+	const uint32_t was = rdGc(CpGfxHqdActive);
+	wr(IpDiscovery::HwGc, CpGfxMqdBaseLo, static_cast<uint32_t>(mqd) & ~3u);
+	wr(IpDiscovery::HwGc, CpGfxMqdBaseHi, static_cast<uint32_t>(mqd >> 32));
+	wr(IpDiscovery::HwGc, CpGfxMqdControl, kMqdControl);
+	wr(IpDiscovery::HwGc, CpGfxHqdVmid, 0);
+	wr(IpDiscovery::HwGc, CpGfxHqdQueuePriority, high ? 1 : 0);
+	wr(IpDiscovery::HwGc, CpGfxHqdQuantum, quantumValue);
+	wr(IpDiscovery::HwGc, CpGfxHqdBase, static_cast<uint32_t>(ring));
+	wr(IpDiscovery::HwGc, CpGfxHqdBaseHi, static_cast<uint32_t>(ring >> 32));
+	wr(IpDiscovery::HwGc, CpGfxHqdRptrAddr, static_cast<uint32_t>(rptr) & ~3u);
+	wr(IpDiscovery::HwGc, CpGfxHqdRptrAddrHi, static_cast<uint32_t>(rptr >> 32) & 0xffff);
+	wr(IpDiscovery::HwGc, CpRbWptrPollAddrLo, static_cast<uint32_t>(wptr) & ~3u);
+	wr(IpDiscovery::HwGc, CpRbWptrPollAddrHi, static_cast<uint32_t>(wptr >> 32) & 0xffff);
+	wr(IpDiscovery::HwGc, CpGfxHqdCntl, kCntlDefault | (bufsz & 0x3f) | (((bufsz - 2) & 0x3f) << 8) | kKmdQueue);
+	wr(IpDiscovery::HwGc, CpRbDoorbellControl, ((kGfxQ1DoorbellDword << 2) & 0x0ffffffc) | kCpRbDoorbellEn);
+	wr(IpDiscovery::HwGc, CpGfxHqdRptr, 0);
+	wr(IpDiscovery::HwGc, CpGfxHqdWptr, 0);
+	wr(IpDiscovery::HwGc, CpGfxHqdWptrHi, 0);
+	if (setMapped)
+		wr(IpDiscovery::HwGc, CpGfxHqdMapped, 1);
+	wr(IpDiscovery::HwGc, CpGfxHqdActive, 1);
+	const uint32_t active = rdGc(CpGfxHqdActive), mapped = rdGc(CpGfxHqdMapped), cntl = rdGc(CpGfxHqdCntl);
+	const uint32_t mgr = rdGc(CpGfxHqdQueMgrControl), status = rdGc(CpGfxHqdHqStatus0);
+	grbmSelect(0, 0, 0, 0);
+
+	GLOG("queue 1: mapped by MMIO (was active %u): ACTIVE 0x%x MAPPED 0x%x CNTL 0x%08x QUE_MGR_CONTROL 0x%08x HQ_STATUS0 0x%08x, "
+	     "ring MC 0x%llx, doorbell 0x%x, priority %s, quantum %s%s", was, active, mapped, cntl, mgr, status,
+	     static_cast<unsigned long long>(ring << 8), kGfxQ1DoorbellDword, high ? "high" : "low", quantum ? "on" : "off",
+	     setMapped ? ", MAPPED written" : "");
+	gfxQ1Up = (active & 1) != 0;
+	return gfxQ1Up;
+}
+
+void RDNA4Compute::gfxQueue1Kick(uint64_t wptrDwords) {
+	*poolDw(kGfxQ1WptrOffset) = static_cast<uint32_t>(wptrDwords);
+	*poolDw(kGfxQ1WptrOffset + 4) = static_cast<uint32_t>(wptrDwords >> 32);
+	flushHdp();
+	{ GcAccess g(*this, 0xdb000000u | kGfxQ1DoorbellDword); if (g.ok) doorbells[kGfxQ1DoorbellDword / 2] = wptrDwords; }
+}
+
+// The queue dequeued, as amdgpu waits for it (mes_v12_0: CP_GFX_HQD_ACTIVE clears), then written inactive if it did not
+void RDNA4Compute::gfxQueue1Unmap(const char *why) {
+	grbmSelect(0, 0, 1, 0);
+	wr(IpDiscovery::HwGc, CpGfxHqdDequeueRequest, 1);
+	uint32_t active = 1;
+	for (uint32_t us = 0; us < 10000 && (active & 1); us += 10) {
+		active = rdGc(CpGfxHqdActive);
+		if (active & 1)
+			IODelay(10);
+	}
+	if (active & 1)
+		wr(IpDiscovery::HwGc, CpGfxHqdActive, 0);
+	wr(IpDiscovery::HwGc, CpGfxHqdDequeueRequest, 0);
+	const uint32_t after = rdGc(CpGfxHqdActive);
+	grbmSelect(0, 0, 0, 0);
+	gfxQ1Up = false;
+	gfxPump();   // (debug.rdna4_gfxq0depth: ring 0 is not kept shallow without queue 1: what it held goes in)
+	GLOG("queue 1: unmapped (%s): the dequeue request %s, ACTIVE now 0x%x", why, (active & 1) ? "did NOT clear ACTIVE (written 0)" : "cleared ACTIVE",
+	     after);
+}
+
+int RDNA4Compute::gfxQueue1Test(int mode) {
+	if (!rtLock || !poolCpu || !doorbells || !gfxMode)
+		return ENODEV;
+
+	IOLockLock(rtLock);
+
+	if (mode == 0) {
+		for (RtClient &c : clients)
+			gfxClientRetire(c);
+		const int busy = gfxQ1Pending ? EBUSY : 0;   // (not with clients' IBs still on it: their fences would never come)
+		if (gfxQ1Up && !busy)
+			gfxQueue1Unmap("asked for");
+		IOLockUnlock(rtLock);
+		return busy;
+	}
+
+	(void)gcEnsureAwake(0xfffffff5u);   // (and GFXOFF is held off from here while the queue is up: gfxOffTick)
+
+	if (gfxQ1Up || gfxWedged || bringupRunning || powerSleeping) {
+		IOLockUnlock(rtLock);
+		return EBUSY;
+	}
+
+	if (mode < 1 || mode > 7) {
+		IOLockUnlock(rtLock);
+		return EINVAL;
+	}
+
+	const bool setMapped = mode == 3, high = mode == 4 || mode == 5 || mode == 7, quantum = mode != 5 && mode != 6, shortQuantum = mode == 7;
+
+	if (!gfxQueue1Map(setMapped, high, quantum, shortQuantum)) {
+		GLOG("queue 1: did NOT become active");
+		IOLockUnlock(rtLock);
+		return EIO;
+	}
+
+	// 1. its own work: a word written and a fence, nothing that needs the gfx context
+	uint32_t pkt[8];
+	const uint32_t seq = ++gfxQ1Seq;
+	gfxRing1.emit(pkt, Pm4::writeData(pkt, poolMc(kGfxQ1TestOffset), 0x51515151u));
+	gfxRing1.emit(pkt, Pm4::releaseMem(pkt, poolMc(kGfxQ1FenceOffset), seq));
+	const uint64_t t0 = mach_absolute_time();
+	gfxQueue1Kick(gfxRing1.wptr());
+	bool wrote = false, fenced = false;
+	for (uint32_t us = 0; us < 100000 && !fenced; us += 10) {
+		wrote = *poolDw(kGfxQ1TestOffset) == 0x51515151u;
+		fenced = *poolDw(kGfxQ1FenceOffset) == seq;
+		if (!fenced)
+			IODelay(10);
+	}
+	uint64_t ns = 0;
+	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+
+	// 2. ring 0 still runs beside it
+	uint32_t scratch = 0;
+	const bool ring0 = gfxRing0Answers(scratch);
+
+	grbmSelect(0, 0, 1, 0);
+	const uint32_t rptrReg = rdGc(CpGfxHqdRptr), active = rdGc(CpGfxHqdActive), status = rdGc(CpGfxHqdHqStatus0);
+	grbmSelect(0, 0, 0, 0);
+	GLOG("queue 1: test: WRITE_DATA %s, fence %s (%llu us), rptr 0x%x (writeback 0x%x) of wptr 0x%llx, ACTIVE 0x%x HQ_STATUS0 0x%08x; "
+	     "ring 0 beside it: %s (SCRATCH_REG0 0x%08x), CP_STAT 0x%08x GRBM_STATUS 0x%08x",
+	     wrote ? "landed" : "did NOT land", fenced ? "came" : "did NOT come", ns / 1000, rptrReg, *poolDw(kGfxQ1RptrOffset),
+	     static_cast<unsigned long long>(gfxRing1.wptr()), active, status, ring0 ? "runs" : "did NOT run", scratch, rdGc(CpStat),
+	     rdGc(GrbmStatus));
+
+	if (!fenced || !ring0 || mode == 2)
+		gfxQueue1Unmap(!fenced ? "its test failed" : !ring0 ? "ring 0 stopped beside it" : "test only");
+
+	IOLockUnlock(rtLock);
+	return fenced && ring0 ? 0 : EIO;
+}
+
+// (rtLock held) Whether ring 0 still runs: a register write through it within 100 ms, as gfxRingRestoreAfterWake proves the ring
+// (debug.rdna4_gfxq1, debug.rdna4_mes: what they start beside it must not stop it). `scratch`: what SCRATCH_REG0 read last.
+bool RDNA4Compute::gfxRing0Answers(uint32_t &scratch) {
+	uint32_t pkt[8];
+
+	wr(IpDiscovery::HwGc, ScratchReg0, 0xCAFEDEAD);
+	gfxRing.emit(pkt, Pm4::setUconfigReg(pkt, shAbs(ScratchReg0), 0x6F0FF0FFu));
+	gfxKick(gfxRing.wptr());
+	scratch = 0;
+	for (uint32_t us = 0; us < 100000 && scratch != 0x6F0FF0FFu; us += 10) {
+		scratch = rdGc(ScratchReg0);
+		if (scratch != 0x6F0FF0FFu)
+			IODelay(10);
+	}
+	return scratch == 0x6F0FF0FFu;
 }
