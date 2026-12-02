@@ -8,6 +8,7 @@
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
 #include "RDNA4Encoder.h"
+#include "RDNA4JpegDecoder.h"
 #include "RDNA4VP9Decoder.h"
 
 #include <IOKit/IOKitLib.h>
@@ -116,9 +117,10 @@ constexpr uint32_t fourcc(const char *s) { return uint32_t(s[0]) << 24 | uint32_
 constexpr uint64_t kBandwidth = 7680ull * 4320 * 60;   // ponytail: AMD's per-chip number; 8K60 in pixels a second until its unit is read
 
 Engine engine, engine0;
-Function hevc, vp9, h264, h264Buddy, h264Conversion, h264Post, enc20, encH264, encHevc;
+Function hevc, vp9, h264, h264Buddy, h264Conversion, h264Post, enc20, encH264, encHevc, jpegDecoder, jpegScaler;
 Engine *engineList[2] = { &engine, &engine0 };
-Function *functionList[9] = { &hevc, &vp9, &h264, &h264Buddy, &h264Conversion, &h264Post, &enc20, &encH264, &encHevc };
+Function *functionList[11] = { &hevc, &vp9, &h264, &h264Buddy, &h264Conversion, &h264Post, &enc20, &encH264, &encHevc, &jpegDecoder,
+                              &jpegScaler };
 Capabilities capabilities;
 
 // A function on the VCN engine: `in` in (the bitstream, 'rawb', for a decoder), the given surface formats out, each with the word
@@ -138,7 +140,7 @@ Function decodeFunction(uint32_t kind, uint64_t sub, std::initializer_list<const
 	return f;
 }
 
-void fillCapabilities() {
+void fillCapabilities(bool vpa) {
 	engine = Engine {};
 	engine.type = 4;
 	strlcpy(engine.name, "vcn0 engine", sizeof(engine.name));
@@ -177,7 +179,14 @@ void fillCapabilities() {
 	capabilities = Capabilities {};
 	capabilities.engineCount = 2;
 	capabilities.engines = engineList;
-	capabilities.functionCount = 9;
+	// AppleVPA (ImageIO's hardware JPEG path, reached through the kext's rdna4-vpanub=1 entry, docs/jpeg-plan.md step 2): its
+	// Scheduler_JPEG::create_decode_node looks for a function of kind 1, sub-kind 0x400, listed for AppleVPA alone; its commands
+	// are decoded in scheduleCommands. ponytail: one capability list per process, so a process using both AppleGVA and AppleVPA
+	// sees the last Create's.
+	jpegDecoder = decodeFunction(1, 0x400, { "420v", "420f", "2vuy", "BGRA", "NV12" });
+	// Its create_scaler_node then wants kind 2, sub-kind 0x800 (a post-processor, as H.264's kind 2, 0x10).
+	jpegScaler = decodeFunction(2, 0x800, { "420v", "420f", "2vuy", "BGRA", "NV12" }, "NV12");
+	capabilities.functionCount = vpa ? 11 : 9;
 	capabilities.functions = functionList;
 	capabilities.units[0] = kBandwidth / 0x5a000;
 }
@@ -258,6 +267,7 @@ struct ContextInit { ContextInfo *info; void *capabilities; };
 // sub: the function's sub-kind (codec); decoder: HEVC's (RDNA4VAHevc.mm), vp9: VP9's.
 struct Context { uint32_t width, height, at18, at10; void *decoder; uint64_t sub; std::unique_ptr<vp9::Decoder> vp9; void *h264 = nullptr;
                  bool encode = false; std::unique_ptr<enc::Encoder> encoder;
+                 std::unique_ptr<rdna4jpeg::Decoder> jpeg;   // AppleVPA's JPEG decoder function (sub-kind 0x400)
                  uint32_t ringAt = 0;   // encode (AppleGVAHEVCEncoder): where the next picture goes in the bitstream buffer
 };
 
@@ -268,11 +278,19 @@ uint64_t createContexts(uint64_t initAddress) {
 	// The card's Vulkan, opened by the first session that decodes or encodes in this process: without it the session fails here
 	// (VideoToolbox then uses the CPU), not later (a session accepted but never given a picture hangs whatever waits for it: Tahoe's
 	// video wallpapers did, 2026-11-29).
-	if (!hevcAvailable()) {
+	ContextInfo *info = init->info;
+	// AppleVPA's JPEG decoder and scaler need no Vulkan: the decoder goes through the kext's JPEG queue on a connection of its own.
+	bool jpegOnly = true;
+	for (uint32_t i = 0; i < info->count; i++) {
+		auto *f = static_cast<const uint8_t *>(info->functions[i]);
+		const uint32_t kind = *reinterpret_cast<const uint32_t *>(f);
+		const uint64_t sub = *reinterpret_cast<const uint64_t *>(f + 8);
+		jpegOnly &= (kind == 1 && sub == jpegDecoder.sub) || (kind == 2 && sub == jpegScaler.sub);
+	}
+	if (!jpegOnly && !hevcAvailable()) {
 		os_log_error(va_log(), "rdna4va: no contexts in %{public}s: the card's Vulkan did not open", getprogname());
 		return 1;
 	}
-	ContextInfo *info = init->info;
 	for (uint32_t i = 0; i < info->count; i++) {
 		auto *f = static_cast<const uint8_t *>(info->functions[i]);
 		dump("function info", reinterpret_cast<uint64_t>(f), 128);
@@ -287,6 +305,12 @@ uint64_t createContexts(uint64_t initAddress) {
 		if (kind == 1 && c->sub == h264.sub)
 			c->h264 = h264VaCreate();
 		c->encode = kind == 0x20;
+		if (kind == 1 && c->sub == jpegDecoder.sub && !(c->jpeg = rdna4jpeg::Decoder::make())) {   // (no JPEG queue or no free connection)
+			delete c;
+			for (uint32_t j = 0; j < i; j++)
+				delete static_cast<Context *>(info->contexts[j]);
+			return 1;
+		}
 		os_log_error(va_log(), "rdna4va: context %u: sub-kind 0x%llx, %ux%u (0x18 %u, 0x10 %u)", i, c->sub, c->width, c->height,
 		             c->at18, c->at10);
 		info->contexts[i] = c;
@@ -312,6 +336,22 @@ uint64_t getContextParameters(uint64_t address) {
 		return 5;
 	for (uint32_t i = 0; i < list->count; i++) {
 		const ContextParam &p = list->params[i];
+		// AppleVPA's JPEG decoder limits (id 8): {count, up to 16 32-bit values, the largest width at 0x44, height at 0x48}; its scaler's
+		// (id 5): eight doubles, the least and largest input width and height, then the same for the output (docs/jpeg-plan.md,
+		// step 2). The card's JPEG decoder takes 64 to 16384 a side (Mesa's ac_video.c). ponytail: the list's meaning is not known;
+		// a guess of output pixel formats, which AppleVPA accepted (card, 2026-12-01).
+		if (p.kind == 1 && p.sub == 0x400 && p.id == 8 && p.value) {
+			auto *limits = static_cast<uint32_t *>(p.value);
+			const uint32_t formats[] = { fourcc("420f"), fourcc("420v"), fourcc("2vuy"), fourcc("BGRA") };
+			limits[0] = 4;
+			memcpy(limits + 1, formats, sizeof(formats));
+			limits[0x44 / 4] = 16384;
+			limits[0x48 / 4] = 16384;
+		}
+		if (p.kind == 2 && p.sub == 0x800 && p.id == 5 && p.value) {
+			const double scaler[8] = { 16, 16, 16384, 16384, 16, 16, 16384, 16384 };
+			memcpy(p.value, scaler, sizeof(scaler));
+		}
 		if (p.kind == 1 && p.id == 0xb && p.value)
 			*static_cast<TileInfo *>(p.value) = { 16, 16, 65536, 64, 64, 8192, 4352 };
 	}
@@ -478,6 +518,21 @@ void encodePicture(Driver *driver, Context *c, uint8_t *data) {
 }
 
 // Each command decoded before this returns: its refcon then says done (1) to QueryAVDCommandStatus.
+// Whether `p` is an IOSurface: its first word, read with vm_read (a word that is not a pointer is only refused), has the class of an
+// IOSurface this process made (x86_64's non-pointer isa: the class bits alone, without the retain count).
+bool isSurfaceObject(uint64_t p) {
+	constexpr uint64_t kIsaMask = 0x00007ffffffffff8ull;
+	static const uint64_t isa = [] {
+		IOSurfaceRef probe = IOSurfaceCreate((__bridge CFDictionaryRef) @{ (id)kIOSurfaceWidth : @16, (id)kIOSurfaceHeight : @16,
+		                                                                   (id)kIOSurfaceBytesPerElement : @4 });
+		const uint64_t word = probe ? readWord(reinterpret_cast<uint64_t>(probe)) : 0;
+		if (probe)
+			CFRelease(probe);
+		return word;
+	}();
+	return p > 0x1000 && isa && (readWord(p) & kIsaMask) == (isa & kIsaMask);
+}
+
 uint64_t scheduleCommands(Driver *driver, uint64_t listAddress, uint64_t refconsAddress) {
 	auto *list = reinterpret_cast<CmdList *>(listAddress);
 	auto *refcons = reinterpret_cast<RefConList *>(refconsAddress);
@@ -510,6 +565,37 @@ uint64_t scheduleCommands(Driver *driver, uint64_t listAddress, uint64_t refcons
 			if (!ok || refconSerial < 2)
 				os_log_error(va_log(), "rdna4va: h264 command %u (kind %u): surface %u: %{public}s", refconSerial,
 				             *reinterpret_cast<const uint32_t *>(cmd), out ? IOSurfaceGetID(out) : 0, ok ? "decoded" : "not decoded");
+			refcons->refcons[i] = reinterpret_cast<void *>(static_cast<uintptr_t>(++refconSerial));
+			continue;
+		}
+		// AppleVPA's JPEG decode (ImageIO's hardware path, docs/jpeg-plan.md step 2): one command, the decoder's function with the
+		// scaler's after it at +0x40. The bitstream buffer holds the whole JPEG file; the decoder's data +0 is the IOSurface it wants
+		// the picture in (4K 4:2:0: '420f'). Decoded when the surface is the size and format our decoder writes for that image, else
+		// refused, and AppleVPA leaves it to the CPU. ponytail: the scaler (for smaller outputs) is not run; a command that needs it
+		// gets the decoder's picture only.
+		if (context && (context->sub == jpegDecoder.sub || context->sub == jpegScaler.sub)) {
+			const BitstreamPool *pool = driver ? &driver->pools[0] : nullptr;
+			const uint64_t surfaceWord = data ? readWord(reinterpret_cast<uint64_t>(data)) : 0;
+			IOSurfaceRef out = isSurfaceObject(surfaceWord) ? reinterpret_cast<IOSurfaceRef>(surfaceWord) : nullptr;
+			jpeg::Image image;
+			const bool parsed = context->jpeg && pool && pool->count && jpeg::parse(static_cast<const uint8_t *>(pool->buffers[0]), pool->bytes, image);
+			const bool fits = parsed && out && IOSurfaceGetWidth(out) == image.width && IOSurfaceGetHeight(out) == image.height &&
+			                  IOSurfaceGetPixelFormat(out) == rdna4jpeg::pixelFormat(image.sampling);
+			const bool ok = fits && context->jpeg->decode(image, out);
+			static int logged;
+			if (!ok || logged++ < 4) {
+				const char *result = "decoded";
+				if (!parsed)
+					result = image.why ? image.why : "no decoder or no bitstream";
+				else if (!ok)
+					result = "refused";
+				const OSType f = out ? IOSurfaceGetPixelFormat(out) : 0;
+				os_log_error(va_log(), "rdna4va: JPEG command: %ux%u into surface %u (%zux%zu '%c%c%c%c'): %{public}s", image.width,
+				             image.height, out ? IOSurfaceGetID(out) : 0, out ? IOSurfaceGetWidth(out) : 0, out ? IOSurfaceGetHeight(out) : 0,
+				             char(f >> 24), char(f >> 16), char(f >> 8), char(f), result);
+			}
+			if (!ok)
+				return 1;
 			refcons->refcons[i] = reinterpret_cast<void *>(static_cast<uintptr_t>(++refconSerial));
 			continue;
 		}
@@ -675,9 +761,13 @@ extern "C" __attribute__((visibility("default"))) int AVD_CreateAVDAccelerator(v
 	// for good, and the kext's three were gone (2026-11-29). RADV opens with the first context (createContexts).
 	if (!videoEngineUp())
 		return 1;
-	fillCapabilities();
 	auto *caps = static_cast<Caps *>(capsOut);
-	caps->renderer = 0x1020002;
+	const bool vpa = caps->renderer >= 0x1080000;   // (AppleVPA passes the IntelAccelerator entry's renderer ID)
+	os_log_error(va_log(), "rdna4va: Create with renderer 0x%x in: %{public}s", caps->renderer,
+	             vpa ? "AppleVPA, a JPEG decode function listed" : "AppleGVA's capability list");
+	fillCapabilities(vpa);
+	if (!vpa)
+		caps->renderer = 0x1020002;
 	caps->capabilities = &capabilities;
 	caps->one = 1;
 	strlcpy(caps->name, "RDNA4AVDDriver", sizeof(caps->name));
@@ -695,12 +785,117 @@ extern "C" __attribute__((visibility("default"))) int AVD_DestroyAVDAccelerator(
 }
 
 // Route 4 system-wide (docs/vcn-plan.md): macOS loads plug-ins from /Library/Video/Plug-Ins only when Apple signed them, so the
-// driver registers its decoder plug-in's H.264 and AV1 decoders itself, in each process that makes its Metal device, when the card
-// decodes video (the kext's IOGVARDNA4VideoDecode key, rdna4-vcn=1): at once when VideoToolbox is loaded, else as soon as it is
-// (WebKit's GPU process makes its Metal device first, 2026-11-29). VideoToolbox picks a registered decoder over its own only if the
-// registration came before the session (a process that made its Metal device only while setting up the session got Apple's).
+// driver registers its decoder plug-in's H.264, AV1 and motion JPEG decoders itself, in each process that makes its Metal
+// device, when the card decodes video (the kext's IOGVARDNA4VideoDecode key, rdna4-vcn=1): at once when VideoToolbox is loaded,
+// else as soon as it is (WebKit's GPU process makes its Metal device first, 2026-11-29). VideoToolbox picks a registered decoder
+// over its own only if the registration came before the session (a process that made its Metal device only while setting up
+// the session got Apple's).
 // VP9 goes through AppleGVA (this driver's VA side), HEVC too.
 namespace {
+
+// VideoToolbox builds its decoder list in a process lazily, inside the first decoder lookup (a session or
+// VTIsHardwareDecodeSupported): it copies the codec's registry items, then a filter drops those whose IORegistry key no GPU has,
+// asking Metal for the GPUs (VTCopyRenderIDArrayForIORegistryKey) the first time. That is what loads this driver in a process with
+// no Metal device yet, so our registration lands in the middle of the lookup, after its copy: the first AV1 session failed (-12906)
+// and the first hardware query answered no (docs/vcn-plan.md). When that is so, this puts our just-registered items for the codec
+// of the item the filter is checking into the filter's output list, so the lookup in progress finds them. Read from Tahoe 26.6.2's
+// code (2026-11-30): the filter is found as the frame returning right after its call to VTCopyRenderIDArrayForIORegistryKey, its
+// list and current item as its `mov [rbp+d8], r13 / rbx` slots, the registry as its caller's `mov rdi, [rip+X]` before
+// FigRegistryCopyFilteredItemList; each is type-checked, and anything not found leaves the lookup as it was.
+// ponytail: byte patterns of one macOS build; a VideoToolbox that differs makes this a no-op (the first lookup misses us again).
+void joinLookupInProgress() {
+	using Item = const void *;
+	void *cm = dlopen("/System/Library/Frameworks/CoreMedia.framework/CoreMedia", RTLD_LAZY | RTLD_NOLOAD);
+	const auto renderIDs = reinterpret_cast<const uint8_t *>(dlsym(RTLD_DEFAULT, "VTCopyRenderIDArrayForIORegistryKey"));
+	const void *copyFiltered = cm ? dlsym(cm, "FigRegistryCopyFilteredItemList") : nullptr;
+	auto copyItems = cm ? reinterpret_cast<OSStatus (*)(Item, CFArrayRef *, int)>(dlsym(cm, "FigRegistryCopyItemList")) : nullptr;
+	auto copyMatching = cm ? reinterpret_cast<OSStatus (*)(Item, CFDictionaryRef *)>(dlsym(cm, "FigRegistryItemCopyMatchingInfo")) : nullptr;
+	auto copyBundle = cm ? reinterpret_cast<OSStatus (*)(Item, CFBundleRef *)>(dlsym(cm, "FigRegistryItemCopyBundle")) : nullptr;
+	auto registryType = cm ? reinterpret_cast<CFTypeID (*)()>(dlsym(cm, "FigRegistryGetTypeID")) : nullptr;
+	auto itemType = cm ? reinterpret_cast<CFTypeID (*)()>(dlsym(cm, "FigRegistryItemGetTypeID")) : nullptr;
+	Dl_info vt {};
+	if (!renderIDs || !copyFiltered || !copyItems || !copyMatching || !copyBundle || !registryType || !itemType ||
+	    !dladdr(renderIDs, &vt))
+		return;
+	auto inVT = [&](const uint8_t *p) { Dl_info d {}; return dladdr(p, &d) && d.dli_fbase == vt.dli_fbase; };
+	auto callTarget = [](const uint8_t *call) { return call + 5 + *reinterpret_cast<const int32_t *>(call + 1); };
+	// 1. the filter's frame (frame pointers, inside this thread's stack)
+	const auto top = static_cast<char *>(pthread_get_stackaddr_np(pthread_self()));
+	const char *low = top - pthread_get_stacksize_np(pthread_self());
+	auto onStack = [&](void *p) { return p > low && p < top - 16 && !(uintptr_t(p) & 7); };
+	char *filter = nullptr;
+	const uint8_t *ret = nullptr;
+	auto **fp = static_cast<void **>(__builtin_frame_address(0));
+	for (int depth = 0; onStack(fp) && depth < 64 && !filter; depth++, fp = static_cast<void **>(fp[0])) {
+		const auto *r = static_cast<const uint8_t *>(fp[1]);
+		if (inVT(r) && r[-5] == 0xe8 && callTarget(r - 5) == renderIDs && onStack(fp[0]))
+			filter = static_cast<char *>(fp[0]), ret = r;
+	}
+	if (!filter)
+		return;   // (not inside a lookup: the usual case, a Metal device made before any)
+	// 2. its output list (r13) and current item (rbx): the nearest stores of each before the call
+	int listSlot = 0, itemSlot = 0;
+	for (const uint8_t *p = ret - 9; p > ret - 0x200; p--) {
+		if (!listSlot && p[0] == 0x4c && p[1] == 0x89 && p[2] == 0x6d)   // mov [rbp+d8], r13
+			listSlot = int8_t(p[3]);
+		if (!itemSlot && p[0] == 0x48 && p[1] == 0x89 && p[2] == 0x5d)   // mov [rbp+d8], rbx
+			itemSlot = int8_t(p[3]);
+	}
+	auto list = listSlot ? *reinterpret_cast<CFMutableArrayRef *>(filter + listSlot) : nullptr;
+	auto current = itemSlot ? *reinterpret_cast<Item *>(filter + itemSlot) : nullptr;
+	if (!list || !current || !onStack(filter + listSlot) || CFGetTypeID(list) != CFArrayGetTypeID() || CFGetTypeID(current) != itemType())
+		return;
+	// 3. the registry: in the filter's caller, the `mov rdi, [rip+X]` before its call to FigRegistryCopyFilteredItemList's stub
+	const auto *caller = static_cast<const uint8_t *>(reinterpret_cast<void **>(filter)[1]);
+	Item registry = nullptr;
+	for (const uint8_t *p = caller - 5; inVT(caller) && p > caller - 0x800 && inVT(p) && !registry; p--) {
+		const uint8_t *stub = p[0] == 0xe8 ? callTarget(p) : nullptr;
+		if (!stub || !inVT(stub) || stub[0] != 0xff || stub[1] != 0x25 ||
+		    *reinterpret_cast<void *const *>(stub + 6 + *reinterpret_cast<const int32_t *>(stub + 2)) != copyFiltered)
+			continue;
+		for (const uint8_t *q = p - 7; q > p - 0x30 && !registry; q--)
+			if (q[0] == 0x48 && q[1] == 0x8b && q[2] == 0x3d)
+				registry = *reinterpret_cast<const Item *>(q + 7 + *reinterpret_cast<const int32_t *>(q + 3));
+	}
+	if (!registry || CFGetTypeID(registry) != registryType())
+		return;
+	// 4. the codecs being looked up, and our items for them: hardware, registered in the process (no bundle)
+	auto codecsOf = [&](Item item) {
+		CFDictionaryRef m = nullptr;
+		NSMutableSet *codecs = [NSMutableSet set];
+		if (!copyMatching(item, &m) && m) {
+			id c = ((__bridge NSDictionary *)m)[@"VTCodecType"];
+			[codecs addObjectsFromArray:[c isKindOfClass:[NSArray class]] ? c : c ? @[ c ] : @[]];
+			if (![((__bridge NSDictionary *)m)[@"VTIsHardwareAccelerated"] boolValue])
+				[codecs removeAllObjects];
+			CFRelease(m);
+		}
+		return codecs;
+	};
+	// (AV1 only: a first H.264 lookup has Apple's GVA decoder, which reaches our VA driver; with ours joined there, VideoToolbox's
+	// decoder service ran the plug-in's H.264 instead, and two clips, CAVLC and a B-pyramid, came out differently, 2026-11-30)
+	NSSet *wanted = codecsOf(current);
+	CFArrayRef items = nullptr;
+	int joined = 0;
+	if ([wanted containsObject:@"av01"] && !copyItems(registry, &items, 0) && items) {
+		for (CFIndex i = 0; i < CFArrayGetCount(items); i++) {
+			Item item = CFArrayGetValueAtIndex(items, i);
+			CFBundleRef bundle = nullptr;
+			copyBundle(item, &bundle);
+			if (bundle) {
+				CFRelease(bundle);
+				continue;
+			}
+			NSSet *codecs = codecsOf(item);
+			if (codecs.count == 1 && [codecs containsObject:@"av01"] &&
+			    !CFArrayContainsValue(list, CFRangeMake(0, CFArrayGetCount(list)), item))
+				CFArrayAppendValue(list, item), joined++;
+		}
+		CFRelease(items);
+	}
+	os_log_error(va_log(), "rdna4va: vt: in %{public}s's first decoder lookup (%{public}s): %d of our decoders joined it", getprogname(),
+	             [[wanted.allObjects componentsJoinedByString:@","] UTF8String], joined);
+}
 
 void registerDecoders() {
 	Dl_info self {};
@@ -712,9 +907,11 @@ void registerDecoders() {
 	path = path.substr(0, path.rfind('/')) + "/PlugIns/RDNA4VideoDecoders.bundle/Contents/MacOS/RDNA4VideoDecoders";
 	void *plugin = dlopen(path.c_str(), RTLD_LAZY | RTLD_LOCAL);
 	auto add = plugin ? reinterpret_cast<OSStatus (*)(FourCharCode)>(dlsym(plugin, "RDNA4RegisterVideoDecoder")) : nullptr;
-	const OSStatus h264 = add ? add('avc1') : -1, av1 = add ? add('av01') : -1;
-	os_log_error(va_log(), "rdna4va: vt: decoders registered in %{public}s: H.264 %d, AV1 %d%{public}s%{public}s", getprogname(), int(h264),
-	             int(av1), plugin ? "" : ", plug-in not loaded: ", plugin ? "" : dlerror());
+	const OSStatus h264 = add ? add('avc1') : -1, av1 = add ? add('av01') : -1, mjpeg = add ? add('jpeg') : -1;
+	os_log_error(va_log(), "rdna4va: vt: decoders registered in %{public}s: H.264 %d, AV1 %d, JPEG %d%{public}s%{public}s", getprogname(),
+	             int(h264), int(av1), int(mjpeg), plugin ? "" : ", plug-in not loaded: ", plugin ? "" : dlerror());
+	if (!h264 || !av1)
+		joinLookupInProgress();   // (AV1's: a first JPEG lookup that misses ours gets Apple's software decoder)
 }
 
 std::atomic<bool> registered;

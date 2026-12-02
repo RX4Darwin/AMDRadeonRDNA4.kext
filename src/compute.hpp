@@ -324,12 +324,13 @@ private:
 	// The JPEG decoder beside VCN (src/jpeg.cpp), started at the end of stageVcn: its ring and IB test. jpegSubmit puts one checked
 	// command buffer (N48N kQueueJpeg) on it, copied into the kext's memory and decoding in `vmid`'s address space.
 	void stageJpeg();
+	void jpegProbe();                  // rdna4-jpegprobe=1: which of the job's waits holds (docs/jpeg-plan.md)
 	bool jpegStart();
 	void jpegReset(const char *why);   // a job that did not finish: the block stopped and started again
 	bool     jpegReady { false };
-	uint32_t jpegWp { 0 }, jpegSerial { 0 }, jpegLogged { 0 }, jpegTierLogged { 0 };
+	uint32_t jpegWp { 0 }, jpegSerial { 0 }, jpegLogged { 0 }, jpegFenceLogged { 0 };
 	uint64_t jpegSubmitNs { 0 };      // when the last job went on the ring
-	bool     jpegDecoding { false };   // the last job is a client's, its picture not known to be done
+	bool     jpegDecoding { false };   // the last job is a client's, not yet seen fenced
 	bool     jpegIdle();
 	uint32_t jpegSubmit(uint32_t vmid, const uint32_t *words, uint32_t dwords, uint64_t fenceMc, uint32_t sequence);
 	static void dmubWrite(void *ctx, uint32_t reg, uint32_t value);

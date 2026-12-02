@@ -158,6 +158,22 @@ Not a route: MediaExtension (above).
    - H.264 and AV1: the Metal driver registers the plug-in's decoders when it makes its device in a process, at once when
      VideoToolbox is loaded, else when it loads. VideoToolbox then picks ours over Apple's GVA H.264 in that process. Card: vtdecode
      (a Metal device made first) bit-exact for H.264 and AV1 up to 4K 10-bit; QuickTime plays 4K 10-bit AV1 through it.
+     **Limit: VideoToolbox's first decoder lookup in a process misses AV1 (card, 2026-11-30).** VideoToolbox builds its decoder
+     list lazily, inside the first `VTDecompressionSessionCreate` or `VTIsHardwareDecodeSupported`, and while doing so asks Metal
+     for the GPUs (`MTLCopyAllDevices`, for the render IDs of its IORegistry-gated decoders). That load of our driver is what
+     registers our decoders, nested inside the lookup that has already chosen its candidates. So in a process with no Metal
+     device yet, the first AV1 session fails with -12906 (with or without hardware required: Apple's "SW AV1 Decoder" is listed but
+     never chosen), and the first `VTIsHardwareDecodeSupported('av01')` answers 0. Every later call in the process finds our
+     decoder: a second session decodes bit-exact (vtdecode with the call retried through an interposed library). Apps that draw
+     with Metal or GL (QuickTime, WebKit's GPU process) make their device first and are not affected; a command-line tool whose
+     first VideoToolbox call is an AV1 session is. **Fixed for AV1 the same day** (RDNA4VA.mm `joinLookupInProgress`): when our
+     registration runs inside that lookup, the driver finds VideoToolbox's gating filter on the stack (the frame returning after
+     its `VTCopyRenderIDArrayForIORegistryKey` call; the trigger is AppleVideoDecoder's AV1 decoder, gated on
+     `IOAVDAV1DecodeCapabilities`) and appends our AV1 registry item to the filter's output list. Card: first AV1 sessions in a
+     process without a Metal device bit-exact for 6 clips up to 4K 10-bit, first `VTIsHardwareDecodeSupported('av01')` 1, all
+     H.264/HEVC/VP9 clips unchanged. It reads byte patterns of Tahoe 26.6.2's VideoToolbox and does nothing where they differ.
+     H.264 is left out on purpose: its first lookup gets Apple's GVA decoder (bit-exact); with ours joined, VideoToolbox's decoder
+     service ran the plug-in's H.264 instead and two clips (CAVLC, B-pyramid) differed from the CPU decode there.
    - H.264 in QuickTime and Safari, which run it out of process in VideoToolbox's decoder service and get VideoToolbox's own
      "H.264 (GVA)" decoder there: done by Sunneva's second decision ("figure it out with h.264 and fix it", 2026-11-29), 5bec0e9.
      That decoder now reaches our VA driver (the function table it needs and the frame layout: `docs/avd-interface.md` "H.264"),
@@ -183,5 +199,16 @@ Not a route: MediaExtension (above).
      4 Mbit/s (3.7 kept), 1080p 44.5 dB at 8 Mbit/s, 4K 49.6 dB at 20 Mbit/s, 1366x766 44.6 dB, 480 pictures at 80 Mbit/s
      (13 MB through the 7.4 MB ring, so it wraps) 52.1 dB; IDR pictures where the plug-in marks sync samples (every 30 and on
      scene changes; it ignores `MaxKeyFrameInterval`); `avconvert` exports 1080p HEVC through it.
+   - Screen recordings (QuickTime's New Screen Recording, `screencapture -v`, the Screenshot toolbar) stay on the CPU.
+     replayd writes them, and VideoToolbox builds its list of hardware encoders from the process's Metal devices
+     (`h264.gva.<registry ID>`). replayd's sandbox (`com.apple.replayd.sb`: `deny file-map-executable` except system paths,
+     `/Library/Video/Plug-Ins` and `/usr/local/lib`) refuses to map our driver from `/Library/GPUBundles`, so replayd has no
+     Metal device and no `.gva` encoders. VideoToolbox then picks "Apple H.264 (SW)". Reproduced on the card (2026-12-01):
+     `sandbox-exec` with `(deny file-map-executable (subpath "/Library/GPUBundles"))` drops every `.gva` entry from
+     `VTCopyVideoEncoderList`, and vtencode gets `h264`, hardware no. `defaults write com.apple.coremedia VTEncodeServer
+     -bool YES` does not help: the encoder runs in VTEncoderXPCService, but the session already asked for the software encoder.
+     No writable place is mappable by both replayd and WebKit's GPU process: WebKit maps only `/System`, `/usr/lib` and the
+     cryptexes, and reads `/Library/GPUBundles`. Moving the driver would fix recordings but break WebGL. A fix needs the sealed
+     system volume or a kernel-side sandbox exception for replayd. Neither has been tried.
 
 Needs the rig for step 0 on: video files to decode and someone to look at the result for step 2.

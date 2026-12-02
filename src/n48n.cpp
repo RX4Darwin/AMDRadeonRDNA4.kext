@@ -42,20 +42,41 @@ template <typename T> T read(const void *p) {
 // register wait (type 3, condition 3), or a no-op, as amdgpu_jpeg_dec_parse_cs allows. Its register range (0x4000..0x41c2
 // outside the atomic 0x4120..0x412a) also holds the decoder's address-space and ring registers (UVD_LMI_JPEG_VMID 0x40a6,
 // the IB, ring and fence addresses), with which a command buffer could reach another client's memory or physical memory;
-// so only the registers Mesa's decode command writes are taken: the decoder's own 0x4000..0x405f, the IB's wait timer and
-// reference 0x408e..0x408f, the bitstream and picture addresses 0x40b2..0x40b5 (in the client's address space) and the
-// plane bases 0x41c0..0x41c2.
+// so only the registers Mesa's decode command writes are taken: the decoder's own 0x4000..0x405f without the fence command
+// and its data (UVD_JPEG_GPCOM_CMD/DATA0/DATA1 0x404d..0x404f: command 8 writes the data to the ring's or the IB's write
+// address, which are the kext's, in address space 0), the IB's wait timer and reference 0x408e..0x408f, the bitstream and
+// picture addresses 0x40b2..0x40b5 (in the client's address space) and the plane bases 0x41c0..0x41c2.
 bool jpegPacketsValid(const uint32_t *w, uint32_t dwords) {
 	for (uint32_t i = 0; i < dwords; i += 2) {
 		const uint32_t reg = w[i] & 0x3ffff, res = w[i] >> 18 & 0x3f, cond = w[i] >> 24 & 0xf, type = w[i] >> 28 & 0xf;
-		const bool allowed = (reg >= 0x4000 && reg <= 0x405f) || reg == 0x408e || reg == 0x408f || (reg >= 0x40b2 && reg <= 0x40b5) ||
-		                     (reg >= 0x41c0 && reg <= 0x41c2);
+		const bool allowed = (reg >= 0x4000 && reg <= 0x405f && (reg < 0x404d || reg > 0x404f)) || reg == 0x408e || reg == 0x408f ||
+		                     (reg >= 0x40b2 && reg <= 0x40b5) || (reg >= 0x41c0 && reg <= 0x41c2);
 		if (w[i] == 0x60000000)   // type 6: a no-op
 			continue;
 		if (res || !allowed || !((type == 0 && cond == 0) || (type == 3 && cond == 3)))
 			return false;
 	}
 	return true;
+}
+
+// The copy of a checked JPEG command buffer that runs. Mesa's ends a decode with register waits (the bitstream read, the
+// picture written), but a wait on this block gives up when its timer runs out, without a sign: 9.6 ms at most, with
+// JRBC_IB_COND_RD_TIMER 0x00ffffff, and continuous poll is not honoured (card, 2026-12-01, docs/jpeg-plan.md); Mesa's
+// 0x01400200 gives up after microseconds, so the fence came before the picture. Here every timer write gets the maximum and
+// each wait is repeated as often as the room allows (a wait that is met passes at once). Returns the copy's dwords.
+// ponytail: Mesa's command (4 waits in some 72 dwords) gets 24 of each, some 0.23 s; a slower picture is still read early.
+uint32_t jpegLengthenWaits(const uint32_t *in, uint32_t dwords, uint32_t *out) {
+	constexpr uint32_t kIbCondRdTimer = 0x408e, kLongest = 0x00ffffff;
+	auto isWait = [](uint32_t packet) { return (packet >> 28) == 3; };   // (type 3: the only waits jpegPacketsValid lets through)
+	uint32_t waits = 0;
+	for (uint32_t i = 0; i < dwords; i += 2)
+		waits += isWait(in[i]);
+	const uint32_t repeats = waits ? 1 + (kJpegMaxIbDwords - dwords) / 2 / waits : 1;
+	uint32_t n = 0;
+	for (uint32_t i = 0; i < dwords; i += 2)
+		for (uint32_t k = isWait(in[i]) ? repeats : 1; k; k--)
+			out[n++] = in[i], out[n++] = in[i] == kIbCondRdTimer ? kLongest : in[i + 1];
+	return n;
 }
 
 } // namespace
@@ -425,7 +446,8 @@ uint32_t Client::submit(const void *structIn, size_t structInSize, uint64_t *out
 		if (queue == kQueueJpeg) {   // read and checked here, run from the kext's copy (amdgpu_jpeg_dec_parse_cs)
 			if (!readVa(ib.va_start & kVaMask, jpegWords, ib.ib_bytes) || !jpegPacketsValid(jpegWords, ib.ib_bytes / 4))
 				return kBadArgument;
-			ibs[i].words = jpegWords;
+			ibs[i].dwords = jpegLengthenWaits(jpegWords, ib.ib_bytes / 4, jpegRun);
+			ibs[i].words = jpegRun;
 		}
 	}
 

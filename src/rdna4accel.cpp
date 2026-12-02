@@ -1080,6 +1080,41 @@ uint32_t accelFlags() { return gAccel ? *reinterpret_cast<const uint32_t *>(rein
 bool gStarted;              // the family's start ran (debug.rdna4_accel=2)
 bool gDisplays;             // the display machine started (debug.rdna4_accel=3)
 
+// rdna4-vpanub=1, a spike (docs/jpeg-plan.md, step 2): what AppleVPA, ImageIO's hardware JPEG path on Intel Macs, looks for before it
+// loads a VA bundle. It takes IOService:/AppleACPIPlatformExpert/PCI0@0/AppleACPIPCI/IGPU@2, walks that entry's children for one named
+// IntelAccelerator, and reads IOGVACodec ("Gen7" to "Gen11"), IOVARendererID (above a per-service table: 0x01080001, 0x01080003,
+// 0x01080007, 0x01080001) and IODVDBundleName from it; then it dlopens /Library/GPUBundles/<name>.bundle/Contents/MacOS/<name> and
+// calls its AVD_CreateAVDAccelerator (AppleVPA, Tahoe 26.6.2). On the rig an ImageIO JPEG decode got that far (docs/jpeg-plan.md).
+// Both entries are attached, not registered, so no driver matches on them; other Apple code that looks for IGPU@2 may still find
+// it, hence off by default. ponytail: a spike to see how far AppleVPA gets with our bundle; nothing behind it decodes yet.
+void publishVpaNub()
+{
+	IORegistryEntry *pci = IORegistryEntry::fromPath("IOService:/AppleACPIPlatformExpert/PCI0@0/AppleACPIPCI");
+	IOService *bridge = OSDynamicCast(IOService, pci);
+	IORegistryEntry *taken = IORegistryEntry::fromPath("IOService:/AppleACPIPlatformExpert/PCI0@0/AppleACPIPCI/IGPU@2");
+	if (!bridge || taken) {
+		rdna4Log("AMDRadeonRDNA4: accel: vpa: no IGPU@2 published (%s)\n", taken ? "one exists already" : "no AppleACPIPCI");
+		OSSafeReleaseNULL(taken);
+		OSSafeReleaseNULL(pci);
+		return;
+	}
+	IOService *igpu = OSTypeAlloc(IOService), *child = OSTypeAlloc(IOService);
+	bool up = igpu && child && igpu->init() && child->init();
+	if (up) {
+		igpu->setName("IGPU");
+		igpu->setLocation("2");
+		child->setName("IntelAccelerator");
+		child->setProperty("IOGVACodec", "Gen9");
+		child->setProperty("IOVARendererID", 0x01080008ull, 32);   // (above every per-service minimum, 0x01080001..0x01080007)
+		child->setProperty("IODVDBundleName", "AMDRadeonRDNA4MTLDriver");
+		up = igpu->attach(bridge) && child->attach(igpu);
+	}
+	rdna4Log("AMDRadeonRDNA4: accel: vpa: IGPU@2 with an IntelAccelerator child %s (rdna4-vpanub=1)\n", up ? "published" : "NOT published");
+	OSSafeReleaseNULL(child);   // (the registry keeps attached ones)
+	OSSafeReleaseNULL(igpu);
+	OSSafeReleaseNULL(pci);
+}
+
 // In steps, each logged: 1 makes one (the family's own constructor runs) and attaches it under the GPU; 2 runs the family's start;
 // 3 initialises and starts the display machine on the GPU (the family's: a display pipe for each framebuffer it finds); 4 (a test boot
 // whose WindowServer is to use us: rdna4-accel=4 with the paravirtual GPU off) also names our Metal bundle, hands out the family's
@@ -1214,6 +1249,9 @@ int accelTo(int value)
 		uint32_t vcn = 0;
 		if (Trial::bootArg("rdna4-vcn", vcn) && vcn)
 			gAccel->setProperty("IOGVARDNA4VideoDecode", "1");
+		uint32_t vpa = 0;
+		if (vcn && Trial::bootArg("rdna4-vpanub", vpa) && vpa)
+			publishVpaNub();
 		gAccel->setProperty("IOAccelRevision", 2ull, 32);
 		gAccel->setProperty("AccelCaps", 7ull, 32);
 		if (OSDictionary *caps = OSDictionary::withCapacity(2)) {

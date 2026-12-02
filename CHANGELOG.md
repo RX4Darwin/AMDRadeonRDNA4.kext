@@ -17,12 +17,21 @@ otherwise). The newest version is on top. How versions and branches work is in `
   decoder service when AppleGVA left an invalid slice pointer behind.
 
 - The card's JPEG decoder (JPEG 5.0.0) starts with the video engine (`rdna4-vcn=1`, `docs/jpeg-plan.md`), and the Vulkan
-  interface has a JPEG queue (ABI 1.11) whose command buffers the kext checks and runs from its own copy. Not yet used by
-  macOS: its VideoToolbox motion-JPEG decoder is kept out of the tree (`docs/notes/jpeg-frontend/`) until the kext can tell
-  reliably when a picture is done. On the rig: the ring and IB tests pass; on one boot 11 still JPEGs (4:2:0, 4:2:2, 4:4:4,
-  greyscale, 4K) came out within ±1 of a CPU decode, on others pictures were read back before they were written. Also fixed:
+  interface has a JPEG queue (ABI 1.11) whose command buffers the kext checks and runs from its own copy. The driver's
+  VideoToolbox plug-in decodes motion JPEG on it, and the Metal driver registers it in every process. On the rig (run staged
+  through vtdecode, the bundle not yet installed): 12 still JPEGs (4:2:0, 4:2:2, 4:4:4, greyscale, 4K, odd sizes, restart
+  markers), a 30-frame 720p and a 300-frame 1080p movie, and two processes at once, all within ±1 of a CPU decode. Also fixed:
   work lost on the video queue was reported to the kext as the graphics queue's, so the graphics ring's recovery ran for it.
   ImageIO's hardware JPEG path on Intel Macs (AppleVPA) and what a driver would need to serve it are written up there.
+  Command buffers on the JPEG queue may no longer write the block's fence command and its data (`GPCOM_CMD`/`DATA0`/`DATA1`),
+  with which a client could have made the block write a word into the kext's memory; Mesa's decode command never writes
+  them (host-tested). VideoToolbox now reports the driver's decoders as hardware decoders: its property queries had reached
+  the wrong function of the plug-in, so every session said "not hardware" (on the rig: JPEG and AV1 report it, decoding
+  unchanged). `rdna4-jpegprobe=1` runs a boot test for when a JPEG job is really done; on the card it showed that
+  this block's register waits give up after their timer (9.6 ms at most), so the kext now runs each JPEG command buffer
+  with the longest timer and every wait repeated, so a job's fence comes after its picture (the kext no longer polls the
+  decoder's status for it).
+
 - Sequoia 15.8.2 on the driver's own accelerator, on an RX 9070 with two Dell P2723QE behind passive DP++ adapters and an LG
   TV on HDMI (Jan Claußen's machine; none of it on Tahoe yet):
   - GFXOFF is left off for the boot once the SMU has answered AllowGfxOff late three times: there it took 2 to 4 s each time,

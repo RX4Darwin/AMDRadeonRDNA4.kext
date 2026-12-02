@@ -315,7 +315,7 @@ struct N48nBackend {
 	}
 	static uint32_t finished(void *context, uint32_t queue) {
 		const uint32_t f = *of(context).poolDw(static_cast<uint32_t>(me(context).fencePage) + 8 * queue);   // (gfx +0, video +8, JPEG +16)
-		// JPEG: the fence lands before the picture is written (jpegIdle); the client's last job counts once the decoder is done.
+		// JPEG: the client's last job counts once the kext's own fence after it is in too (jpegIdle: the queue's one slot is free).
 		if (queue == N48N::kQueueJpeg && f == me(context).jpegSequence && !of(context).jpegIdle())
 			return f - 1;
 		return f;

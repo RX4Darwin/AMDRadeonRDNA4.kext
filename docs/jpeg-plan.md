@@ -1,11 +1,11 @@
 # Hardware JPEG decode, plan
 
-Status, 2026-11-29: step 1 is half done. On the card the kext starts the JPEG block, its ring and IB test pass, and the N48N
-JPEG queue runs client decodes; on one boot every still image came out within ±1 of the CPU decode. But when a picture is really
-finished cannot yet be told reliably (below), so results varied between boots and the VideoToolbox front end is **not in the
-tree**: it is kept outside it, as patches and files in `docs/notes/jpeg-frontend/` (`frontend.patch` for the plug-in, its
-`Info.plist` and `build.sh`; `RDNA4VA-jpeg.patch` for the Metal driver's registration; `RDNA4JpegDecoder.{h,mm}` go to
-`tools/metal/native/`). Step 2 (whether ImageIO can reach the card) is read; findings below.
+Status, 2026-12-01: step 1 is done on the card and installed on the rig. The kext starts the JPEG block, and the N48N
+JPEG queue runs client decodes with long, repeated waits in the kext's copy of each command buffer, so a job's fence means its
+picture is written (below). The VideoToolbox front end is in the tree: `RDNA4VTDecoder.mm`'s `JPEG` codec, with
+`RDNA4JPEG.cpp` parsing and `RDNA4JpegDecoder.mm` submitting. The Metal driver registers it (`RDNA4VA.mm`). Run staged through
+vtdecode, every test still, a 30-frame and a 300-frame motion-JPEG movie, and two processes at once came out within ±1 of
+ffmpeg. The driver bundle with it is installed on the rig. Step 2 (whether ImageIO can reach the card) is read; findings below.
 
 The card has a JPEG decoder (JPEG 5.0.0) beside its video engine (VCN 5.0.0, `docs/vcn-plan.md`). It decodes baseline JPEG
 (one scan, 8 bits, Huffman coding) to NV12, YUYV, three planes or one; progressive, lossless and arithmetic-coded images are
@@ -43,7 +43,7 @@ not its (Mesa's `ac_video.c` lists what VCN 5.0.0's decoder does: no cropping, n
   and runs its own copy: the ring fetches it in address space 0, and only the decoder's reads and writes go through the
   client's (`UVD_LMI_JPEG_VMID`). One job at a time (above); a submit while another client's picture is decoding answers
   busy, which the plug-in retries. Host test: `test/atomdump.cpp` "the JPEG queue" and the lost-work check.
-- **Decode command** (`RDNA4JpegDecoder.mm`, in `docs/notes/jpeg-frontend/`): Mesa's `vcn_jpeg_build_decode_cmd` for
+- **Decode command** (`tools/metal/native/RDNA4JpegDecoder.mm`): Mesa's `vcn_jpeg_build_decode_cmd` for
   `RDECODE_JPEG_VER_3`, without crop or colour conversion (VCN 5.0.0 has neither), linear output. The image goes in rewritten
   (below), padded to 128 bytes; the picture comes back in system memory and is copied into the session's IOSurface. Mesa's
   register numbers are right for JPEG 5.0.0 (internal = 0x4000 + MMIO dword - 0x5c0 for all but the plane bases 0x41c0..2,
@@ -85,9 +85,179 @@ Results on the card (2026-11-29, Tahoe 26.6.2, six boots):
   are in, and only with the session family's OK. The same boot's shared-queue wedge came after two JPEG resets
   (`jpegReset`); whether they are related is not known.
 - What the variation points at: the job's fence lands before the picture is written, and DECODE_DONE is not a flag the CPU
-  can trust to belong to the job just submitted. Next: a completion the decoder itself writes to memory, or the JPEG trap
-  interrupt (`VCN_5_0__SRCID__JPEG_DECODE`, which Linux's fence processing runs on), read from Linux and Mesa before
-  more register sequences are tried on the card.
+  can trust to belong to the job just submitted. Read further on 2026-12-01 (next section).
+
+### When a JPEG job is finished: what Linux and Mesa do (read 2026-12-01, host only)
+
+Sources: Linux `jpeg_v5_0_0.c` and `jpeg_v4_0_3.c` (whose ring packets 5.0.0 uses), `amdgpu_jpeg.c`; Mesa
+`ac_vcn_dec.c` (`vcn_jpeg_build_decode_cmd`, `RDECODE_JPEG_VER_3`); register fields from `vcn_5_0_0_sh_mask.h`.
+
+- **Neither has a completion the decoder writes to memory.** The decoder writes the picture and nothing else. The only word
+  written to memory per job is the ring's fence: `GPCOM_DATA0/1` = the sequence number, `LMI_JRBC_RB_MEM_WR_64BIT_BAR` = the
+  fence address, `GPCOM_CMD` = 8. Then come a type-4 packet on `GPCOM_CMD`, two no-ops and a TYPE7 trap. Ours is the same.
+- **The interrupt is no better than the fence; ruled out.** The ring's TYPE7 trap comes right after the fence. With
+  `JPEG_SYS_INT_EN.DJRBC0` (the only JPEG interrupt Linux enables; the kext sets it too), it reaches the IH as
+  `VCN_5_0__SRCID__JPEG_DECODE`. `jpeg_v5_0_0_process_interrupt` only calls `amdgpu_fence_process`, which reads the fence
+  word from memory. Linux uses the interrupt to look at the fence sooner, not as a second signal.
+- **So Linux's completion is three conditional waits** (PACKETJ type 3, condition 3: wait until
+  `(register & mask) == (reference & mask)`, with the reference and retry timer in `JRBC_IB_REF_DATA`/`JRBC_IB_COND_RD_TIMER`
+  inside an IB and `JRBC_RB_REF_DATA`/`JRBC_RB_COND_RD_TIMER` on the ring; timer 0x01400200 is continuous poll, interval 0x40,
+  512 retries):
+  1. at the end of Mesa's IB, `JPEG_RB_RPTR` == the bitstream's dwords (the bitstream is fetched);
+  2. then `JPEG_OUTBUF_WPTR` bit 0 set (output idle), then `JPEG_CNTL` = 4 (engine stopped);
+  3. on the ring, right after TYPE2 starts the IB: `JRBC_STATUS.IB_JOB_DONE` (bit 1) set. Only then the fence.
+
+  A fence before the picture means one of these did not hold on the card.
+- **Which one: the ring's wait (3), I thought from our own logs. The probe boot showed otherwise (below).** TYPE2 hands the IB to its own fetcher (the
+  block has separate `JRBC_RB_BUF_STATUS` and `JRBC_IB_BUF_STATUS`, and `JRBC_IB_SIZE_UPDATE.REMAIN_IB_SIZE`). The ring
+  goes on, and its wait (3) is what holds it back until the IB is done. Before every client job on 2026-11-29 the kext logged
+  `JRBC_STATUS` 0x00000403 (RB_JOB_DONE, IB_JOB_DONE, RB_TRAP_STATUS): **IB_JOB_DONE from the previous IB was still set**.
+  If the ring reads it before the new IB's fetcher clears it, the ring writes the fence at once, while the IB is still
+  working through waits 1 and 2. That fits every result of 2026-11-29:
+  - The never-met wait "passed" with any timer and either register set: the IB was really waiting, but in the background.
+  - Mesa's waits and an added DECODE_DONE wait in the IB "did nothing" to when the fence landed.
+  - Boots varied: a race between the ring's read and the IB fetcher starting.
+
+  Nothing measured an IB still running after its fence, so this stays a hypothesis until the boot test below.
+- Mesa's `OUTBUF_WPTR` wait uses the register Mesa names `vcnipUVD_JPEG_OUTBUF_WPTR_1` (0x4041). On 5.0.0 that is
+  `UVD_JPEG_OUTBUF_WPTR` itself (MMIO 0x601), not a second core's: the `_1` names only matter on 4.0.3's eight cores.
+
+### The kext's completion: design (not built)
+
+1. **One boot test in `stageJpeg`, kext only.** No client, no N48N call, so rtLock is never held. It still needs a rig
+   boot, so it needs the family's OK. The IB:
+   - a wait that is never met, with a finite timer (continuous poll off, `0x00ffffff`);
+   - then a write of a marker to `JPEG_PITCH`.
+
+   Right after the ring's fence and again 100 ms later, the kext logs `JRBC_IB_SIZE_UPDATE`, `JRBC_IB_BUF_STATUS`,
+   `JRBC_STATUS` and the pitch. If the IB is still running at the fence (remaining size above 0, no marker yet) and done
+   later (marker, `IB_COND_REG_RD_TIMEOUT` set), the hypothesis holds. If it is done by the fence, the waits themselves do
+   not hold (go to 3). The same boot also tries 2's two forms with plain IBs: whether a fence written from inside an IB
+   reaches memory, and whether `REMAIN_IB_SIZE` reads above 0 between `JRBC_IB_SIZE` and the end of the IB. Afterwards
+   `jpegReset`, so the boot's client queue starts clean.
+2. **If it holds: a fence the IB itself writes, after Mesa's waits.** The kext already copies the client's IB (parse_cs),
+   so it appends after the client's last packet: `GPCOM_DATA0/1` = the sequence number,
+   `LMI_JRBC_IB_MEM_WR_64BIT_BAR` (0x40b8/9, outside what clients may write) = the job's fence address, `GPCOM_CMD` = 8.
+   An IB runs its packets in order, so this fence lands only after Mesa's waits and the engine stop, that is, after the
+   picture is written. The ring's fence stays as it is and the N48N fence moves into the IB. No Linux driver writes a
+   fence from an IB, so the boot test checks first that `GPCOM_CMD` 8 inside an IB writes to the IB's write address, as the
+   register's name says. The other form keeps the fence on the ring: replace wait (3) with a ring wait on
+   `JRBC_IB_SIZE_UPDATE.REMAIN_IB_SIZE` == 0 (mask 0x007ffff0). Writing `JRBC_IB_SIZE` loads that value before TYPE2, so a
+   stale value cannot pass the wait the way IB_JOB_DONE does; this too is checked by the boot test. Either way `jpegIdle`
+   becomes "the fence is in", and the DECODE_DONE poll goes. One decode at a time and the 3 s reset stay.
+3. **If the waits do not hold at all: the CPU reads Mesa's own end-of-decode condition, made per job.** One decode runs at
+   a time, so before ringing the doorbell the kext writes `JPEG_OUTBUF_WPTR` = 0 from the CPU. A job is done when its fence
+   is in and `OUTBUF_WPTR` bit 0 is set again. The boot test also checks that the register can be written (0 written,
+   0 read back). This keeps a CPU poll, like today's DECODE_DONE, but on a flag cleared for each job.
+
+Built (2026-12-01; not yet run on the card): test 1 is `jpegProbe` in `src/jpeg.cpp`, run by `stageJpeg` after the IB
+test only with the boot-arg `rdna4-jpegprobe=1`, so normal boots don't run it. It logs `jpeg: probe A`, `B` and `C`, and
+says which case of 1 it saw. Then it resets the block (`jpeg: reset (probe done)`), and the boot's JPEG queue starts clean.
+Probe A waits at most about 4 s at boot. To read it after the boot:
+`grep "jpeg: probe\|jpeg: reset" /var/log/rdna4/<boot log>`. One boot with the boot-arg added, then remove it again.
+Writing that probe showed a hole: client command buffers could write `GPCOM_CMD` (0x404d) and its data
+(0x404e..0x404f), which makes the block write a word to the ring's or the IB's write address, both in the kext's own
+memory. Mesa's command never writes them, so `jpegPacketsValid` refuses them now (host test: `test/atomdump.cpp`).
+
+**Probe boot, 2026-12-01 09:53** (kext `v0.5.0-test3-71-g9e7e0345`, `rdna4-jpegprobe=1` for that boot only; log
+`boot-20261201-095310.log`):
+- **A: the ring does wait for its IB; the IB's wait gives up when its timer runs out.** The plain IB test fences after
+  10 us. The IB with the never-met wait (timer `0x00ffffff`: 65535 retries, interval 0xff, no continuous poll) fenced after
+  **9640 us**, and the marker after the wait was already in the pitch at the fence. `IB_SIZE_UPDATE` read 0, and
+  `JRBC_STATUS` stayed 0x403, with no `IB_COND_REG_RD_TIMEOUT`. So the stale-IB_JOB_DONE idea above is wrong. A wait
+  that is not met ends after its retries x interval, without a sign, and the IB goes on.
+
+  With the 2026-11-29 result (`0x01ffffff`, continuous poll on, the whole decode call in 0.02 s), `CONTINUOUS_POLL_EN`
+  does not keep a wait going on this block: no wait lasts longer than its timer. Mesa's `0x01400200` (512 x 64) is 1/510
+  of `0x00ffffff`, so about 19 us if it scales linearly (not measured). That is far short of a picture's ~20 ms, so Mesa's
+  end-of-decode waits give up and the fence comes early. (The probe's log line said "its wait did not hold"; that wording
+  was wrong and is fixed.)
+- **B: `GPCOM_CMD` 8 inside an IB wrote nothing** to the IB's write address in 100 ms. The IB-fence form of 2 is out.
+- **C: inconclusive.** `OUTBUF_WPTR` read 0 already, so writing 0 showed nothing. The probe now writes 1, then 0.
+- The desktop came up after the probe (WindowServer running); the boot-arg was removed again afterwards.
+
+**Revised design, built 2026-12-01 (host-tested, not run on the card):** the kext makes the IB's own waits long enough.
+`jpegLengthenWaits` (`src/n48n.cpp`) makes the copy of the client's command buffer that runs. It sets every
+`JRBC_IB_COND_RD_TIMER` (0x408e) write to `0x00ffffff` (9.6 ms, measured) and repeats each type-3 wait as often as the
+256-dword limit allows. Mesa's decode command has 4 waits in about 72 dwords, so each wait is repeated 24 times, about
+0.23 s. A wait that is met passes at once, so the repeats cost nothing once the picture is done. The kext's DECODE_DONE
+poll stays behind it until a real decode shows it is not needed. Host test: `test/atomdump.cpp` "the JPEG queue"; it
+fails without the repeats. Open, and to be checked with one real decode:
+- whether `OUTBUF_WPTR` bit 0 is cleared by the job's own start (the logs show 1 left from the previous job), else
+  repeated waits on it pass at once just as before; probe C tells whether the CPU can clear it instead;
+- how long the largest pictures (up to 16384x16384) take, against 24 x 9.6 ms.
+
+**First decode with the long waits, 2026-12-01 10:15** (kext `v0.5.0-test3-73-ga153381f`, Sunneva's OK for one real
+decode; log `boot-20261201-101206.log`). `s420-4k.jpg` (3840x2160, 4:2:0) went through vtdecode with the staged plug-in,
+twice: the first call's output went unchecked through a grep of mine, so it ran again. Both pictures are **within ±1 of
+ffmpeg** in every plane. At each job's first look after its fence, `TIER_STATUS` was already 0x3 (DECODE_DONE). On
+2026-11-29, 12 of 34 such first looks still read 0x1. The second job started with `OUTBUF_WPTR` = 1 left from the first and
+still came out right. This points at the waits now holding until the picture is written, but it is not proof: the
+DECODE_DONE poll was still in force, and two jobs are few. Not yet measured: the time from the doorbell to the fence (it
+should now be the decode time, about 20 ms here). VideoToolbox reported "hardware decoder: no" for the session even so;
+the parked plug-in may not answer that property, not checked. Next before the poll can go: log that time, and run the
+other stills and a movie.
+
+**The other stills and a movie, 2026-12-01 10:19** (same boot and kext, Sunneva's OK). All within ±1 of ffmpeg in every
+plane, compared with `test/jpeg-compare.py`:
+- 11 stills: `s420`, `s422` (YUYV), `s444` (three planes), `grey`, `n420`/`n422`/`n444` (256x64), `ffmpeg420`, `odd`
+  (334x198), `restart` (restart markers), `mjpeg420-f0`;
+- `mjpeg420.mov`: all 30 frames (1280x720, 4:2:0).
+- `no-progressive.jpg` and `mjpeg422-f0.jpg` (ffmpeg's 4:2:2 layout, which hangs the decoder) were declined, as they should be.
+
+The kext logs its first 6 "fenced" looks per boot, and all 6 (jobs 2 to 7) found DECODE_DONE already set. No resets, no
+lost work; WindowServer stayed up and the Vulkan sessions opened and closed. The 300-frame 1080p movie and two processes at
+once were not run: comparing that movie means fetching about 900 MB. The DECODE_DONE poll is still in force, so dropping it
+needs a run without it. The fence time is still not logged.
+
+**Without the DECODE_DONE poll, 2026-12-01 10:27** (kext `v0.5.0-test3-76-gaf04ef4f`, `rdna4-jpegdonepoll=0` for that
+boot only; log `boot-20261201-102611.log`; Sunneva's OK). The kext counted a job done as soon as its fence was in. The
+same 12 stills (now with the 4K one) and all 30 movie frames are **within ±1 of ffmpeg, byte for byte the same as with
+the poll**. The two images that must be declined were. **The fence now comes after the picture:** the 4K job's fence was
+seen 20.9 ms after its doorbell, about the decode time (the plain IB test fences in 10 us). The 720p jobs took 1.0 to
+5.2 ms (each an upper bound: when the next look saw it). DECODE_DONE was set at every one of those looks. No resets, no
+lost work; WindowServer up. So the long, repeated waits are what makes a job's fence mean its picture is written. The
+poll can go (or stay as a cheap second check). Not run: the 1080p movie, two processes at once.
+
+**The 1080p movie and two processes, 2026-12-01 10:31** (kext `af04ef4f`, DECODE_DONE poll on as by default; log
+`boot-20261201-102611.log`; Sunneva's OK):
+- `mjpeg1080.mov`: all **300 frames** (1920x1080, 4:2:0) decoded at 132.8 frames/s, every frame within ±1 of ffmpeg.
+  On 2026-11-29 this movie lost frames.
+- Two vtdecode processes decoding `mjpeg420.mov` at the same time: both got all 30 frames, within ±1 of ffmpeg and byte for
+  byte the same as a single run.
+- No resets, no lost work, no busy failures; WindowServer up throughout.
+
+Step 1's decoder side is done on the card. The DECODE_DONE poll is gone (2026-12-01, after the run without it above): a
+JPEG job is done when its fence is in, and `rdna4-jpegdonepoll` with it. The kext still logs how long the fence took for the
+first six client jobs of a boot (`jpeg: job N fenced (seen ... us after its doorbell)`).
+
+**The front end in the tree, 2026-12-01 11:00:** the parked patches went in by hand (the AV1 and encoder work had changed
+`RDNA4VTDecoder.mm`, `RDNA4VA.mm` and `build.sh` since). Only AV1 joins VideoToolbox's first lookup in a process: a first JPEG
+lookup that misses ours gets Apple's software decoder, which is still right. The bundle was built into a scratch product dir,
+because I took the product dir's `bin/libvulkan_radeon.dylib` for a stale RADV: it is smaller and has another checksum than the
+bundle's. That was wrong: `build.sh` signs what it packs, and without its signature the bundle's copy differs from `bin/`'s in
+two bytes of the Mach-O header (the `__LINKEDIT` size), with the same build UUID (`F6A8D3FF-…`). So `make metal-driver` packs
+the right RADV. Its plug-in, run staged through vtdecode on the rig (kext `af04ef4f`), gave output byte for byte the same as
+the parked plug-in's for every test still and the 30-frame movie.
+
+**Installed on the rig, 2026-12-01 10:45** (bundle from `next` ed38299, built in a scratch product dir with the same RADV
+as the installed bundle; kext `af04ef4f`; previous bundle in `~/rdna4/bundle-pre-jpeg`). After a reboot WindowServer, the Dock and
+Finder came up, and Vulkan clients opened. Every process that made a Metal device logged `rdna4va: vt: decoders registered
+in <process>: H.264 0, AV1 0, JPEG 0` (0 = registered). vtdecode built from the tree, with a Metal device made first and no
+plug-in loaded by hand, decoded `s420.jpg`, `s422.jpg` and `mjpeg420.mov` on the card through that registration (14 new
+kext JPEG lines), byte for byte the same as the verified runs. VideoToolbox's session answers "hardware decoder: no" for
+these, and for AV1 as well, which also decodes on the card.
+
+**"hardware decoder: no", fixed 2026-12-01.** VideoToolbox never called the plug-in's `copyProperty`, though it read the
+plug-in's supported-property list four times per session. `VTDecompressionSessionCopyProperty` (Tahoe 26.6.2) passes
+other keys to the decoder through its base class at offset `0x2c`, and `setProperty` at `0x34`. The plug-in's `CMBaseClass`
+had an extra `copyFormattingDesc` slot before `copyDebugDesc`, so `0x2c` was `copyDebugDesc`: a debug build logged that
+slot being called with the key as its second argument. Its CFString pointer came back as the error code, so every session
+of every codec answered "not hardware". Without that slot, staged on the rig: `s420.jpg`, `mjpeg420.mov` and `clip-av1.mp4`
+all report "hardware decoder: yes". The JPEG outputs are the same byte for byte as before, and the AV1 frames the same as its
+software reference. A `static_assert` now pins both offsets.
+
+The plan's rule stands: no client JPEG test on the rig until a reliable completion is in, and then only with Sunneva's OK.
 
 ## Step 2: ImageIO (Preview, Photos, Finder, Safari): read 2026-11-29, Tahoe 26.6.2
 
@@ -127,7 +297,114 @@ VA bundle, read from AppleVPA's call sites and Intel's VA driver as route 3 was.
 anyway (WebKit turns hardware decoding off in its content processes; not checked). HEIC through ImageIO already reaches the
 card: CMPhoto decodes it with VideoToolbox's HEVC decoder, which is AppleGVA's and so ours (`docs/vcn-plan.md`, route 3).
 
-Not built towards: Sunneva's decision (2026-11-29: step 2 is investigation only).
+Not built towards until 2026-12-01: Sunneva's decision (2026-11-29: step 2 is investigation only).
+
+**Spike, 2026-12-01 (Sunneva: "Start the spike")**, kext `v0.5.0-test3-85-gba438d64`, `rdna4-vpanub=1` and the per-user
+`disablePlatformCheck` preference for one boot each (both removed again). Read from AppleVPA first (Tahoe 26.6.2):
+- After `IGPU@2` (or `GFX0@2`) is found, AppleVPA walks its IOService children for one named `IntelAccelerator` and reads
+  `IOGVACodec`, `IOVARendererID` and `IODVDBundleName` off it (searching recursively). `IOGVACodec` must be an Intel
+  generation: "Gen7", "Gen75", "Gen8", "Gen9", "Gen95" or "Gen11". `IOVARendererID`, a 4-byte number, must be above a
+  per-service table (0x01080001, 0x01080003, 0x01080007, 0x01080001), else "CreateIntelAccelerator: Error loading GPU
+  renderer". The bundle is `/Library/GPUBundles/<name>.bundle/Contents/MacOS/<name>` (else `/System/Library/Extensions`),
+  checked with `gpu_bundle_is_path_trusted`. AppleVPA resolves `AVD_CreateAVDAccelerator` and `AVD_DestroyAVDAccelerator` and
+  calls Create with the same three arguments AppleGVA uses (out, parameters, a capability struct whose first word is the
+  renderer ID).
+- `rdna4-vpanub=1` (`publishVpaNub`, `src/rdna4accel.cpp`): the kext attaches, without registering, an `IGPU@2` under
+  `AppleACPIPCI` with an `IntelAccelerator` child: "Gen9", 0x01080008, `AMDRadeonRDNA4MTLDriver`. The first boot used
+  0x01080002 and stopped at the renderer table.
+- **Result on the rig:** `iiodecode` on a 4K JPEG (ImageIO's hardware path, through CMPhoto) **reached our driver bundle**:
+  AppleVPA called our `AVD_CreateAVDAccelerator` and then the `CreateDriver` function of the table it returns. It stopped at
+  `Scheduler_JPEG::create_decode_node(): JPEG decode capability not found`. Gates 1 and 2 are passed. The desktop and the
+  driver's VideoToolbox decoding (JPEG, AV1) worked with the entry present. ImageIO fell back to the CPU, so the picture was
+  right.
+- **Gate 3 starts here.** `create_decode_node` looks through the capability array our Create returns for an entry whose
+  first word is 1 and whose kind (at +8) is `0x400`: a JPEG decode engine. Ours lists the VCN engine only. Past that it makes
+  a decode node and calls three more functions through function tables (AppleVPA at `0x7ff81e152af4`, `0x15b4a0`,
+  `0x165e3c`, then `0x166134` with 10). Not read yet: what those functions pass to the driver. If they are Intel command
+  structures (Intel's media engine), our driver would have to translate them into the card's JPEG commands; if they are
+  picture parameters, the decoder we have is most of it.
+- **Second round, 2026-12-01 11:32** (Sunneva's OK; same kext, `rdna4-vpanub=1` for one boot, the preference again, a
+  driver bundle with spike code; afterwards both removed and the verified bundle, d2ad92e, put back). Our Create now tells
+  the callers apart by the renderer ID they pass in: AppleGVA passes 0, AppleVPA the entry's 0x01080008. For AppleVPA alone it
+  lists a JPEG decoder (kind 1, sub-kind `0x400`) and, once `create_scaler_node` asked for it, a scaler (kind 2, sub-kind
+  `0x800`, its lookup at AppleVPA `0x7ff81e15c661` with `0x800`). Bundle changes took effect without a reboot (new processes
+  load the new bundle), so both rounds ran on one boot. With both listed, AppleVPA, in `iiodecode` on the 4K JPEG:
+  1. `CreateDriver`, then `CreateContexts` for the JPEG decoder (our code opened the card's Vulkan for it) and
+     `SetContextParameter` id `0xa` on it;
+  2. three scaler contexts, each set with ids 3, 1 and 2 (values that look like sizes and formats);
+  3. `GetContextParameter` id 8 on the JPEG decoder and id 5 on the scaler. We answer both with nothing filled in, and
+     AppleVPA then deletes every context and the driver without an error message. ImageIO decodes on the CPU.
+
+  So the next unknowns are what AppleVPA expects back for ids 8 and 5 (read at AppleVPA `+0x26762` and `+0x267b6`, the
+  callers), then how it submits the picture (`ScheduleAVDCommands`) and in what form. Those calls decide gate 3's size.
+  Still open: whether sandboxed processes (Preview, Quick Look) read the preference, and what else on the system reacts to
+  an `IGPU@2`. The logging (`rdna4va: JPEG context parameter ...`) stays in the driver for the next round.
+- **What AppleVPA expects for ids 8 and 5 (read 2026-12-01, host only, AppleVPA Tahoe 26.6.2).** Its wrapper
+  (`0x7ff81e1661aa`) builds one context parameter exactly as our `ContextParam`: the function's kind, sub-kind and engine,
+  the context, the id, and a pointer to the answer. It calls our table's entry 13 (`GetContextParameter`). The JPEG
+  scheduler (`0x7ff81e159712` and `0x7ff81e159766`) zeroes 0x50 bytes for each answer first: id 8's at its `+0x450`, id 5's at
+  `+0x4a0`. It goes on only if the call returns 0, which ours does.
+  - **Id 8, the JPEG decoder's limits**, 0x50 bytes: a count (32 bits) at `+0x00`, then that many 32-bit values from `+0x04`
+    (room for 16), then the largest width at `+0x44` and height at `+0x48`. AppleVPA's `get_function_param` (`0x15bad4`) hands
+    them out unchanged: query (1, 2) gives the width and height as one 64-bit value, query (1, 3) the count and list. Query
+    (1, 1) parses the JPEG's header and refuses a picture larger than that width or height ("JPEG resolution (%d x %d) not
+    supported"). `VPA_HWJPEG_GetProperty` maps four of its property numbers onto queries (1, 2), (1, 3), (2, 0xa) and
+    (2, 0xb), and number 10 onto (2, 0xd), so the list only goes out to the caller. What it lists is **not known**:
+    AppleVPA never reads it, and CMPhoto, the caller, has no direct reference to AppleVPA (it reaches it at run time).
+    Pixel formats or chroma samplings are likely candidates. Intel's `AppleIntelKBLGraphicsVADriver` (which has an
+    `MFXJPGDecodeContext`) gave no constants for it in a first search.
+  - **Id 5, the scaler's limits**: eight doubles. Input width and height at least `+0x00` and `+0x08` and at most `+0x10` and
+    `+0x18`; output width and height at least `+0x20` and `+0x28` and at most `+0x30` and `+0x38` (the check at
+    `0x7ff81e15b616`, against the request's sizes at `+0x0`, `+0x4`, `+0x28` and `+0x2c`). All zeros, as we answered, fails
+    every size, so the scaler step refused and AppleVPA tore everything down.
+  - So the next round can answer both: id 8 with 16384 x 16384 (the card's JPEG limits, Mesa's `ac_video.c`) and a list
+    to guess at; id 5 with 64 to 16384 in and out. Then AppleVPA should get to `ScheduleAVDCommands`, where its command
+    format, Intel's or something higher-level, decides gate 3's size.
+- **Third round, 2026-12-01 11:45** (Sunneva's OK; one boot with `rdna4-vpanub=1` and the preference, spike bundles swapped in
+  during it; afterwards both removed and the verified bundle, d2ad92e, back). Our driver answered id 8 with four pixel
+  formats (`420f`, `420v`, `2vuy`, `BGRA`, a guess) and 16384 x 16384, and id 5 with 16 to 16384 in and out. **AppleVPA then went
+  all the way**, on the 4K JPEG through `iiodecode`:
+  1. `AllocateBitstreamBufferPool`: one 2 MiB `rawb` buffer;
+  2. `ScheduleAVDCommands` with **one command carrying two functions**: the JPEG decoder (kind 1, `0x400`) and the scaler
+     (kind 2, `0x800`, at command `+0x40`), each with its context and data pointer;
+  3. `QueryAVDCommandStatus`, then teardown.
+
+  What the command carries:
+  - **The bitstream buffer holds the whole JPEG file**, `ffd8 ffe0 … JFIF`, byte for byte the same as `s420-4k.jpg`. That is
+    the form our parser (`RDNA4JPEG.cpp`) and the card's decoder already take.
+  - **The decoder's output is an IOSurface reached through its data `+0x0`**: 3840 x 2160, `420f`, the format our JPEG
+    decoder writes. Found by scanning the data, and one level below it, for objects of IOSurface's class.
+  - The decoder's data block also holds AppleVPA's own objects (three records of pointer, element size and count: 3 of 12
+    bytes, 12 of 24 and 1 of 18, likely its parsed header). Nothing in it looked like hardware commands.
+  - No IOSurface in the scaler's data. At full size ImageIO's 32-bit image probably comes from the decoder's `420f` surface
+    (not confirmed); the scaler is likely for smaller outputs such as thumbnails.
+
+  **So gate 3 is glue, not a new decoder:** take the JPEG file from the bitstream buffer, parse it (`jpeg::parse`), decode it on
+  the card into the given `420f` IOSurface (what `RDNA4JpegDecoder.mm` does for VideoToolbox), report the command done; and
+  later the scaler, a resize into a second surface. Still to find: the file's length (the buffer is 2 MiB), the scaler's
+  surfaces and its use, and what the id 8 list really holds. Unchanged: AppleVPA's platform check (the preference, per user;
+  sandboxed apps not checked) and the fake `IGPU@2`. On a successful command with nothing decoded ImageIO handed out an
+  unwritten picture, so the driver now refuses JPEG commands until it decodes them: AppleVPA then gives up and ImageIO
+  decodes on the CPU (233 ms for the 4K image; its pixels were not compared).
+- **Decoding AppleVPA's commands, 2026-12-01 12:08** (Sunneva: "make the driver decode AppleVPA's JPEG commands"; one boot
+  with `rdna4-vpanub=1` and the preference, both removed again, then the verified bundle d2ad92e back). The driver bundle
+  now carries the JPEG front end too (`RDNA4JPEG.cpp`, `RDNA4JpegDecoder.mm` in `build.sh`'s driver line). A JPEG decoder
+  context gets an `rdna4jpeg::Decoder`, on its own connection to the kext; AppleVPA's JPEG contexts no longer open the card's
+  Vulkan. A command parses the bitstream buffer (`jpeg::parse` stops at EOI, so the 2 MiB buffer goes in whole). It takes
+  the IOSurface at the decoder's data `+0`, checked to be one by its object's class (`isSurfaceObject`). It decodes only when
+  that surface has the image's size and the format our decoder writes for it, else it refuses and ImageIO uses the CPU. The
+  scaler is not run.
+  - **Result, on the 4K 4:2:0 still through ImageIO (`iiodecode`, now able to write the pixels it gets):** decoded on the card
+    ("JPEG command: 3840x2160 into surface 74 (3840x2160 '420f'): decoded"), and the picture is right. Against ImageIO's CPU
+    decode of the same file, brightness differs by 0.05 on average and 13 at most. 89% of samples are identical and 97.8%
+    within 8. The 2.2% further off (up to 226) are on sharp colour edges, 89% of them, in one band of the test image: the
+    two paths upsample the half-resolution colour planes differently.
+  - **Slower than the CPU here:** 10 decodes of the 4K image took 78 ms each through the card against 17 ms each on the CPU
+    (ImageIO's own decoder, many cores). The first took 219 ms. Not yet broken down: the card's decode (about 20 ms, see
+    above), the picture's copy from system memory into the IOSurface, the decoder's 1 ms waits, and AppleVPA's and ImageIO's
+    own work. 720p stills never reached the driver (AppleVPA leaves them to the CPU).
+  - Not tried: 4:2:2, 4:4:4 and greyscale through AppleVPA (which surface format it gives them), thumbnails (the scaler),
+    sandboxed processes (Preview, Quick Look) and the preference.
 
 Tools: `userspace/video/iiodecode.m` (an image through ImageIO, the driver's decoders registered first if asked);
 AppleVPA's strings and disassembly from the Tahoe dyld cache (`Build/dsc-tahoe-26.6.2`, `ipsw dyld extract ... AppleVPA`;
