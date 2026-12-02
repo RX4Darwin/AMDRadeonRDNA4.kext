@@ -158,8 +158,26 @@ work already running at kitty's doorbell / behind WindowServer work that started
 | quantum duration 1 instead of 10 (`debug.rdna4_mesquantum`), priority 1 / 3 | 0.522, 0.517 ms | 778 / 1376, 756 / 1350 |
 
 None of them lets kitty go before WindowServer's work that came after it: without a register shadow the pipe does not preempt a queue
-(nothing to save its registers to), so it runs them in turn whatever their priority. `debug.rdna4_messhadow=1` gives new queues their shadow
-again, now with `INHERIT_VMID` (the first shadow run lacked it); its card run is next.
+(nothing to save its registers to), so it runs them in turn whatever their priority.
+
+**The register shadow breaks rendering** (`debug.rdna4_messhadow=1`, with `INHERIT_VMID`, 2026-12-02): drags fell from 895 to ~250 moves
+in 15 s, WindowServer's presents waited on SDMA1 copies whose gfx fences never came, and the ring wedged (reboot). A queue with a shadow
+starts from it, zeroed: whatever the clients' streams do not set themselves (the kext sets some state once at bring-up, by MMIO and in
+ring 0's CSB) is gone. Making it work means a preamble on each new queue (Mesa sends its base state, `userq_submit_cs_preamble_ib_once`)
+or a shadow filled with the live state: M5's research, as preemption needs it.
+
+**What does help: WindowServer's MES queue kept shallow** (`debug.rdna4_mesdepth`, the MES form of run 5's `debug.rdna4_gfxq0depth`: the
+IBs past the depth wait in the kext's FIFO and `gfxPump` feeds them in as its queue drains, so another client's queue gets the pipe
+between WindowServer's IBs). Mode 6, the "both" phase:
+
+| WindowServer's queue kept to | kitty queued | running / started later | WindowServer submit + queued + GPU |
+|---|---|---|---|
+| (not kept) | 0.592 ms | 776 / 1688 | 1.275 ms |
+| **1 IB** | **0.307 ms** | 765 / **300** | 1.351 ms (+6 %) |
+| 2 IBs | 0.402 ms | 804 / 744 | 1.270 ms |
+
+Drags 895-897 moves in every case. Depth 1 is run 5's result (0.286 ms) with every client on a queue of its own. What is left of kitty's
+wait (~765 ms in 15 s) is behind WindowServer's IB already running at its doorbell: preemption.
 
 **`CP_UNMAPPED_DOORBELL` is needed**: without it a client whose idle queue MES had unmapped rang a doorbell nobody caught, and its IB was
 never run (Finder, three runs: `IB wait` timeouts, the queue taken off with an IB outstanding). With it (enabled at the scheduler's start

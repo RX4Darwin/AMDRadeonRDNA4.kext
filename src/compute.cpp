@@ -3123,6 +3123,25 @@ int mesShadowSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req
 SYSCTL_PROC(_debug, OID_AUTO, rdna4_messhadow, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, mesShadowSysctl, "I",
             "AMDRadeonRDNA4: register shadow for clients' MES gfx queues (root; 0 off, 1 on)");
 
+// debug.rdna4_mesdepth (root, M4c): WindowServer's MES gfx queue kept to this many IBs (0: not kept), the rest held in the kext
+namespace {
+int mesDepthSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
+	int d = gTimelineSysctl ? gTimelineSysctl->mesDepth : 0;
+	const int err = sysctl_handle_int(oidp, &d, 0, req);
+	if (err || !req->newptr)
+		return err;
+	if (!rdna4Root())
+		return EPERM;
+	if (d < 0 || d > 64)
+		return EINVAL;
+	if (gTimelineSysctl)
+		gTimelineSysctl->mesDepthSet(static_cast<uint8_t>(d));
+	return 0;
+}
+}
+SYSCTL_PROC(_debug, OID_AUTO, rdna4_mesdepth, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, mesDepthSysctl, "I",
+            "AMDRadeonRDNA4: IBs WindowServer's MES gfx queue is kept to (root; 0 = not kept)");
+
 SYSCTL_PROC(_debug, OID_AUTO, rdna4_mesquantum, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, mesQuantumSysctl, "I",
             "AMDRadeonRDNA4: quantum duration of clients' MES gfx queues (root; 0 off, 10 default)");
 
@@ -3141,6 +3160,7 @@ void RDNA4Compute::registerTimelineSysctl() {
 		sysctl_register_oid(&sysctl__debug_rdna4_mes);
 		sysctl_register_oid(&sysctl__debug_rdna4_mesprio);
 		sysctl_register_oid(&sysctl__debug_rdna4_mesquantum);
+		sysctl_register_oid(&sysctl__debug_rdna4_mesdepth);
 		sysctl_register_oid(&sysctl__debug_rdna4_messhadow);
 	}
 }

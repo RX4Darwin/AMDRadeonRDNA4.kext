@@ -406,6 +406,8 @@ public:   // (debug.rdna4_fan's handler)
 	bool        mesUnmappedDoorbellTaken { false };
 	uint8_t     mesShadow { 0 };       // debug.rdna4_messhadow: the clients' MES gfx queues get a register shadow
 	uint8_t     mesQuantum { 10 };     // debug.rdna4_mesquantum: CP_GFX_HQD_QUANTUM DURATION of clients' MES gfx queues (0: off)
+	uint8_t     mesDepth { 0 };        // debug.rdna4_mesdepth (M4c, runtime.cpp mesHolding)
+	int         mesDepthSet(uint8_t depth);
 	uint8_t     mesAppPriority { 1 };   // debug.rdna4_mesprio: MES priority level of the queues of clients other than WindowServer
 	void mesTlbFlushLocked();
 	static uint32_t vmContextCntl();
@@ -1404,6 +1406,9 @@ private:
 	thread_call_t gfxPumpCall { nullptr };
 	bool     gfxPumpArmed { false };
 	bool     gfxHolding() const { return gfxQ1Up && gfxQ0Depth; }
+	// M4c (debug.rdna4_mesdepth): WindowServer's own MES queue kept to that many IBs, the rest held in the same FIFO (which then holds
+	// nothing else: ring 0's holding needs queue 1, which mode 6 does not use), so other clients' queues get the pipe between its IBs
+	bool     mesHolding(const RtClient &c) const { return mesDepth && !gfxHolding() && c.mesSlot >= 0 && c.gfxQueue == 0 && !c.gfxIsKernel; }
 	uint32_t gfxRing0Depth() const { return gfxClientPending - gfxQ1Pending - gfxHeldCount; }   // (after the clients' retire)
 	IOReturn gfxEmitNow(RtClient &c, uint64_t ibVa, uint32_t dwords, uint32_t value, bool onQ1, const GfxHeld *held);
 	// (mes.cpp, rtLock held) M4b: a client's MES gfx queue in slot `slot` (its pages mapped into its VA, ADD_QUEUE), its removal (REMOVE_QUEUE;

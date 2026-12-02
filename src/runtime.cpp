@@ -3962,7 +3962,9 @@ IOReturn RDNA4Compute::gfxClientEmit(RtClient &c, uint64_t ibVa, uint32_t dwords
 		return kIOReturnBusy;
 	const uint32_t value = nextFence(c.gfxFence);
 
-	if (!onQ1 && !onMes && gfxHolding() && (gfxHeldCount || gfxRing0Depth() >= gfxQ0Depth)) {   // debug.rdna4_gfxq0depth: held, fed in by gfxPump
+	const bool hold = !onQ1 && !onMes ? gfxHolding() && (gfxHeldCount || gfxRing0Depth() >= gfxQ0Depth)   // debug.rdna4_gfxq0depth
+	                                  : mesHolding(c) && (gfxHeldCount || c.gfxOutstanding >= mesDepth);  // debug.rdna4_mesdepth
+	if (hold) {   // held, fed in by gfxPump
 		GfxHeld &h = gfxHeld[(gfxHeldHead + gfxHeldCount) % kMaxGfxOutstanding];
 		const uint64_t now = mach_absolute_time();
 		h = { c.owner, ibVa, tlAsked ? tlAsked : now, tlGot ? tlGot : now, static_cast<uint32_t>(&c - clients), dwords, value,
@@ -4078,10 +4080,14 @@ void RDNA4Compute::gfxPump() {
 	for (RtClient &o : clients)
 		gfxClientRetire(o);
 
-	while (gfxHeldCount && (!gfxHolding() || gfxRing0Depth() < gfxQ0Depth)) {
+	while (gfxHeldCount) {
 		GfxHeld &h = gfxHeld[gfxHeldHead];
 		RtClient &c = clients[h.slot];
 		const bool closed = c.owner != h.owner;   // (nothing waits for its fence; it was counted outstanding)
+
+		// ring 0 kept to debug.rdna4_gfxq0depth, or (all held IBs are that client's) WindowServer's MES queue to debug.rdna4_mesdepth
+		if (!closed && (gfxHolding() ? gfxRing0Depth() >= gfxQ0Depth : mesHolding(c) && c.gfxOutstanding - gfxHeldCount >= mesDepth))
+			break;
 
 		if (!closed && gfxEmitNow(c, h.ibVa, h.dwords, h.fence, false, &h) != kIOReturnSuccess)
 			break;
@@ -4128,6 +4134,20 @@ int RDNA4Compute::gfxQ0DepthSet(int depth) {
 	gfxPump();   // (off, or deeper: what waits goes in)
 	IOLockUnlock(rtLock);
 	RLOG("gfx: ring 0 kept to %d IBs while queue 1 is up (debug.rdna4_gfxq0depth; 0 = not kept)", depth);
+	return 0;
+}
+
+int RDNA4Compute::mesDepthSet(uint8_t depth) {
+	if (!rtLock)
+		return EINVAL;
+
+	IOLockLock(rtLock);
+	if (!gfxPumpCall)
+		gfxPumpCall = thread_call_allocate_with_priority(gfxPumpTick, this, THREAD_CALL_PRIORITY_HIGH);
+	mesDepth = depth;
+	gfxPump();   // (off, or deeper: what waits goes in)
+	IOLockUnlock(rtLock);
+	RLOG("gfx: WindowServer's MES queue kept to %u IBs (debug.rdna4_mesdepth; 0 = not kept)", depth);
 	return 0;
 }
 
