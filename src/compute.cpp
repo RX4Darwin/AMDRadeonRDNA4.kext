@@ -1816,7 +1816,7 @@ void RDNA4Compute::gfxOffTick(thread_call_param_t self, thread_call_param_t) {
 	uint64_t idle = 0;
 	absolutetime_to_nanoseconds(mach_absolute_time() - c->gcLastUse, &idle);
 	if (c->gcState == kGcOn && c->gcBusy == 0 && idle >= 100000000ull && !c->powerSleeping && !c->shutdownQuiesced &&
-	    !c->bringupRunning && c->rtLock && IOLockTryLock(c->rtLock)) {
+	    !c->bringupRunning && !c->gfxQ1Up && c->rtLock && IOLockTryLock(c->rtLock)) {
 		if (c->gcState == kGcOn)
 			c->gfxOffAllow();
 		IOLockUnlock(c->rtLock);
@@ -3024,6 +3024,22 @@ SYSCTL_PROC(_debug, OID_AUTO, rdna4_gputimeline, CTLTYPE_INT | CTLFLAG_RW | CTLF
 SYSCTL_PROC(_debug, OID_AUTO, rdna4_gputimeline_read, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, timelineReadSysctl, "S",
             "AMDRadeonRDNA4: the timeline's records since the last read (root; tools/rig/gpu-timeline.py)");
 
+// debug.rdna4_gfxq1 (gfxring.cpp gfxQueue1Test, root): 1 maps gfx queue 1 and tests it beside ring 0, 2 the same and unmaps it after, 3 like
+// 1 writing CP_GFX_HQD_MAPPED too, 0 unmaps it; reads 1 while it is up
+namespace {
+int gfxQ1Sysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
+	int mode = gTimelineSysctl && gTimelineSysctl->gfxQueue1Up();
+	const int err = sysctl_handle_int(oidp, &mode, 0, req);
+	if (err || !req->newptr)
+		return err;
+	if (!rdna4Root())
+		return EPERM;
+	return gTimelineSysctl ? gTimelineSysctl->gfxQueue1Test(mode) : ENODEV;
+}
+}
+SYSCTL_PROC(_debug, OID_AUTO, rdna4_gfxq1, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, gfxQ1Sysctl, "I",
+            "AMDRadeonRDNA4: gfx queue 1 beside ring 0 (root): 1 map and test, 2 test and unmap, 3 like 1 with MAPPED, 0 unmap");
+
 void RDNA4Compute::registerTimelineSysctl() {
 	static bool done;
 	if (!done) {
@@ -3031,6 +3047,7 @@ void RDNA4Compute::registerTimelineSysctl() {
 		gTimelineSysctl = this;
 		sysctl_register_oid(&sysctl__debug_rdna4_gputimeline);
 		sysctl_register_oid(&sysctl__debug_rdna4_gputimeline_read);
+		sysctl_register_oid(&sysctl__debug_rdna4_gfxq1);
 	}
 }
 

@@ -371,6 +371,8 @@ public:   // (debug.rdna4_fan's handler)
 	void timelineLock(int line, uint64_t asked, uint64_t got, uint64_t released, uint64_t paused);
 	uint64_t rtLockPaused { 0 };   // (Locked, pauseUnlocked) the current rtLock scope's pauses, mach_absolute_time units
 	void registerTimelineSysctl();
+	int gfxQueue1Test(int mode);   // debug.rdna4_gfxq1 (gfxring.cpp): 1 map and test it, 2 the same and unmap after, 3 like 1 setting MAPPED too, 0 unmap
+	bool gfxQueue1Up() const { return gfxQ1Up; }
 	// rdna4-presentasync=1 (docs/gpu-parallel-plan.md): a present's copy on SDMA1, not in the gfx ring. It waits on the engine for `owner`'s gfx
 	// fence `after` (the frame's draws done and written back), copies `bytes` from VRAM at `srcMc` to `dstMc`, and fences `seq`.
 	IOReturn rtPresentCopy(const void *owner, uint32_t after, uint64_t srcMc, uint64_t dstMc, uint64_t bytes, uint32_t &seq);
@@ -545,6 +547,14 @@ private:
 	static constexpr uint32_t kGfxTestOffset  = kGfxRptrOffset + 0xc0;   // WRITE_DATA targets
 	static constexpr uint32_t kGfxCsbOffset   = kGfxOffset + 0x5000;     // clear-state buffer
 	static constexpr uint32_t kGfxTimelineOffset = kGfxOffset + 0x8000;  // GpuTimeline::kSlots stamp pairs (8 KiB): free pool space between the CSB and the IBs
+	// debug.rdna4_gfxq1: gfx queue 1 of pipe 0 (docs/gpu-parallel-plan.md), in the rest of that free space: its MQD, pointers, test words, ring
+	static constexpr uint32_t kGfxQ1MqdOffset   = kGfxOffset + 0xA000;   // 4 KiB (v12_gfx_mqd: 512 dwords)
+	static constexpr uint32_t kGfxQ1RptrOffset  = kGfxOffset + 0xB000;
+	static constexpr uint32_t kGfxQ1WptrOffset  = kGfxQ1RptrOffset + 0x40;
+	static constexpr uint32_t kGfxQ1TestOffset  = kGfxQ1RptrOffset + 0x80;
+	static constexpr uint32_t kGfxQ1FenceOffset = kGfxQ1RptrOffset + 0xc0;
+	static constexpr uint32_t kGfxQ1RingOffset  = kGfxOffset + 0xC000;   // 16 KiB, up to the IBs at + 0x10000
+	static constexpr uint32_t kGfxQ1RingSize    = 0x4000;
 	static constexpr uint32_t kGfxCsbMax      = 0x1000;
 	static constexpr uint32_t kGfxIbOffset    = kGfxOffset + 0x10000;    // indirect buffers
 	// G3, the first draw (stageGfxDraw, after the runtime: its GE rings come
@@ -1286,6 +1296,12 @@ private:
 	bool     gfxWedged { false };                          // a client gfx IB timed out: the gfx ring is given up until the next bring-up
 	bool     gfxParked { false };                          // gfxPark halted PFP/ME (probe boots)
 	uint32_t gfxClientPending { 0 };                       // client submissions not yet retired, all clients
+	Pm4::Queue gfxRing1;                                   // debug.rdna4_gfxq1: gfx queue 1 of pipe 0, mapped by MMIO (gfxQueue1Map)
+	bool     gfxQ1Up { false };                            // ... active: GFXOFF held off (its registers would not come back)
+	uint32_t gfxQ1Seq { 0 };
+	bool     gfxQueue1Map(bool setMapped);
+	void     gfxQueue1Unmap(const char *why);
+	void     gfxQueue1Kick(uint64_t wptrDwords);
 	GpuTimeline::Ring timeline;                            // debug.rdna4_gputimeline (timelineOn)
 	GpuTimeline::Record *timelineRecords { nullptr };
 	uint64_t tlAsked { 0 }, tlGot { 0 };                   // the submitting call's lock scope (rtSubmitGfxIb), for its record

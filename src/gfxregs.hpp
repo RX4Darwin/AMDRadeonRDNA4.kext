@@ -553,6 +553,8 @@ constexpr Reg CpGfxHpdOspreFenceHi { 0, 0x1e75 };
 constexpr Reg CpGfxMqdBaseLo      { 0, 0x1e7e };
 constexpr Reg CpGfxMqdBaseHi      { 0, 0x1e7f };
 constexpr Reg CpGfxHqdVmid        { 0, 0x1e81 };
+constexpr Reg CpGfxHqdQueuePriority { 0, 0x1e84 };   // debug.rdna4_gfxq1 (banked by GRBM_GFX_CNTL, as CpGfxHqdActive): PRIORITY_LEVEL [0], 1 high
+constexpr Reg CpGfxHqdQuantum     { 0, 0x1e85 };   // QUANTUM_EN [0], SCALE [4:3], DURATION [15:8]
 constexpr Reg CpGfxHqdBase        { 0, 0x1e86 };
 constexpr Reg CpGfxHqdBaseHi      { 0, 0x1e87 };
 constexpr Reg CpGfxHqdRptr        { 0, 0x1e88 };
@@ -561,6 +563,9 @@ constexpr Reg CpGfxHqdRptrAddrHi  { 0, 0x1e8a };
 constexpr Reg CpGfxHqdCntl        { 0, 0x1e8f };
 constexpr Reg CpGfxHqdWptr        { 0, 0x1e91 };
 constexpr Reg CpGfxHqdWptrHi      { 0, 0x1e92 };
+constexpr Reg CpGfxHqdDequeueRequest { 0, 0x1e93 };   // DEQUEUE_REQ [0]
+constexpr Reg CpGfxHqdMapped      { 0, 0x1e94 };
+constexpr Reg CpGfxHqdQueMgrControl { 0, 0x1e95 };
 constexpr Reg CpGfxHqdHqStatus0   { 0, 0x1e98 };
 constexpr Reg CpGfxHqdHqControl0  { 0, 0x1e99 };
 constexpr Reg CpGfxMqdControl     { 0, 0x1e9a };
@@ -570,6 +575,7 @@ constexpr uint32_t kCpRbDoorbellRangeMask = 0x00000ffc;
 // AMDGPU_NAVI10_DOORBELL_GFX_RING0 (0x08B) in 64-bit doorbell dwords, as
 // gfx_v12_0 sets ring->doorbell_index = doorbell_index.gfx_ring0 << 1.
 constexpr uint32_t kGfxDoorbellDword      = 0x08B * 2;
+constexpr uint32_t kGfxQ1DoorbellDword    = 0x08C * 2;   // AMDGPU_NAVI10_DOORBELL_GFX_RING1: gfx queue 1 (debug.rdna4_gfxq1)
 constexpr uint32_t kGfxMaxHwContexts      = 8;          // gfx.config.max_hw_contexts
 // Read-only: NUM_SHADER_ENGINES [22:19] = log2(SEs), as gfx_v12_0 reads it.
 constexpr Reg GbAddrConfig        { 0, 0x13de };
