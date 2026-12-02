@@ -63,3 +63,19 @@ oversubscription timer is 50 as amdgpu sets it). **`SET_HW_RESOURCES` was done 3
 **Gate met.** Next, M3: the scheduler pipe's queue (pipe 0, mapped through the KIQ with `MAP_LEGACY_QUEUE` as amdgpu's unified MES does),
 its `SET_HW_RESOURCES` with the gfx and compute queues and VMIDs MES may have (only ones the kext does not use: gfx queues 2 to 7, compute
 queues the shared queues and the boot queue do not hold, VMIDs above the pool's), aggregated doorbells, `QUERY_SCHED_STATUS`.
+
+## M3 on the card (2026-12-02, kext BAF46D3F, 26cd129)
+
+`debug.rdna4_mes=3`: M2 as before (KIQ up, firmware 0x1028093, `SET_HW_RESOURCES` in 30 us, `_1`), then on the KIQ `ADD_QUEUE` with
+`map_legacy_kq` for the scheduler queue (me 3 pipe 0, queue 0, doorbell 0x16, MQD and ring in the pool at 9 MiB + 64 KiB): **done**, and
+pipe 0's `CP_HQD_ACTIVE` read 1 after it (MES's KIQ mapped it; its value before was not read). The scheduler pipe reports the same firmware
+version. On the scheduler's own ring: **`SET_HW_RESOURCES` done in 30 us, `SET_HW_RESOURCES_1` and `QUERY_SCHEDULER_STATUS` done** (each
+fence 0x00000000_00000001). MES was given only what the kext leaves free: gfx queues 2-7 (`gfx_hqd_mask[0]` 0xfc), no compute or SDMA
+queue, no VMID, GDS 0; aggregated doorbells at dwords 0x400 + 2 i, their registers not written. Ring 0 and the compute queue answered beside
+it, a 5 s glass drag made 295 moves, both displays presented (port 0 508 presents in 10 s); `=0` halted MES (`CP_MES_CNTL` 0x40030000) and
+put `RLC_CP_SCHEDULERS` back (0x00003000).
+
+**Gate met.** Left for M4, which needs them: `CP_UNMAPPED_DOORBELL` (MES handling doorbells no HQD catches), the aggregated doorbell
+registers (amdgpu writes them into `CP_HQD_GFX_CONTROL` of gfx queue 0, ring 0 here), and VMIDs for MES: the pool hands out 1-15 today, so
+M4 must reserve some (the pool's `reservedMask`) before `SET_HW_RESOURCES` names them. Next, M4: one gfx queue through MES (`ADD_QUEUE`
+with MQD, context save area and shadow) for the clients `debug.rdna4_gfxq1` routes to queue 1 today.
