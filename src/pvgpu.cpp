@@ -8658,7 +8658,7 @@ bool RDNA4PvHost::presentOnCard(uint32_t port, uint32_t sid)
 	    presentBySdma(sm, port, srcMc + base, bpr * height))
 		return true;
 
-	if (scaled && sm.flips && mGrabWant != port + 1 && presentAsync() &&
+	if (scaled && sm.flips && presentAsync() &&
 	    presentByCompute(sm, port, src, static_cast<uint32_t>(bpr / 4), frameW, frameH, h, format == 0x6c313072))   // 'l10r'
 		return true;
 
@@ -8828,6 +8828,36 @@ bool RDNA4PvHost::presentByCompute(ScanoutMap &sm, uint32_t port, uint64_t src, 
 	sm.flipFence = fence;
 	sm.copySeq = 0;
 	sm.scaleFence = static_cast<uint32_t>(scaled);
+
+	// debug.rdna4_pvframe: the frame as the scaling left it in the flip buffer, copied once that is done (CP DMA in the gfx ring: grabs are rare)
+	const uint64_t grabBytes = static_cast<uint64_t>(h.pitch) * h.height;
+
+	if (mGrabWant == port + 1 && !mGrabFlying && !mGrabReady && grabBuffer(grabBytes)) {
+		auto *copy = reinterpret_cast<uint32_t *>(mPresentIb.cpu + ibAt);   // (the NOP's place: its fence came)
+		uint32_t m = 0;
+		uint64_t grabFence = 0;
+
+		waitCopy(sm);
+
+		constexpr uint32_t kChunk = 1u << 20;   // (as presentOnCard's copies)
+
+		for (uint64_t i = 0; i < grabBytes && m + 7 <= kComputeIbAt / 4;) {
+			const uint32_t len = static_cast<uint32_t>(grabBytes - i < kChunk ? grabBytes - i : kChunk);
+
+			m += dmaData(copy + m, sm.va[target] + i, mGrab.gpu + i, len, i + len >= grabBytes);
+			i += len;
+		}
+
+		__sync_synchronize();
+
+		if (submitGfx(mPresentIb.gpu + ibAt, m, grabFence) == kIOReturnSuccess) {
+			mGrab.width = h.width;
+			mGrab.height = h.height;
+			mGrab.pitch = h.pitch;
+			mGrab.fence = grabFence;
+			mGrabFlying = true;
+		}
+	}
 
 	return true;
 }
