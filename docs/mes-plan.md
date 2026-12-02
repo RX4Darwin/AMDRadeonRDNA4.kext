@@ -51,3 +51,15 @@ lines are the boot's own, as before).
 
 **Gate met.** Next, M2: `RLC_CP_SCHEDULERS` for MES's KIQ pipe, its queue by MMIO, and `SET_HW_RESOURCES` with queues and VMIDs the kext does
 not use (`mes_v12_api_def.h` for the frame layouts and the API version check).
+
+## M2 on the card (2026-12-02, kext D52B2AC6, 9102b51)
+
+`debug.rdna4_mes=2`: `RLC_CP_SCHEDULERS` named MES pipe 1 the KIQ, MES started as in M1 (both pipes at 0x77d4), then MES's KIQ queue came up
+(`CP_HQD_ACTIVE` 1 on me 3 pipe 1) and its firmware said **version 0x1028093** (`CP_MES_GP3_LO`; 0x093 is past amdgpu's 0x8b, so the
+oversubscription timer is 50 as amdgpu sets it). **`SET_HW_RESOURCES` was done 30 us after its doorbell** (fence 0x00000000_00000001), then
+`SET_HW_RESOURCES_1`. Ring 0 and the boot compute queue answered beside it, a 5 s glass drag made 295 moves, both displays presented;
+`=0` halted MES and put `RLC_CP_SCHEDULERS` back (0x00003000).
+
+**Gate met.** Next, M3: the scheduler pipe's queue (pipe 0, mapped through the KIQ with `MAP_LEGACY_QUEUE` as amdgpu's unified MES does),
+its `SET_HW_RESOURCES` with the gfx and compute queues and VMIDs MES may have (only ones the kext does not use: gfx queues 2 to 7, compute
+queues the shared queues and the boot queue do not hold, VMIDs above the pool's), aggregated doorbells, `QUERY_SCHED_STATUS`.
