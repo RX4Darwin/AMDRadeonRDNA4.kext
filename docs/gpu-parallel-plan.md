@@ -105,6 +105,22 @@ What this says, for this machine:
 Not measured yet: Mixxx (no audio device on the rig), Sequoia, three 4K displays (Jan's machine: WindowServer's share will be far higher),
 compute submissions (resolves).
 
+### Run 2: the present copies on SDMA1 (rdna4-presentsdma=1), 2026-12-02, kext E1620B6E (a2d3dd3)
+
+The same four phases, the same displays, boot-args plus `rdna4-presentsdma=1`. SDMA1 came up at the boot (`sdma1: queue 0 for the presents'
+copies ... WRITE_LINEAR landed`), and the Lenovo's frames went through it: its present IBs, 71 dwords of idle barrier and CP DMA in run 1, are
+2-dword NOPs now (47 in the drag's 15 s), each followed by its copy on SDMA1. The present still waits for its copy before WindowServer draws
+into the surface again: 0.18 to 0.22 ms a frame on the Lenovo, as before (0.19 to 0.23 ms). No copy timed out; the Lenovo's scanout read back
+right (`debug.rdna4_pvshot`), menu bar, icons and wallpaper in place.
+
+**The 4K display did not take the new path:** it runs "looks like 2560x1440", so WindowServer draws 5120x2880 frames and the kext scales them
+down to 3840x2160 with `scale.cl`, dispatched in the present's gfx IB (88 dwords). Scaled frames keep their gfx IB by design, and they are
+nearly all the present work on this rig (1236 of the 1282 kernel_task IBs while kitty scrolled during the drag). So the numbers barely moved:
+kitty queued 0.536 ms per IB with the drag on (0.531 in run 1), 369 ms of it behind the kext's present IBs in 15 s (294 in run 1).
+
+For the measurement the 4K display needs a mode WindowServer draws at the panel's size (3840x2160, or "looks like 1920x1080"), or the scale pass
+has to leave the gfx ring too (a compute queue: it is a dispatch already).
+
 ## Next steps, in the order the numbers decide
 
 1. **The lock**: runtime calls that do not touch the ring (imports, allocations, frees, the resolve wait) should not hold `rtLock` across
