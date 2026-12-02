@@ -79,3 +79,34 @@ put `RLC_CP_SCHEDULERS` back (0x00003000).
 registers (amdgpu writes them into `CP_HQD_GFX_CONTROL` of gfx queue 0, ring 0 here), and VMIDs for MES: the pool hands out 1-15 today, so
 M4 must reserve some (the pool's `reservedMask`) before `SET_HW_RESOURCES` names them. Next, M4: one gfx queue through MES (`ADD_QUEUE`
 with MQD, context save area and shadow) for the clients `debug.rdna4_gfxq1` routes to queue 1 today.
+
+## M4a on the card (2026-12-02, kexts E4885D7C and 8706D175, 861ebd7 + 6e1e772)
+
+M4 is split: **M4a** proves MES runs a gfx queue it was given; M4b moves real clients onto such queues; M4c measures what the timeline
+shows (kitty behind WindowServer's running IB). M4a is `debug.rdna4_mes=4`: M3, then one gfx queue added as amdgpu adds a user queue
+(`mes_userq_map` -> `mes_v12_0_add_hw_queue`, MQD as `gfx_v12_0_gfx_mqd_init` with `kernel_queue` false). Its process is a kext-owned test
+client with its own page table; the ring, read/write pointers, firmware work area (484 B), register shadow (72 KiB) and a fence page are
+mapped into that client's VA, the MQD and the process and gang contexts stay in the pool at 9 MiB + 128 KiB. MES gets one VMID, pinned in
+the VMID pool until MES is halted, as `vmid_mask_gfxhub` of the scheduler's `SET_HW_RESOURCES`. Then a `WRITE_DATA` and a `RELEASE_MEM`
+through the queue to the client's VA, and `REMOVE_QUEUE`.
+
+- **`ADD_QUEUE` done in 59-89 us**; MES wrote the pinned VMID's page-table base itself: 0 -> exactly the value it was given (VMID 6:
+  0x52f40001, VMID 5: 0x4ef70001). In the first run gfx HQD 2 (the first of its mask) held the queue with VMID 6 right after; in the
+  second no HQD but ring 0's was active at that moment, and the fence still came: MES maps it on its own schedule, not at `ADD_QUEUE`.
+- **The fence came 23 us after the doorbell** (data 0x600df00d, fence 1, read pointer 13 dwords), both runs; **`REMOVE_QUEUE` done**.
+- Ring 0 and the compute queue answered beside it, a 5 s glass drag made 295 and 288 moves; `=0` halted MES and gave the VMID back.
+
+**Gate met** (two boots, the second on the committed kext).
+
+Found on the way:
+- **Starting MES from the bare HALT the kext leaves at bring-up failed on four boots** (all `=4`): pointers at 0/1, firmware version 0,
+  the KIQ never answered. A start after the kext's halt in the same boot ran. Every start now first writes `CP_MES_CNTL` as
+  `mes_v12_0_enable(false)` does (pipes reset, instruction cache invalidated, halted) and is retried once if the pipes do not run; both
+  later boots ran on the first try. Not explained: mode 3's code before the start is the same, and mode 3 on the same kext passed.
+  Neither the test client's open nor the VMID pin was the cause (moved after the start, the pipes were already at 0/1).
+- **Restarting MES in the same boot does not work yet**: after `=0`, `=3` starts the pipes (0x77d4, version read) but the KIQ never takes
+  `SET_HW_RESOURCES`; zeroing its queue's read/write pointer registers did not change that. A reboot is needed between MES runs.
+
+Next, M4b: the clients `debug.rdna4_gfxq1` routes to queue 1 today each get an MES gfx queue of their own (their page table, a VMID MES
+hands out from a pinned set, the ring and shadow in their VA), with their IBs and fences on it; needs `CP_UNMAPPED_DOORBELL` once there
+are more queues than MES keeps mapped, and the restart fixed before it can be left on.
