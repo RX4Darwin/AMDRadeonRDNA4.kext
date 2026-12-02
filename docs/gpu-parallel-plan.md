@@ -165,6 +165,33 @@ ms behind one that was already running (the decoder splits this now). WindowServ
     queues. No feeding, no bubbles, and WindowServer's queue could take the high priority; but it is a new bring-up of the gfx queue the whole
     desktop runs on, which earlier notes call "the full fix, not a safe bring-up tweak", and per-VMID compute HQDs did not work without MES.
 
+### Run 4: gfx queue 1 by MMIO (debug.rdna4_gfxq1), 2026-12-02, kexts AA5CF63A, C6F7C191 (6b46af6), F51FF083 (543fd83)
+
+Queue 1 of the gfx pipe, written directly with the values of amdgpu's MQD (`gfxQueue1Map`; no KIQ, no MES), **works**: its WRITE_DATA lands
+and its fence comes in 21 to 27 us, ring 0 runs on beside it, the dequeue clears it again. With it up every client but WindowServer and the kext
+submits there: all of kitty's IBs went to queue 1 (4755 of 4755 in the "both" phase), none lost, no fault, no wedge, the desktop drew on.
+Ring 0 turned out to be an active queue too (queue 0: `ACTIVE 1`, priority 0, quantum 0x0a01): the queue manager sees both.
+
+**But kitty did not get ahead of WindowServer's queued IBs**, whatever queue 1's priority or quantum (same boot, the "both" phase):
+
+| queue 1 | kitty queued per IB | behind work running at its doorbell / started later |
+|---|---|---|
+| down (all in ring 0) | 0.512 ms | 805 / 1297 ms |
+| low priority, quantum 10 (`=1`) | 0.525 ms | 777 / 1381 ms |
+| high priority, quantum 10 (`=4`) | 0.536 ms | 789 / 1451 ms |
+| high priority, quantum 1 (`=7`) | 0.506 ms | 758 / 1291 ms |
+
+Without MES the CP does not switch gfx queues at IB boundaries for priority or quantum: it seems to take queue 1's work when ring 0 runs
+empty. Switching by priority and quantum is MES's (its scheduler, with a context save area per queue).
+
+What is left:
+
+- **Both together**: queue 1 for the other clients, and the kext keeping ring 0 shallow (WindowServer's IBs fed into it one or two at a time):
+  each time ring 0 runs empty the CP takes queue 1's waiting IB. The feeding is the scheduler's (polled without fence interrupts), the queue
+  does the rest; one more card run tells whether the CP picks queue 1 up at every empty ring 0.
+- **MES**: per-process queues, priorities, quanta and preemption, and per-queue reset; the real fix for this and for hung draws, and a project
+  of its own (firmware loading, the scheduler rings, every queue mapped through it, `mes_v12_0.c`).
+
 ## Next steps, in the order the numbers decide
 
 1. **The lock**: runtime calls that do not touch the ring (imports, allocations, frees, the resolve wait) should not hold `rtLock` across
