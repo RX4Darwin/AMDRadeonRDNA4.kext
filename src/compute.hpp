@@ -1034,7 +1034,7 @@ public:
 
 	// The Vulkan interface (src/n48nkext.cpp, docs/vulkan-port.md): up to kN48nSessions clients, each in an address
 	// space of its own. `owner` is its user client.
-	IOReturn n48nOpen(const void *owner);
+	IOReturn n48nOpen(const void *owner, task_t task);
 	void     n48nClose(const void *owner);
 	IOReturn n48nCall(const void *owner, uint32_t selector, IOExternalMethodArguments *args);
 	IOReturn n48nMemory(const void *owner, uint32_t handle, IOMemoryDescriptor **memory);
