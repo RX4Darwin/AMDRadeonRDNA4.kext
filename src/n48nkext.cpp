@@ -53,6 +53,7 @@
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOUserClient.h>
+#include <sys/proc.h>
 
 using namespace GfxReg;
 
@@ -289,7 +290,7 @@ struct N48nBackend {
 			c.n48nRingDwords -= s.ringDwords;
 			s.ringDwords = 0;
 		}
-		const uint32_t need = 3 + 4 * count + 8;
+		const uint32_t need = 3 + 4 * count + 8 + 6 + 8;   // (+ the timeline's two stamps, debug.rdna4_gputimeline)
 		if (c.n48nRingDwords + need > c.gfxRing.sizeDwords() - RDNA4Compute::kMaxGfxOutstanding * 22)
 			return N48N::kBusy;
 		c.grbmSelect(0, 0, 0, s.vmid);     // the address space's shader memory setup, as gfx_v12_0_init_compute_vmid has it
@@ -297,15 +298,34 @@ struct N48nBackend {
 		c.wr(IpDiscovery::HwGc, ShMemBases, kShMemBasesDefault);
 		c.grbmSelect(0, 0, 0, 0);
 		uint32_t pkt[8];
+		// The timeline (debug.rdna4_gputimeline): its GPU start and end, as gfxEmitNow stamps the runtime's clients'
+		uint32_t slot = 0, dwords = 0;
+		GpuTimeline::Record *rec = c.timelineOn ? c.timeline.beginSubmit(slot) : nullptr;
+		const uint64_t stamps = c.poolMc(RDNA4Compute::kGfxTimelineOffset + slot * GpuTimeline::kSlotBytes);
+		bool ok = !rec || c.gfxRing.emit(pkt, Pm4::copyDataTimestamp(pkt, stamps));
 		// Load enable alone and no shadow word: what Navi48-MacOS puts on its ring for this driver, and Linux's
 		// third dword (Linux adds load bits for a context switch, 0x81018003; the driver's own command buffers
 		// start with their own CONTEXT_CONTROL).
-		bool ok = c.gfxRing.emit(pkt, Pm4::contextControl(pkt, 0x80000000u, 0));
-		for (uint32_t i = 0; i < count; i++)
+		ok = ok && c.gfxRing.emit(pkt, Pm4::contextControl(pkt, 0x80000000u, 0));
+		for (uint32_t i = 0; i < count; i++) {
 			ok = ok && c.gfxRing.emit(pkt, Pm4::indirectBufferGfx(pkt, ibs[i].va, ibs[i].dwords, s.vmid));
+			dwords += ibs[i].dwords;
+		}
 		ok = ok && c.gfxRing.emit(pkt, Pm4::releaseMem(pkt, c.poolMc(static_cast<uint32_t>(s.fencePage)), sequence));
-		if (!ok)
+		ok = ok && (!rec || c.gfxRing.emit(pkt, Pm4::releaseMemTimestamp(pkt, stamps + 8)));
+		if (!ok) {
+			c.timeline.abandon(rec);
 			return N48N::kNoResources;
+		}
+		if (rec) {
+			rec->entered = rec->locked = rec->kicked = mach_absolute_time();
+			rec->pid = static_cast<uint32_t>(proc_selfpid());
+			proc_selfname(rec->name, sizeof(rec->name));
+			rec->fence = sequence;
+			rec->dwords = dwords;
+			rec->vmid = static_cast<uint8_t>(s.vmid);
+			rec->flags |= GpuTimeline::kN48n;
+		}
 		c.flushHdp();                      // what the CPU wrote through the BAR, command buffers included
 		c.gfxKick(c.gfxRing.wptr());
 		s.ringDwords += need;
