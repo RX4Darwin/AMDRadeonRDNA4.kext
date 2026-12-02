@@ -192,6 +192,24 @@ What is left:
 - **MES**: per-process queues, priorities, quanta and preemption, and per-queue reset; the real fix for this and for hung draws, and a project
   of its own (firmware loading, the scheduler rings, every queue mapped through it, `mes_v12_0.c`).
 
+### Run 5: queue 1 with ring 0 kept shallow (debug.rdna4_gfxq0depth), 2026-12-02, kext E0373492 (0fea66d)
+
+Queue 1 up at high priority for every client but WindowServer and the kext, and ring 0 kept to N IBs: the rest of WindowServer's (and the
+kext's presents, in one order with them) wait in the kext and go in as ring 0 drains (`gfxPump`). Same boot, "both" phase (kitty scrolling
+while a glass window is dragged, 15 s), per IB:
+
+| ring 0 kept to | kitty queued | kitty total | kitty behind work running / started later | WindowServer held in the kext | WindowServer total | window moves |
+|---|---|---|---|---|---|---|
+| not kept (queue 1 down) | 0.546 ms | 0.707 ms | 779 / 1469 ms | 0 | 1.233 ms | 893 |
+| 2 IBs | 0.373 ms | 0.533 ms | 746 / 668 ms | 0.24 ms | 1.221 ms | 896 |
+| 1 IB | **0.286 ms** | **0.447 ms** | 718 / **258** ms | 0.58 ms | 1.329 ms | 893 |
+
+- **It works**: at depth 1 kitty's time behind WindowServer IBs that had not started fell from 1469 to 258 ms in 15 s, its queueing per IB by
+  half, its IB from call to done by 37 %. What is left is the IB already running at its doorbell (718 ms): only preemption takes that.
+- **WindowServer pays little**: its IBs now wait in the kext instead of the ring; from call to done 1.23 -> 1.33 ms at depth 1 (+8 %), the
+  same at depth 2; the drag stayed at 60 moves a second; GPU time per IB unchanged.
+- Pictures right on both displays at depth 1; no fault, no lost IB, no wedge; queue 1 unmapped cleanly after.
+
 ## Next steps, in the order the numbers decide
 
 1. **The lock**: runtime calls that do not touch the ring (imports, allocations, frees, the resolve wait) should not hold `rtLock` across
