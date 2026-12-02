@@ -2065,6 +2065,7 @@ void RDNA4Compute::gfxQueue1Unmap(const char *why) {
 	const uint32_t after = rdGc(CpGfxHqdActive);
 	grbmSelect(0, 0, 0, 0);
 	gfxQ1Up = false;
+	gfxPump();   // (debug.rdna4_gfxq0depth: ring 0 is not kept shallow without queue 1: what it held goes in)
 	GLOG("queue 1: unmapped (%s): the dequeue request %s, ACTIVE now 0x%x", why, (active & 1) ? "did NOT clear ACTIVE (written 0)" : "cleared ACTIVE",
 	     after);
 }

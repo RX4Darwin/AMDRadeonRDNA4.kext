@@ -3040,6 +3040,21 @@ int gfxQ1Sysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
 SYSCTL_PROC(_debug, OID_AUTO, rdna4_gfxq1, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, gfxQ1Sysctl, "I",
             "AMDRadeonRDNA4: gfx queue 1 beside ring 0 (root): 1 map and test, 2 test and unmap, 3 like 1 with MAPPED, 0 unmap");
 
+// debug.rdna4_gfxq0depth (root): with gfx queue 1 up, ring 0 kept to that many IBs (1 to 16), the rest held in the kext; 0 = not kept
+namespace {
+int gfxQ0DepthSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
+	int depth = gTimelineSysctl ? static_cast<int>(gTimelineSysctl->gfxQ0DepthNow()) : 0;
+	const int err = sysctl_handle_int(oidp, &depth, 0, req);
+	if (err || !req->newptr)
+		return err;
+	if (!rdna4Root())
+		return EPERM;
+	return gTimelineSysctl ? gTimelineSysctl->gfxQ0DepthSet(depth) : ENODEV;
+}
+}
+SYSCTL_PROC(_debug, OID_AUTO, rdna4_gfxq0depth, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, gfxQ0DepthSysctl, "I",
+            "AMDRadeonRDNA4: with gfx queue 1 up, the IBs ring 0 is kept to (root; 0 = not kept)");
+
 void RDNA4Compute::registerTimelineSysctl() {
 	static bool done;
 	if (!done) {
@@ -3048,6 +3063,7 @@ void RDNA4Compute::registerTimelineSysctl() {
 		sysctl_register_oid(&sysctl__debug_rdna4_gputimeline);
 		sysctl_register_oid(&sysctl__debug_rdna4_gputimeline_read);
 		sysctl_register_oid(&sysctl__debug_rdna4_gfxq1);
+		sysctl_register_oid(&sysctl__debug_rdna4_gfxq0depth);
 	}
 }
 

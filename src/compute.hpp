@@ -376,6 +376,8 @@ public:   // (debug.rdna4_fan's handler)
 	// 0 unmap. While it is up every
 	// client but WindowServer and the kext submits its gfx IBs to it.
 	int gfxQueue1Test(int mode);
+	int gfxQ0DepthSet(int depth);   // debug.rdna4_gfxq0depth
+	uint32_t gfxQ0DepthNow() const { return gfxQ0Depth; }
 	bool gfxQueue1Up() const { return gfxQ1Up; }
 	// rdna4-presentasync=1 (docs/gpu-parallel-plan.md): a present's copy on SDMA1, not in the gfx ring. It waits on the engine for `owner`'s gfx
 	// fence `after` (the frame's draws done and written back), copies `bytes` from VRAM at `srcMc` to `dstMc`, and fences `seq`.
@@ -1312,6 +1314,26 @@ private:
 	static constexpr uint32_t kGfxQ1Domain = Vmid::kDomainGfx + 1;   // the VMID pool's fence domain for queue 1
 	static constexpr uint32_t kGfxQ1MaxPending = 96;                 // 37 dwords each with the timeline's stamps: 3552 of its 4096
 	bool     gfxQueue1Map(bool setMapped, bool high, bool quantum, bool shortQuantum);
+	// debug.rdna4_gfxq0depth (with queue 1 up): ring 0 kept shallow, so it runs empty often and the CP takes queue 1's waiting IB each time
+	// (run 4: it does not switch queues otherwise). Ring 0's IBs (WindowServer's, the kext's presents: in one order) wait in gfxHeld past
+	// that many in the ring; gfxPump feeds them in at each submit, fence check and wait, and from a 100 us thread call while any wait.
+	struct GfxHeld {
+		const void *owner;
+		uint64_t ibVa, asked, got;
+		uint32_t slot, dwords, fence, pid;
+		char name[16];
+	};
+	GfxHeld  gfxHeld[kMaxGfxOutstanding] {};
+	uint32_t gfxHeldHead { 0 }, gfxHeldCount { 0 };
+	uint32_t gfxQ0Depth { 0 };                             // 0: off
+	thread_call_t gfxPumpCall { nullptr };
+	bool     gfxPumpArmed { false };
+	bool     gfxHolding() const { return gfxQ1Up && gfxQ0Depth; }
+	uint32_t gfxRing0Depth() const { return gfxClientPending - gfxQ1Pending - gfxHeldCount; }   // (after the clients' retire)
+	IOReturn gfxEmitNow(RtClient &c, uint64_t ibVa, uint32_t dwords, uint32_t value, bool onQ1, const GfxHeld *held);
+	void     gfxPump();
+	void     gfxPumpArm();
+	static void gfxPumpTick(thread_call_param_t self, thread_call_param_t);
 	void     gfxQueue1Unmap(const char *why);
 	void     gfxQueue1Kick(uint64_t wptrDwords);
 	GpuTimeline::Ring timeline;                            // debug.rdna4_gputimeline (timelineOn)

@@ -3640,6 +3640,7 @@ void RDNA4Compute::gfxClientReset() {
 	gfxParked = false;
 	gfxClientPending = 0;
 	gfxQ1Pending = 0;
+	gfxHeldCount = gfxHeldHead = 0;
 	timeline.loseAll();   // what was in the ring before never writes its stamps
 	for (RtClient &c : clients) {
 		c.gfxOutstanding = 0;
@@ -3844,6 +3845,7 @@ void RDNA4Compute::gfxClientWedge(const char *why) {
 		c.gfxOutstanding = 0;
 	gfxClientPending = 0;
 	gfxQ1Pending = 0;
+	gfxHeldCount = gfxHeldHead = 0;
 	timeline.loseAll();
 }
 
@@ -3923,6 +3925,7 @@ IOReturn RDNA4Compute::gfxClientEmit(RtClient &c, uint64_t ibVa, uint32_t dwords
 	(void)gcEnsureAwake(0xfffffff2u);   // GFXOFF: the wake rebuilds the gfx ring, so before anything is written to it
 	if (!c.gfxFenceCpu || !c.gfxFenceMc)
 		return kIOReturnNoResources;
+	gfxPump();
 	for (RtClient &o : clients)
 		gfxClientRetire(o);
 	if (c.gfxOutstanding >= kMaxGfxIbOutstanding || gfxClientPending >= gfxPendingCap())
@@ -3938,6 +3941,34 @@ IOReturn RDNA4Compute::gfxClientEmit(RtClient &c, uint64_t ibVa, uint32_t dwords
 	const bool onQ1 = gfxQ1Up && c.gfxQueue == 1 && (c.gfxOnQ1 || !c.gfxOutstanding);
 	if (onQ1 && gfxQ1Pending >= kGfxQ1MaxPending)
 		return kIOReturnBusy;
+	const uint32_t value = nextFence(c.gfxFence);
+
+	if (!onQ1 && gfxHolding() && (gfxHeldCount || gfxRing0Depth() >= gfxQ0Depth)) {   // debug.rdna4_gfxq0depth: held, fed in by gfxPump
+		GfxHeld &h = gfxHeld[(gfxHeldHead + gfxHeldCount) % kMaxGfxOutstanding];
+		const uint64_t now = mach_absolute_time();
+		h = { c.owner, ibVa, tlAsked ? tlAsked : now, tlGot ? tlGot : now, static_cast<uint32_t>(&c - clients), dwords, value,
+		      static_cast<uint32_t>(proc_selfpid()), {} };
+		proc_selfname(h.name, sizeof(h.name));
+		gfxHeldCount++;
+		gfxPumpArm();
+	} else {
+		const IOReturn r = gfxEmitNow(c, ibVa, dwords, value, onQ1, nullptr);
+		if (r != kIOReturnSuccess)
+			return r;
+	}
+
+	tlAsked = tlGot = 0;
+	c.gfxFence = value;
+	c.gfxOnQ1 = onQ1;
+	c.gfxFences[c.gfxOutstanding++] = value;
+	gfxClientPending++;
+	fence = value;
+	return kIOReturnSuccess;
+}
+
+/* (rtLock held) `c`'s IB into ring 0 or queue 1 now with fence `value`: from gfxClientEmit, or from gfxPump for one it held (`held`: who
+ * submitted it, for the timeline). The caller does the client's bookkeeping. */
+IOReturn RDNA4Compute::gfxEmitNow(RtClient &c, uint64_t ibVa, uint32_t dwords, uint32_t value, bool onQ1, const GfxHeld *held) {
 	Pm4::Queue &ring = onQ1 ? gfxRing1 : gfxRing;
 	/* The VMID's shader memory state, as the compute path and gfx_v12_0_init_compute_vmid set it (boot already does it for VMIDs 8-15).
 	 * rdna4-vmshared=2: the VMID comes from the pool, bound to this client's tables for this job. */
@@ -3949,11 +3980,10 @@ IOReturn RDNA4Compute::gfxClientEmit(RtClient &c, uint64_t ibVa, uint32_t dwords
 	wr(IpDiscovery::HwGc, ShMemConfig, kShMemConfigDefault);
 	wr(IpDiscovery::HwGc, ShMemBases, kShMemBasesDefault);
 	grbmSelect(0, 0, 0, 0);
-	const uint32_t value = nextFence(c.gfxFence);
 	uint32_t pkt[8];
 	// The timeline (debug.rdna4_gputimeline): the GPU clock when the CP reaches this submission and once its work is done, into its slot
 	uint32_t slot = 0;
-	const uint32_t ahead = gfxClientPending;
+	const uint32_t ahead = gfxClientPending - (held ? gfxHeldCount + 1 : 0);
 	GpuTimeline::Record *rec = timelineOn ? timeline.beginSubmit(slot) : nullptr;
 	const uint64_t stamps = poolMc(kGfxTimelineOffset + slot * GpuTimeline::kSlotBytes);
 	if ((rec && !ring.emit(pkt, Pm4::copyDataTimestamp(pkt, stamps))) ||
@@ -3975,8 +4005,6 @@ IOReturn RDNA4Compute::gfxClientEmit(RtClient &c, uint64_t ibVa, uint32_t dwords
 	}
 	if (rec && !ring.emit(pkt, Pm4::releaseMemTimestamp(pkt, stamps + 8)))
 		timeline.abandon(rec);
-	c.gfxFence = value;
-	c.gfxOnQ1 = onQ1;
 	if (onQ1) {
 		gfxQ1Pending++;
 		gfxQueue1Kick(ring.wptr());
@@ -3985,24 +4013,90 @@ IOReturn RDNA4Compute::gfxClientEmit(RtClient &c, uint64_t ibVa, uint32_t dwords
 	}
 	if (rec) {
 		const uint64_t now = mach_absolute_time();
-		rec->entered = tlAsked ? tlAsked : now;
-		rec->locked = tlGot ? tlGot : now;
 		rec->kicked = now;
-		rec->pid = static_cast<uint32_t>(proc_selfpid());
-		proc_selfname(rec->name, sizeof(rec->name));
+		if (held) {   // submitted earlier, by its process: the time it was held shows as locked -> kicked
+			rec->entered = held->asked;
+			rec->locked = held->got;
+			rec->pid = held->pid;
+			memcpy(rec->name, held->name, sizeof(rec->name));
+		} else {
+			rec->entered = tlAsked ? tlAsked : now;
+			rec->locked = tlGot ? tlGot : now;
+			rec->pid = static_cast<uint32_t>(proc_selfpid());
+			proc_selfname(rec->name, sizeof(rec->name));
+		}
 		rec->fence = value;
 		rec->dwords = dwords;
 		rec->ahead = static_cast<uint16_t>(ahead);
 		rec->vmid = static_cast<uint8_t>(ibVmid);
 		rec->flags |= (pooled ? GpuTimeline::kPooled : 0) | (onQ1 ? GpuTimeline::kQueue1 : 0);
 	}
-	tlAsked = tlGot = 0;
-	c.gfxFences[c.gfxOutstanding++] = value;
-	gfxClientPending++;
-	fence = value;
 	if (value <= 64 || !(value % 4096))   // the paravirtual host submits one a draw: a line each was hundreds a second
 		RLOG("vmid %u: submitted unprivileged gfx IB VA 0x%llx, %u dwords, gfx fence %u", ibVmid, ibVa, dwords, value);
 	return kIOReturnSuccess;
+}
+
+/* (rtLock held) The held IBs into ring 0 while it has fewer than debug.rdna4_gfxq0depth in it, in the order they came: all of them once the
+ * holding is off. One that cannot go now (no VMID free) waits at the head; one of a client closed since is dropped. */
+void RDNA4Compute::gfxPump() {
+	if (!gfxHeldCount || gfxWedged || powerSleeping)
+		return;
+
+	(void)gcEnsureAwake(0xfffffff2u);
+	for (RtClient &o : clients)
+		gfxClientRetire(o);
+
+	while (gfxHeldCount && (!gfxHolding() || gfxRing0Depth() < gfxQ0Depth)) {
+		GfxHeld &h = gfxHeld[gfxHeldHead];
+		RtClient &c = clients[h.slot];
+		const bool closed = c.owner != h.owner;   // (nothing waits for its fence; it was counted outstanding)
+
+		if (!closed && gfxEmitNow(c, h.ibVa, h.dwords, h.fence, false, &h) != kIOReturnSuccess)
+			break;
+
+		if (closed)
+			gfxClientPending = gfxClientPending ? gfxClientPending - 1 : 0;
+
+		gfxHeldHead = (gfxHeldHead + 1) % kMaxGfxOutstanding;
+		gfxHeldCount--;
+	}
+
+	if (gfxHeldCount)
+		gfxPumpArm();
+}
+
+void RDNA4Compute::gfxPumpArm() {
+	uint64_t deadline = 0;
+
+	if (gfxPumpArmed || !gfxPumpCall)
+		return;
+
+	clock_interval_to_deadline(100, kMicrosecondScale, &deadline);
+	gfxPumpArmed = true;
+	thread_call_enter_delayed(gfxPumpCall, deadline);
+}
+
+void RDNA4Compute::gfxPumpTick(thread_call_param_t self, thread_call_param_t) {
+	auto *c = static_cast<RDNA4Compute *>(self);
+
+	IOLockLock(c->rtLock);
+	c->gfxPumpArmed = false;
+	c->gfxPump();
+	IOLockUnlock(c->rtLock);
+}
+
+int RDNA4Compute::gfxQ0DepthSet(int depth) {
+	if (!rtLock || depth < 0 || depth > 16)
+		return EINVAL;
+
+	IOLockLock(rtLock);
+	if (!gfxPumpCall)
+		gfxPumpCall = thread_call_allocate_with_priority(gfxPumpTick, this, THREAD_CALL_PRIORITY_HIGH);
+	gfxQ0Depth = static_cast<uint32_t>(depth);
+	gfxPump();   // (off, or deeper: what waits goes in)
+	IOLockUnlock(rtLock);
+	RLOG("gfx: ring 0 kept to %d IBs while queue 1 is up (debug.rdna4_gfxq0depth; 0 = not kept)", depth);
+	return 0;
 }
 
 /* Poll `c`'s gfx fence dword; on a timeout the ring is wedged (see above). rtLock is held for the wait, like rtWaitFence's. */
@@ -4038,6 +4132,7 @@ bool RDNA4Compute::gfxClientWait(RtClient &c, uint32_t fence, uint32_t timeoutMs
 	nanoseconds_to_absolutetime(static_cast<uint64_t>(kStillMs) * 1000000, &still);
 	bool done = false;
 	for (uint32_t polls = firstPoll;; polls++) {
+		gfxPump();   // (debug.rdna4_gfxq0depth: the IB waited for may still be held)
 		done = fenceReached(*c.gfxFenceCpu, fence);
 		const uint64_t now = mach_absolute_time();
 
@@ -4146,6 +4241,7 @@ bool RDNA4Compute::rtGfxFenceDone(const void *owner, uint32_t fence) {
 	if (!c || !c->gfxFenceCpu)
 		return false;
 
+	gfxPump();
 	return fenceReached(*c->gfxFenceCpu, fence);
 }
 
