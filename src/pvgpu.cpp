@@ -726,6 +726,7 @@ private:
 		uint8_t hubp, otg, queued, mode;   // otg: the one hubp feeds; mode: rdna4_pvpresent when it was set up
 		uint32_t triedW, triedH;      // the frame size a mode switch was last tried for
 		uint32_t loggedW, loggedH;    // the frame size the present path last logged (one line a change of size)
+		uint32_t copySeq;             // rdna4-presentsdma: the frame's copy on SDMA1 (rtPresentCopy), 0: in the gfx ring (flipFence)
 		bool flips;
 		bool paused;                  // flipping stopped while a frame went by the CPU; the next frame on the card resumes it
 	};
@@ -734,13 +735,17 @@ private:
 	ScanoutMap mScanout[kScanoutPorts] {};
 	GfxBuffers mPresentIb {};
 	bool presentOnCard(uint32_t port, uint32_t sid);
+	bool presentBySdma(ScanoutMap &sm, uint32_t port, uint64_t srcMc, uint64_t bytes);   // rdna4-presentsdma=1: see its definition
+	bool copyDone(const ScanoutMap &sm) const;   // the port's last frame copied: by SDMA1 or in the gfx ring
+	void waitCopy(ScanoutMap &sm);               // ... waited for (50 ms at most)
 	bool presentFrame(uint32_t port, uint32_t surface, uint32_t task);   // by the card (presentOnCard), else by the CPU
 	bool startTicks(uint32_t ms);
 	static RDNA4PvHost *startDisplay();
 	uint32_t mDisplayMisses { 0 };
 	static IOReturn presentAction(OSObject *owner, void *port, void *sid, void *ok, void *);
 	void displayTick();
-	uint64_t presentSource(uint32_t sid, uint64_t bytes);   // surface sid's frame in VRAM (pvPresentSource): its GPU address of ours, else 0
+	uint64_t presentSource(uint32_t sid, uint64_t bytes, uint64_t *mc = nullptr);   // surface sid's frame in VRAM (pvPresentSource): its GPU
+	                                                                                // address of ours (and its MC address), else 0
 	// A frame of macOS's scaled modes, larger than any mode of the head ("looks like 2560x1440" draws 5120x2880 on a 3840x2160
 	// monitor): scale.cl puts it into the scanout, dispatched in the frame's IB. Its kernargs a slot per port.
 	struct ScaleKernel { uint64_t code, argsHandle, argsGpu; uint8_t *argsCpu; uint32_t rsrc[3]; bool wave32, tried; };
@@ -1168,7 +1173,7 @@ RDNA4PvHost *gDisplayHost { nullptr };   // our own accelerator's (RDNA4PvHost::
 
 // Frames the native device keeps in VRAM (pvPresentSource): surface sid presented from the client's buffer, mapped into the host's GPU
 // address space when it is first presented (on the host's thread), the mapping dropped there too once the source is (dead).
-struct PresentSource { uint32_t sid; const void *client; uint64_t clientHandle, handle, gpu, bytes; bool dead; };
+struct PresentSource { uint32_t sid; const void *client; uint64_t clientHandle, handle, gpu, bytes, mc; bool dead; };   // mc: its VRAM (rdna4-presentsdma)
 constexpr uint32_t kPresentSources = 32;
 PresentSource gSources[kPresentSources];
 IOLock *gSourceLock { IOLockAlloc() };
@@ -1419,7 +1424,9 @@ IOReturn RDNA4PvHost::presentAction(OSObject *owner, void *port, void *sid, void
 
 	// The copy done before the transaction is (our pipe's isTransactionComplete: at once), else WindowServer draws the next frame into
 	// the surface while the card still reads it. ponytail: waited here; the fence in isTransactionComplete if the wait shows.
-	if (p < kScanoutPorts && h->mScanout[p].fence)
+	if (p < kScanoutPorts && h->mScanout[p].copySeq)
+		h->waitCopy(h->mScanout[p]);   // (rdna4-presentsdma: the copy is SDMA1's)
+	else if (p < kScanoutPorts && h->mScanout[p].fence)
 		h->waitFor(h->mScanout[p].fence);
 
 	// (diagnostic, typing felt slow on our accelerator) per port: presents, the time in presentFrame and in the copy's wait, a line every 10 s
@@ -8469,9 +8476,12 @@ void RDNA4PvHost::timePresent(uint32_t port, PortTiming &t)
 	}
 }
 
-uint64_t RDNA4PvHost::presentSource(uint32_t sid, uint64_t bytes)
+uint64_t RDNA4PvHost::presentSource(uint32_t sid, uint64_t bytes, uint64_t *mc)
 {
 	uint64_t gpu = 0;
+
+	if (mc)
+		*mc = 0;
 
 	IOLockLock(gSourceLock);
 	for (PresentSource &p : gSources) {
@@ -8483,12 +8493,14 @@ uint64_t RDNA4PvHost::presentSource(uint32_t sid, uint64_t bytes)
 		}
 		if (!p.sid || p.sid != sid)
 			continue;
-		if (!p.handle && gCompute->rtMapClientVram(this, p.client, p.clientHandle, p.handle, p.gpu, p.bytes) != kIOReturnSuccess) {
+		if (!p.handle && gCompute->rtMapClientVram(this, p.client, p.clientHandle, p.handle, p.gpu, p.bytes, &p.mc) != kIOReturnSuccess) {
 			pvlog("host: present: surface %u's frames in the native device's VRAM: its buffer could not be mapped; from its memory", sid);
 			p = {};
 			continue;
 		}
 		gpu = bytes <= p.bytes ? p.gpu : 0;
+		if (mc && gpu)
+			*mc = p.mc;
 	}
 	IOLockUnlock(gSourceLock);
 
@@ -8578,7 +8590,8 @@ bool RDNA4PvHost::presentOnCard(uint32_t port, uint32_t sid)
 	uint64_t handle = 0, src = 0;
 	const CardSurface *card = cardSurface(s);
 	bool ok = md && width && height && base + bpr * height <= md->getLength();
-	const uint64_t inVram = ok ? presentSource(sid, base + bpr * height) : 0;
+	uint64_t srcMc = 0;
+	const uint64_t inVram = ok ? presentSource(sid, base + bpr * height, &srcMc) : 0;
 
 	if (inVram) {   // the native device's frame, in its VRAM
 		src = inVram + base;
@@ -8634,6 +8647,11 @@ bool RDNA4PvHost::presentOnCard(uint32_t port, uint32_t sid)
 	} else {
 		roomForDraw();
 	}
+
+	// rdna4-presentsdma=1: a native frame of the scanout's pitch into a flip buffer by SDMA1; anything else, or SDMA refusing it, below
+	if (srcMc && !scaled && bpr == h.pitch && sm.flips && mGrabWant != port + 1 && gCompute->presentCopyReady() &&
+	    presentBySdma(sm, port, srcMc + base, bpr * height))
+		return true;
 
 	// the rows, or the whole frame in chunks when the surface's rows are the scanout's
 	const uint64_t ibAt = static_cast<uint64_t>(port) * kPresentIbBytes;
@@ -8715,8 +8733,67 @@ bool RDNA4PvHost::presentOnCard(uint32_t port, uint32_t sid)
 		sm.queued = static_cast<uint8_t>(target + 1);
 		sm.flipFence = fence;
 	}
+	sm.copySeq = 0;
 
 	return true;
+}
+
+/*
+ * rdna4-presentsdma=1 (docs/gpu-parallel-plan.md): the frame's copy on SDMA1, not in the gfx ring. In the ring it was an idle barrier (the
+ * front end stopped until every IB before it was done) and a CP DMA of the whole frame, and every other client's IB behind them waited: kitty
+ * 294 ms in 15 s of a window drag (run 1). Now the ring gets an IB of one NOP, whose fence comes once the frame's draws are done and written
+ * back; SDMA1 waits for that fence itself, copies, and fences. False (nothing queued on SDMA) when the ring or SDMA refused it.
+ */
+bool RDNA4PvHost::presentBySdma(ScanoutMap &sm, uint32_t port, uint64_t srcMc, uint64_t bytes)
+{
+	const uint32_t target = flipTarget(sm);
+
+	if (!sm.flips)   // (the HUBP showed none of the port's buffers: flipping is off)
+		return false;
+
+	const uint64_t ibAt = static_cast<uint64_t>(port) * kPresentIbBytes;
+	const uint32_t n = Pm4::nop(reinterpret_cast<uint32_t *>(mPresentIb.cpu + ibAt));
+	uint64_t fence = 0;
+	uint32_t seq = 0;
+
+	__sync_synchronize();
+
+	if (submitGfx(mPresentIb.gpu + ibAt, n, fence) != kIOReturnSuccess)
+		return false;
+
+	flying(fence, "present");
+	sm.fence = fence;
+
+	if (gCompute->rtPresentCopy(this, static_cast<uint32_t>(fence), srcMc, sm.mc[target], bytes, seq) != kIOReturnSuccess)
+		return false;
+
+	sm.queued = static_cast<uint8_t>(target + 1);
+	sm.flipFence = fence;
+	sm.copySeq = seq;
+
+	return true;
+}
+
+bool RDNA4PvHost::copyDone(const ScanoutMap &sm) const
+{
+	return sm.copySeq ? gCompute->rtPresentCopyDone(sm.copySeq) : gCompute->rtGfxFenceDone(this, static_cast<uint32_t>(sm.flipFence));
+}
+
+void RDNA4PvHost::waitCopy(ScanoutMap &sm)
+{
+	if (!sm.copySeq)
+		return;
+
+	// polled closely for 2 ms (a 4K copy is well under), then every millisecond
+	for (const uint64_t from = nowNs(); !gCompute->rtPresentCopyDone(sm.copySeq) && nowNs() - from < 50000000ull;) {
+		if (nowNs() - from < 2000000ull)
+			IODelay(20);
+		else
+			IOSleep(1);
+	}
+
+	if (!gCompute->rtPresentCopyDone(sm.copySeq))
+		pvlog("host: present: SDMA1's copy %u not done after 50 ms", sm.copySeq);
 }
 
 // scale.cl loaded into the runtime with a page for its kernargs, once: false (and not tried again) if it could not be.
@@ -8925,7 +9002,7 @@ void RDNA4PvHost::flipDone()
 	}
 
 	for (ScanoutMap &sm : mScanout) {
-		if (!sm.flips || !sm.queued || !gCompute->rtGfxFenceDone(this, static_cast<uint32_t>(sm.flipFence)))
+		if (!sm.flips || !sm.queued || !copyDone(sm))
 			continue;
 
 		gCompute->rtScanoutFlip(sm.hubp, sm.mc[sm.queued - 1]);
@@ -8943,6 +9020,7 @@ void RDNA4PvHost::scanoutHome(ScanoutMap &sm, uint64_t mc)
 
 	if (sm.queued) {
 		waitDraws();
+		waitCopy(sm);
 		sm.queued = 0;
 	}
 

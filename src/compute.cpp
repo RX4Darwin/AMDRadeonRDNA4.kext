@@ -3474,7 +3474,103 @@ bool RDNA4Compute::stageSdma() {
 	put("FillBadDwords", bad);
 	put("FillGuardsIntact", guards);
 	publish();
+
+	uint32_t presentSdma = 0;
+	sdma1Up = !bad && guards && PE_parse_boot_argn("rdna4-presentsdma", &presentSdma, sizeof(presentSdma)) && presentSdma && sdma1Start();
+
 	return !bad && guards;
+}
+
+/* rdna4-presentsdma=1 (docs/gpu-parallel-plan.md): SDMA1 queue 0 for the presents' copies, so they leave the gfx ring and a copy waiting on the
+ * engine for its frame does not hold up the runtime's own DMA on SDMA0. Its MCU was unhalted with SDMA0's (sdmaStartMcus). */
+bool RDNA4Compute::sdma1Start() {
+	const uint32_t status = rdGc(sdma(1, SdmaStatusReg));
+
+	if (status == kBad || !(status & kSdmaUcodeInitDone)) {
+		CLOG("sdma1: status 0x%08x (ucode init NOT done): presents keep their copies in the gfx ring", status);
+		return false;
+	}
+
+	// As SDMA0's (stageSdma, P7): after a wake without a power loss the engine keeps its 64-bit pointers, which only grow
+	uint64_t startPtr = 0;
+	if (resumePending) {
+		const uint32_t rl = rdGc(sdma(1, SdmaQ0RbRptr)), rh = rdGc(sdma(1, SdmaQ0RbRptrHi));
+		const uint32_t wl = rdGc(sdma(1, SdmaQ0RbWptr)), wh = rdGc(sdma(1, SdmaQ0RbWptrHi));
+		if (rl != kBad && rh != kBad && wl != kBad && wh != kBad) {
+			const uint64_t rp = (static_cast<uint64_t>(rh) << 32) | rl, wp = (static_cast<uint64_t>(wh) << 32) | wl;
+			startPtr = (rp > wp ? rp : wp) & ~3ull;
+		}
+	}
+
+	if (!sdma1Ring.init(poolDw(kSdma1RingOffset), poolMc(kSdma1RingOffset), kSdma1RingSize, startPtr))
+		return false;
+
+	*poolDw(kSdma1RptrOffset) = static_cast<uint32_t>(startPtr);
+	*poolDw(kSdma1RptrOffset + 4) = static_cast<uint32_t>(startPtr >> 32);
+	*poolDw(kSdma1TestOffset) = 0xCAFEDEAD;
+	*poolDw(kSdma1FenceOffset) = sdma1Seq;   // (after a wake: the copies before it count as done)
+	*poolDw(kSdma1WptrOffset) = static_cast<uint32_t>(startPtr);
+	*poolDw(kSdma1WptrOffset + 4) = static_cast<uint32_t>(startPtr >> 32);
+	flushHdp();
+	sdma1QueueInit(startPtr);
+
+	uint32_t pkt[8];
+	sdma1Ring.emit(pkt, Sdma::writeDword(pkt, poolMc(kSdma1TestOffset), 0xDEADBEEF));
+	sdma1Kick(sdma1Ring.wptr());
+
+	bool landed = false;
+	for (uint32_t ms = 0; ms < 200 && !landed; ms++) {
+		landed = *poolDw(kSdma1TestOffset) == 0xDEADBEEF;
+		if (!landed)
+			IOSleep(1);
+	}
+
+	CLOG("sdma1: queue 0 for the presents' copies (rdna4-presentsdma=1), from 0x%llx: WRITE_LINEAR %s", static_cast<unsigned long long>(startPtr),
+	     landed ? "landed" : "did NOT land: presents keep their copies in the gfx ring");
+
+	return landed;
+}
+
+// sdmaQueueInit's sequence for SDMA1, without a doorbell: the RB_WPTR registers kick it (sdma1Kick).
+void RDNA4Compute::sdma1QueueInit(uint64_t startPtr) {
+	const uint64_t ring = poolMc(kSdma1RingOffset), wpoll = poolMc(kSdma1WptrOffset), rwb = poolMc(kSdma1RptrOffset);
+	uint32_t rb = rdGc(sdma(1, SdmaQ0RbCntl));
+
+	rb = (rb & ~(kSdmaRbSizeMask | kSdmaRbEnable)) | (sdma1Ring.sizeLog2Dwords() << kSdmaRbSizeShift) | kSdmaRbPriv;
+	wr(IpDiscovery::HwGc, sdma(1, SdmaQ0RbCntl), rb);
+	wr(IpDiscovery::HwGc, sdma(1, SdmaQ0RbRptr), static_cast<uint32_t>(startPtr));
+	wr(IpDiscovery::HwGc, sdma(1, SdmaQ0RbRptrHi), static_cast<uint32_t>(startPtr >> 32));
+	wr(IpDiscovery::HwGc, sdma(1, SdmaQ0RbWptr), static_cast<uint32_t>(startPtr));
+	wr(IpDiscovery::HwGc, sdma(1, SdmaQ0RbWptrHi), static_cast<uint32_t>(startPtr >> 32));
+	wr(IpDiscovery::HwGc, sdma(1, SdmaQ0WptrPollLo), static_cast<uint32_t>(wpoll));
+	wr(IpDiscovery::HwGc, sdma(1, SdmaQ0WptrPollHi), static_cast<uint32_t>(wpoll >> 32));
+	wr(IpDiscovery::HwGc, sdma(1, SdmaQ0RptrAddrHi), static_cast<uint32_t>(rwb >> 32));
+	wr(IpDiscovery::HwGc, sdma(1, SdmaQ0RptrAddrLo), static_cast<uint32_t>(rwb) & ~3u);
+
+	rb = (rb | kSdmaRbRptrWriteback | kSdmaRbMcuWptrPoll) & ~kSdmaRbWptrPoll;
+	wr(IpDiscovery::HwGc, sdma(1, SdmaQ0RbBase), static_cast<uint32_t>(ring >> 8));
+	wr(IpDiscovery::HwGc, sdma(1, SdmaQ0RbBaseHi), static_cast<uint32_t>(ring >> 40));
+	wr(IpDiscovery::HwGc, sdma(1, SdmaQ0MinorPtrUpd), 1);
+	wr(IpDiscovery::HwGc, sdma(1, SdmaQ0RbWptr), static_cast<uint32_t>(startPtr));
+	wr(IpDiscovery::HwGc, sdma(1, SdmaQ0RbWptrHi), static_cast<uint32_t>(startPtr >> 32));
+	wr(IpDiscovery::HwGc, sdma(1, SdmaQ0Doorbell), rdGc(sdma(1, SdmaQ0Doorbell)) & ~kSdmaDoorbellEnable);
+	wr(IpDiscovery::HwGc, sdma(1, SdmaQ0MinorPtrUpd), 0);
+
+	wr(IpDiscovery::HwGc, sdma(1, SdmaWatchdogCntl), (rdGc(sdma(1, SdmaWatchdogCntl)) & ~kSdmaWatchdogHangMask) | 1);
+	wr(IpDiscovery::HwGc, sdma(1, SdmaUtcl1Cntl),
+	   (rdGc(sdma(1, SdmaUtcl1Cntl)) & ~(kSdmaUtcl1RespMask | kSdmaUtcl1RedoMask)) | (3u << 9) | 9);
+	wr(IpDiscovery::HwGc, sdma(1, SdmaUtcl1Page), (rdGc(sdma(1, SdmaUtcl1Page)) & kSdmaUtcl1PagePolicyKeep) | kSdmaUtcl1PagePolicy);
+	wr(IpDiscovery::HwGc, sdma(1, SdmaMcuCntl), rdGc(sdma(1, SdmaMcuCntl)) & ~(kSdmaMcuHalt | kSdmaMcuReset));
+
+	wr(IpDiscovery::HwGc, sdma(1, SdmaQ0RbCntl), rb | kSdmaRbEnable);
+}
+
+void RDNA4Compute::sdma1Kick(uint64_t wptrBytes) {
+	*poolDw(kSdma1WptrOffset) = static_cast<uint32_t>(wptrBytes);
+	*poolDw(kSdma1WptrOffset + 4) = static_cast<uint32_t>(wptrBytes >> 32);
+	flushHdp();
+	wr(IpDiscovery::HwGc, sdma(1, SdmaQ0RbWptr), static_cast<uint32_t>(wptrBytes));
+	wr(IpDiscovery::HwGc, sdma(1, SdmaQ0RbWptrHi), static_cast<uint32_t>(wptrBytes >> 32));
 }
 
 // ---------------------------------------------------------------------------

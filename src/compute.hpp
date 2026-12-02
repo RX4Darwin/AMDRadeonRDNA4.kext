@@ -371,6 +371,11 @@ public:   // (debug.rdna4_fan's handler)
 	void timelineLock(int line, uint64_t asked, uint64_t got, uint64_t released, uint64_t paused);
 	uint64_t rtLockPaused { 0 };   // (Locked, pauseUnlocked) the current rtLock scope's pauses, mach_absolute_time units
 	void registerTimelineSysctl();
+	// rdna4-presentsdma=1 (docs/gpu-parallel-plan.md): a present's copy on SDMA1, not in the gfx ring. It waits on the engine for `owner`'s gfx
+	// fence `after` (the frame's draws done and written back), copies `bytes` from VRAM at `srcMc` to `dstMc`, and fences `seq`.
+	IOReturn rtPresentCopy(const void *owner, uint32_t after, uint64_t srcMc, uint64_t dstMc, uint64_t bytes, uint32_t &seq);
+	bool rtPresentCopyDone(uint32_t seq) const;
+	bool presentCopyReady() const { return sdma1Up; }
 	IOLock *runtimeLock() const { return rtLock; }
 	bool timelineOn { false };
 	static constexpr uint32_t kTimelineRecords = 32768;   // 2.25 MiB, about 20 s of a busy desktop
@@ -388,6 +393,13 @@ private:
 	static constexpr uint32_t kSdmaRptrOffset = kSdmaRingOffset + 0x1000;   // rptr writeback
 	static constexpr uint32_t kSdmaWptrOffset = kSdmaRptrOffset + 0x40;     // wptr poll copy
 	static constexpr uint32_t kSdmaTestOffset = kSdmaRingOffset + 0x2000;   // WRITE target
+	// rdna4-presentsdma=1: SDMA1 queue 0 for the presents' copies alone (docs/gpu-parallel-plan.md), its own ring, pointers and fence
+	static constexpr uint32_t kSdma1RingOffset  = kSdmaRingOffset + 0x10000;   // 16 KiB ring
+	static constexpr uint32_t kSdma1RingSize    = 0x4000;
+	static constexpr uint32_t kSdma1RptrOffset  = kSdma1RingOffset + 0x4000;  // rptr writeback
+	static constexpr uint32_t kSdma1WptrOffset  = kSdma1RptrOffset + 0x40;    // wptr poll copy
+	static constexpr uint32_t kSdma1TestOffset  = kSdma1RptrOffset + 0x80;    // WRITE target
+	static constexpr uint32_t kSdma1FenceOffset = kSdma1RptrOffset + 0xc0;    // FENCE target: the last present copy done
 	static constexpr uint32_t kSdmaFenceOffset = kSdmaTestOffset + 0x40;    // FENCE target
 	static constexpr uint32_t kFillOffset     = 16u << 20;            // CONST_FILL target
 	static constexpr uint32_t kFillBytes      = 1u << 20;
@@ -423,6 +435,12 @@ private:
 	bool sdmaQueueInit();
 	uint64_t sdmaStartPtr { 0 };             // P7: the SDMA ring's 64-bit pointers after a wake without power loss (0 at boot and after a real power loss)
 	void sdmaKick(uint64_t wptrBytes);
+	Sdma::Ring sdma1Ring;               // rdna4-presentsdma=1: SDMA1 queue 0, the presents' copies (rtPresentCopy)
+	bool       sdma1Up { false };
+	uint32_t   sdma1Seq { 0 };          // the last present copy queued
+	void sdma1QueueInit(uint64_t startPtr);   // the queue, as sdmaQueueInit's for SDMA0 without its doorbell
+	bool sdma1Start();                  // (stageSdma) the queue up and a test write landed
+	void sdma1Kick(uint64_t wptrBytes);
 	bool sdmaDoorbell { false };        // kick SDMA0 through its doorbell (amdgpu's way)
 	Sdma::Ring sdmaRing;                // SDMA0 queue 0: stage 4, then the runtime's DMA
 	uint32_t   sdmaFence { 0 };         // last FENCE value written by SDMA
@@ -865,7 +883,8 @@ public:
 	IOReturn rtMapVram(const void *owner, uint64_t barPhys, uint64_t bytes, uint64_t &handle, uint64_t &gpu);
 	// `client`'s VRAM buffer `clientHandle` mapped into `owner`'s GPU address space too (the paravirtual host presenting the native Metal
 	// device's frames): a handle of `owner`'s (freed with rtFree, the VRAM stays the client's), its VA and bytes.
-	IOReturn rtMapClientVram(const void *owner, const void *client, uint64_t clientHandle, uint64_t &handle, uint64_t &gpu, uint64_t &bytes);
+	IOReturn rtMapClientVram(const void *owner, const void *client, uint64_t clientHandle, uint64_t &handle, uint64_t &gpu, uint64_t &bytes,
+	                         uint64_t *mc = nullptr);   // mc: its VRAM's MC address (rtPresentCopy)
 	IOReturn mapMcLocked(const void *owner, uint64_t mc, uint64_t bytes, uint64_t &handle, uint64_t &gpu);
 	// The paravirtual displays' frames flipped at vblank (pvgpu.cpp, presentOnCard): the HUBP showing a head's scanout at `barPhys` and
 	// the scanout's MC address; a VRAM runtime buffer's MC address (0 for another); a flip requested; what the HUBP was asked to show

@@ -3003,7 +3003,7 @@ IOReturn RDNA4Compute::rtMapVram(const void *owner, uint64_t barPhys, uint64_t b
 }
 
 IOReturn RDNA4Compute::rtMapClientVram(const void *owner, const void *client, uint64_t clientHandle, uint64_t &handle, uint64_t &gpu,
-                                       uint64_t &bytes) {
+                                       uint64_t &bytes, uint64_t *mc) {
 	Locked g(rtLock);
 	const IOReturn state = ownerStateLocked(owner);
 	if (state != kIOReturnSuccess)
@@ -3014,6 +3014,8 @@ IOReturn RDNA4Compute::rtMapClientVram(const void *owner, const void *client, ui
 	if (!b || b->host || b->foreign || !b->mc)   // VRAM the runtime gave the client (either heap) only
 		return kIOReturnBadArgument;
 	bytes = b->bytes;
+	if (mc)
+		*mc = b->mc;
 	return mapMcLocked(owner, b->mc, b->bytes, handle, gpu);
 }
 
@@ -4904,6 +4906,44 @@ void RDNA4Compute::waitAwake() {
 // ---------------------------------------------------------------------------
 
 // One packet on SDMA0 queue 0 with a FENCE after it; waits for the fence.
+/* rdna4-presentsdma=1: a present's copy on SDMA1 (compute.hpp). Refused (kIOReturnBusy) when the engine is so far behind that its ring has no
+ * room: a stuck SDMA1 then costs the presents their copies by SDMA, which go into the gfx ring again, not anything else. */
+IOReturn RDNA4Compute::rtPresentCopy(const void *owner, uint32_t after, uint64_t srcMc, uint64_t dstMc, uint64_t bytes, uint32_t &seq) {
+	static constexpr uint64_t kChunk = 4ull << 20;   // sdma_v7_0's copy_max_bytes
+	Locked g(rtLock);
+	const IOReturn state = ownerStateLocked(owner);
+	if (state != kIOReturnSuccess)
+		return state;
+	RtClient *c = vmEnabled ? vmClientFor(owner) : nullptr;
+	if (!sdma1Up || !c || !c->gfxFenceMc)
+		return kIOReturnNotReady;
+	if (!srcMc || !dstMc || !bytes || (bytes & 3) || bytes > 256ull << 20)
+		return kIOReturnBadArgument;
+
+	const uint64_t need = 4 * (Sdma::kPollDwords + Sdma::kCopyDwords * ((bytes + kChunk - 1) / kChunk) + Sdma::kFenceDwords);
+	const uint64_t done = *poolDw(kSdma1RptrOffset) | static_cast<uint64_t>(*poolDw(kSdma1RptrOffset + 4)) << 32;
+	if (sdma1Ring.wptr() - done + need > sdma1Ring.sizeBytes() / 2)
+		return kIOReturnBusy;
+
+	(void)gcEnsureAwake(0xfffffff4u);   // GFXOFF: awake before the copy is queued
+	uint32_t pkt[8];
+	bool ok = sdma1Ring.emit(pkt, Sdma::pollMemAtLeast(pkt, c->gfxFenceMc, after));   // the frame's draws done and written back
+	for (uint64_t at = 0; ok && at < bytes; at += kChunk)
+		ok = sdma1Ring.emit(pkt, Sdma::copyLinear(pkt, srcMc + at, dstMc + at, static_cast<uint32_t>(bytes - at < kChunk ? bytes - at : kChunk)));
+	const uint32_t value = nextFence(sdma1Seq);
+	ok = ok && sdma1Ring.emit(pkt, Sdma::fence(pkt, poolMc(kSdma1FenceOffset), value));
+	if (!ok)
+		return kIOReturnNoResources;
+	sdma1Seq = value;
+	sdma1Kick(sdma1Ring.wptr());
+	seq = value;
+	return kIOReturnSuccess;
+}
+
+bool RDNA4Compute::rtPresentCopyDone(uint32_t seq) const {
+	return sdma1Up && fenceReached(*poolDw(kSdma1FenceOffset), seq);
+}
+
 bool RDNA4Compute::sdmaRun(const uint32_t *pkt, uint32_t dwords, uint32_t timeoutMs) {
 	(void)gcEnsureAwake(0xfffffff3u);   // GFXOFF: awake before the copy is queued
 	uint32_t fence[Sdma::kFenceDwords];
