@@ -392,6 +392,7 @@ constexpr Reg GcL2StatusReg       { 0, 0x15c7 };
 constexpr Reg CpHqdPqWptrHi       { 0, 0x1fe0 };
 constexpr Reg ScratchReg0         { 1, 0x2040 };   // UCONFIG: absolute dword 0xa000 + 0x2040
 constexpr Reg SpiComputeQueueReset { 0, 0x1f73 };  // SPI_COMPUTE_QUEUE_RESET (gc_12_0_0_offset.h): 1 ends the selected queue's waves
+constexpr Reg CpGfxIndexMutex     { 0, 0x1e78 };   // REQUEST [0], CLIENTID [3:1]: GRBM_GFX_INDEX shared with the CP firmware (MES)
 constexpr Reg CpVmidReset         { 0, 0x1e53 };   // RESET_REQUEST [15:0] one bit an address space, PIPE0_QUEUES [23:16], PIPE1_QUEUES [31:24]
 constexpr Reg GrbmGfxIndex        { 1, 0x2200 };   // SE_BROADCAST_WRITES [31]
 constexpr Reg SqIndIndex          { 0, 0x1118 };   // WAVE_ID [4:0], INDEX [31:16] (gc_12_0_0_sh_mask.h)

@@ -27,7 +27,8 @@ static_assert(sizeof(MESAPI_SET_HW_RESOURCES_1) == API_FRAME_SIZE_IN_DWORDS * 4,
 static_assert(sizeof(MESAPI__ADD_QUEUE) == API_FRAME_SIZE_IN_DWORDS * 4, "an API frame is 64 dwords");
 static_assert(sizeof(MESAPI__QUERY_MES_STATUS) == API_FRAME_SIZE_IN_DWORDS * 4, "an API frame is 64 dwords");
 static_assert(sizeof(MESAPI__REMOVE_QUEUE) == API_FRAME_SIZE_IN_DWORDS * 4, "an API frame is 64 dwords");
-static_assert(sizeof(MESAPI__RESET) == API_FRAME_SIZE_IN_DWORDS * 4, "an API frame is 64 dwords");
+static_assert(sizeof(MESAPI__SUSPEND) == API_FRAME_SIZE_IN_DWORDS * 4 && sizeof(MESAPI__RESUME) == API_FRAME_SIZE_IN_DWORDS * 4,
+              "an API frame is 64 dwords");
 static_assert(offsetof(v12_gfx_mqd, cp_gfx_hqd_active) == 130 * 4 && offsetof(v12_gfx_mqd, fence_address_lo) == 510 * 4, "the gfx MQD as its header lays it out");
 static_assert(offsetof(v12_compute_mqd, reserved_184) == 184 * 4, "the MQD's fields where the header's comments put them");
 static_assert(offsetof(v12_compute_mqd, cp_hqd_quantum) == 135 * 4, "the MQD's fields where the header's comments put them");
@@ -382,18 +383,33 @@ void RDNA4Compute::mesQueueRemoveLocked(RtClient &c, const char *why) {
 	if (mesSchedUp)
 		removed = remove(false);
 	if (mesSchedUp && !removed) {
-		/* A queue MES cannot take off (it does not preempt: its work hangs) is reset first, as mes_userq_reset_hw does: RESET of that queue
-		 * alone, then REMOVE_QUEUE. A hung queue holds the whole gfx pipe, ring 0 too (2026-12-02). */
-		MESAPI__RESET r;
-		memset(&r, 0, sizeof(r));
-		r.header.type = MES_API_TYPE_SCHEDULER;
-		r.header.opcode = MES_SCH_API_RESET;
-		r.header.dwsize = API_FRAME_SIZE_IN_DWORDS;
-		r.reset_queue_only = 1;
-		r.doorbell_offset = kMesUqDoorbellDword + 2 * slot;
-		r.gang_context_addr = poolMc(area + kMesUqGangCtx);
-		r.queue_type = MES_QUEUE_TYPE_GFX;
-		if (mesApiLocked(0, &r, sizeof(r), offsetof(MESAPI__RESET, api_status), "RESET (gfx queue)"))
+		/* A queue MES cannot take off (its work hangs, so it does not preempt) is reset first, as amdgpu_gfx_reset_mes_gfx does for a user
+		 * queue: MES's gangs suspended, the queue's HQD reset by MMIO (mes_v12_0_reset_queue_mmio; MES's RESET API answered an error here),
+		 * MES resumed, then REMOVE_QUEUE. A hung queue holds the whole gfx pipe, ring 0 too (2026-12-02). */
+		auto gangs = [&](bool suspend) {
+			if (suspend) {
+				MESAPI__SUSPEND f;
+				memset(&f, 0, sizeof(f));
+				f.header.type = MES_API_TYPE_SCHEDULER;
+				f.header.opcode = MES_SCH_API_SUSPEND;
+				f.header.dwsize = API_FRAME_SIZE_IN_DWORDS;
+				f.suspend_all_gangs = 1;
+				return mesApiLocked(0, &f, sizeof(f), offsetof(MESAPI__SUSPEND, api_status), "SUSPEND (all gangs)");
+			}
+			MESAPI__RESUME f;
+			memset(&f, 0, sizeof(f));
+			f.header.type = MES_API_TYPE_SCHEDULER;
+			f.header.opcode = MES_SCH_API_RESUME;
+			f.header.dwsize = API_FRAME_SIZE_IN_DWORDS;
+			f.resume_all_gangs = 1;
+			return mesApiLocked(0, &f, sizeof(f), offsetof(MESAPI__RESUME, api_status), "RESUME (all gangs)");
+		};
+		const bool suspended = gangs(true);
+		const bool reset = mesQueueResetMmioLocked(kMesUqDoorbellDword + 2 * slot);
+		const bool resumed = gangs(false);
+		CLOG("mes: gfx queue slot %u hung: gangs %s, queue %s, gangs %s", slot, suspended ? "suspended" : "NOT suspended",
+		     reset ? "reset" : "NOT reset", resumed ? "resumed" : "NOT resumed");
+		if (reset)
 			removed = remove(true);
 	}
 	CLOG("mes: gfx queue slot %u of client PASID %u off MES (%s): %s, %u IB(s) still outstanding", slot, c.pasid, why,
@@ -401,6 +417,56 @@ void RDNA4Compute::mesQueueRemoveLocked(RtClient &c, const char *why) {
 
 	mesSlotOwner[slot] = nullptr;
 	c.mesSlot = -1;
+}
+
+/*
+ * (rtLock held, MES's gangs suspended) The gfx HQD whose doorbell is `db` reset by MMIO, as mes_v12_0_reset_queue_mmio does for a user
+ * queue: found by its doorbell (gfx_v12_0_detect_hung_queue), then with the RLC in safe mode and the CP's GRBM_GFX_INDEX mutex held,
+ * CP_VMID_RESET names its VMID and the queue itself (PIPE0_QUEUES; the VMID alone ended hung compute shaders on ring 0 but never a hung
+ * draw), and the HQD goes inactive. True when it did, or no HQD holds the queue (nothing to reset).
+ */
+bool RDNA4Compute::mesQueueResetMmioLocked(uint32_t db) {
+	int hq = -1;
+	for (uint32_t q = 0; q < 8 && hq < 0; q++) {
+		grbmSelect(0, 0, q, 0);
+		const uint32_t dbc = rdGc(CpRbDoorbellControl);
+		if ((dbc & kCpRbDoorbellEn) && ((dbc & 0x0ffffffc) >> 2) == db)
+			hq = static_cast<int>(q);
+	}
+	grbmSelect(0, 0, 0, 0);
+	if (hq < 0) {
+		CLOG("mes: queue reset: no gfx HQD holds doorbell 0x%x", db);
+		return true;
+	}
+
+	const bool safe = rlcSafeMode(true);
+	bool mutex = false;
+	for (uint32_t us = 0; us < 10000 && !mutex; us++) {
+		wr(IpDiscovery::HwGc, CpGfxIndexMutex, 1u | (4u << 1));   // REQUEST, CLIENTID 4 (as amdgpu)
+		mutex = rdGc(CpGfxIndexMutex) == (1u | (4u << 1));
+		if (!mutex)
+			IODelay(1);
+	}
+	grbmSelect(0, 0, static_cast<uint32_t>(hq), 0);
+	const uint32_t vmid = rdGc(CpGfxHqdVmid) & 0xf, index = rdGc(GrbmGfxIndex);
+	wr(IpDiscovery::HwGc, GrbmGfxIndex, 1u << 31);   // SE_BROADCAST_WRITES
+	wr(IpDiscovery::HwGc, CpVmidReset, (1u << vmid) | (1u << (16 + hq)));
+	wr(IpDiscovery::HwGc, GrbmGfxIndex, index);
+	grbmSelect(0, 0, 0, 0);
+	wr(IpDiscovery::HwGc, CpGfxIndexMutex, 4u << 1);   // released
+
+	grbmSelect(0, 0, static_cast<uint32_t>(hq), 0);
+	uint32_t us = 0;
+	for (; us < 100000 && (rdGc(CpGfxHqdActive) & 1); us += 10)
+		IODelay(10);
+	const uint32_t active = rdGc(CpGfxHqdActive), vr = rdGc(CpVmidReset);
+	grbmSelect(0, 0, 0, 0);
+	if (safe)
+		(void)rlcSafeMode(false);
+
+	CLOG("mes: queue reset: gfx HQD %d (VMID %u, doorbell 0x%x)%s%s: ACTIVE 0x%x after %u us, CP_VMID_RESET 0x%08x", hq, vmid, db,
+	     safe ? "" : ", RLC NOT in safe mode", mutex ? "" : ", index mutex NOT held", active, us, vr);
+	return !(active & 1);
 }
 
 // (rtLock held) The client's queue's new write pointer to where the CP polls it, then its doorbell

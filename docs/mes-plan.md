@@ -191,3 +191,15 @@ wake (a sleep halts it), off the bring-up thread. Card, `rdna4-mes=6 rdna4-mesde
 drag (290 moves in 5 s), the desktop and Maps' Metal map drawn right, the apps quit: 16 queues added and removed, no IB-wait timeout,
 nothing wedged. Opt-in: a client IB that hangs on an MES queue cannot be ended yet (no queue or pipe reset), and sleep/wake with MES has
 not been run.
+
+## A hung draw on an MES queue (2026-12-02, kext D059899A)
+
+`rdna4-run trifault` (a draw whose attribute ring is freed: GE/PA hang) on its own MES queue, mode 6 from boot. The queue's IB wait times
+out; `REMOVE_QUEUE` fails (0x81000301: MES cannot preempt it), so the kext does what `amdgpu_gfx_reset_mes_gfx` does for a user queue:
+`SUSPEND` all gangs (done), the queue's HQD found by its doorbell (gfx HQD 3, VMID 4) and reset by MMIO as
+`mes_v12_0_reset_queue_mmio` (RLC safe mode, the CP's GRBM index mutex, `CP_VMID_RESET` = the VMID's bit and the queue's `PIPE0_QUEUES`
+bit), `RESUME` (done). **The CP never takes the reset**: `CP_VMID_RESET` still reads 0x00080010 and the HQD stays active after 100 ms.
+The hung queue holds the pipe, WindowServer's queue and the kext's own ring-0 work time out behind it, ring 0 is wedged as before
+(reboot). amdgpu's next step would be a gfx pipe reset, which upstream leaves off for GC 12.0.x ("verify CP warm-reset support before
+enabling PER_PIPE"); per the earlier notes no further register sequences for hung draws without asking. The reset path stays in (it
+fails without harm and may end hangs the CP can release).
