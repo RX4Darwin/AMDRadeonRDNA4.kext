@@ -1968,7 +1968,7 @@ bool RDNA4Compute::stageGfxDraw() {
  * written directly, with the values amdgpu's MQD carries (gfx_v12_0_gfx_mqd_init), as the kext's compute queues are. Ring 0 stays the bare
  * CP_RB0 it is. A first experiment: whether such a queue runs at all beside ring 0 (rtLock held throughout).
  */
-bool RDNA4Compute::gfxQueue1Map(bool setMapped) {
+bool RDNA4Compute::gfxQueue1Map(bool setMapped, bool high, bool quantum) {
 	constexpr uint32_t kCntlDefault = 0x00f00000, kKmdQueue = 1u << 29;   // regCP_GFX_HQD_CNTL_DEFAULT, KMD_QUEUE
 	constexpr uint32_t kMqdControl = 0x100, kQuantum = 0x0a01;            // PRIV_STATE 1, VMID 0; QUANTUM_EN, duration 10 (the defaults)
 
@@ -1984,6 +1984,8 @@ bool RDNA4Compute::gfxQueue1Map(bool setMapped) {
 	*poolDw(kGfxQ1WptrOffset + 4) = 0;
 	*poolDw(kGfxQ1TestOffset) = 0xCAFEDEAD;
 	*poolDw(kGfxQ1FenceOffset) = 0;
+	*poolDw(kGfxQ1PoolFenceOffset) = gfxQ1PoolSeq;   // (the pool's domain 3: whatever it waited for counts as done)
+	gfxQ1Pending = 0;
 	flushHdp();
 
 	uint32_t bufsz = 0;   // as CP_GFX_HQD_CNTL wants it: order_base_2(queue bytes / 4) - 1
@@ -1999,8 +2001,8 @@ bool RDNA4Compute::gfxQueue1Map(bool setMapped) {
 	wr(IpDiscovery::HwGc, CpGfxMqdBaseHi, static_cast<uint32_t>(mqd >> 32));
 	wr(IpDiscovery::HwGc, CpGfxMqdControl, kMqdControl);
 	wr(IpDiscovery::HwGc, CpGfxHqdVmid, 0);
-	wr(IpDiscovery::HwGc, CpGfxHqdQueuePriority, 0);
-	wr(IpDiscovery::HwGc, CpGfxHqdQuantum, kQuantum);
+	wr(IpDiscovery::HwGc, CpGfxHqdQueuePriority, high ? 1 : 0);
+	wr(IpDiscovery::HwGc, CpGfxHqdQuantum, quantum ? kQuantum : kQuantum & ~1u);
 	wr(IpDiscovery::HwGc, CpGfxHqdBase, static_cast<uint32_t>(ring));
 	wr(IpDiscovery::HwGc, CpGfxHqdBaseHi, static_cast<uint32_t>(ring >> 32));
 	wr(IpDiscovery::HwGc, CpGfxHqdRptrAddr, static_cast<uint32_t>(rptr) & ~3u);
@@ -2020,8 +2022,9 @@ bool RDNA4Compute::gfxQueue1Map(bool setMapped) {
 	grbmSelect(0, 0, 0, 0);
 
 	GLOG("queue 1: mapped by MMIO (was active %u): ACTIVE 0x%x MAPPED 0x%x CNTL 0x%08x QUE_MGR_CONTROL 0x%08x HQ_STATUS0 0x%08x, "
-	     "ring MC 0x%llx, doorbell 0x%x%s", was, active, mapped, cntl, mgr, status, static_cast<unsigned long long>(ring << 8),
-	     kGfxQ1DoorbellDword, setMapped ? ", MAPPED written" : "");
+	     "ring MC 0x%llx, doorbell 0x%x, priority %s, quantum %s%s", was, active, mapped, cntl, mgr, status,
+	     static_cast<unsigned long long>(ring << 8), kGfxQ1DoorbellDword, high ? "high" : "low", quantum ? "on" : "off",
+	     setMapped ? ", MAPPED written" : "");
 	gfxQ1Up = (active & 1) != 0;
 	return gfxQ1Up;
 }
@@ -2060,10 +2063,13 @@ int RDNA4Compute::gfxQueue1Test(int mode) {
 	IOLockLock(rtLock);
 
 	if (mode == 0) {
-		if (gfxQ1Up)
+		for (RtClient &c : clients)
+			gfxClientRetire(c);
+		const int busy = gfxQ1Pending ? EBUSY : 0;   // (not with clients' IBs still on it: their fences would never come)
+		if (gfxQ1Up && !busy)
 			gfxQueue1Unmap("asked for");
 		IOLockUnlock(rtLock);
-		return 0;
+		return busy;
 	}
 
 	(void)gcEnsureAwake(0xfffffff5u);   // (and GFXOFF is held off from here while the queue is up: gfxOffTick)
@@ -2073,7 +2079,14 @@ int RDNA4Compute::gfxQueue1Test(int mode) {
 		return EBUSY;
 	}
 
-	if (!gfxQueue1Map(mode == 3)) {
+	if (mode < 1 || mode > 6) {
+		IOLockUnlock(rtLock);
+		return EINVAL;
+	}
+
+	const bool setMapped = mode == 3, high = mode == 4 || mode == 5, quantum = mode != 5 && mode != 6;
+
+	if (!gfxQueue1Map(setMapped, high, quantum)) {
 		GLOG("queue 1: did NOT become active");
 		IOLockUnlock(rtLock);
 		return EIO;

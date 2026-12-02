@@ -34,6 +34,8 @@ bool RDNA4Compute::poolFenceReached(void *context, uint32_t domain, uint32_t seq
 	RDNA4Compute *self = static_cast<RDNA4Compute *>(context);
 	if (domain == kGfxDomain)
 		return !self->poolCpu || fenceAtLeast(*self->poolDw(kGfxFenceOffset), seq);   // the gfx ring's own fence dword (in order)
+	if (domain == kGfxQ1Domain)
+		return !self->poolCpu || fenceAtLeast(*self->poolDw(kGfxQ1PoolFenceOffset), seq);   // gfx queue 1's (debug.rdna4_gfxq1)
 	return self->sharedFenceReached(domain, seq);
 }
 

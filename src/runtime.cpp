@@ -3628,6 +3628,8 @@ void RDNA4Compute::gfxClientRetire(RtClient &c) {
 		c.gfxFences[i - retired] = c.gfxFences[i];
 	c.gfxOutstanding -= retired;
 	gfxClientPending = gfxClientPending >= retired ? gfxClientPending - retired : 0;
+	if (c.gfxOnQ1)
+		gfxQ1Pending = gfxQ1Pending >= retired ? gfxQ1Pending - retired : 0;
 }
 
 void RDNA4Compute::gfxClientReset() {
@@ -3637,6 +3639,7 @@ void RDNA4Compute::gfxClientReset() {
 	gfxWedged = false;
 	gfxParked = false;
 	gfxClientPending = 0;
+	gfxQ1Pending = 0;
 	timeline.loseAll();   // what was in the ring before never writes its stamps
 	for (RtClient &c : clients) {
 		c.gfxOutstanding = 0;
@@ -3840,6 +3843,7 @@ void RDNA4Compute::gfxClientWedge(const char *why) {
 	for (RtClient &c : clients)
 		c.gfxOutstanding = 0;
 	gfxClientPending = 0;
+	gfxQ1Pending = 0;
 	timeline.loseAll();
 }
 
@@ -3923,6 +3927,18 @@ IOReturn RDNA4Compute::gfxClientEmit(RtClient &c, uint64_t ibVa, uint32_t dwords
 		gfxClientRetire(o);
 	if (c.gfxOutstanding >= kMaxGfxIbOutstanding || gfxClientPending >= gfxPendingCap())
 		return kIOReturnBusy;
+	// debug.rdna4_gfxq1: every client but WindowServer and the kext on gfx queue 1 while it is up, so their IBs need not wait in ring 0 behind
+	// WindowServer's. Chosen once a client; all of a client's outstanding IBs are on one queue (it changes only when queue 1 goes, with them).
+	if (!c.gfxQueueChosen) {
+		char name[32] = {};
+		proc_selfname(name, sizeof(name));
+		c.gfxQueue = strcmp(name, "WindowServer") && strcmp(name, "kernel_task") ? 1 : 0;
+		c.gfxQueueChosen = true;
+	}
+	const bool onQ1 = gfxQ1Up && c.gfxQueue == 1 && (c.gfxOnQ1 || !c.gfxOutstanding);
+	if (onQ1 && gfxQ1Pending >= kGfxQ1MaxPending)
+		return kIOReturnBusy;
+	Pm4::Queue &ring = onQ1 ? gfxRing1 : gfxRing;
 	/* The VMID's shader memory state, as the compute path and gfx_v12_0_init_compute_vmid set it (boot already does it for VMIDs 8-15).
 	 * rdna4-vmshared=2: the VMID comes from the pool, bound to this client's tables for this job. */
 	const uint32_t ibVmid = vmidForSubmit(c);
@@ -3940,27 +3956,33 @@ IOReturn RDNA4Compute::gfxClientEmit(RtClient &c, uint64_t ibVa, uint32_t dwords
 	const uint32_t ahead = gfxClientPending;
 	GpuTimeline::Record *rec = timelineOn ? timeline.beginSubmit(slot) : nullptr;
 	const uint64_t stamps = poolMc(kGfxTimelineOffset + slot * GpuTimeline::kSlotBytes);
-	if ((rec && !gfxRing.emit(pkt, Pm4::copyDataTimestamp(pkt, stamps))) ||
-	    !gfxRing.emit(pkt, Pm4::contextControl(pkt, 0x80000000u, 0x80000000u)) ||
-	    !gfxRing.emit(pkt, Pm4::indirectBufferGfx(pkt, ibVa, dwords, ibVmid)) ||
-	    !gfxRing.emit(pkt, Pm4::releaseMem(pkt, c.gfxFenceMc, value))) {
+	if ((rec && !ring.emit(pkt, Pm4::copyDataTimestamp(pkt, stamps))) ||
+	    !ring.emit(pkt, Pm4::contextControl(pkt, 0x80000000u, 0x80000000u)) ||
+	    !ring.emit(pkt, Pm4::indirectBufferGfx(pkt, ibVa, dwords, ibVmid)) ||
+	    !ring.emit(pkt, Pm4::releaseMem(pkt, c.gfxFenceMc, value))) {
 		timeline.abandon(rec);
 		return kIOReturnNoResources;
 	}
 	if (pooled) {
 		/* The pool must know this VMID has work in flight on the gfx ring: a ring-level fence (the ring's own, kGfxFenceOffset, in order) after
-		 * the client's: the VMID is not rebound for another client until it is reached. */
-		const uint32_t domainSeq = ++gfxFence;
-		if (!gfxRing.emit(pkt, Pm4::releaseMem(pkt, poolMc(kGfxFenceOffset), domainSeq))) {
+		 * the client's: the VMID is not rebound for another client until it is reached. Queue 1 has a fence and a pool domain of its own. */
+		const uint32_t domainSeq = onQ1 ? ++gfxQ1PoolSeq : ++gfxFence;
+		if (!ring.emit(pkt, Pm4::releaseMem(pkt, poolMc(onQ1 ? kGfxQ1PoolFenceOffset : kGfxFenceOffset), domainSeq))) {
 			timeline.abandon(rec);
 			return kIOReturnNoResources;
 		}
-		vmPool.noteSubmit(ibVmid, kGfxDomain, domainSeq);
+		vmPool.noteSubmit(ibVmid, onQ1 ? kGfxQ1Domain : kGfxDomain, domainSeq);
 	}
-	if (rec && !gfxRing.emit(pkt, Pm4::releaseMemTimestamp(pkt, stamps + 8)))
+	if (rec && !ring.emit(pkt, Pm4::releaseMemTimestamp(pkt, stamps + 8)))
 		timeline.abandon(rec);
 	c.gfxFence = value;
-	gfxKick(gfxRing.wptr());   // its HDP flush makes the ring's packets visible to the CP too (amdgpu #9, done from the CPU side)
+	c.gfxOnQ1 = onQ1;
+	if (onQ1) {
+		gfxQ1Pending++;
+		gfxQueue1Kick(ring.wptr());
+	} else {
+		gfxKick(ring.wptr());   // its HDP flush makes the ring's packets visible to the CP too (amdgpu #9, done from the CPU side)
+	}
 	if (rec) {
 		const uint64_t now = mach_absolute_time();
 		rec->entered = tlAsked ? tlAsked : now;
@@ -3972,7 +3994,7 @@ IOReturn RDNA4Compute::gfxClientEmit(RtClient &c, uint64_t ibVa, uint32_t dwords
 		rec->dwords = dwords;
 		rec->ahead = static_cast<uint16_t>(ahead);
 		rec->vmid = static_cast<uint8_t>(ibVmid);
-		rec->flags |= pooled ? GpuTimeline::kPooled : 0;
+		rec->flags |= (pooled ? GpuTimeline::kPooled : 0) | (onQ1 ? GpuTimeline::kQueue1 : 0);
 	}
 	tlAsked = tlGot = 0;
 	c.gfxFences[c.gfxOutstanding++] = value;

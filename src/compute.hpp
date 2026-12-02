@@ -371,7 +371,10 @@ public:   // (debug.rdna4_fan's handler)
 	void timelineLock(int line, uint64_t asked, uint64_t got, uint64_t released, uint64_t paused);
 	uint64_t rtLockPaused { 0 };   // (Locked, pauseUnlocked) the current rtLock scope's pauses, mach_absolute_time units
 	void registerTimelineSysctl();
-	int gfxQueue1Test(int mode);   // debug.rdna4_gfxq1 (gfxring.cpp): 1 map and test it, 2 the same and unmap after, 3 like 1 setting MAPPED too, 0 unmap
+	// debug.rdna4_gfxq1 (gfxring.cpp): 1 map and test queue 1 (low priority, quantum on) and keep it, 2 the same and unmap after, 3 like 1 writing
+	// MAPPED too, 4 like 1 at high priority, 5 high priority without the quantum, 6 low priority without it; 0 unmap. While it is up every
+	// client but WindowServer and the kext submits its gfx IBs to it.
+	int gfxQueue1Test(int mode);
 	bool gfxQueue1Up() const { return gfxQ1Up; }
 	// rdna4-presentasync=1 (docs/gpu-parallel-plan.md): a present's copy on SDMA1, not in the gfx ring. It waits on the engine for `owner`'s gfx
 	// fence `after` (the frame's draws done and written back), copies `bytes` from VRAM at `srcMc` to `dstMc`, and fences `seq`.
@@ -555,6 +558,7 @@ private:
 	static constexpr uint32_t kGfxQ1FenceOffset = kGfxQ1RptrOffset + 0xc0;
 	static constexpr uint32_t kGfxQ1RingOffset  = kGfxOffset + 0xC000;   // 16 KiB, up to the IBs at + 0x10000
 	static constexpr uint32_t kGfxQ1RingSize    = 0x4000;
+	static constexpr uint32_t kGfxQ1PoolFenceOffset = kGfxQ1RptrOffset + 0x100;   // queue 1's ring-level fence: the VMID pool's domain 3
 	static constexpr uint32_t kGfxCsbMax      = 0x1000;
 	static constexpr uint32_t kGfxIbOffset    = kGfxOffset + 0x10000;    // indirect buffers
 	// G3, the first draw (stageGfxDraw, after the runtime: its GE rings come
@@ -1061,6 +1065,9 @@ private:
 		uint32_t gfxFence { 0 };
 		uint32_t gfxFences[kMaxGfxIbOutstanding] {};
 		uint32_t gfxOutstanding { 0 };
+		uint8_t  gfxQueue { 0 };          // debug.rdna4_gfxq1: the gfx queue it submits to while queue 1 is up (1: not WindowServer or the kext)
+		bool     gfxQueueChosen { false };
+		bool     gfxOnQ1 { false };       // its outstanding gfx IBs are on queue 1 (all of them: a client stays on one queue)
 		uint64_t *tableShadow { nullptr };
 		Pm4::Queue pm4;
 		bool active { false };
@@ -1299,7 +1306,11 @@ private:
 	Pm4::Queue gfxRing1;                                   // debug.rdna4_gfxq1: gfx queue 1 of pipe 0, mapped by MMIO (gfxQueue1Map)
 	bool     gfxQ1Up { false };                            // ... active: GFXOFF held off (its registers would not come back)
 	uint32_t gfxQ1Seq { 0 };
-	bool     gfxQueue1Map(bool setMapped);
+	uint32_t gfxQ1Pending { 0 };                           // client submissions on queue 1 not yet retired (at most kGfxQ1MaxPending)
+	uint32_t gfxQ1PoolSeq { 0 };
+	static constexpr uint32_t kGfxQ1Domain = Vmid::kDomainGfx + 1;   // the VMID pool's fence domain for queue 1
+	static constexpr uint32_t kGfxQ1MaxPending = 96;                 // 37 dwords each with the timeline's stamps: 3552 of its 4096
+	bool     gfxQueue1Map(bool setMapped, bool high, bool quantum);
 	void     gfxQueue1Unmap(const char *why);
 	void     gfxQueue1Kick(uint64_t wptrDwords);
 	GpuTimeline::Ring timeline;                            // debug.rdna4_gputimeline (timelineOn)
