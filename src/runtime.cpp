@@ -628,25 +628,47 @@ void RDNA4Compute::treeDirtyThunk(void *ctx, uint32_t id) {
 }
 
 /* Every page whose shadow changed goes to its own VRAM page (staging + SDMA). A page stays marked until its copy worked. */
+// The dirty pages staged side by side, up to kBatch a job: a job a page was 13 round trips for a 4K video frame's import (25 MB), and as many
+// for its unmap, on WindowServer's thread while the wallpaper started (2026-12-02).
 bool RDNA4Compute::sparseSync(RtClient &c) {
 	if (!c.sp || !poolCpu || !devHeap.size())
 		return false;
-	uint32_t id = 0;
+
+	enum { kBatch = 32 };   // (8 dwords a copy, in the 4 KiB ring; 128 KiB of the 4 MiB staging area)
+	uint32_t ids[kBatch], pkt[kBatch * Sdma::kCopyDwords];
+	uint32_t id = 0, from = 0;
 	uint64_t *shadow = nullptr, heapOffset = 0;
-	while (c.sp->s.nextDirty(id, shadow, heapOffset)) {
-		memcpy(poolWc + kVmTableStage, shadow, 0x1000);
+
+	for (;;) {
+		uint32_t n = 0;
+
+		while (n < kBatch && c.sp->s.nextDirty(id, shadow, heapOffset, from)) {
+			const uint32_t stage = kVmTableStage + n * 0x1000;
+
+			memcpy(poolWc + stage, shadow, 0x1000);
+			if (!Sdma::copyLinear(pkt + n * Sdma::kCopyDwords, poolMc(stage), vramMc(heapOffset), 0x1000)) {
+				RLOG("vmid %u: sparse page-table COPY_LINEAR encoding failed (page %u)", c.vmid, id);
+				return false;
+			}
+			ids[n++] = id;
+			from = id + 1;
+		}
+
+		if (!n)
+			return true;
+
 		__builtin_ia32_sfence();
 		(void)*reinterpret_cast<volatile uint32_t *>(poolCpu + kVmTableStage);
 		flushHdp();
-		uint32_t pkt[Sdma::kCopyDwords];
-		if (!Sdma::copyLinear(pkt, poolMc(kVmTableStage), vramMc(heapOffset), 0x1000) ||
-		    !sdmaRun(pkt, Sdma::kCopyDwords, 2000)) {
-			RLOG("vmid %u: sparse page-table SDMA sync failed (page %u)", c.vmid, id);
+
+		if (!sdmaRun(pkt, n * Sdma::kCopyDwords, 2000)) {
+			RLOG("vmid %u: sparse page-table SDMA sync failed (%u pages from page %u)", c.vmid, n, ids[0]);
 			return false;
 		}
-		c.sp->s.clean(id);
+
+		for (uint32_t i = 0; i < n; i++)
+			c.sp->s.clean(ids[i]);
 	}
-	return true;
 }
 
 /* The root (always the first page, so id 0) is the client's page directory; nothing below it exists until a mapping needs it. */
