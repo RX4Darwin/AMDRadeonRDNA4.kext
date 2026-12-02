@@ -1224,6 +1224,13 @@ static int gFramePort;
 SYSCTL_INT(_debug, OID_AUTO, rdna4_pvframeport, CTLFLAG_RW | CTLFLAG_LOCKED, &gFramePort, 0,
 	   "AMDRadeonRDNA4: the port debug.rdna4_pvframe reads");
 
+// rdna4-presentasync (boot-arg), debug.rdna4_presentasync (root, from the next present on): the presents' copies on SDMA1 and their scaling on a
+// compute queue, not in the gfx ring (-1 until the boot-arg was read). The SDMA1 queue itself is there only with the boot-arg (stageSdma).
+static int gPresentAsync = -1;
+
+SYSCTL_INT(_debug, OID_AUTO, rdna4_presentasync, CTLFLAG_RW | CTLFLAG_LOCKED, &gPresentAsync, 0,
+	   "AMDRadeonRDNA4: 1: the presents' copies and scaling off the gfx ring (rdna4-presentasync), 0: in it");
+
 static int frameSysctl SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
@@ -1267,6 +1274,7 @@ static void registerFrameSysctls()
 		return;
 
 	sysctl_register_oid(&sysctl__debug_rdna4_pvframeport);
+	sysctl_register_oid(&sysctl__debug_rdna4_presentasync);
 	sysctl_register_oid(&sysctl__debug_rdna4_pvframe);
 	sysctl_register_oid(&sysctl__debug_rdna4_pvscanoutsids);
 }
@@ -8654,7 +8662,7 @@ bool RDNA4PvHost::presentOnCard(uint32_t port, uint32_t sid)
 
 	// rdna4-presentasync=1: a native frame of the scanout's pitch into a flip buffer by SDMA1, a scaled one by scale.cl on a compute queue;
 	// anything else, or either refusing it, below
-	if (srcMc && !scaled && bpr == h.pitch && sm.flips && mGrabWant != port + 1 && gCompute->presentCopyReady() &&
+	if (srcMc && !scaled && bpr == h.pitch && sm.flips && mGrabWant != port + 1 && presentAsync() && gCompute->presentCopyReady() &&
 	    presentBySdma(sm, port, srcMc + base, bpr * height))
 		return true;
 
@@ -8862,17 +8870,15 @@ bool RDNA4PvHost::presentByCompute(ScanoutMap &sm, uint32_t port, uint64_t src, 
 	return true;
 }
 
-// rdna4-presentasync (boot-arg): the presents' copies and scaling off the gfx ring (presentBySdma, presentByCompute)
+// debug.rdna4_presentasync (from rdna4-presentasync at first): the presents' copies and scaling off the gfx ring (presentBySdma, presentByCompute)
 bool RDNA4PvHost::presentAsync()
 {
-	static int on = -1;
-
-	if (on < 0) {
+	if (gPresentAsync < 0) {
 		uint32_t want = 0;
-		on = PE_parse_boot_argn("rdna4-presentasync", &want, sizeof(want)) && want;
+		gPresentAsync = PE_parse_boot_argn("rdna4-presentasync", &want, sizeof(want)) && want;
 	}
 
-	return on;
+	return gPresentAsync > 0;
 }
 
 bool RDNA4PvHost::copyDone(const ScanoutMap &sm) const
