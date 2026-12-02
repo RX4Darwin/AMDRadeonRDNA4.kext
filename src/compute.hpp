@@ -380,13 +380,18 @@ public:   // (debug.rdna4_fan's handler)
 	// debug.rdna4_mes (docs/mes-plan.md M1): 1 starts the MES pipes the PSP loaded at boot (and nothing else), 0 halts them again
 	int mesStart(int mode);
 	bool mesUp { false };           // MES started: GFXOFF held off
-	// (mes.cpp, rtLock held) M2: MES's KIQ queue and its SET_HW_RESOURCES; halting MES (its KIQ queue down, RLC_CP_SCHEDULERS back)
+	// (mes.cpp, rtLock held) M2: MES's KIQ queue and its SET_HW_RESOURCES; M3: the scheduler pipe's queue, mapped through the KIQ, with its
+	// SET_HW_RESOURCES and a status query; halting MES (its queues down, RLC_CP_SCHEDULERS back)
 	bool mesKiqStartLocked();
-	bool mesApiLocked(void *frame, size_t bytes, size_t statusAt, const char *what);
+	bool mesSchedStartLocked();
+	void mesMqdWrite(uint32_t pipe);
+	bool mesHwResourcesLocked(uint32_t pipe);
+	bool mesApiLocked(uint32_t pipe, void *frame, size_t bytes, size_t statusAt, const char *what);
 	void mesHaltLocked(const char *why);
 	bool     mesKiqUp { false };
-	uint64_t mesKiqWptr { 0 };      // dwords, never wraps
-	uint32_t mesKiqVersion { 0 };
+	bool     mesSchedUp { false };
+	uint64_t mesWptr[2] {};         // per MES pipe, dwords, never wraps
+	uint32_t mesVersion[2] {};      // per MES pipe: CP_MES_GP3_LO once its queue is up
 	uint32_t mesSchedulersBefore { 0 };   // RLC_CP_SCHEDULERS before MES's KIQ took it
 	bool     mesSchedulersTaken { false };
 	uint32_t gfxQ0DepthNow() const { return gfxQ0Depth; }
@@ -420,19 +425,23 @@ private:
 	static constexpr uint32_t kSdma1WptrOffset  = kSdma1RptrOffset + 0x40;    // wptr poll copy
 	static constexpr uint32_t kSdma1TestOffset  = kSdma1RptrOffset + 0x80;    // WRITE target
 	static constexpr uint32_t kSdma1FenceOffset = kSdma1RptrOffset + 0xc0;    // FENCE target: the last present copy done
-	// debug.rdna4_mes=2 (docs/mes-plan.md M2): MES's KIQ pipe (me 3, pipe 1, queue 0) in free pool space at 9 MiB: its ring, MQD, EOP
-	// buffer and pointers, the API frames' completion fence, and what SET_HW_RESOURCES points MES at
+	// debug.rdna4_mes=2/3 (docs/mes-plan.md M2, M3): each MES pipe's queue in free pool space at 9 MiB (the KIQ, pipe 1, at kMesOffset, the
+	// scheduler, pipe 0, 64 KiB on): its ring, MQD, EOP buffer and pointers, what SET_HW_RESOURCES points MES at; one completion fence for
+	// the API frames (one frame at a time)
 	static constexpr uint32_t kMesOffset       = 9u << 20;
-	static constexpr uint32_t kMesKiqRing      = kMesOffset;              // 16 KiB
-	static constexpr uint32_t kMesKiqRingSize  = 0x4000;
-	static constexpr uint32_t kMesKiqMqd       = kMesOffset + 0x4000;     // v12_compute_mqd
-	static constexpr uint32_t kMesKiqEop       = kMesOffset + 0x5000;     // MES_EOP_SIZE 2048
-	static constexpr uint32_t kMesKiqRptr      = kMesOffset + 0x6000;
-	static constexpr uint32_t kMesKiqWptr      = kMesOffset + 0x6040;
 	static constexpr uint32_t kMesApiFence     = kMesOffset + 0x6080;     // 64 bits: low 1 = done, else the high half says why
-	static constexpr uint32_t kMesQueryFence   = kMesOffset + 0x60c0;
-	static constexpr uint32_t kMesSchCtx       = kMesOffset + 0x7000;     // 4 KiB
-	static constexpr uint32_t kMesResource1    = kMesOffset + 0x8000;     // 8 KiB
+	static constexpr uint32_t kMesRingSize     = 0x4000;
+	// within a pipe's area
+	static constexpr uint32_t kMesRing         = 0;                        // 16 KiB
+	static constexpr uint32_t kMesMqd          = 0x4000;                   // v12_compute_mqd
+	static constexpr uint32_t kMesEop          = 0x5000;                   // MES_EOP_SIZE 2048
+	static constexpr uint32_t kMesRptr         = 0x6000;
+	static constexpr uint32_t kMesWptr         = 0x6040;
+	static constexpr uint32_t kMesQueryFence   = 0x60c0;
+	static constexpr uint32_t kMesSchCtx       = 0x7000;                   // 4 KiB
+	static constexpr uint32_t kMesResource1    = 0x8000;                   // 8 KiB
+	static constexpr uint32_t kMesPipeBytes    = 0xa000;
+	static constexpr uint32_t mesArea(uint32_t pipe) { return kMesOffset + (pipe ? 0 : 0x10000); }
 	static constexpr uint32_t kSdmaFenceOffset = kSdmaTestOffset + 0x40;    // FENCE target
 	static constexpr uint32_t kFillOffset     = 16u << 20;            // CONST_FILL target
 	static constexpr uint32_t kFillBytes      = 1u << 20;

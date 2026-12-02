@@ -3,7 +3,7 @@
 //  AMDRadeonRDNA4
 //
 //  MES, the GC 12 scheduler firmware the PSP loads at every boot (docs/mes-plan.md). debug.rdna4_mes (compute.cpp mesStart) starts its
-//  pipes; here its KIQ pipe's queue and the API frames it takes, as amdgpu's mes_v12_0.c sets them up, and halting it again. amdgpu's
+//  pipes; here its two pipes' queues and the API frames they take, as amdgpu's mes_v12_0.c sets them up, and halting it again. amdgpu's
 //  own structures (src/amdgpu/v12_structs.h, src/amdgpu/mes_v12_api_def.h) lay the queue descriptor and the frames out, in this file only:
 //  their names are global.
 //
@@ -24,6 +24,8 @@ using namespace GfxReg;
 
 static_assert(sizeof(MESAPI_SET_HW_RESOURCES) == API_FRAME_SIZE_IN_DWORDS * 4, "an API frame is 64 dwords");
 static_assert(sizeof(MESAPI_SET_HW_RESOURCES_1) == API_FRAME_SIZE_IN_DWORDS * 4, "an API frame is 64 dwords");
+static_assert(sizeof(MESAPI__ADD_QUEUE) == API_FRAME_SIZE_IN_DWORDS * 4, "an API frame is 64 dwords");
+static_assert(sizeof(MESAPI__QUERY_MES_STATUS) == API_FRAME_SIZE_IN_DWORDS * 4, "an API frame is 64 dwords");
 static_assert(offsetof(v12_compute_mqd, reserved_184) == 184 * 4, "the MQD's fields where the header's comments put them");
 static_assert(offsetof(v12_compute_mqd, cp_hqd_quantum) == 135 * 4, "the MQD's fields where the header's comments put them");
 
@@ -39,20 +41,12 @@ uint32_t log2of(uint32_t v) {
 }
 }
 
-/*
- * (rtLock held, MES started with RLC_CP_SCHEDULERS naming its pipe 1) Step M2: MES's KIQ queue (me 3, pipe 1, queue 0) as
- * mes_v12_0_mqd_init describes it and mes_v12_0_queue_init_register writes it, then SET_HW_RESOURCES and SET_HW_RESOURCES_1 on it as
- * mes_v12_0_set_hw_resources(_1) build them for the KIQ pipe: no queue or VMID masks (those are the scheduler pipe's, M3), the scheduler
- * context and query fence MES keeps, the GC / MMHUB / OSSSYS register bases.
- */
-bool RDNA4Compute::mesKiqStartLocked() {
-	const uint64_t ring = poolMc(kMesKiqRing), mqdMc = poolMc(kMesKiqMqd), eop = poolMc(kMesKiqEop);
-	const uint64_t rptr = poolMc(kMesKiqRptr), wptr = poolMc(kMesKiqWptr);
+// (rtLock held) MES pipe `pipe`'s queue descriptor (queue 0 of me 3) into its area, as mes_v12_0_mqd_init describes it
+void RDNA4Compute::mesMqdWrite(uint32_t pipe) {
+	const uint32_t area = mesArea(pipe);
+	const uint64_t ring = poolMc(area + kMesRing), mqdMc = poolMc(area + kMesMqd), eop = poolMc(area + kMesEop);
+	const uint64_t rptr = poolMc(area + kMesRptr), wptr = poolMc(area + kMesWptr);
 
-	for (uint32_t off = kMesOffset; off < kMesResource1 + 0x2000; off += 4)   // ring, MQD, EOP, pointers, fences, scheduler context, resource 1
-		*poolDw(off) = 0;
-
-	// mes_v12_0_mqd_init
 	v12_compute_mqd m {};
 	m.header = 0xC0310800;
 	m.compute_pipelinestat_enable = 1;
@@ -73,9 +67,9 @@ bool RDNA4Compute::mesKiqStartLocked() {
 	m.cp_hqd_pq_wptr_poll_addr_hi = static_cast<uint32_t>(wptr >> 32) & 0xffff;
 	// PQ_CONTROL from its default: QUEUE_SIZE, RPTR_BLOCK_SIZE 0 (amdgpu's value, shifted twice, masks to 0), UNORD_DISPATCH, PRIV_STATE,
 	// KMD_QUEUE, NO_UPDATE_RPTR
-	m.cp_hqd_pq_control = (0x00308509u & ~0x3fu & ~0x3f00u & ~(1u << 29)) | (log2of(kMesKiqRingSize / 4) - 1) | (1u << 27) | (1u << 28) |
+	m.cp_hqd_pq_control = (0x00308509u & ~0x3fu & ~0x3f00u & ~(1u << 29)) | (log2of(kMesRingSize / 4) - 1) | (1u << 27) | (1u << 28) |
 	                      (1u << 30) | (1u << 31);
-	m.cp_hqd_pq_doorbell_control = ((kMesKiqDoorbellDword << 2) & 0x0ffffffc) | (1u << 30);
+	m.cp_hqd_pq_doorbell_control = ((kMesDoorbellDword[pipe] << 2) & 0x0ffffffc) | (1u << 30);
 	m.cp_hqd_vmid = 0;
 	m.cp_hqd_active = 1;
 	m.cp_hqd_persistent_state = (0x0be05501u & ~0x3ff00u) | (0x55u << 8);   // PRELOAD_SIZE 0x55
@@ -86,8 +80,21 @@ bool RDNA4Compute::mesKiqStartLocked() {
 
 	const uint32_t *dw = reinterpret_cast<const uint32_t *>(&m);
 	for (size_t i = 0; i < sizeof(m) / 4; i++)
-		poolDw(kMesKiqMqd)[i] = dw[i];
+		poolDw(area + kMesMqd)[i] = dw[i];
 	flushHdp();
+}
+
+/*
+ * (rtLock held, MES started with RLC_CP_SCHEDULERS naming its pipe 1) Step M2: MES's KIQ queue (me 3, pipe 1, queue 0) as
+ * mes_v12_0_queue_init_register writes it, then SET_HW_RESOURCES and SET_HW_RESOURCES_1 on it.
+ */
+bool RDNA4Compute::mesKiqStartLocked() {
+	for (uint32_t off = kMesOffset; off < mesArea(0) + kMesPipeBytes; off += 4)   // both pipes' areas and the API fence
+		*poolDw(off) = 0;
+	mesWptr[0] = mesWptr[1] = 0;
+	mesMqdWrite(1);
+
+	const volatile v12_compute_mqd &m = *reinterpret_cast<const volatile v12_compute_mqd *>(poolDw(mesArea(1) + kMesMqd));
 
 	// mes_v12_0_queue_init_register, in its order
 	grbmSelect(3, 1, 0, 0);
@@ -107,29 +114,89 @@ bool RDNA4Compute::mesKiqStartLocked() {
 	wr(IpDiscovery::HwGc, CpHqdPersistent, m.cp_hqd_persistent_state);
 	wr(IpDiscovery::HwGc, CpHqdActive, m.cp_hqd_active);
 	const uint32_t active = rdGc(CpHqdActive);
-	mesKiqVersion = rdGc(CpMesGp3Lo);
+	mesVersion[1] = rdGc(CpMesGp3Lo);
 	grbmSelect(0, 0, 0, 0);
-	mesKiqWptr = 0;
 	mesKiqUp = (active & 1) != 0;
 
 	CLOG("mes: KIQ queue (me 3 pipe 1): ACTIVE 0x%x, firmware version 0x%x (CP_MES_GP3_LO), ring MC 0x%llx, doorbell 0x%x", active,
-	     mesKiqVersion, static_cast<unsigned long long>(ring), kMesKiqDoorbellDword);
-	if (!mesKiqUp)
+	     mesVersion[1], static_cast<unsigned long long>(poolMc(mesArea(1) + kMesRing)), kMesDoorbellDword[1]);
+
+	return mesKiqUp && mesHwResourcesLocked(1);
+}
+
+/*
+ * (rtLock held, MES's KIQ up) Step M3, mes_v12_0_hw_init's scheduler half with unified MES: the scheduler pipe's queue (me 3, pipe 0,
+ * queue 0) mapped by the KIQ (ADD_QUEUE with map_legacy_kq, as mes_v12_0_map_legacy_queue keeps the scheduler queue on the KIQ pipe), its
+ * firmware version, SET_HW_RESOURCES(_1) on it, QUERY_SCHEDULER_STATUS. Left out: unmapped-doorbell handling (CP_UNMAPPED_DOORBELL: a
+ * doorbell no HQD catches goes to MES; nothing MES runs needs it yet) and the aggregated doorbells' registers (CP_HQD_GFX_CONTROL of queue
+ * 0 is ring 0's), both for user queues (M4).
+ */
+bool RDNA4Compute::mesSchedStartLocked() {
+	mesMqdWrite(0);
+
+	MESAPI__ADD_QUEUE q;
+	memset(&q, 0, sizeof(q));
+	q.header.type = MES_API_TYPE_SCHEDULER;
+	q.header.opcode = MES_SCH_API_ADD_QUEUE;
+	q.header.dwsize = API_FRAME_SIZE_IN_DWORDS;
+	q.pipe_id = 0;
+	q.queue_id = 0;
+	q.doorbell_offset = kMesDoorbellDword[0];
+	q.mqd_addr = poolMc(mesArea(0) + kMesMqd);
+	q.wptr_addr = poolMc(mesArea(0) + kMesWptr);
+	q.queue_type = MES_QUEUE_TYPE_SCHQ;
+	q.map_legacy_kq = 1;
+
+	if (!mesApiLocked(1, &q, sizeof(q), offsetof(MESAPI__ADD_QUEUE, api_status), "ADD_QUEUE (scheduler queue)"))
 		return false;
 
-	// mes_v12_0_set_hw_resources for the KIQ pipe
+	grbmSelect(3, 0, 0, 0);
+	const uint32_t active = rdGc(CpHqdActive);
+	mesVersion[0] = rdGc(CpMesGp3Lo);
+	grbmSelect(0, 0, 0, 0);
+	mesSchedUp = (active & 1) != 0;
+
+	CLOG("mes: scheduler queue (me 3 pipe 0): ACTIVE 0x%x, firmware version 0x%x, ring MC 0x%llx, doorbell 0x%x", active, mesVersion[0],
+	     static_cast<unsigned long long>(poolMc(mesArea(0) + kMesRing)), kMesDoorbellDword[0]);
+	if (!mesSchedUp || !mesHwResourcesLocked(0))
+		return false;
+
+	MESAPI__QUERY_MES_STATUS st;
+	memset(&st, 0, sizeof(st));
+	st.header.type = MES_API_TYPE_SCHEDULER;
+	st.header.opcode = MES_SCH_API_QUERY_SCHEDULER_STATUS;
+	st.header.dwsize = API_FRAME_SIZE_IN_DWORDS;
+
+	return mesApiLocked(0, &st, sizeof(st), offsetof(MESAPI__QUERY_MES_STATUS, api_status), "QUERY_SCHEDULER_STATUS");
+}
+
+/*
+ * (rtLock held) mes_v12_0_set_hw_resources and _1 for one pipe. The scheduler pipe (0) also gets what it may schedule on, only what the
+ * kext does not use: gfx queues 2-7 (ring 0 is queue 0, debug.rdna4_gfxq1 queue 1), no compute queue (the boot queue, the self-tests' and
+ * the two shared queues hold most of the MEC's 2 x 4; amdgpu's mask would be 0xc), no SDMA queue (the kext's present copies and the
+ * DMA engine use both), no VMID (the pool hands out 1-15), GDS 0 (GFX 12 has none; amdgpu sets no gds_size for it). The aggregated
+ * doorbells point at dwords past every kernel doorbell here, as amdgpu's do (db_start_dw_offset + 2 i); nothing programs them yet.
+ */
+bool RDNA4Compute::mesHwResourcesLocked(uint32_t pipe) {
 	IpDiscovery::IpEntry gc {}, mmhub {}, osssys {};
 	(void)env.disc->findIp(IpDiscovery::HwGc, 0, gc);
 	(void)env.disc->findIp(IpDiscovery::HwMmhub, 0, mmhub);
 	(void)env.disc->findIp(IpDiscovery::HwOsssys, 0, osssys);
+	const uint32_t version = mesVersion[pipe] & 0xfff;   // AMDGPU_MES_VERSION_MASK
+	const uint32_t area = mesArea(pipe);
 
 	MESAPI_SET_HW_RESOURCES r;
 	memset(&r, 0, sizeof(r));
 	r.header.type = MES_API_TYPE_SCHEDULER;
 	r.header.opcode = MES_SCH_API_SET_HW_RSRC;
 	r.header.dwsize = API_FRAME_SIZE_IN_DWORDS;
-	r.g_sch_ctx_gpu_mc_ptr = poolMc(kMesSchCtx);
-	r.query_status_fence_gpu_mc_ptr = poolMc(kMesQueryFence);
+	if (pipe == 0) {
+		r.gfx_hqd_mask[0] = 0xfc;
+		for (uint32_t i = 0; i < AMD_PRIORITY_NUM_LEVELS; i++)
+			r.aggregated_doorbells[i] = 0x400 + 2 * i;
+	}
+	r.g_sch_ctx_gpu_mc_ptr = poolMc(area + kMesSchCtx);
+	r.query_status_fence_gpu_mc_ptr = poolMc(area + kMesQueryFence);
 	for (int i = 0; i < 5; i++) {
 		r.gc_base[i] = i < gc.numBases ? gc.bases[i] : 0;
 		r.mmhub_base[i] = i < mmhub.numBases ? mmhub.bases[i] : 0;
@@ -140,46 +207,48 @@ bool RDNA4Compute::mesKiqStartLocked() {
 	r.use_different_vmid_compute = 1;
 	r.enable_reg_active_poll = 1;
 	r.enable_level_process_quantum_check = 1;
-	r.oversubscription_timer = (mesKiqVersion & 0xfff) < 0x8b ? 0 : 50;   // (AMDGPU_MES_VERSION_MASK 0x00000fff)
+	r.oversubscription_timer = version < 0x8b ? 0 : 50;
 	r.unmapped_doorbell_handling = 2;
 
-	if (!mesApiLocked(&r, sizeof(r), offsetof(MESAPI_SET_HW_RESOURCES, api_status), "SET_HW_RESOURCES"))
+	if (!mesApiLocked(pipe, &r, sizeof(r), offsetof(MESAPI_SET_HW_RESOURCES, api_status), "SET_HW_RESOURCES"))
 		return false;
+	if (pipe == 0 && version < 0x4b)   // (the scheduler pipe takes _1 from 0x4b on; the KIQ always, as amdgpu sends it)
+		return true;
 
-	// mes_v12_0_set_hw_resources_1
 	MESAPI_SET_HW_RESOURCES_1 r1;
 	memset(&r1, 0, sizeof(r1));
 	r1.header.type = MES_API_TYPE_SCHEDULER;
 	r1.header.opcode = MES_SCH_API_SET_HW_RSRC_1;
 	r1.header.dwsize = API_FRAME_SIZE_IN_DWORDS;
 	r1.mes_kiq_unmap_timeout = 0xa;
-	r1.cleaner_shader_fence_mc_addr = poolMc(kMesResource1);
+	r1.cleaner_shader_fence_mc_addr = poolMc(area + kMesResource1);
 
-	return mesApiLocked(&r1, sizeof(r1), offsetof(MESAPI_SET_HW_RESOURCES_1, api_status), "SET_HW_RESOURCES_1");
+	return mesApiLocked(pipe, &r1, sizeof(r1), offsetof(MESAPI_SET_HW_RESOURCES_1, api_status), "SET_HW_RESOURCES_1");
 }
 
 /*
- * (rtLock held) One API frame into MES's KIQ ring with its completion fence (mes_v12_0_submit_pkt_and_poll_completion without the
+ * (rtLock held) One API frame into MES pipe `pipe`'s ring with its completion fence (mes_v12_0_submit_pkt_and_poll_completion without the
  * trailing QUERY_SCHEDULER_STATUS: the frame's own fence says it), the doorbell rung, the fence polled for 2.1 s. The fence's low half is
  * 1 when MES did it, 0 with the reason in the high half when it did not.
  */
-bool RDNA4Compute::mesApiLocked(void *frame, size_t bytes, size_t statusAt, const char *what) {
+bool RDNA4Compute::mesApiLocked(uint32_t pipe, void *frame, size_t bytes, size_t statusAt, const char *what) {
 	auto *status = reinterpret_cast<MES_API_STATUS *>(static_cast<uint8_t *>(frame) + statusAt);
 	volatile uint64_t *fence = reinterpret_cast<volatile uint64_t *>(poolDw(kMesApiFence));
-	const uint32_t ringDwords = kMesKiqRingSize / 4, n = static_cast<uint32_t>(bytes / 4);
+	const uint32_t ringDwords = kMesRingSize / 4, n = static_cast<uint32_t>(bytes / 4), area = mesArea(pipe), db = kMesDoorbellDword[pipe];
 	const uint32_t *dw = static_cast<const uint32_t *>(frame);
+	uint64_t &wp = mesWptr[pipe];
 
 	status->api_completion_fence_addr = poolMc(kMesApiFence);
 	status->api_completion_fence_value = 1;
 	*fence = 0;
 
 	for (uint32_t i = 0; i < n; i++)
-		*poolDw(kMesKiqRing + static_cast<uint32_t>((mesKiqWptr + i) % ringDwords) * 4) = dw[i];
-	mesKiqWptr += n;
+		*poolDw(area + kMesRing + static_cast<uint32_t>((wp + i) % ringDwords) * 4) = dw[i];
+	wp += n;
 
-	*reinterpret_cast<volatile uint64_t *>(poolDw(kMesKiqWptr)) = mesKiqWptr;
+	*reinterpret_cast<volatile uint64_t *>(poolDw(area + kMesWptr)) = wp;
 	flushHdp();
-	{ GcAccess g(*this, 0xdb000000u | kMesKiqDoorbellDword); if (g.ok) doorbells[kMesKiqDoorbellDword / 2] = mesKiqWptr; }
+	{ GcAccess g(*this, 0xdb000000u | db); if (g.ok) doorbells[db / 2] = wp; }
 
 	const uint64_t t0 = mach_absolute_time();
 	uint64_t ns = 0, got = 0;
@@ -196,8 +265,9 @@ bool RDNA4Compute::mesApiLocked(void *frame, size_t bytes, size_t statusAt, cons
 	} while (ns < 2100000000ull);
 
 	const bool ok = static_cast<uint32_t>(got) == 1;
-	CLOG("mes: KIQ %s: %s after %llu us (fence 0x%08x_%08x, wptr 0x%llx, rptr report 0x%x)", what, ok ? "done" : "NOT done", ns / 1000,
-	     static_cast<uint32_t>(got >> 32), static_cast<uint32_t>(got), static_cast<unsigned long long>(mesKiqWptr), *poolDw(kMesKiqRptr));
+	CLOG("mes: %s %s: %s after %llu us (fence 0x%08x_%08x, wptr 0x%llx, rptr report 0x%x)", pipe ? "KIQ" : "scheduler", what,
+	     ok ? "done" : "NOT done", ns / 1000, static_cast<uint32_t>(got >> 32), static_cast<uint32_t>(got), static_cast<unsigned long long>(wp),
+	     *poolDw(area + kMesRptr));
 	return ok;
 }
 
@@ -208,11 +278,14 @@ void RDNA4Compute::mesHaltLocked(const char *why) {
 	wr(IpDiscovery::HwGc, CpMesCntl,
 	   (rdGc(CpMesCntl) & ~(kPipeActive0 | kPipeActive0 << 1)) | kInvalidateIcache | kPipeReset0 | kPipeReset0 << 1 | kHalt);
 
-	if (mesKiqUp) {
-		grbmSelect(3, 1, 0, 0);
+	for (uint32_t pipe = 0; pipe < 2; pipe++) {
+		bool &up = pipe ? mesKiqUp : mesSchedUp;
+		if (!up)
+			continue;
+		grbmSelect(3, pipe, 0, 0);
 		wr(IpDiscovery::HwGc, CpHqdActive, 0);
 		grbmSelect(0, 0, 0, 0);
-		mesKiqUp = false;
+		up = false;
 	}
 	if (mesSchedulersTaken) {
 		wr(IpDiscovery::HwGc, RlcCpSchedulers, mesSchedulersBefore);

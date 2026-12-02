@@ -3053,7 +3053,7 @@ int gfxQ0DepthSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *re
 }
 }
 // debug.rdna4_mes (root, docs/mes-plan.md): 1 starts the MES pipes loaded at boot (M1), 2 also brings up MES's KIQ and sends it
-// SET_HW_RESOURCES (M2), 0 halts them; reads 1 while they run
+// SET_HW_RESOURCES (M2), 3 also its scheduler pipe's queue, SET_HW_RESOURCES and a status query (M3), 0 halts them; reads 1 while they run
 namespace {
 int mesSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
 	int on = gTimelineSysctl && gTimelineSysctl->mesUp;
@@ -3066,7 +3066,7 @@ int mesSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
 }
 }
 SYSCTL_PROC(_debug, OID_AUTO, rdna4_mes, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, mesSysctl, "I",
-            "AMDRadeonRDNA4: MES (root): 1 starts the pipes the PSP loaded, 2 also its KIQ with SET_HW_RESOURCES, 0 halts (docs/mes-plan.md)");
+            "AMDRadeonRDNA4: MES (root): 1 starts the pipes the PSP loaded, 2 also its KIQ with SET_HW_RESOURCES, 3 also its scheduler queue, 0 halts (docs/mes-plan.md)");
 
 SYSCTL_PROC(_debug, OID_AUTO, rdna4_gfxq0depth, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, gfxQ0DepthSysctl, "I",
             "AMDRadeonRDNA4: with gfx queue 1 up, the IBs ring 0 is kept to (root; 0 = not kept)");
@@ -4481,7 +4481,7 @@ int RDNA4Compute::mesStart(int mode) {
 	constexpr uint32_t kPipeReset0 = 1u << 16, kPipeActive0 = 1u << 26;
 	const AmdFw::Blob mes = FW_BLOB(mes);
 
-	if (mode < 0 || mode > 2)
+	if (mode < 0 || mode > 3)
 		return EINVAL;
 	if (!rtLock || !poolCpu || !mes.data || mes.size < 64)
 		return ENODEV;
@@ -4508,7 +4508,7 @@ int RDNA4Compute::mesStart(int mode) {
 	}
 
 	// M2: the RLC told MES's KIQ is pipe 1 of MES (mes_v12_0_kiq_setting), before MES runs
-	if (mode == 2) {
+	if (mode >= 2) {
 		mesSchedulersBefore = rdGc(RlcCpSchedulers);
 		mesSchedulersTaken = true;
 		wr(IpDiscovery::HwGc, RlcCpSchedulers, (mesSchedulersBefore & 0xffffff00u) | (3u << 5) | (1u << 3) | 0x80);
@@ -4540,18 +4540,20 @@ int RDNA4Compute::mesStart(int mode) {
 	     static_cast<unsigned long long>(start), before, rdGc(CpMesCntl), pc[0][0], pc[0][1], pc[0][2], pc[0][3], pc[0][4], pc[1][0],
 	     pc[1][1], pc[1][2], pc[1][3], pc[1][4]);
 
-	const bool kiq = mode != 2 || mesKiqStartLocked();
+	const bool kiq = mode < 2 || mesKiqStartLocked();
+	const bool sched = mode < 3 || (kiq && mesSchedStartLocked());
 	uint32_t scratch = 0;
 	const bool ring0 = gfxRing0Answers(scratch), compute = queueWriteTest("mes: compute queue beside MES");
 
 	const char *what = "pipes only";
-	if (mode == 2)
-		what = kiq ? "its KIQ took SET_HW_RESOURCES" : "its KIQ did NOT answer";
+	if (mode >= 2)
+		what = !kiq ? "its KIQ did NOT answer" : mode == 2 ? "its KIQ took SET_HW_RESOURCES" : sched ? "its scheduler answered its status query" : "its scheduler did NOT come up";
 	CLOG("mes: %s: ring 0 %s, compute queue %s", what, ring0 ? "runs" : "did NOT run", compute ? "answers" : "did NOT answer");
 
-	if (!kiq || !ring0 || !compute)
-		mesHaltLocked(!kiq ? "its KIQ did not answer" : !ring0 ? "ring 0 stopped beside it" : "the compute queue stopped beside it");
+	const bool ok = kiq && sched && ring0 && compute;
+	if (!ok)
+		mesHaltLocked(!kiq ? "its KIQ did not answer" : !sched ? "its scheduler did not come up" : !ring0 ? "ring 0 stopped beside it" : "the compute queue stopped beside it");
 
 	IOLockUnlock(rtLock);
-	return kiq && ring0 && compute ? 0 : EIO;
+	return ok ? 0 : EIO;
 }
