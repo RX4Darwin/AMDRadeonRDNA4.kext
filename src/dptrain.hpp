@@ -85,6 +85,8 @@ struct Sink {
 bool parseCaps(const uint8_t *caps, size_t len, Sink &out);
 // From DPCD 0x060 on: false if the sink has no DSC decoder or a field holds a value Linux refuses.
 bool parseDscCaps(const uint8_t dsc[16], DscCaps &out);
+// Whether the decoder takes an RGB stream of that bit depth (8, 10 or 12), as setup_dsc_config asks.
+bool dscDecodesRgb(const DscCaps &caps, uint8_t bpc);
 
 
 

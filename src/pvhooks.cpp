@@ -17,6 +17,7 @@
 #include <Headers/kern_api.hpp>
 #include <IOKit/IOReturn.h>
 #include <IOKit/IOService.h>
+#include <IOKit/IOWorkLoop.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSMetaClass.h>
 #include <libkern/c++/OSNumber.h>
@@ -53,6 +54,8 @@ mach_vm_address_t orgNewUserClient;
 mach_vm_address_t orgAccelNewUserClient;   /* IOGraphicsAccelerator2::newUserClient */
 mach_vm_address_t orgReadEdid;   /* IODisplay::readFramebufferEDID() */
 mach_vm_address_t fbOpen;   /* IOFramebuffer::open() */
+mach_vm_address_t fbConnectChange;   /* IOFramebuffer::processConnectChange(IOOptionBits) */
+mach_vm_address_t fbSystemLoop, fbControllerLoop;   /* IOFramebuffer::getGraphicsSystemWorkLoop(), getControllerWorkLoop() */
 mach_vm_address_t orgMatchInternal;   /* IOService::matchInternal(OSDictionary *, UInt32, UInt32 *) */
 mach_vm_address_t orgServiceOpen;   /* is_io_service_open_extended */
 mach_vm_address_t orgObjectGetClass;   /* is_io_object_get_class */
@@ -522,6 +525,16 @@ void processGraphics(void *, KernelPatcher &patcher, size_t index,
 		PLOG("no IOFramebuffer::open (error %d): an undecided framebuffer is not opened ahead", patcher.getError());
 
 	patcher.clearError();
+	fbConnectChange = patcher.solveSymbol(index, "__ZN13IOFramebuffer20processConnectChangeEj", address, size);
+	patcher.clearError();
+	fbSystemLoop = patcher.solveSymbol(index, "__ZNK13IOFramebuffer25getGraphicsSystemWorkLoopEv", address, size);
+	patcher.clearError();
+	fbControllerLoop = patcher.solveSymbol(index, "__ZNK13IOFramebuffer21getControllerWorkLoopEv", address, size);
+	if (!fbConnectChange || !fbSystemLoop || !fbControllerLoop)
+		PLOG("no IOFramebuffer::processConnectChange or its work loops (error %d): monitors plugged in before WindowServer wait for it",
+		     patcher.getError());
+
+	patcher.clearError();
 	route(patcher, index, address, size, newUserClient);
 	route(patcher, index, address, size, readEdid);
 }
@@ -531,6 +544,35 @@ void processGraphics(void *, KernelPatcher &patcher, size_t index,
 int PvHooks::openFramebuffer(void *fb)
 {
 	return fbOpen && fb ? reinterpret_cast<IOReturn (*)(void *)>(fbOpen)(fb) : kIOReturnNotReady;
+}
+
+/* (the controller's gate) */
+static IOReturn connectChangeGated(OSObject *fb, void *, void *, void *, void *)
+{
+	return reinterpret_cast<IOReturn (*)(void *, IOOptionBits)>(fbConnectChange)(fb, 0);
+}
+
+/* (the system gate) */
+static IOReturn connectChangeSystemGated(OSObject *fb, void *controller, void *, void *, void *)
+{
+	return static_cast<IOWorkLoop *>(controller)->runAction(connectChangeGated, fb);
+}
+
+int PvHooks::processConnectChange(void *fb)
+{
+	if (!fbConnectChange || !fbSystemLoop || !fbControllerLoop || !fb)
+		return kIOReturnNotReady;
+
+	auto loopOf = [fb](mach_vm_address_t getter) {
+		return reinterpret_cast<IOWorkLoop *(*)(void *)>(getter)(fb);
+	};
+	IOWorkLoop *system = loopOf(fbSystemLoop), *controller = loopOf(fbControllerLoop);
+
+	if (!system || !controller)
+		return kIOReturnNotReady;
+
+	/* as IOFramebuffer::extEntry(true): the system gate, then the controller's */
+	return system->runAction(connectChangeSystemGated, static_cast<OSObject *>(fb), controller);
 }
 
 void PvHooks::hideFramebuffers(void *fb)

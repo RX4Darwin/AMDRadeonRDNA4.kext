@@ -32,6 +32,56 @@ otherwise). The newest version is on top. How versions and branches work is in `
   with the longest timer and every wait repeated, so a job's fence comes after its picture (the kext no longer polls the
   decoder's status for it).
 
+- Sequoia 15.8.2 on the driver's own accelerator, on an RX 9070 with two Dell P2723QE behind passive DP++ adapters and an LG
+  TV on HDMI (Jan Claußen's machine; none of it on Tahoe yet):
+  - GFXOFF is left off for the boot once the SMU has answered AllowGfxOff late three times: there it took 2 to 4 s each time,
+    and the desktop froze as long at the next GC access (205 times in 16 minutes).
+  - Three 3840x2160 displays: each head gets an equal share of the DET buffer (7 of 21 segments, as Linux gives them), and the
+    released boot plane gives its segments back. The third head used to get none.
+  - `rdna4-boot4k` on macOS's own displays too: a head takes the HDMI boot display behind a DP++ adapter over at 3840x2160
+    with all of its modes; the boot framebuffer stays shown to WindowServer without a display, with a hardware cursor
+    nothing shows (WindowServer wants one on every framebuffer).
+  - Hot-plug before Tahoe: the framebuffers without a monitor stay shown to WindowServer (`rdna4-accelbare`), and a head lit
+    later gets a port. The LG TV, masked from the boot (`rdna4-hpdmask`), came up as a third accelerated display.
+  - No HDR modes on a head: only the boot pipe sends the HDR metadata, and macOS had the LG TV in HDR10 while the TV showed
+    its desktop as SDR, dark and dull.
+  - OpenGL windows: before Tahoe a GL window's surface is WindowServer's, and the drawable had no size (kitty's window stayed
+    empty). It now takes the size from the window system and draws into buffers of its own. kitty runs, resizing included.
+  - A client may hold 4 GiB of host memory (1 GiB before), all of them 8 GiB: with three 4K displays WindowServer needed more
+    than 1 GiB when the screen saver or the lock screen came up, MPS retried the refused allocation without end on its main
+    thread, and the watchdog killed WindowServer.
+  - OpenGL through Apple's renderer: a strip's and a fan's index kernel are replayed on the CPU as their own forms (as a
+    list's, Mixxx's level meters came out as triangles; left on the card, every quad of Mixxx's waveforms and kitty's
+    cells cost two barriers), and index memory counts as in use only until the card is done with it. A GL window's two
+    buffers are one where the surface is WindowServer's (every other frame was the one before: Mixxx's waveforms jumped
+    back and forth). Small buffers are pieces of 1 MiB slabs, not a kext buffer each: Mixxx behind the lock screen ran
+    into the 8192 buffers a client and was aborted.
+  - Smoother frames: 256 surfaces may be presented from the card's memory (32 before; with three 4K displays the rest went
+    through host memory, 2.4 to 3.9 ms a frame). WindowServer no longer writes surfaces back that only it samples (3 GB/s)
+    and its command buffers end beside the work queue, as a GL app's do; 512 draw slots (128 before). A GL window's buffers
+    have rows the card draws in place, and small shadowed surfaces are written back by the card, not by the CPU after a
+    wait. WindowServer's presents wait for its draws to be on the ring and its commits no longer do
+    (`rdna4-earlypresent=0` turns that off), and the driver bundle is compiled with `-O2`. Mixxx's waveform, grabbed 149
+    times in 5 s: frames shown twice 4 to 12 before, 0 to 1 now; 18 to 21 before and 0 to 12 now while System Settings is
+    dragged on the display beside it (the grabs themselves load that display).
+  - The boot: a head's scanout is cleared before it is lit (the card's memory kept the last session's desktop, shown after
+    the boot log). The framebuffers get the same order on every boot, and the heads' monitors are known to IOFramebuffer
+    before WindowServer starts: its display IDs changed from boot to boot, it started with the default arrangement and moved
+    the displays at login, which ended loginwindow's transition early (a grey desktop, the windows animated in again).
+    WindowServer is no longer held 15 s for display connects that never come.
+  - Frame pacing: the heads' vertical blanks reach IOFramebuffer as VBL interrupts (`rdna4-headvbl=0` turns that off), so
+    display links tick with the display: Mixxx, which paces its frames by one, drew 47 to 53 frames a second on a 60 Hz
+    head. A frame whose copy is done no longer replaces one that still waits for its vertical blank (5 to 11 of 60 frames a
+    second were never shown). The present statistics count the intervals between presents in the head's frames. Mixxx on
+    a 60 Hz head, 10 s: 465 presents with 130 vertical blanks without a new frame before, 580 to 599 with 1 to 19 now.
+  - OpenGL through Apple's renderer, Mixxx's high-detail waveforms (a 14056x1312 framebuffer object): a managed texture of
+    4 MiB or more moves to the card's memory when a pass first draws into it (the renderer makes every texture managed,
+    so it was drawn over PCIe), and a colour clear of 1 MiB or more is a draw. A command buffer from commit to done:
+    20 ms before, 3 ms now. A commit that waits runs its command buffer on its own thread (`RDNA4_INPLACE=0` in the app's
+    environment hands it to the work queue as before), a draw slot whose fence is known to have passed is not asked for
+    in the kext again, and what AppKit asks WindowServer about a GL surface at every swap is kept for 250 ms
+    (`RDNA4_SURFACEASK=0`). Not solved: the waveforms still miss one or two vertical blanks a second.
+
 - The card's name (`model` in the I/O Registry) is published as bytes, as Apple's drivers and the firmware publish it,
   not as text: apps that read it as data got no GPU name. On the rig: `ioreg` shows `<"AMD Radeon RX 9070 XT">`, System
   Report the name as before.

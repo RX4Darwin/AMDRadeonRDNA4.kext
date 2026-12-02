@@ -642,6 +642,7 @@ private:
 	bool trailQuiet { false };                  // trail() writes nothing (the GFXOFF wake's ring rebuild)
 	mutable volatile uint32_t gfxOffWakes { 0 };   // wakes this boot (routine log lines only for the first ones)
 	uint32_t gfxOffAllows { 0 }, gfxOffRefusals { 0 };
+	uint32_t gfxOffLate { 0 };   // AllowGfxOff messages the SMU did not answer in time; kGfxOffLateMax end the re-arming
 	mutable uint32_t gfxOffBy[7] {};             // wakes by: compute job, gfx job, copy, Vulkan, doorbell, register access, other
 	const char *gfxOffLastWhy { "" };
 	mutable uint64_t gfxOffSince { 0 }, gfxOffNs { 0 };   // when the last Allow went out; the time GFXOFF was allowed in all
@@ -962,8 +963,10 @@ private:
 	static constexpr uint32_t kVmKernarg = 0x6000;
 	static constexpr uint32_t kVmIb = 0x7000;                 // shared mode: the client's IB page
 	static constexpr uint64_t kHostMaxBuffer = 256ull << 20;
-	static constexpr uint64_t kHostMaxClient = 1ull << 30;
-	static constexpr uint64_t kHostMaxTotal = 4ull << 30;
+	// With 1 GiB a client WindowServer ran out on three 3840x2160 displays (its surfaces' shadows alone were 1066 MiB), and MPS
+	// retried the failed allocation without end on WindowServer's main thread: the desktop froze (2026-11-29).
+	static constexpr uint64_t kHostMaxClient = 4ull << 30;
+	static constexpr uint64_t kHostMaxTotal = 8ull << 30;
 	static constexpr uint32_t kMaxIbOutstanding = 16;
 	static constexpr uint32_t kMaxGfxIbOutstanding = 128;  // a client's gfx IBs in flight: the paravirtual host submits draws without waiting,
 	                                                       // the native device up to 64 (its draws' slots)
@@ -1313,6 +1316,7 @@ private:
 	uint32_t smuSend(uint32_t msg, uint32_t param, uint32_t &ret, uint32_t timeoutMs);
 	uint32_t smuPoll(uint32_t ms);
 	static constexpr uint32_t kSmuBusyMs = 2000;   // smu_cmn's timeout (adev->usec_timeout x 20)
+	static constexpr uint32_t kGfxOffLateMax = 3;   // late AllowGfxOff answers after which GFXOFF is left off (gfxOffLate)
 
 	static uint32_t pspRead(void *ctx, uint32_t dword);
 	static void     pspWrite(void *ctx, uint32_t dword, uint32_t value);
