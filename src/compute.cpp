@@ -3475,13 +3475,13 @@ bool RDNA4Compute::stageSdma() {
 	put("FillGuardsIntact", guards);
 	publish();
 
-	uint32_t presentSdma = 0;
-	sdma1Up = !bad && guards && PE_parse_boot_argn("rdna4-presentsdma", &presentSdma, sizeof(presentSdma)) && presentSdma && sdma1Start();
+	uint32_t presentAsync = 0;
+	sdma1Up = !bad && guards && PE_parse_boot_argn("rdna4-presentasync", &presentAsync, sizeof(presentAsync)) && presentAsync && sdma1Start();
 
 	return !bad && guards;
 }
 
-/* rdna4-presentsdma=1 (docs/gpu-parallel-plan.md): SDMA1 queue 0 for the presents' copies, so they leave the gfx ring and a copy waiting on the
+/* rdna4-presentasync=1 (docs/gpu-parallel-plan.md): SDMA1 queue 0 for the presents' copies, so they leave the gfx ring and a copy waiting on the
  * engine for its frame does not hold up the runtime's own DMA on SDMA0. Its MCU was unhalted with SDMA0's (sdmaStartMcus). */
 bool RDNA4Compute::sdma1Start() {
 	const uint32_t status = rdGc(sdma(1, SdmaStatusReg));
@@ -3525,7 +3525,7 @@ bool RDNA4Compute::sdma1Start() {
 			IOSleep(1);
 	}
 
-	CLOG("sdma1: queue 0 for the presents' copies (rdna4-presentsdma=1), from 0x%llx: WRITE_LINEAR %s", static_cast<unsigned long long>(startPtr),
+	CLOG("sdma1: queue 0 for the presents' copies (rdna4-presentasync=1), from 0x%llx: WRITE_LINEAR %s", static_cast<unsigned long long>(startPtr),
 	     landed ? "landed" : "did NOT land: presents keep their copies in the gfx ring");
 
 	return landed;

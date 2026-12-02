@@ -4127,6 +4127,13 @@ bool RDNA4Compute::rtGfxFenceDone(const void *owner, uint32_t fence) {
 	return fenceReached(*c->gfxFenceCpu, fence);
 }
 
+bool RDNA4Compute::rtFenceDone(const void *owner, uint32_t fence) {
+	Locked g(rtLock);
+	RtClient *c = ownerStateLocked(owner) == kIOReturnSuccess ? vmClientFor(owner) : nullptr;
+
+	return c && c->fenceCpu && fenceReached(*c->fenceCpu, fence);
+}
+
 IOReturn RDNA4Compute::rtWaitGfxFence(const void *owner, uint32_t fence, uint32_t timeoutMs, uint64_t &ns) {
 	// The first 2 ms polled without the lock: held, it kept every other client from submitting meanwhile (WindowServer's frames waited
 	// behind the paravirtual host's waits and the other way round, the cursor and the VBL events late, 2026-11-20). The caller's own fence
@@ -4906,7 +4913,7 @@ void RDNA4Compute::waitAwake() {
 // ---------------------------------------------------------------------------
 
 // One packet on SDMA0 queue 0 with a FENCE after it; waits for the fence.
-/* rdna4-presentsdma=1: a present's copy on SDMA1 (compute.hpp). Refused (kIOReturnBusy) when the engine is so far behind that its ring has no
+/* rdna4-presentasync=1: a present's copy on SDMA1 (compute.hpp). Refused (kIOReturnBusy) when the engine is so far behind that its ring has no
  * room: a stuck SDMA1 then costs the presents their copies by SDMA, which go into the gfx ring again, not anything else. */
 IOReturn RDNA4Compute::rtPresentCopy(const void *owner, uint32_t after, uint64_t srcMc, uint64_t dstMc, uint64_t bytes, uint32_t &seq) {
 	static constexpr uint64_t kChunk = 4ull << 20;   // sdma_v7_0's copy_max_bytes
