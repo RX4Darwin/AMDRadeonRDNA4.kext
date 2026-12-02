@@ -296,8 +296,8 @@ uint32_t Client::mapping(const n48n_gem_va &v) {
 	if (!b->memory.system) {
 		ok = VmTree::map(be.tables, rootPage, va, b->memory.physical + v.offset_in_bo, pages, leaf);
 	} else {
-		for (uint64_t i = 0; ok && i < pages; i++)
-			ok = VmTree::map(be.tables, rootPage, va + i * kPage, be.systemPage(be.context, b->memory, first + i), 1, leaf);
+		ok = VmTree::mapWith(be.tables, rootPage, va, pages, leaf,
+		                     [&](uint64_t i) { return be.systemPage(be.context, b->memory, first + i); });
 	}
 	if (!ok) {
 		unmapTable(m);
