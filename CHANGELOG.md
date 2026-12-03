@@ -10,6 +10,9 @@ otherwise). The newest version is on top. How versions and branches work is in `
 - **180-degree panel rotation (`rdna4-rot180=1`, `sysctl debug.rdna4_rot180=0/1`)**: off by default; for a panel mounted inverted,
   each flip keeps `DCSURF_SURFACE_CONFIG.ROTATION_ANGLE` at 180 degrees on the boot display's HUBP and the hardware cursor's image
   and position are mirrored with it. Tested on an RX 9070 XT under macOS Tahoe 26.6.2 (4K DisplayPort).
+- Metal now supplies the compiler used to retrieve stitchable functions’ return types and arguments.
+  On an RX 9070 XT running Tahoe 26.7.3, Preview could open, zoom and reopen a PNG that previously crashed
+  in Core Image’s `clamp_alpha` filter. A PNG with transparency also opened and zoomed successfully.
 
 ## 0.5.0 (2026-12-03)
 
