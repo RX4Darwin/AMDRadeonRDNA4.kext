@@ -899,6 +899,7 @@ private:
 	uint64_t mPresentFallbackNs { 0 }, mPresentFallbackMaxNs { 0 }, mPresentFallbackCalls { 0 };
 	uint64_t mPresentFenceWaitNs { 0 }, mPresentFenceWaitMaxNs { 0 }, mPresentFenceWaitCalls { 0 };
 	uint64_t mPresentCapacityNs { 0 }, mPresentCapacityMaxNs { 0 }, mPresentCapacityCalls { 0 };
+	uint64_t mPresentFromVram { 0 }, mPresentFromCard { 0 }, mPresentMapped { 0 }, mPresentMapNs { 0 };   // (the 10 s present line) where frames came from
 	// Time spent inside rtSubmitGfxIb itself, separate from explicit retry delays.
 	uint64_t mSubmitRuntimeNs { 0 }, mSubmitRuntimeMaxNs { 0 }, mSubmitRuntimeCalls { 0 };
 	uint64_t mSubmitRuntimeOver250us { 0 }, mSubmitRuntimeOver1ms { 0 };
@@ -1178,7 +1179,8 @@ RDNA4PvHost *gDisplayHost { nullptr };   // our own accelerator's (RDNA4PvHost::
 
 // Frames the native device keeps in VRAM (pvPresentSource): surface sid presented from the client's buffer, mapped into the host's GPU
 // address space when it is first presented (on the host's thread), the mapping dropped there too once the source is (dead).
-struct PresentSource { uint32_t sid; const void *client; uint64_t clientHandle, handle, gpu, bytes, mc; bool dead; };   // mc: its VRAM (rdna4-presentasync)
+struct PresentSource { uint32_t sid; const void *client; uint64_t clientHandle, handle, gpu, bytes, mc; bool dead; uint32_t seed; bool app; };   // mc: its VRAM (rdna4-presentasync)
+// (app: an app's own drawable in its VRAM (pvShareSource), which WindowServer reads from there (pvMapSource) while the surface's seed is `seed`)
 // (32 were too few for three 3840x2160 displays: WindowServer's frames past them were refused, written back from VRAM and copied from
 // host memory, 2.4 to 3.9 ms a frame and not 0.6: which surfaces got a place differed from boot to boot, 2026-11-29)
 constexpr uint32_t kPresentSources = 256;
@@ -1477,6 +1479,17 @@ IOReturn RDNA4PvHost::presentAction(OSObject *owner, void *port, void *sid, void
 				      i, stat[i].count, (now - windowAt) / 1000000000ull, stat[i].frameNs / stat[i].count / 1000,
 				      stat[i].waitNs / stat[i].count / 1000, stat[i].worst / 1000, stat[i].gap[0], stat[i].gap[1], stat[i].gap[2],
 				      stat[i].gap[3], stat[i].early, h->mScanout[i].replaced);
+		if (windowAt && (h->mPresentFromVram || h->mPresentFromCard || h->mPresentMapped))
+			pvlog("host: present: frames from VRAM %llu, on the card %llu, mapped from memory %llu (%llu us each); the frame before's copy waited "
+			      "for %llu us, room for it %llu us on average; %llu ring submits, %llu us each (busy %llu ms, not ready %llu ms in all)",
+			      h->mPresentFromVram, h->mPresentFromCard, h->mPresentMapped, h->mPresentMapped ? h->mPresentMapNs / h->mPresentMapped / 1000 : 0,
+			      h->mPresentFenceWaitCalls ? h->mPresentFenceWaitNs / h->mPresentFenceWaitCalls / 1000 : 0,
+			      h->mPresentCapacityCalls ? h->mPresentCapacityNs / h->mPresentCapacityCalls / 1000 : 0, h->mSubmitCalls,
+			      h->mSubmitCalls ? h->mSubmitNs / h->mSubmitCalls / 1000 : 0, h->mSubmitBusyWaitNs / 1000000, h->mSubmitNotReadyWaitNs / 1000000);
+		h->mSubmitCalls = h->mSubmitNs = h->mSubmitBusyWaitNs = h->mSubmitNotReadyWaitNs = 0;
+
+		h->mPresentFromVram = h->mPresentFromCard = h->mPresentMapped = h->mPresentMapNs = 0;
+		h->mPresentFenceWaitNs = h->mPresentFenceWaitCalls = h->mPresentCapacityNs = h->mPresentCapacityCalls = 0;
 		for (uint32_t i = 0; i < kScanoutPorts; i++)
 			h->mScanout[i].replaced = 0;
 
@@ -8526,7 +8539,7 @@ uint64_t RDNA4PvHost::presentSource(uint32_t sid, uint64_t bytes, uint64_t *mc)
 			p = {};
 			continue;
 		}
-		if (!p.sid || p.sid != sid)
+		if (!p.sid || p.sid != sid || p.app)   // (an app's drawable: WindowServer's to read, pvMapSource; the displays show WindowServer's frames)
 			continue;
 		if (!p.handle && gCompute->rtMapClientVram(this, p.client, p.clientHandle, p.handle, p.gpu, p.bytes, &p.mc) != kIOReturnSuccess) {
 			pvlog("host: present: surface %u's frames in the native device's VRAM: its buffer could not be mapped; from its memory", sid);
@@ -8628,15 +8641,20 @@ bool RDNA4PvHost::presentOnCard(uint32_t port, uint32_t sid)
 	uint64_t srcMc = 0;
 	const uint64_t inVram = ok ? presentSource(sid, base + bpr * height, &srcMc) : 0;
 
+	const uint64_t mapAt = nowNs();
 	if (inVram) {   // the native device's frame, in its VRAM
 		src = inVram + base;
+		mPresentFromVram++;
 	}
 	else if (ok && card && card->loaded && card->base == base) {   // the frame on the card already
 		src = card->gpu;
+		mPresentFromCard++;
 	}
 	else if (ok && md->prepare() == kIOReturnSuccess) {
 		ok = mapMemory(md, base, bpr * height, handle, src);
 		md->complete();
+		mPresentMapped++;
+		mPresentMapNs += nowNs() - mapAt;
 	}
 	else {
 		ok = false;
@@ -11138,13 +11156,101 @@ IOReturn pvPresentSource(const void *client, uint32_t sid, uint64_t handle)
 			p.dead = true;
 	for (PresentSource &p : gSources)
 		if (handle && !p.sid && !p.dead) {
-			p = {sid, client, handle, 0, 0, 0, false};
+			p = {sid, client, handle, 0, 0, 0, 0, false, 0, false};
 			r = kIOReturnSuccess;
 			break;
 		}
 	IOLockUnlock(gSourceLock);
 
 	return r;
+}
+
+IOReturn pvShareSource(const void *client, uint32_t sid, uint64_t handle, uint64_t import, uint32_t seed)
+{
+	if (!client || !sid)
+		return kIOReturnBadArgument;
+
+	if (handle) {
+		// The caller's own import of the surface (its pages mapped in its task: it has the surface) at the surface's first page: no one
+		// shares a surface it cannot reach, so no app puts its pixels in place of another's
+		void *s = retainSurface(sid);
+		IOMemoryDescriptor *md = s ? gSurfaceFns.memory(s) : nullptr;
+		uint64_t phys = 0;
+		if (md && md->prepare() == kIOReturnSuccess) {
+			IOByteCount length = 0;
+			phys = md->getPhysicalSegment(0, &length, kIOMemoryMapperNone);
+			md->complete();
+		}
+		if (s)
+			static_cast<OSObject *>(s)->release();
+		const uint64_t mine = phys && gCompute ? gCompute->rtHostFirstPhys(client, import) : 0;
+		if (!phys || mine != phys) {
+			static uint32_t logged;
+			if (logged++ < 8)
+				pvlog("share: IOSurface %u refused: its memory at 0x%llx, the caller's import (0x%llx) at 0x%llx", sid, phys, import, mine);
+			return kIOReturnNotPermitted;
+		}
+	}
+
+	IOReturn r = handle ? kIOReturnNoResources : kIOReturnSuccess;
+
+	IOLockLock(gSourceLock);
+	for (const PresentSource &p : gSources)   // another client's (WindowServer's) stays: refused
+		if (handle && p.sid == sid && !p.dead && p.client != client) {
+			IOLockUnlock(gSourceLock);
+			return kIOReturnExclusiveAccess;
+		}
+	for (PresentSource &p : gSources)   // the caller's before gone
+		if (p.sid == sid && !p.dead && p.client == client)
+			p.dead = true;
+	for (PresentSource &p : gSources)
+		if (handle && !p.sid && !p.dead) {
+			p = {sid, client, handle, 0, 0, 0, 0, false, seed, true};
+			r = kIOReturnSuccess;
+			break;
+		}
+	IOLockUnlock(gSourceLock);
+
+	return r;
+}
+
+// An app's shared drawable (pvShareSource) of surface `sid` while its seed is still `seed`, other than the caller's: identified by its token
+// (0: none).
+static uint64_t appSourceLocked(const void *client, uint32_t sid, uint32_t seed, const void **owner, uint64_t *clientHandle)
+{
+	for (uint32_t i = 0; i < kPresentSources; i++) {
+		const PresentSource &p = gSources[i];
+		if (p.sid == sid && p.app && !p.dead && p.seed == seed && p.client != client) {
+			if (owner)
+				*owner = p.client;
+			if (clientHandle)
+				*clientHandle = p.clientHandle;
+			return static_cast<uint64_t>(i + 1) << 48 ^ p.clientHandle;
+		}
+	}
+	return 0;
+}
+
+uint64_t pvSourceToken(const void *client, uint32_t sid, uint32_t seed)
+{
+	IOLockLock(gSourceLock);
+	const uint64_t token = appSourceLocked(client, sid, seed, nullptr, nullptr);
+	IOLockUnlock(gSourceLock);
+	return token;
+}
+
+IOReturn pvMapSource(const void *client, uint32_t sid, uint32_t seed, uint64_t &handle, uint64_t &gpu, uint64_t &bytes, uint64_t &token)
+{
+	const void *owner = nullptr;
+	uint64_t clientHandle = 0;
+
+	IOLockLock(gSourceLock);
+	token = appSourceLocked(client, sid, seed, &owner, &clientHandle);
+	IOLockUnlock(gSourceLock);
+	if (!token || !gCompute)
+		return kIOReturnNotFound;
+	// (the app freeing it meanwhile: the handle's generation no longer matches, refused; freed afterwards: kept while this maps it)
+	return gCompute->rtMapClientVram(client, owner, clientHandle, handle, gpu, bytes);
 }
 
 void pvPresentSourcesOf(const void *client)

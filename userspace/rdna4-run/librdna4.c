@@ -153,6 +153,32 @@ kern_return_t rdna4_present_source(rdna4_t *dev, uint32_t surface, const rdna4_b
 	return IOConnectCallScalarMethod(dev->conn, kRDNA4MethodPresentSource, in, 2, NULL, NULL);
 }
 
+kern_return_t rdna4_share_source(rdna4_t *dev, uint32_t surface, const rdna4_buffer_t *vram, const rdna4_buffer_t *import, uint32_t seed) {
+	const uint64_t in[4] = { surface, vram ? vram->handle : 0, import ? import->handle : 0, seed };
+	return IOConnectCallScalarMethod(dev->conn, kRDNA4MethodShareSource, in, 4, NULL, NULL);
+}
+
+kern_return_t rdna4_map_source(rdna4_t *dev, uint32_t surface, uint32_t seed, rdna4_buffer_t *out, uint64_t *token) {
+	const uint64_t in[2] = { surface, seed };
+	uint64_t o[4] = { 0 };
+	uint32_t n = 4;
+	kern_return_t kr = IOConnectCallScalarMethod(dev->conn, kRDNA4MethodMapSource, in, 2, o, &n);
+	if (kr == KERN_SUCCESS) {
+		out->handle = o[0];
+		out->gpu = o[1];
+		out->bytes = o[2];
+		*token = o[3];
+	}
+	return kr;
+}
+
+uint64_t rdna4_source_token(rdna4_t *dev, uint32_t surface, uint32_t seed) {
+	const uint64_t in[2] = { surface, seed };
+	uint64_t token = 0;
+	uint32_t n = 1;
+	return IOConnectCallScalarMethod(dev->conn, kRDNA4MethodSourceToken, in, 2, &token, &n) == KERN_SUCCESS ? token : 0;
+}
+
 kern_return_t rdna4_free(rdna4_t *dev, const rdna4_buffer_t *buf) {
 	return IOConnectCallScalarMethod(dev->conn, kRDNA4MethodFree, &buf->handle, 1, NULL, NULL);
 }

@@ -82,6 +82,12 @@ kern_return_t rdna4_free(rdna4_t *dev, const rdna4_buffer_t *buf);
 kern_return_t rdna4_open_accelerator(rdna4_t *dev, io_service_t accelerator);
 /* IOSurface `surface`'s frames presented from VRAM buffer `buf` (laid out as the surface; NULL: from its memory again). WindowServer only. */
 kern_return_t rdna4_present_source(rdna4_t *dev, uint32_t surface, const rdna4_buffer_t *buf);
+/* An app's drawable kept in VRAM: IOSurface `surface`'s pixels are in `vram` (NULL: no longer) while its seed is `seed`; `import` is the
+ * caller's own import of the surface (rdna4_import_host). WindowServer maps it with rdna4_map_source (a buffer of its own, freed with
+ * rdna4_free) and asks rdna4_source_token whether the surface's source is still the one it mapped. */
+kern_return_t rdna4_share_source(rdna4_t *dev, uint32_t surface, const rdna4_buffer_t *vram, const rdna4_buffer_t *import, uint32_t seed);
+kern_return_t rdna4_map_source(rdna4_t *dev, uint32_t surface, uint32_t seed, rdna4_buffer_t *out, uint64_t *token);
+uint64_t rdna4_source_token(rdna4_t *dev, uint32_t surface, uint32_t seed);
 kern_return_t rdna4_write(rdna4_t *dev, const rdna4_buffer_t *buf, uint64_t offset,
                           const void *src, uint64_t bytes);
 kern_return_t rdna4_read(rdna4_t *dev, const rdna4_buffer_t *buf, uint64_t offset,
