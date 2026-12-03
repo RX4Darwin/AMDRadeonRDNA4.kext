@@ -22,6 +22,7 @@
 #include "compute.hpp"
 #include "flip.hpp"
 #include "klog.hpp"
+#include "trial.hpp"
 #include "userclient.hpp"
 
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -4150,11 +4151,12 @@ int RDNA4Compute::gfxQ0DepthSet(int depth) {
 	return 0;
 }
 
-/* rdna4-mes=<mode> (debug.rdna4_mes's modes; 6 puts every client on an MES gfx queue of its own) and rdna4-mesdepth=<n> (debug.rdna4_mesdepth):
+/* rdna4-mes=<mode> (debug.rdna4_mes's modes; 6 puts every client on an MES gfx queue of its own) and rdna4-mesdepth=<n> (debug.rdna4_mesdepth),
+ * built-in defaults 6 and 1 (rdna4-mes=0 = off):
  * started 10 s after the runtime is up, at boot and after each wake, off the bring-up thread (mesStart refuses while bring-up runs). */
 void RDNA4Compute::mesBootArm() {
 	uint32_t mode = 0;
-	if (!PE_parse_boot_argn("rdna4-mes", &mode, sizeof(mode)) || !mode || mode > 6)
+	if (!Trial::bootArg("rdna4-mes", mode) || !mode || mode > 6)
 		return;
 	if (!mesBootCall)
 		mesBootCall = thread_call_allocate(mesBootTick, this);
@@ -4167,8 +4169,8 @@ void RDNA4Compute::mesBootArm() {
 void RDNA4Compute::mesBootTick(thread_call_param_t self, thread_call_param_t) {
 	auto *me = static_cast<RDNA4Compute *>(self);
 	uint32_t mode = 0, depth = 0;
-	(void)PE_parse_boot_argn("rdna4-mes", &mode, sizeof(mode));
-	(void)PE_parse_boot_argn("rdna4-mesdepth", &depth, sizeof(depth));
+	(void)Trial::bootArg("rdna4-mes", mode);
+	(void)Trial::bootArg("rdna4-mesdepth", depth);
 	const int r = me->mesStart(static_cast<int>(mode));
 	if (!r && depth)
 		(void)me->mesDepthSet(static_cast<uint8_t>(depth > 64 ? 64 : depth));
