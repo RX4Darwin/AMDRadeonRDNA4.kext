@@ -5,6 +5,26 @@ otherwise). The newest version is on top. How versions and branches work is in `
 
 ## After 0.4.0 (on `next`, no number yet)
 
+- **Each app's graphics work on a hardware queue of its own, scheduled by the card's MES firmware**, on by default
+  (`rdna4-mes`, `docs/mes-plan.md`): the kext starts MES (the PSP loads it), its scheduler takes the clients' gfx queues, and
+  WindowServer's queue is kept to one command buffer (`rdna4-mesdepth=1`), so an app's frame waits behind at most one of
+  WindowServer's: kitty's submissions waited 0.28 ms instead of 0.54 ms while the desktop drew glass. MES is halted for a system
+  sleep and started again after it. `rdna4-mes=0` puts every app on the graphics ring as before. Not yet: preemption (no register
+  shadow), and a draw that hangs on an app's queue still needs a reboot. On the rig since 2026-12-02, by default since 2026-12-03.
+- **A GPU timeline** (`debug.rdna4_gputimeline=1`, `tools/rig/gpu-timeline.py`): when each graphics and Vulkan submission came
+  in, got the driver's lock, started and finished on the card, and whom it waited behind, also as a Perfetto trace.
+- **Vulkan windows present without waiting for the frame** (Mesa patches 0013 and 0014): RADV's presents into a Metal surface
+  run on a thread of their own, and a present no longer blocks the app until the frame's GPU work is done. openmw-rtx: 64 -> 99
+  fps offscreen at 1920x1080, 28 -> 33 fps in game at 4K.
+- **AV1 from the first lookup**: in a process that has not made a Metal device yet, VideoToolbox's first decoder lookup loads
+  the driver bundle while it runs and missed the driver's AV1 decoder (error -12906); the decoder now joins that lookup.
+- **Safer register access** (PR 38): every register read and write is checked against the mapped register
+  BAR without overflow, a BAR that maps badly is refused, PCI memory decoding is only turned on when the firmware left it off,
+  and `rdna4-off=1` now starts nothing at all, not even the driver's log. `rdna4-pcidiag=1` logs the card's PCI state around
+  the attach.
+- `tools/rig/inspect-opencore.py` (PR 37) prints an OpenCore config's boot-relevant settings without its
+  serial numbers, for bug reports (`docs/opencore-audit-report.md`).
+
 - Hardware H.264 encoding through VideoToolbox (`docs/vcn-plan.md` step 3): with `rdna4-gva=1` the kext publishes AMD's
   encode keys, and VideoToolbox's own H.264 hardware encoder ("Apple H.264 (HW)") runs through AppleGVA into the VA driver,
   which encodes on the card with RADV's Vulkan Video at the QP AppleGVA's rate control picks. On the rig: 720p to 4K and odd

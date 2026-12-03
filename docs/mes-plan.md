@@ -189,7 +189,7 @@ as `mes_v12_0_hw_init` does, restored at the halt) no timeout in the next runs.
 wake (a sleep halts it), off the bring-up thread. Card, `rdna4-mes=6 rdna4-mesdepth=1`: started at boot; the timeline's phases (drags
 895-896 moves, kitty queued 0.279 ms a submission); TextEdit, Calculator, System Settings, Safari, Notes, Photo Booth and Maps opened, a
 drag (290 moves in 5 s), the desktop and Maps' Metal map drawn right, the apps quit: 16 queues added and removed, no IB-wait timeout,
-nothing wedged. Opt-in: a client IB that hangs on an MES queue cannot be ended yet (no queue or pipe reset), and sleep/wake with MES has
+nothing wedged. (On by default since 2026-12-03: built-in `rdna4-mes=6 rdna4-mesdepth=1`, `rdna4-mes=0` = off.) Then opt-in: a client IB that hangs on an MES queue cannot be ended yet (no queue or pipe reset), and sleep/wake with MES has
 not been run.
 
 ## A hung draw on an MES queue (2026-12-02, kext D059899A)
