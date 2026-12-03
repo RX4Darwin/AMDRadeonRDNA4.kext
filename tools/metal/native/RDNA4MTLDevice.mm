@@ -6918,6 +6918,23 @@ static int glRemoveSurface(int cid, int wid, int sid)
 }
 static int (*gRealBindSurface)(int, int, int, int, int, int);
 
+// A GL window's swap (-[NSCGLSurface synchronize]) with an image WindowServer has not consumed yet sleeps until the queue's next VBL time,
+// which WindowServer composes just after: the swap returned at the worst moment for the next frame. Mixxx's waveform clock follows its
+// swaps (Qt's frameSwapped), so once one of them slept, its frames kept landing a millisecond or two before WindowServer's composite,
+// one in three missed it and the next swap slept again: a launch in five stuck there, 10 to 38 % of the refreshes without a new
+// waveform (2026-12-03). Waited for here until WindowServer has consumed it (up to a refresh), the swap returns just after the
+// composite and the clock settles where the frames are early: 0 to 1 % in 14 launches. RDNA4_SWAPCONSUMED=0 sleeps as AppKit does.
+static size_t (*gRealUnconsumed)(void *, uint64_t, uint64_t);
+static size_t glUnconsumed(void *queue, uint64_t a, uint64_t b)
+{
+	size_t n = gRealUnconsumed(queue, a, b);
+
+	for (const uint64_t until = nowUs() + 17000; n && nowUs() < until; n = gRealUnconsumed(queue, a, b))
+		usleep(250);
+
+	return n;
+}
+
 // What AppKit asks WindowServer about a GL window's surface at every swap (-[NSCGLSurface flushRect:]: CGSGetSurfaceBinding,
 // CGSGetSurfaceOpacity), kept for 250 ms a surface. Each is a call that waits for WindowServer's main thread, a few milliseconds when
 // that is drawing a frame: with the flush itself three a swap, and Mixxx swaps ten surfaces a frame: 42 % of its main thread stood in
@@ -7117,10 +7134,18 @@ static void glSurfacesInstall(void)
 		if (strstr(_dyld_get_image_name(i), "/AppKit.framework/Versions/C/AppKit"))
 			asked = rebindImport((const struct mach_header_64 *)_dyld_get_image_header(i), "CGSGetSurfaceBinding", (void *)glSurfaceBinding, (void **)&gRealSurfaceBinding) &&
 			        rebindImport((const struct mach_header_64 *)_dyld_get_image_header(i), "CGSGetSurfaceOpacity", (void *)glSurfaceOpacity, (void **)&gRealSurfaceOpacity);
+	static const BOOL consumed = !getenv("RDNA4_SWAPCONSUMED") || atoi(getenv("RDNA4_SWAPCONSUMED"));
+	bool waits = false;
+
+	for (uint32_t i = 0; i < _dyld_image_count() && consumed; i++)
+		if (strstr(_dyld_get_image_name(i), "/AppKit.framework/Versions/C/AppKit"))
+			waits = rebindImport((const struct mach_header_64 *)_dyld_get_image_header(i), "CAImageQueueGetUnconsumedImageCount",
+			                     (void *)glUnconsumed, (void **)&gRealUnconsumed);
+
 	const bool links = keepDisplayLinks();
-	RLOG(@"RDNA4MTL: GL window surfaces in this process: %@%@%@%@", ok ? @"ours" : @"NOT redirected (SkyLight's imports not found)",
+	RLOG(@"RDNA4MTL: GL window surfaces in this process: %@%@%@%@%@", ok ? @"ours" : @"NOT redirected (SkyLight's imports not found)",
 	     bind ? @", their bindings followed" : @"", asked ? @", their bindings and opacity asked for 4 times a second" : @"",
-	     links ? @", its display links kept between frames" : @"");
+	     links ? @", its display links kept between frames" : @"", waits ? @", swaps wait for their image consumed" : @"");
 }
 
 // A GL window's drawable: the IOSurfaces of the surface with its id (setDrawableSurface)
