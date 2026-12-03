@@ -4,10 +4,10 @@
 
 ## Generate a report
 
-Start with a copy of the active config, then redact that copy before sharing any report or configuration file:
+Run it on the active config (or a copy of it) and share the report, not the config itself:
 
-```powershell
-py -3 tools/rig/inspect-opencore.py "C:\Users\YourName\Documents\opencore-review\config.redacted.plist" > opencore-audit.txt
+```bash
+python3 tools/rig/inspect-opencore.py /Volumes/EFI/EFI/OC/config.plist > opencore-audit.txt
 ```
 
 The report includes boot arguments, selected platform settings, ACPI entries and patch byte patterns, kernel patch metadata, enabled kext entries, kernel quirks, selected UEFI settings, and device-property names.
@@ -24,8 +24,8 @@ This is a structural summary, not an OpenCore validation result. Validate the co
 
 Run the report's standalone regression test from the repository root:
 
-```powershell
-py -3 test/test-inspect-opencore.py
+```bash
+python3 test/test-inspect-opencore.py
 ```
 
 The test uses temporary plists and checks expected report content as well as omission of SMBIOS identity values.
