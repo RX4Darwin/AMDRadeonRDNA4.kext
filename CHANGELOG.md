@@ -5,6 +5,10 @@ otherwise). The newest version is on top. How versions and branches work is in `
 
 ## After 0.5.0 (on `next`, no number yet)
 
+- Metal now supplies the compiler used to retrieve stitchable functions’ return types and arguments.
+  On an RX 9070 XT running Tahoe 26.7.3, Preview could open, zoom and reopen a PNG that previously crashed
+  in Core Image’s `clamp_alpha` filter. A PNG with transparency also opened and zoomed successfully.
+
 ## 0.5.0 (2026-12-03)
 
 **In short** (all on the RX 9070 XT, macOS Tahoe 26.6.2; the sections below and the commits have the details)

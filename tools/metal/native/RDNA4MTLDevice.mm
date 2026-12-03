@@ -232,6 +232,7 @@ static void missingCall(id obj, NSInvocation *inv)
 
 @interface _MTLDevice : NSObject   // Metal's own base class (exported by Metal.framework)
 - (id)targetDeviceArchitecture;
+- (id)compiler;
 - (id<MTLBinaryArchive>)newBinaryArchiveWithDescriptor:(MTLBinaryArchiveDescriptor *)descriptor error:(NSError **)error;
 - (id<MTLLibrary>)newLibraryWithURL:(NSURL *)url error:(NSError **)error;
 - (id<MTLLibrary>)newLibraryWithData:(dispatch_data_t)data error:(NSError **)error;
@@ -2553,6 +2554,22 @@ static NSData *glStageData(MTLRenderPipelineDescriptor *desc, int k)
 	return [NSData dataWithBytes:header length:sizeof header];
 }
 
+// Metal asks the function's device for this compiler when it initializes a stitchable function's
+// arguments and return type. The paravirtual plugin also handles the GL stage data below.
+static id paravirtCompiler(id device)
+{
+	Class c = objc_getClass("MTLCompiler");
+	SEL init = sel_registerName("initWithTargetData:cacheUUID:pluginPath:device:compilerFlags:");
+	if (![c instancesRespondToSelector:init])
+		return nil;
+	const uint32_t target[2] = {2, 2};
+	dispatch_data_t data = dispatch_data_create(target, sizeof target, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+	uint8_t uuid[32] = "AMDRadeonRDNA4 GL programs";
+	NSString *plugin = @"/System/Library/Extensions/AppleParavirtGPUMetal.bundle/Contents/Resources/libAppleParavirtCompilerPlugin.dylib";
+	typedef id (*Init)(id __attribute__((ns_consumed)), SEL, id, const void *, id, id, unsigned long long) __attribute__((ns_returns_retained));
+	return ((Init)objc_msgSend)([c alloc], init, (id)data, uuid, plugin, device, 0x20ull);
+}
+
 static NSArray *glProgram(id<MTLFunction> function, NSData *stage)
 {
 	id f = function;
@@ -2569,20 +2586,17 @@ static NSArray *glProgram(id<MTLFunction> function, NSData *stage)
 		if (NSArray *hit = programs[stage])
 			return hit;
 	}
-	static id compiler;   // ponytail: one for the process (one device)
-	static std::once_flag once;
-	std::call_once(once, ^{
-		const uint32_t target[2] = {2, 2};   // Metal 2.2, the shader version our paravirtual device reports (docs/m0-pvgpu.md)
-		dispatch_data_t targetData = dispatch_data_create(target, sizeof target, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
-		uint8_t uuid[32] = "AMDRadeonRDNA4 GL programs";
-		NSString *plugin = @"/System/Library/Extensions/AppleParavirtGPUMetal.bundle/Contents/Resources/libAppleParavirtCompilerPlugin.dylib";
-		Class c = objc_getClass("MTLCompiler");
-		SEL init = sel_registerName("initWithTargetData:cacheUUID:pluginPath:device:compilerFlags:");
-		if (c && [c instancesRespondToSelector:init])   // (the plugin lives in the dyld shared cache: no file to check)
-			compiler = ((id (*)(id, SEL, id, const void *, id, id, unsigned long long))objc_msgSend)([c alloc], init, (id)targetData, uuid, plugin,
-			                                                                                           function.device ?: gGlDevice, 0x20ull);
-		RLOG(@"RDNA4MTL: OpenGL programs through %@: %@", plugin.lastPathComponent, compiler ? @"ready" : @"no MTLCompiler (not Tahoe 26.6's Metal?)");
-	});
+	id device = function.device ?: gGlDevice;
+	id compiler = nil;
+	if ([device isKindOfClass:[RDNA4MTLDevice class]]) {
+		compiler = [device compiler];
+	} else if (device) {
+		// Older GL functions can carry a different device. Keep their original compiler path.
+		static id glCompiler;
+		static std::once_flag once;
+		std::call_once(once, ^{ glCompiler = paravirtCompiler(device); });
+		compiler = glCompiler;
+	}
 	Class requestClass = objc_getClass("MTLCompileFunctionRequestData");
 	if (!compiler || !requestClass)
 		return nil;
@@ -6364,6 +6378,7 @@ RDNA4_ANSWER_MISSING
 @end
 
 @implementation RDNA4MTLDevice {
+	id _rdnaCompiler;
 	id<MTLBuffer> _handles;           // (handle:words:count:) the slots, the spare T# in each free one: an explicit-LOD sample reads past its
 	NSMutableIndexSet *_freeHandles;  // handle's slot (RDNA4_MTLC_LEVEL_FIRST), and an all-zero T# can stall the texture unit
 	uint64_t _spareHandle;            // (spareHandle)
@@ -6494,6 +6509,8 @@ static void abortStack(int sig)
 	_work = dispatch_queue_create("RDNA4MTL work", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
 	RLOG(@"RDNA4MTLDevice: for service 0x%x (registry ID 0x%llx): the kext's runtime client: %s", service, _registryID,
 	      _open ? "open" : rdna4_error(kr));
+	if (_open)
+		_rdnaCompiler = [super compiler] ?: paravirtCompiler(self);
 	return _open ? self : nil;   // no device without the GPU (the router then makes Apple's)
 }
 
@@ -6508,6 +6525,8 @@ static void abortStack(int sig)
 		rdna4_close(&_gpu);
 	IOObjectRelease(_service);
 }
+
+- (id)compiler { return _rdnaCompiler ?: [super compiler]; }
 
 - (rdna4_t *)gpu { return _open ? &_gpu : NULL; }
 
