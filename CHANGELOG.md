@@ -3,7 +3,26 @@
 What each version adds, and what of it has run on the card (RX 9070 XT, macOS Big Sur 11.6.6 unless a line says
 otherwise). The newest version is on top. How versions and branches work is in `CONTRIBUTING.md`.
 
-## After 0.4.0 (on `next`, no number yet)
+## 0.5.0 (2026-12-03)
+
+**In short** (all on the RX 9070 XT, macOS Tahoe 26.6.2; the sections below and the commits have the details)
+- **Hardware video, on by default**: VideoToolbox decodes H.264, HEVC (Main, Main 10, HEIC), VP9 and AV1 (8 and 10 bits, up to 4K)
+  and motion JPEG on the card, and encodes H.264 and HEVC through its own hardware encoders; QuickTime Player, Safari and AVFoundation
+  exports use it. Vulkan Video through RADV (`ffmpeg -hwaccel vulkan`). `rdna4-vcn=0` / `rdna4-gva=0` turn it off.
+- **Games much faster**: apps' window frames and the textures their compute shaders write are kept in VRAM, WindowServer composites
+  the frames from there, and Metal apps' kernels no longer hold the driver's lock: vkQuake 18 -> 47 fps at 5120x2880 and 29 -> 71 fps
+  in a window; OpenMW about 15 -> 65 fps; openmw-rtx's Vulkan presents no longer wait for the frame (Mesa 0013/0014).
+- **MES schedules the apps' graphics work**, each app on a hardware queue of its own (`rdna4-mes`, on by default).
+- **Displays**: HDR, variable refresh, DisplayPort audio and the HiDPI "looks like" sizes on by default; 3840x2160 at 144 Hz over DSC;
+  HDMI boot displays at their high refresh rates; HDR at 10 bits a component.
+- **Upscaling and game settings**: MetalFX's spatial and temporal upscalers as AMD FSR 1 and FSR 3.1; Super Resolution and Anti-Lag in
+  RDNA4Gadget; RDNA4Gadget also has fan control and update notices.
+- **Power**: the memory clock scales under the displays again; GFXOFF (powered down when idle) where MES is off.
+- **Sequoia 15.8.2** on the driver's own accelerator (Jan Claußen, PR 39), three 4K displays on an RX 9070.
+- **RX 9060 XT (Navi 44)**: its firmware in every build; users run the accelerated desktop on it.
+- Resizable BAR with OpenCore's `ResizeAppleGpuBars` at 10; settings that last (`rdna4-settings`); `tools/package/efi.sh` for the
+  OpenCore side of the install; the licences of what the driver carries.
+
 
 - **Hardware video on by default** (`rdna4-vcn`, `rdna4-gva`; `=0` turns either off): VideoToolbox decodes H.264, HEVC, VP9 and AV1
   and encodes H.264 and HEVC on the card, as described below.

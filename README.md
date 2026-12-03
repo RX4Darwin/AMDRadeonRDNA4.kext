@@ -165,7 +165,8 @@ units (WMMA) at 53 TFLOPS in FP16. See *Compute runtime* below.
 - Sensors: temperature, power, clocks and activity (`rdna4-run sensors`), also in the accelerator's `PerformanceStatistics` under
   the keys Apple's AMD drivers use, so Activity Monitor's GPU history, AMD Power Gadget and iStat read them.
 - **GFXOFF**: the graphics block powers down when it has been idle for 100 ms (about 3 W less while the screen is still;
-  `rdna4-gfxoff=0` turns it off). The memory clock scales under the displays.
+  `rdna4-gfxoff=0` turns it off), not while MES schedules the apps' queues (the default; `rdna4-mes=0` brings it back). The
+  memory clock scales under the displays.
 - **Fan control** in RDNA4Gadget's Fans tab: the card's own curve or a custom five-point one, zero RPM included.
 - **RDNA4Gadget** (`RDNA4Gadget.app` in /Applications from the installer; `make gadget`, `userspace/gadget`): a menu bar app with the card's temperature and power, its readings in a
   popover, the installed driver against the latest release (with a notification when one is out), install, update and removal
