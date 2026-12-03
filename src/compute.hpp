@@ -1155,6 +1155,7 @@ private:
 		int8_t   mesSlot { -1 };          // M4b: its MES gfx queue's slot (-1: none; its IBs go to ring 0 or queue 1)
 		uint64_t mesVa { 0 };             // where that queue's pages are in its VA
 		uint64_t mesWptrDw { 0 };
+		uint64_t mesTlbSeq { 0 };         // its tlbSeq when MES's VMIDs were last flushed for it
 		uint64_t *tableShadow { nullptr };
 		Pm4::Queue pm4;
 		bool active { false };

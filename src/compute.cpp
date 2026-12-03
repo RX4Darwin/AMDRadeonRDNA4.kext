@@ -4559,6 +4559,9 @@ bool RDNA4Compute::stageKernel() {
 
 // (rtLock held, MES halted) MES's four images (both pipes' code and data) into the TMR again through the PSP, as stageGfx loaded them
 bool RDNA4Compute::mesReloadLocked() {
+#ifdef AMDRadeonRDNA4_NO_FIRMWARE
+	return false;
+#else
 	const AmdFw::GfxBlobs blobs { FW_BLOB(sdma), FW_BLOB(pfp), FW_BLOB(me), FW_BLOB(mec), FW_BLOB(mes), FW_BLOB(imu), FW_BLOB(rlc) };
 	AmdFw::GfxImage img[AmdFw::kMaxGfxImages];
 	const uint32_t n = AmdFw::buildGfxImages(blobs, img, AmdFw::kMaxGfxImages, nullptr);
@@ -4575,6 +4578,7 @@ bool RDNA4Compute::mesReloadLocked() {
 		loaded++;
 	}
 	return loaded == 4;
+#endif
 }
 
 /*
@@ -4586,7 +4590,11 @@ bool RDNA4Compute::mesReloadLocked() {
  */
 int RDNA4Compute::mesStart(int mode) {
 	constexpr uint32_t kPipeReset0 = 1u << 16, kPipeActive0 = 1u << 26;
+#ifdef AMDRadeonRDNA4_NO_FIRMWARE
+	const AmdFw::Blob mes { nullptr, 0 };   // (no firmware in this build: ENODEV below)
+#else
 	const AmdFw::Blob mes = FW_BLOB(mes);
+#endif
 
 	if (mode < 0 || mode > 6)
 		return EINVAL;

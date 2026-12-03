@@ -355,6 +355,8 @@ bool RDNA4Compute::mesQueueAddLocked(RtClient &c, uint32_t slot) {
 	c.mesSlot = static_cast<int8_t>(slot);
 	c.mesVa = va;
 	c.mesWptrDw = 0;
+	mesTlbFlushLocked();   // (what another process left in MES's VMIDs' TLBs: gone before this one's first IB)
+	c.mesTlbSeq = c.tlbSeq;
 	CLOG("mes: gfx queue slot %u for client PASID %u (%s): doorbell 0x%x, its VA 0x%llx, priority %u", slot, c.pasid, c.proc[0] ? c.proc : "?",
 	     db, static_cast<unsigned long long>(va), static_cast<unsigned>(q.gang_global_priority_level));
 	return true;

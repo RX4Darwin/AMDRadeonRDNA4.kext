@@ -22,8 +22,21 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: recursive
+
+      # Only the submodules these steps build from, one commit deep: the recursive checkout also fetched FidelityFX's sample media and
+      # FFmpeg, and now and then hung there until the job's time ran out (2026-12-02/03)
+      - name: Submodules (MacKernelSDK, Lilu, Mesa's headers for the Metal bundle)
+        timeout-minutes: 10
+        run: |
+          git submodule update --init --depth 1 lib/MacKernelSDK lib/Lilu
+          # Of Mesa only what build.sh reads (its include/, the anti-lag layer's JSON), sparse and without other blobs, as
+          # tools/build/fetch-linux.sh takes Linux: all of it, one commit deep, did not come from freedesktop.org's GitLab in 10 minutes
+          sha=$(git ls-tree HEAD lib/Mesa | awk '{print $3}')
+          git -C lib/Mesa init -q
+          git -C lib/Mesa remote add origin "$(git config -f .gitmodules submodule.lib/Mesa.url)"
+          git -C lib/Mesa sparse-checkout set --no-cone /include/ /src/vulkan/anti-lag-layer/
+          git -C lib/Mesa fetch -q --depth 1 --filter=blob:none origin "$sha"
+          git -C lib/Mesa checkout -q FETCH_HEAD
 
       - name: Toolchain
         run: |
@@ -62,8 +75,9 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: recursive
+      - name: Submodules (MacKernelSDK, Lilu)
+        timeout-minutes: 10
+        run: git submodule update --init --depth 1 lib/MacKernelSDK lib/Lilu
       - name: Fetch firmware and Linux
         run: tools/build/fetch-firmware.sh && tools/build/fetch-linux.sh
       - name: Host tests with firmware
