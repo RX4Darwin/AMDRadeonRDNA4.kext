@@ -595,7 +595,17 @@ private:
 		uint32_t        ibVmid;
 		uint64_t        queueFenceAddr;       // rdna4-vmshared=2: a second ring-level fence on the shared queue's own word (the pool's idleness test)
 		uint32_t        queueFenceSeq;
+		// A client's dispatch (rtDispatch): afterKick runs once the job is in the queue, still under rtLock; then rtLock is let go between
+		// the fence polls, and waitValid (under rtLock again) says whether the client is still there. Null: rtLock held for the wait.
+		void          (*afterKick)(RDNA4Compute *, void *);
+		bool          (*waitValid)(RDNA4Compute *, void *);
+		void           *waitCtx;
 	};
+	// VRAM a client freed while another client still maps it (rtMapClientVram: WindowServer reading an app's drawable): kept, its slot
+	// owned by kOrphan, until the last such mapping is freed (reapOrphansLocked). rtLock held.
+	static const char kOrphanOwner;
+	bool vramMappedByOthersLocked(uint64_t mc, uint64_t bytes, const void *except) const;
+	void reapOrphansLocked();
 	bool launch(const Launch &l, const char *tag, uint64_t &ns);
 	void logComputeQueueState(const char *tag, uint32_t pipe = 0, uint32_t queue = 0,
 	                         uint32_t vmid = 0);
@@ -978,6 +988,8 @@ public:
 	IOReturn rtMapVram(const void *owner, uint64_t barPhys, uint64_t bytes, uint64_t &handle, uint64_t &gpu);
 	// `client`'s VRAM buffer `clientHandle` mapped into `owner`'s GPU address space too (the paravirtual host presenting the native Metal
 	// device's frames): a handle of `owner`'s (freed with rtFree, the VRAM stays the client's), its VA and bytes.
+	// The first physical page of owner's host import `handle` (rtImportHost), 0 if it is none: whose memory an IOSurface is (pvShareSource).
+	uint64_t rtHostFirstPhys(const void *owner, uint64_t handle);
 	IOReturn rtMapClientVram(const void *owner, const void *client, uint64_t clientHandle, uint64_t &handle, uint64_t &gpu, uint64_t &bytes,
 	                         uint64_t *mc = nullptr);   // mc: its VRAM's MC address (rtPresentCopy)
 	IOReturn mapMcLocked(const void *owner, uint64_t mc, uint64_t bytes, uint64_t &handle, uint64_t &gpu);
@@ -1160,6 +1172,7 @@ private:
 		Pm4::Queue pm4;
 		bool active { false };
 		bool aborted { false };
+		bool dispatching { false };   // a dispatch of its waits with rtLock let go: its kernarg block, IB page and fence word are in use
 		bool vaBitsReady { false };   // vaBits[this slot] set up (vaBitsOf)
 		uint32_t ibSlot { kBufferSlots };   // rtSubmitGfxIb: the buffer that held the last IB
 		int32_t  pid { -1 };                // the process that opened it, for a hang's wave log

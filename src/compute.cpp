@@ -4276,8 +4276,13 @@ bool RDNA4Compute::launch(const Launch &l, const char *tag, uint64_t &ns) {
 		pm4Fence = fenceValue;
 		pm4Kick(q.wptr());
 	}
-	bool done = false;
-	if (irq) {
+	if (vm && l.afterKick)
+		l.afterKick(this, l.waitCtx);
+	// A client's dispatch waits with rtLock let go (rtDispatch): WindowServer's presents and other clients' work go on meanwhile. The
+	// interrupt wait sleeps under the lock, so such a wait polls.
+	const bool unlocked = vm && l.waitValid;
+	bool done = false, aborted = false, faulted = false;
+	if (irq && !unlocked) {
 		done = ihWaitFence(fenceCpu, fenceValue, (timeoutUs + 999) / 1000, true, nullptr, ns);
 		// Time the whole dispatch, from before the kick (the emulator even
 		// runs it inside the kick), like the polling path below.
@@ -4288,20 +4293,32 @@ bool RDNA4Compute::launch(const Launch &l, const char *tag, uint64_t &ns) {
 			if (done || mach_absolute_time() - t0 > span)
 				break;
 			if (vm && sleepAbortWanted()) {              // P7: a client dispatch ends when a sleep is requested
-				waitAborted = true;
+				aborted = true;
 				break;
 			}
 			if (vm && vmJobFaulted(l.vmid)) {            // its job is dead: no point in the rest of the timeout (runtime.cpp)
-				waitFaulted = true;
+				faulted = true;
 				break;
 			}
+			if (unlocked)
+				IOLockUnlock(rtLock);
 			// spun for 20 ms, then asleep a millisecond at a time: with 2 ms, a kernel a little longer (vkQuake's depth pyramid, 8 ms) ended
 			// at the next sleep's end, and its timedemo ran 42.0 frames a second for 43.5 (2026-11-18)
 			if (polls < kSpinPolls)
 				IODelay(10);
 			else
 				IOSleep(1);
+			if (unlocked) {
+				IOLockLock(rtLock);
+				if (!l.waitValid(this, l.waitCtx)) {     // closed meanwhile (its fence page may be gone) or a sleep began
+					aborted = true;
+					break;
+				}
+			}
 		}
+		// Set under rtLock, which the caller holds from here until it reads them (other launches ran while it was let go).
+		waitAborted = aborted;
+		waitFaulted = faulted;
 		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
 	}
 	if (!done && waitAborted) {

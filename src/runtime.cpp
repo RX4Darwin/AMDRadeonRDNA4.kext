@@ -2933,10 +2933,15 @@ IOReturn RDNA4Compute::rtFree(const void *owner, uint64_t handle) {
 			releaseHost(*b);
 		else
 			leakHost(*b);
+	} else if (!b->foreign && forgotten && vramMappedByOthersLocked(b->mc, b->bytes, owner)) {
+		b->owner = &kOrphanOwner;   // another client still reads it (an app's drawable in WindowServer): freed once it lets go
+		return restore;
 	} else if (!b->foreign && forgotten) {
 		(b->device ? devHeap : heap).free(b->offset);
 	}
 	b->owner = nullptr;
+	if (b->foreign)
+		reapOrphansLocked();
 	return restore;
 }
 
@@ -3010,6 +3015,32 @@ IOReturn RDNA4Compute::rtMapVram(const void *owner, uint64_t barPhys, uint64_t b
 	    (barPhys & (GpuVm::kPageBytes - 1)))
 		return kIOReturnBadArgument;
 	return mapMcLocked(owner, vramMc(barPhys - sv.bar0Phys), bytes, handle, gpu);
+}
+
+const char RDNA4Compute::kOrphanOwner = 0;
+
+bool RDNA4Compute::vramMappedByOthersLocked(uint64_t mc, uint64_t bytes, const void *except) const {
+	for (const RtBuffer &o : buffers)
+		if (o.owner && o.owner != except && o.owner != &kOrphanOwner && o.foreign && o.mc >= mc && o.mc < mc + bytes)
+			return true;
+	return false;
+}
+
+void RDNA4Compute::reapOrphansLocked() {
+	for (RtBuffer &o : buffers)
+		if (o.owner == &kOrphanOwner && !vramMappedByOthersLocked(o.mc, o.bytes, nullptr)) {
+			(o.device ? devHeap : heap).free(o.offset);
+			o.owner = nullptr;
+		}
+}
+
+uint64_t RDNA4Compute::rtHostFirstPhys(const void *owner, uint64_t handle) {
+	Locked g(rtLock);
+	const RtBuffer *b = bufferFor(owner, handle);
+	if (!b || !b->host || !b->hostImported || !b->hostMemory)
+		return 0;
+	IOByteCount length = 0;
+	return b->hostMemory->getPhysicalSegment(0, &length, kIOMemoryMapperNone);
 }
 
 IOReturn RDNA4Compute::rtMapClientVram(const void *owner, const void *client, uint64_t clientHandle, uint64_t &handle, uint64_t &gpu,
@@ -3229,6 +3260,9 @@ IOReturn RDNA4Compute::rtDispatch(const void *owner, const RDNA4Dispatch &d, uin
 	if (state != kIOReturnSuccess)
 		return state;
 	RtClient *c = vmClientFor(owner);
+	while (c && c->dispatching)                // one dispatch of a client at a time: its kernarg block, IB page and fence word are shared
+		if (!pauseUnlocked(*c, owner))
+			return kIOReturnAborted;
 	if (rtWedged && !(c && c->shared)) {
 		vmOpTrace("dispatch REFUSED: rtWedged", c ? c->vmid : 0, c ? c->pipe : 0, c ? c->queue : 0);
 		return kIOReturnNotResponding;
@@ -3344,15 +3378,36 @@ IOReturn RDNA4Compute::rtDispatch(const void *owner, const RDNA4Dispatch &d, uin
 	if (c)
 		vmOpTrace("dispatch entry", l.vmid, l.pipe, l.queueId);
 	waitAborted = false;
-	const uint64_t ringBefore = qseq ? sharedQ[c->sq].pm.wptr() : 0;
 	waitFaulted = false;
+	/* A client's job waits with rtLock let go (launch): its shared-ring bookkeeping is done once it is in the ring, before that. */
+	struct WaitCtx {
+		RtClient *c;
+		const void *owner;
+		uint64_t ringBefore;
+		uint32_t qseq;
+	} w { c, owner, qseq ? sharedQ[c->sq].pm.wptr() : 0, qseq };
+	if (c) {
+		l.afterKick = [](RDNA4Compute *self, void *p) {
+			auto &x = *static_cast<WaitCtx *>(p);
+			if (x.qseq && self->sharedQ[x.c->sq].pm.wptr() > x.ringBefore) {
+				/* The job is in the ring: its VMID is busy until the queue fence reaches qseq, and it holds ring space until then. */
+				self->vmPool.noteSubmit(x.c->vmid, x.c->sq, x.qseq);
+				self->sharedCommit(x.c->sq, x.qseq, static_cast<uint32_t>(self->sharedQ[x.c->sq].pm.wptr() - x.ringBefore));
+			}
+		};
+		l.waitValid = [](RDNA4Compute *self, void *p) {
+			const auto &x = *static_cast<WaitCtx *>(p);
+			return x.c->owner == x.owner && !self->powerSleeping;
+		};
+		l.waitCtx = &w;
+		c->dispatching = true;
+	}
 	const bool done = launch(l, "runtime", ns);
 	micros = ns / 1000;
-	if (qseq && sharedQ[c->sq].pm.wptr() > ringBefore) {
-		/* The job is in the ring: its VMID is busy until the queue fence reaches qseq, and it holds ring space until then. */
-		vmPool.noteSubmit(c->vmid, c->sq, qseq);
-		sharedCommit(c->sq, qseq, static_cast<uint32_t>(sharedQ[c->sq].pm.wptr() - ringBefore));
-	}
+	if (c && c->owner != owner)                /* closed while the dispatch waited: the slot is no longer this caller's */
+		return kIOReturnAborted;
+	if (c)
+		c->dispatching = false;
 	if (c)
 		vmOpTrace(done ? "dispatch done" : waitAborted ? "dispatch ABORTED (sleep requested)" : "dispatch TIMED OUT", l.vmid, l.pipe, l.queueId);
 	if (!done && waitAborted) {
@@ -3408,6 +3463,9 @@ IOReturn RDNA4Compute::rtSubmitIb(const void *owner, uint64_t ibVa, uint64_t dwo
 	RtClient *c = vmClientFor(owner);
 	if (!c)
 		return kIOReturnNoResources;
+	while (c->dispatching)                     // its dispatch waits with rtLock let go and owns the client's fence word until it ends
+		if (!pauseUnlocked(*c, owner))
+			return kIOReturnAborted;
 	if (rtWedged && !c->shared) {
 		vmOpTrace("submitib REFUSED: rtWedged", c->vmid, c->pipe, c->queue);
 		return kIOReturnNotResponding;
@@ -4618,6 +4676,19 @@ void RDNA4Compute::rtRelease(const void *owner) {
 	rdna4Step("rtRelease: rtLock taken");
 	checkPresentationTimeoutLocked();
 	RtClient *early = clientFor(owner);
+	// A dispatch of its may wait with rtLock let go (launch): its job runs on the card until it ends, so the client stays until then. One
+	// that outlasts its own timeout's reach is quarantined: its job may still write the client's memory.
+	for (uint32_t ms = 0; early && early->dispatching && ms < RDNA4_MAX_TIMEOUT_MS + 1000; ms++) {
+		IOLockUnlock(rtLock);
+		IOSleep(1);
+		IOLockLock(rtLock);
+		early = clientFor(owner);
+	}
+	if (early && early->dispatching) {
+		RLOG("client close: its dispatch is still waiting; the client is quarantined");
+		quarantineLocked(owner, *early);
+		return;
+	}
 	if (powerSleeping || (early && early->aborted)) {
 		// Hardware is off or has already been rebuilt. The resume cleanup owns
 		// the old allocations (and dropped the pending presents); never touch
@@ -4713,11 +4784,17 @@ void RDNA4Compute::rtRelease(const void *owner) {
 				releaseHost(b);
 			else
 				leakHost(b);
+		} else if (b.foreign) {
+			// only a mapping of VRAM that is not this client's: nothing of a heap to give back (offset 0 would be the heap's first block)
+		} else if (vramMappedByOthersLocked(b.mc, b.bytes, owner)) {
+			b.owner = &kOrphanOwner;   // another client still maps it: kept until that mapping goes
+			continue;
 		} else {
 			(b.device ? devHeap : heap).free(b.offset);
 		}
 		b.owner = nullptr;
 	}
+	reapOrphansLocked();
 	for (RtProgram &p : programs) {
 		if (p.owner == owner) {
 			heap.free(p.offset);
@@ -4932,6 +5009,8 @@ void RDNA4Compute::discardRuntimeLocked() {
 			continue;
 		if (b.host)
 			releaseHost(b);
+		else if (b.foreign)
+			;   // a mapping of VRAM that is not the buffer's own: no heap block (offset 0 is the heap's first)
 		else if (b.device)
 			devHeap.free(b.offset);
 		else
