@@ -2870,12 +2870,13 @@ enum { kMaxBufferIndex = 31, kTableBuffers = 31 };   // a stage's table holds bu
 // then per value between the stages {u32 name hash, u32 flags: bit 0 flat, bit 1 the point's coordinate}, then {"TXRD", u32 bit n: texture n
 // is used} (older translations have none: all used), and {"POSM", u32 attribute, u32 buffer} for a vertex shader whose position is that buffer's
 // float4x4 times that attribute.
-enum { kRgfxMagic = 0x58464752u, kHead = 8, kTxrd = 0x44525854u, kPosm = 0x4d534f50u };
+enum { kRgfxMagic = 0x58464752u, kHead = 8, kTxrd = 0x44525854u, kTxwr = 0x52575854u, kPosm = 0x4d534f50u };
 
 @interface RDNA4MTLRenderPipeline : NSObject <MTLRenderPipelineState>
 - (instancetype)initWithDevice:(RDNA4MTLDevice *)device descriptor:(MTLRenderPipelineDescriptor *)descriptor error:(NSError **)error;
 @property (readonly) const uint32_t *vs, *ps;   // the RGFX blobs
 @property (readonly) BOOL broken;                // a shader did not translate: draws with it are left out
+@property (readonly) const uint32_t *fragmentWrites;   // TXWR slot masks in the retained fragment blob, NULL when absent
 - (uint32_t)texturesOf:(int)stage;               // bit n: the stage's shader uses texture n (its blob's TXRD record)
 // its vertex shader's position is the float4x4 in vertex buffer `buffer` times attribute `attribute` (its blob's POSM record)
 - (BOOL)positionFrom:(uint32_t *)attribute matrix:(uint32_t *)buffer;
@@ -3023,7 +3024,7 @@ typedef struct { uint64_t src, dst, bytes; uint32_t pattern; } RDNA4Copy;   // G
 - (NSError *)upscale:(RDNA4MTLTexture *)src width:(uint32_t)sw height:(uint32_t)sh into:(RDNA4MTLTexture *)dst hdr:(BOOL)hdr;
 - (uint64_t)spareBuffer;             // what an unbound buffer slot points at: the zeroed spare buffer
 - (BOOL)drawnInFlight:(RDNA4MTLTexture *)t;   // a draw not yet waited for draws into it, a view of it or the texture it views
-- (void)drewDepth:(RDNA4MTLTexture *)t;      // (work queue) a draw wrote its depth: in flight as a draw's target is
+- (void)trackDrawWrite:(RDNA4MTLTexture *)t;      // (work queue) a draw wrote this texture: later consumers need the same barrier as for colour
 // On the card, before the next draw: a wait for the draws in flight, then the copies (none: the wait alone)
 - (NSError *)gpuBarrier:(const RDNA4Copy *)copies count:(uint32_t)count;
 - (NSError *)gpuBarrier:(const RDNA4Copy *)copies count:(uint32_t)count fresh:(BOOL)fresh;   // fresh: the caches invalidated before the copies
@@ -3587,6 +3588,8 @@ static BOOL integerFormat(MTLPixelFormat f)
 		const uint8_t *end = (const uint8_t *)h + _blob[k].length;
 		const BOOL txrd = (const uint8_t *)(rec + 2) <= end && rec[0] == kTxrd;
 		_textures[k] = txrd ? rec[1] : 0xffff;
+		if (k && txrd && (size_t)(end - (const uint8_t *)rec) >= (3 + kMaxTextures / 32) * sizeof(*rec) && rec[2] == kTxwr)
+			_fragmentWrites = rec + 3;
 		if (!k && txrd && (const uint8_t *)(rec + 5) <= end && rec[2] == kPosm && rec[3] < 16 && rec[4] < kTableBuffers)
 			_posm[0] = rec[3] + 1, _posm[1] = rec[4];
 	}
@@ -4648,6 +4651,22 @@ struct DrawStep { RDNA4Draw d; DrawReads reads; };
 				step->reads.push_back({ (uint32_t)st, (uint32_t)i, t });
 			}
 		}
+		// A fragment may store to an IOSurface through a texture argument even with every colour attachment masked off.
+		// Record only its writable slots. A read-only texture can also have ShaderWrite usage.
+		const uint32_t *fragmentWrites = _pipeline.fragmentWrites;
+		NSMutableArray<RDNA4MTLTexture *> *writtenSurfaces = nil;
+		for (unsigned word = 0; fragmentWrites && word < kMaxTextures / 32; word++) {
+			for (uint32_t bits = fragmentWrites[word]; bits; bits &= bits - 1) {
+				id tex = _textures[1][word * 32 + __builtin_ctz(bits)];
+				if (![tex isKindOfClass:[RDNA4MTLTexture class]])
+					continue;
+				RDNA4MTLTexture *t = tex;
+				if (t.onSurface && t.sampleable) {
+					[_commandBuffer writesTo:t];
+					[writtenSurfaces ?: (writtenSurfaces = [NSMutableArray array]) addObject:t];
+				}
+			}
+		}
 		if (indexBuffer) {
 			d.indexGpu = indexBuffer.gpuAddress + indexOffset;
 			d.indexBytes = indexType == MTLIndexTypeUInt32 ? 4 : 2;
@@ -4687,7 +4706,7 @@ struct DrawStep { RDNA4Draw d; DrawReads reads; };
 			}
 		__unsafe_unretained RDNA4MTLTexture *target = _targets[d.attachment];   // (the stand-in below kept by the device)
 		__unsafe_unretained RDNA4MTLDevice *device = (RDNA4MTLDevice *)self.device;
-		__unsafe_unretained RDNA4MTLTexture *depthTarget = _depth;   // (drewDepth: once the draw ran)
+		__unsafe_unretained RDNA4MTLTexture *depthTarget = _depth;   // (trackDrawWrite: once the draw ran)
 		// The other attachments it writes (Unity's deferred G-buffer: four), each a draw of its own after it into that attachment
 		// (RDNA4_MTLC_TABLE_ATTACHMENT picks the value the shader exports). ponytail: a draw a target instead of the colour block's MRTs.
 		NSMutableArray<NSNumber *> *more = nil;
@@ -4797,9 +4816,11 @@ struct DrawStep { RDNA4Draw d; DrawReads reads; };
 			for (size_t i = 0; i < step->reads.size(); i++) {
 				const DrawRead &r = step->reads[i];
 				RDNA4MTLTexture *t = r.texture;
-				if (t != target && [device drawnInFlight:t])
+				// A writable fragment binding must keep its real descriptor, even when it aliases the colour target.
+				const bool writesBinding = r.stage == 1 && fragmentWrites && (fragmentWrites[r.slot / 32] & (1u << (r.slot % 32)));
+				if ((t != target || writesBinding) && [device drawnInFlight:t])
 					barrier = YES;
-				if (t == target) {
+				if (t == target && !writesBinding) {
 					// Brought up to date before each such draw: Core Animation's draws read what the draws just before them drew, with or
 					// without a barrier (copied once a pass, its glass and Safari's toolbar showed the desktop under the windows, 2026-11-20).
 					// What was written since the last copy only, on the card: copied whole by the CPU (4K, 2000 in 5 s), it took WindowServer's
@@ -4840,8 +4861,15 @@ struct DrawStep { RDNA4Draw d; DrawReads reads; };
 				dd.layer = layers ? (uint32_t)l + 1 : 0;
 				RDNA4MTLTexture *into = layerTarget(dd.attachment, l, target);
 				why = into ? [device draw:&dd pipeline:pipeline target:into] : nil;
-				if (!why)
+				if (!why && into) {
 					[cb drewInto:into];
+					for (RDNA4MTLTexture *t in writtenSurfaces) {
+						[t wroteAll];
+						[t heldRows:0 to:(uint32_t)t.height width:(uint32_t)t.width];
+						[device trackDrawWrite:t];
+						[cb drewInto:t];
+					}
+				}
 				// the others: the same pixels (depth equal to what the first wrote, not written again; or, when it wrote none, the same test
 				// against the same depth: Quake II's view weapon, drawn without depth writes, was left out of its motion pass's colour; stencil
 				// tested, not written)
@@ -4858,7 +4886,7 @@ struct DrawStep { RDNA4Draw d; DrawReads reads; };
 				}
 			}
 			if (!why && dd.depthWrite)   // a draw sampling it next waits for it (a shadow map: drawn, then read in the same command buffer)
-				[device drewDepth:depthTarget];
+				[device trackDrawWrite:depthTarget];
 			statAdd(kStatDraws, 1);
 			statAdd(kStatDrawUs, nowUs() - t0);
 			return why;
@@ -6547,7 +6575,7 @@ static void abortStack(int sig)
 // By the root texture: a pass draws into a level's view (level:) or a view, the next draw samples the texture; by the object, that draw
 // missed the barrier and read texels not yet written: squares in every menu's glass blur, popping in and out (2026-11-22)
 - (BOOL)drawnInFlight:(RDNA4MTLTexture *)t { return [_drawnInFlight containsObject:t.root]; }
-- (void)drewDepth:(RDNA4MTLTexture *)t
+- (void)trackDrawWrite:(RDNA4MTLTexture *)t
 {
 	if (!t)
 		return;
