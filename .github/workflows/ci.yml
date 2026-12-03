@@ -27,7 +27,11 @@ jobs:
       # FFmpeg, and now and then hung there until the job's time ran out (2026-12-02/03)
       - name: Submodules (MacKernelSDK, Lilu, Mesa's headers for the Metal bundle)
         timeout-minutes: 10
-        run: git submodule update --init --depth 1 lib/MacKernelSDK lib/Lilu lib/Mesa
+        run: |
+          git submodule init lib/MacKernelSDK lib/Lilu lib/Mesa
+          # Mesa from its GitHub mirror, the same commit: freedesktop.org's GitLab did not serve the runner in 10 minutes (2026-12-03)
+          git config submodule.lib/Mesa.url https://github.com/mesa3d/mesa.git
+          git submodule update --depth 1 lib/MacKernelSDK lib/Lilu lib/Mesa
 
       - name: Toolchain
         run: |
