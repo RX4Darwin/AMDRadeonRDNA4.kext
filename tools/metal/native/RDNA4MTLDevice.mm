@@ -1061,7 +1061,7 @@ static char gCopyKey;
 
 - (RDNA4MTLTexture *)root
 {
-	RDNA4MTLTexture *t = self;
+	__unsafe_unretained RDNA4MTLTexture *t = self;   // (a view keeps its parent; no retain a step, from two threads)
 	while (t->_parent)
 		t = t->_parent;
 	return t;
@@ -3259,6 +3259,7 @@ static void heldIdle(RDNA4MTLDevice *device)
 @implementation RDNA4MTLRenderPipeline {
 	RDNA4MTLDevice *_device;
 	NSData *_blob[2];
+	const uint32_t *_words[2];   // their bytes (vs, ps): NSData's -bytes retains and autoreleases the data, a draw on two threads
 	uint32_t _cntl[16];
 	rdna4_buffer_t _codeBuffer;
 	uint32_t _blends[8][10], _attributeRecords[16][4];
@@ -3428,6 +3429,7 @@ static BOOL integerFormat(MTLPixelFormat f)
 			blob = [NSData dataWithBytes:stub length:sizeof stub];
 		}
 		_blob[k] = blob;
+		_words[k] = (const uint32_t *)blob.bytes;
 	}
 	const uint32_t *vs = (const uint32_t *)_blob[0].bytes, *ps = (const uint32_t *)_blob[1].bytes;
 	const uint32_t room[2] = { RDNA4_TRI_PS_OFFSET - 4 * RDNA4_TRI_SHADER_PAD, RDNA4_TRI_CODE_BYTES - RDNA4_TRI_PS_OFFSET - 4 * RDNA4_TRI_SHADER_PAD };
@@ -3499,8 +3501,8 @@ static BOOL integerFormat(MTLPixelFormat f)
 }
 
 - (BOOL)broken { return _broken; }
-- (const uint32_t *)vs { return (const uint32_t *)_blob[0].bytes; }
-- (const uint32_t *)ps { return (const uint32_t *)_blob[1].bytes; }
+- (const uint32_t *)vs { return _words[0]; }
+- (const uint32_t *)ps { return _words[1]; }
 - (const uint32_t *)inputCntl { return _cntl; }
 - (uint64_t)code { return _codeBuffer.gpu; }
 - (id<MTLDevice>)device { return _device; }
@@ -3720,9 +3722,9 @@ struct DispatchStep { uint8_t args[8 * kMaxBufferIndex + 32]; uint32_t argsLengt
 - (void)record:(RDNA4Op)op;       // runs once the draws before it have finished
 // set*Bytes data: copied into a 256 KiB chunk of the command buffer's (256-byte aligned), so that thousands of them are not a buffer each
 // (WindowServer ran the kext's runtime out of buffers); returns the chunk, the data at *offset in it
-- (id<MTLBuffer>)stage:(const void *)bytes length:(NSUInteger)length offset:(NSUInteger *)offset;
+- (void)stage:(const void *)bytes length:(NSUInteger)length into:(id<MTLBuffer> __unsafe_unretained *)buffer offset:(NSUInteger *)offset;
 - (void)recordDraw:(RDNA4Op)op;   // a draw: submitted behind the draws before it, not waited for
-- (void)hold:(id)object;          // `object` kept until the command buffer is gone (a draw's buffers and textures)
+- (void)hold:(__unsafe_unretained id)object;        // `object` kept until the command buffer is gone (a draw's buffers and textures)
 // Shadowed textures over buffers made current now, once a command buffer (a window's many draws: one copy): Core Animation unmaps that
 // memory once the frame is committed (the GPU's wired pages stay; a CPU copy read from the unmapped range afterwards crashed WindowServer,
 // 2026-11-20). Returns those over IOSurfaces, to be made current when the step runs, as before: the surface is retained, and refreshed at
@@ -3796,7 +3798,7 @@ struct DispatchStep { uint8_t args[8 * kMaxBufferIndex + 32]; uint32_t argsLengt
 	_pipeline = (RDNA4MTLComputePipeline *)state;
 }
 
-- (void)setBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index
+- (void)setBuffer:(__unsafe_unretained id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index
 {
 	if (index >= kMaxBufferIndex)
 		return;
@@ -3821,7 +3823,8 @@ struct DispatchStep { uint8_t args[8 * kMaxBufferIndex + 32]; uint32_t argsLengt
 - (void)setBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index
 {
 	NSUInteger at = 0;
-	id<MTLBuffer> chunk = [_commandBuffer stage:bytes length:length offset:&at];
+	__unsafe_unretained id<MTLBuffer> chunk = nil;   // (kept by the command buffer)
+	[_commandBuffer stage:bytes length:length into:&chunk offset:&at];
 	[self setBuffer:chunk offset:at atIndex:index];
 }
 
@@ -4225,8 +4228,8 @@ struct DrawStep { RDNA4Draw d; DrawReads reads; };
 	_depthState = [(id)state isKindOfClass:[RDNA4MTLDepthStencilState class]] ? (RDNA4MTLDepthStencilState *)state : nil;
 }
 
-- (void)setVertexTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i { if (i < kMaxTextures) { _textures[0][i] = t; [_commandBuffer hold:t]; } }
-- (void)setFragmentTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i { if (i < kMaxTextures) { _textures[1][i] = t; [_commandBuffer hold:t]; } }
+- (void)setVertexTexture:(__unsafe_unretained id<MTLTexture>)t atIndex:(NSUInteger)i { if (i < kMaxTextures) { _textures[0][i] = t; [_commandBuffer hold:t]; } }
+- (void)setFragmentTexture:(__unsafe_unretained id<MTLTexture>)t atIndex:(NSUInteger)i { if (i < kMaxTextures) { _textures[1][i] = t; [_commandBuffer hold:t]; } }
 - (void)setVertexSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i { if (i < kStageTextures) _samplers[0][i] = s; }
 - (void)setFragmentSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i { if (i < kStageTextures) _samplers[1][i] = s; }
 // several at once (MetalQuake's status bar: answered as missing, its textures were never bound, 2026-11-21)
@@ -4303,7 +4306,9 @@ struct DrawStep { RDNA4Draw d; DrawReads reads; };
 	_pipeline = (RDNA4MTLRenderPipeline *)state;
 }
 
-- (void)bind:(unsigned)stage buffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset index:(NSUInteger)index
+// (parameters unretained, as the setters': the caller owns them for the call, and ARC's retain and release of each, around hold:, were a
+// tenth of recording a draw: the staging chunk's count bounced between threads, OpenMW 2026-12-03)
+- (void)bind:(unsigned)stage buffer:(__unsafe_unretained id<MTLBuffer>)buffer offset:(NSUInteger)offset index:(NSUInteger)index
 {
 	if (index >= kTableBuffers) {
 		RLOG(@"RDNA4MTL: buffer index %lu: only 0-%d so far", (unsigned long)index, kTableBuffers - 1);
@@ -4378,14 +4383,16 @@ struct DrawStep { RDNA4Draw d; DrawReads reads; };
 - (void)setVertexBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index
 {
 	NSUInteger at = 0;
-	id<MTLBuffer> chunk = [_commandBuffer stage:bytes length:length offset:&at];
+	__unsafe_unretained id<MTLBuffer> chunk = nil;   // (kept by the command buffer)
+	[_commandBuffer stage:bytes length:length into:&chunk offset:&at];
 	[self bind:0 buffer:chunk offset:at index:index];
 }
 
 - (void)setFragmentBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index
 {
 	NSUInteger at = 0;
-	id<MTLBuffer> chunk = [_commandBuffer stage:bytes length:length offset:&at];
+	__unsafe_unretained id<MTLBuffer> chunk = nil;   // (kept by the command buffer)
+	[_commandBuffer stage:bytes length:length into:&chunk offset:&at];
 	[self bind:1 buffer:chunk offset:at index:index];
 }
 
@@ -5122,6 +5129,7 @@ static void eventWait(id event, uint64_t value)
 	os_unfair_lock _holdsLock;   // (encoders of it on several threads)
 	__unsafe_unretained id _holdRecent[64];   // (hold:) what it took last, by pointer: set once taken, so a match is in _holds
 	id<MTLBuffer> _chunk;   // set*Bytes data (stage:)
+	uint8_t *_chunkCpu;     // its contents (-contents retains and autoreleases the buffer: a set*Bytes call each)
 	NSUInteger _chunkUsed;
 	_Atomic MTLCommandBufferStatus _status;
 	uint64_t _createdUs, _committedUs;   // (the stats)
@@ -5143,7 +5151,7 @@ static void eventWait(id event, uint64_t value)
 // What a draw recorded into it uses, kept as long as its recorded steps are (all its life): once each, by pointer. Each draw kept the
 // buffers and textures it bound in arrays of its own, 92000 draws a second in OpenMW: half its render thread's time in our encoder,
 // most of that those arrays (2026-12-02).
-- (void)hold:(id)object
+- (void)hold:(__unsafe_unretained id)object
 {
 	if (!object)
 		return;
@@ -5227,7 +5235,7 @@ static void eventWait(id event, uint64_t value)
 - (uint64_t)globalTraceObjectID { return (uint64_t)(uintptr_t)self; }
 - (void)record:(RDNA4Op)op { [_ops addObject:op]; }
 
-- (id<MTLBuffer>)stage:(const void *)bytes length:(NSUInteger)length offset:(NSUInteger *)offset
+- (void)stage:(const void *)bytes length:(NSUInteger)length into:(id<MTLBuffer> __unsafe_unretained *)buffer offset:(NSUInteger *)offset
 {
 	// A command buffer's first chunk small (a slab piece, no kext call), the next ones large; neither zeroed: what it hands out it writes.
 	// Each command buffer zeroed a new 256 KiB chunk: OpenMW makes about 4000 a second, 1 GB/s of memset on its render thread (2026-12-02).
@@ -5236,23 +5244,28 @@ static void eventWait(id event, uint64_t value)
 	// crashed in this memcpy, 2026-11-22)
 	if (length > kAlone) {
 		*offset = 0;
-		return bytes ? [self.device newBufferWithBytes:bytes length:length options:MTLResourceStorageModeShared]
-		             : [self.device newBufferWithLength:length options:MTLResourceStorageModeShared];
+		id<MTLBuffer> alone = bytes ? [self.device newBufferWithBytes:bytes length:length options:MTLResourceStorageModeShared]
+		                            : [self.device newBufferWithLength:length options:MTLResourceStorageModeShared];
+		[self hold:alone];
+		*buffer = alone;
+		return;
 	}
 	if (!_chunk || _chunkUsed + length > _chunk.length) {
 		const NSUInteger size = !_chunk && length <= kFirstChunk ? kFirstChunk : kChunk;
 		_chunk = [[RDNA4MTLBuffer alloc] initWithDevice:(RDNA4MTLDevice *)self.device length:size options:MTLResourceStorageModeShared zeroed:NO];
+		_chunkCpu = (uint8_t *)_chunk.contents;
 		_chunkUsed = 0;
 	}
 	*offset = _chunkUsed;
-	if (!_chunk.contents)
-		return nil;   // (no memory for it: the draw reads the spare buffer)
+	*buffer = nil;
+	if (!_chunkCpu)
+		return;   // (no memory for it: the draw reads the spare buffer)
 	if (length && bytes)
-		memcpy((uint8_t *)_chunk.contents + _chunkUsed, bytes, length);
+		memcpy(_chunkCpu + _chunkUsed, bytes, length);
 	else if (length)
-		memset((uint8_t *)_chunk.contents + _chunkUsed, 0, length);
+		memset(_chunkCpu + _chunkUsed, 0, length);
 	_chunkUsed += (length + 255) & ~(NSUInteger)255;
-	return _chunk;
+	*buffer = _chunk;
 }
 - (void)drewInto:(RDNA4MTLTexture *)target
 {
