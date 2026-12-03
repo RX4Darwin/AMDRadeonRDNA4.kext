@@ -41,6 +41,7 @@ enum Source : uint8_t {
 	SourceEst    = 4,   // established timing -> DMT table
 	SourceBoot   = 5,   // read back from the OTG the GOP programmed
 	SourceDisplayId = 6,   // detailed timing in a DisplayID extension (Edid::displayIdTimings)
+	SourceScaled = 7,      // no timing of the monitor's: a frame macOS draws in, scaled down to the head's largest mode when presented
 };
 
 // Short lowercase tag ("dtd", "cta-dtd", "vic", "std", "est", "boot", "displayid").
@@ -75,6 +76,11 @@ size_t build(const uint8_t *edid, size_t len, const Limits &lim, Mode *out, size
 // pixel clock within 0.5%), or -1.
 int match(const Mode *modes, size_t n, const Edid::DetailedTiming &t);
 
+// A firmware scaler can send a larger raster than the surface the OS draws.
+// Identify the console by its drawable size and the running refresh.
+int stretchedConsole(const Mode *modes, size_t count, uint32_t width, uint32_t height,
+                     const Edid::DetailedTiming &wire);
+
 // Insert a timing (e.g. the timing read back from the GOP-programmed OTG)
 // if no match exists; returns its index, or -1 if `t` is unusable. A new
 // timing is appended with the next free ID so the EDID modes keep theirs;
@@ -90,6 +96,20 @@ uint32_t refresh1616(const Edid::DetailedTiming &t);
 // The sanity rules every table entry passes: progressive, even width,
 // non-zero sync pulses, a raster OtgTiming::compute accepts, 1-1000 Hz.
 bool usable(const Edid::DetailedTiming &t);
+
+// macOS's HiDPI "looks like 2048x1152" to "3360x1890" on a 3840x2160 head: frames of these fractions of twice its width and height.
+constexpr uint32_t ScaledSteps[][2] = { {8, 15}, {3, 5}, {2, 3}, {47, 60}, {5, 6}, {7, 8} };
+constexpr size_t MaxScaled = sizeof(ScaledSteps) / sizeof(ScaledSteps[0]);
+constexpr size_t MaxScaledAll = 2 * MaxScaled;   // with `fast`, the sizes on the base size's top-refresh mode too
+constexpr uint32_t ScaledIdBase = 1000;   // above any table's IDs
+
+// The largest mode of a table, of its size the one nearest 60 Hz: what a scaled frame is scaled down to. nullptr unless it is 3840 to
+// 4096 wide (a larger head's frames would wire too much host memory).
+const Mode *scaleBase(const Mode *modes, size_t n);
+const Mode *scaleBaseAt(const Mode *modes, size_t n, uint32_t refreshMilliHz);   // the base size's mode of that refresh, or nullptr
+
+// One entry per step for scaleBase's mode: its blanking and refresh, the frame's size. Returns how many (0 without a base).
+size_t buildScaled(const Mode *modes, size_t n, Mode *out, size_t cap, bool fast = false);
 
 } // namespace Modes
 

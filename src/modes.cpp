@@ -106,6 +106,7 @@ const char *sourceName(uint8_t source) {
 	case SourceEst:    return "est";
 	case SourceBoot:   return "boot";
 	case SourceDisplayId: return "displayid";
+	case SourceScaled: return "scaled";
 	default:           return "?";
 	}
 }
@@ -265,6 +266,27 @@ int match(const Mode *modes, size_t n, const Edid::DetailedTiming &t) {
 	return best;
 }
 
+int stretchedConsole(const Mode *modes, size_t count, uint32_t width, uint32_t height,
+                     const Edid::DetailedTiming &wire) {
+	if (!width || !height || width > wire.hActive || height > wire.vActive ||
+	    (width == wire.hActive && height == wire.vActive))
+		return -1;
+	const uint32_t rate = wire.refreshMilliHz();
+	uint32_t nearest = 501;
+	int found = -1;
+	for (size_t i = 0; i < count; ++i) {
+		const Mode &m = modes[i];
+		if (m.t.hActive != width || m.t.vActive != height)
+			continue;
+		const uint32_t delta = m.refreshMilliHz > rate ? m.refreshMilliHz - rate : rate - m.refreshMilliHz;
+		if (delta < nearest) {
+			nearest = delta;
+			found = static_cast<int>(i);
+		}
+	}
+	return found;
+}
+
 int ensure(Mode *modes, size_t &n, size_t cap, const Edid::DetailedTiming &t, uint8_t source) {
 	if (!modes || !cap || !usable(t))
 		return -1;
@@ -305,6 +327,55 @@ int ensure(Mode *modes, size_t &n, size_t cap, const Edid::DetailedTiming &t, ui
 	m.native = false;
 	m.source = source;
 	return static_cast<int>(slot);
+}
+
+const Mode *scaleBase(const Mode *modes, size_t n) {
+	const auto off60 = [](const Mode &m) {
+		return m.refreshMilliHz > 60000 ? m.refreshMilliHz - 60000 : 60000 - m.refreshMilliHz;
+	};
+	const Mode *best = nullptr;
+	for (size_t i = 0; i < n; i++) {
+		const Mode &m = modes[i];
+		const uint64_t area = static_cast<uint64_t>(m.t.hActive) * m.t.vActive;
+		const uint64_t bestArea = best ? static_cast<uint64_t>(best->t.hActive) * best->t.vActive : 0;
+		if (area > bestArea ||
+		    (best && m.t.hActive == best->t.hActive && m.t.vActive == best->t.vActive && off60(m) < off60(*best)))
+			best = &m;
+	}
+	return best && best->t.hActive >= 3840 && best->t.hActive <= 4096 ? best : nullptr;
+}
+
+const Mode *scaleBaseAt(const Mode *modes, size_t n, uint32_t refreshMilliHz) {
+	const Mode *base = scaleBase(modes, n);
+	for (size_t i = 0; base && i < n; i++)
+		if (modes[i].t.hActive == base->t.hActive && modes[i].t.vActive == base->t.vActive && modes[i].refreshMilliHz == refreshMilliHz)
+			return &modes[i];
+	return nullptr;
+}
+
+// The sizes on the base (nearest 60 Hz), and with `fast` again on the base size's top-refresh mode (3840x2160@144 over DSC on the
+// rig's Samsung: "looks like 2560x1440" at 144 Hz), each frame at its base's refresh.
+size_t buildScaled(const Mode *modes, size_t n, Mode *out, size_t cap, bool fast) {
+	const Mode *base = scaleBase(modes, n), *top = base;
+	for (size_t i = 0; fast && base && i < n; i++)
+		if (modes[i].t.hActive == base->t.hActive && modes[i].t.vActive == base->t.vActive && modes[i].refreshMilliHz > top->refreshMilliHz)
+			top = &modes[i];
+	const Mode *const first = base;
+	const size_t frames = top != first ? 2 * MaxScaled : MaxScaled;
+	size_t count = 0;
+	for (size_t k = 0; first && k < frames && count < cap; k++) {
+		const size_t i = k % MaxScaled;
+		base = k < MaxScaled ? first : top;
+		Mode m = *base;
+		m.id = ScaledIdBase + static_cast<uint32_t>(k);
+		m.t.hActive = static_cast<uint16_t>((2u * base->t.hActive * ScaledSteps[i][0] / ScaledSteps[i][1]) & ~1u);
+		m.t.vActive = static_cast<uint16_t>(2u * base->t.vActive * ScaledSteps[i][0] / ScaledSteps[i][1]);
+		m.t.pixelClockKHz = static_cast<uint32_t>(static_cast<uint64_t>(m.t.hTotal()) * m.t.vTotal() * base->refreshMilliHz / 1000000);
+		m.native = false;
+		m.source = SourceScaled;
+		out[count++] = m;
+	}
+	return count;
 }
 
 } // namespace Modes

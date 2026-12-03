@@ -395,6 +395,7 @@ void RDNA4Device::dmubCursorTest() {
 // NDRV hardware cursor (W14, W21)
 // ---------------------------------------------------------------------------
 
+#include "drr.hpp"
 #include "device.hpp"
 #include "klog.hpp"
 #include "ndrv.hpp"
@@ -932,7 +933,9 @@ void RDNA4Device::cursorDsclDecide() {
 	const bool asked = PE_parse_boot_argn("rdna4-cursordscl", &want, sizeof(want)) && want == 1;
 	const uint32_t mode = regReadDmu(2, kDsclSclMode + dpp) & 7;
 	const uint32_t recout = regReadDmu(2, kDsclRecoutSize + dpp), mpc = regReadDmu(2, kDsclMpcSize + dpp);
-	const uint32_t w = fbWidth, h = fbHeight, size = w | (h << 16);
+	const auto *large = activeDpMode();
+	const uint32_t w = large ? large->t.hActive : fbWidth, h = large ? large->t.vActive : fbHeight;
+	const uint32_t size = w | (h << 16);
 	const bool bypass = mode == 6, wrong = recout != size || mpc != size;
 	const char *kase;
 	if (bypass)
@@ -1646,6 +1649,11 @@ IOReturn RDNA4Device::drawHardwareCursor(int32_t x, int32_t y, uint32_t visible)
 		changed = true;
 	}
 	cursorMpcLock(false);   // program_cursor_position: unlock; the update latches at the next VUPDATE
+	// Variable refresh: the move ends the stretched blank, so the pointer is not held to the slowest rate on a still
+	// desktop (dc_stream_set_cursor_position with DRR_TRIGGER_ON_FLIP_AND_CURSOR).
+	ModeSet::Step trigger;
+	if (Drr::trigger(static_cast<uint8_t>(cursorIndex()), trigger))
+		regWriteDmu(trigger.seg, trigger.dword, trigger.value);
 	cursorDrawCalls++;
 	if (changed && cursorVisChanges < 6) {
 		cursorVisChanges++;

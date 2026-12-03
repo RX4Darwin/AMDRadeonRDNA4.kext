@@ -19,9 +19,11 @@
 #include "probe_kernel.h"
 #include "sdma.hpp"
 #include "smu_metrics.h"
+#include "smu_overdrive.h"
 #include "vadd_codeobj.h"
 
 #include <kern/clock.h>
+#include <sys/sysctl.h>
 
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
@@ -304,6 +306,12 @@ bool RDNA4Compute::survey() {
 		sv.bar0Size = bar0->getLength();
 		if (env.scanoutPhys >= sv.bar0Phys && env.scanoutPhys < sv.bar0Phys + sv.bar0Size)
 			sv.scanoutOffset = env.scanoutPhys - sv.bar0Phys;
+	} else {
+		// A VRAM BAR above 1 GiB (Resizable BAR on, OpenCore's ResizeAppleGpuBars -1): macOS takes its upper half for a 16-byte BAR
+		// of its own and writes an address there (0x0000000c b0000000 on the RX 9070 XT, 2026-11-24), so no desktop either
+		CLOG("memory: BAR0 (VRAM) has no address from macOS (its registers read 0x%08x 0x%08x): macOS drops a VRAM BAR above "
+		     "1 GiB (Resizable BAR). Set OpenCore's Booter -> Quirks -> ResizeAppleGpuBars to 10",
+		     env.pci->configRead32(kIOPCIConfigBaseAddress0), env.pci->configRead32(kIOPCIConfigBaseAddress1));
 	}
 	if (IODeviceMemory *bar2 = env.pci->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress2))
 		sv.bar2Size = bar2->getLength();
@@ -484,7 +492,21 @@ void RDNA4Compute::choosePool() {
 
 // ---------------------------------------------------------------------------
 
+static bool gBringupEnded;
+
+bool RDNA4Compute::bringupEnded() {
+	return __atomic_load_n(&gBringupEnded, __ATOMIC_ACQUIRE);
+}
+
 uint32_t RDNA4Compute::start(const Env &e, uint32_t stage) {
+	// every way out of here without a bring-up thread: nobody needs to wait for a runtime
+	struct NoThread {
+		bool started { false };
+		~NoThread() {
+			if (!started)
+				__atomic_store_n(&gBringupEnded, true, __ATOMIC_RELEASE);
+		}
+	} noThread;
 	env = e;
 	uint32_t hang = 0;
 	hangRecoveryEnabled = PE_parse_boot_argn("rdna4-hang", &hang, sizeof(hang)) && hang != 0;
@@ -501,6 +523,8 @@ uint32_t RDNA4Compute::start(const Env &e, uint32_t stage) {
 		rtLock = IOLockAlloc();
 	if (!smuLock)
 		smuLock = IOLockAlloc();
+	if (!smuTableLock)
+		smuTableLock = IOLockAlloc();
 	if (!gcLock)
 		gcLock = IOLockAlloc();
         if (!resultLock)
@@ -537,6 +561,7 @@ uint32_t RDNA4Compute::start(const Env &e, uint32_t stage) {
 		target = stage;
 		thread_t th = nullptr;
 		if (kernel_thread_start(threadMain, this, &th) == KERN_SUCCESS) {
+			noThread.started = true;
 			thread_deallocate(th);
 			CLOG("stages 2..%u continue on the bring-up thread", stage);
 		} else {
@@ -555,6 +580,8 @@ uint32_t RDNA4Compute::start(const Env &e, uint32_t stage) {
 // (sync, safeToSync) moved on Tahoe — calling them with an older SDK's
 // layout panics (seen in the VM through Lilu's NVStorage::sync).
 void RDNA4Compute::trail(const char *step) {
+	if (trailQuiet)
+		return;
 	IORegistryEntry *nvram = IORegistryEntry::fromPath("/options", gIODTPlane);
 	if (!nvram)
 		return;
@@ -613,6 +640,7 @@ void RDNA4Compute::threadMain(void *arg, wait_result_t) {
 		IOSleep(100);
 
 	static_cast<RDNA4Compute *>(arg)->runStages();
+	__atomic_store_n(&gBringupEnded, true, __ATOMIC_RELEASE);
 	thread_terminate(current_thread());
 }
 
@@ -747,7 +775,7 @@ void RDNA4Compute::runStages() {
 	bool hung = logPreviousTrail(prev, sizeof(prev));
 	uint32_t done = StageSurvey;
 	char note[96];
-	static const char *const kFeatures[] = { "gfx", "ih", "vm", "flip", "pm", "vmidtest" };
+	static const char *const kFeatures[] = { "gfx", "ih", "vm", "flip", "pm", "vmidtest", "vcn" };
 	for (size_t i = 0; hung && i < sizeof(kFeatures) / sizeof(kFeatures[0]); i++) {
 		const size_t n = strlen(kFeatures[i]);
 		if (!strncmp(prev, kFeatures[i], n) && prev[n] == ':') {
@@ -882,6 +910,11 @@ void RDNA4Compute::runStages() {
 		if (!bringupStepAllowed("gfxcap")) return;
 		gfxCapApply(capMHz);
 	}
+	uint32_t vcnOn = 0;
+	if (done >= StageGfx && Trial::bootArg("rdna4-vcn", vcnOn) && vcnOn && featureAllowed("vcn")) {
+		if (!bringupStepAllowed("vcn")) return;
+		stageVcn();
+	}
 	env.owner->setProperty("Compute,Stage", static_cast<uint64_t>(done), 32);
 	CLOG("bring-up finished at stage %u", done);
 	// The runtime and what it starts leave their own "<feature>: ..." steps
@@ -928,6 +961,7 @@ void RDNA4Compute::runStages() {
 	if (done >= StageGfx && featureAllowed("pm") && (requestedGfxOff() || gfxOffHook())) {
 		if (!bringupStepAllowed("gfxoff")) return;
 		gfxOffProbe();
+		gfxOffArm();
 	}
 	snprintf(note, sizeof(note), "finished at stage %u%s%s%s", done,
 	         !gfxAsked ? "" : drew ? ", gfx draw right" : gfxOk ? ", gfx ring up" : ", gfx ring off",
@@ -998,28 +1032,64 @@ void RDNA4Compute::pspFlush(void *ctx) {
 	static_cast<RDNA4Compute *>(ctx)->flushHdp();
 }
 
+// The SMU's answer register, polled for up to `ms` milliseconds: 0 while it has not answered.
+uint32_t RDNA4Compute::smuPoll(uint32_t ms) {
+	for (uint32_t waited = 0;; waited++) {
+		const uint32_t resp = rd(IpDiscovery::HwMp1, SmuResp);
+		if (resp != 0 && resp != kBad)
+			return resp;
+		if (waited >= ms)
+			return 0;
+		IOSleep(1);
+	}
+}
+
 uint32_t RDNA4Compute::smuSend(uint32_t msg, uint32_t param, uint32_t &ret, uint32_t timeoutMs) {
 	if (smuLock)
 		IOLockLock(smuLock);           // one message in the mailbox at a time (W27 gcWake can run on any thread)
+	// A message given up on earlier may still be in the SMU's hands: writing the next one over it loses one of
+	// the two (seen: AllowGfxOff timed out during a display mode switch, the DisallowGfxOff after it never
+	// answered and the GFXOFF wake failed). amdgpu waits for the previous answer first, for up to 2 s.
+	if (smuPendingMsg) {
+		const uint32_t late = smuPoll(kSmuBusyMs);
+		uint64_t ns = 0;
+		absolutetime_to_nanoseconds(mach_absolute_time() - smuPendingAt, &ns);
+		if (!late) {
+			CLOG("smu: message 0x%x still unanswered after %llu ms: 0x%x not sent", smuPendingMsg, ns / 1000000, msg);
+			if (smuLock)
+				IOLockUnlock(smuLock);
+			ret = 0;
+			return 0;
+		}
+		CLOG("smu: message 0x%x answered 0x%02x after %llu ms", smuPendingMsg, late, ns / 1000000);
+		smuPendingMsg = 0;
+	}
 	wr(IpDiscovery::HwMp1, SmuResp, 0);
 	wr(IpDiscovery::HwMp1, SmuArg, param);
 	wr(IpDiscovery::HwMp1, SmuMsg, msg);
-	uint32_t resp = 0;
-	for (uint32_t ms = 0; ms <= timeoutMs; ms++) {
-		resp = rd(IpDiscovery::HwMp1, SmuResp);
-		if (resp != 0 && resp != kBad)
-			break;
-		IOSleep(1);
-	}
+	const uint32_t resp = smuPoll(timeoutMs);
+	if (!resp)
+		smuPendingMsg = msg, smuPendingAt = mach_absolute_time();
 	ret = rd(IpDiscovery::HwMp1, SmuArg);
 	if (smuLock)
 		IOLockUnlock(smuLock);
-	return resp == kBad ? 0 : resp;
+	return resp;
+}
+
+namespace {
+// The SMU driver table held for one transfer and the reads of it (smuTableLock): the sensor reads and fan control share it
+struct TableHold {
+	IOLock *lock;
+	explicit TableHold(IOLock *l) : lock(l) { if (lock) IOLockLock(lock); }
+	~TableHold() { if (lock) IOLockUnlock(lock); }
+};
+RDNA4Compute *gFanCompute;   // debug.rdna4_fan's (set once the OverDrive table was read)
 }
 
 bool RDNA4Compute::readSensors(RDNA4Sensors &out) {
 	if (!poolCpu || kSmuTableOffset + 0x1000 > pool.size)
 		return false;
+	TableHold hold(smuTableLock);
 	uint32_t ret = 0;
 	// TABLE_SMU_METRICS is table 5 in smu14_driver_if_v14_0.h. Table 0 is
 	// PPTABLE and is not the telemetry transfer requested by this reader.
@@ -1059,6 +1129,7 @@ bool RDNA4Compute::readSensors(RDNA4Sensors &out) {
 bool RDNA4Compute::readSensorsEx(RDNA4SensorsEx &out) {
 	if (!poolCpu || kSmuTableOffset + 0x1000 > pool.size)
 		return false;
+	TableHold hold(smuTableLock);
 	uint8_t *table = poolCpu + kSmuTableOffset;
 	constexpr uint32_t kPoison = 0xFFFFFFFFu;
 	*reinterpret_cast<volatile uint32_t *>(table + RDNA4_SMU_METRICS_COUNTER) = kPoison;
@@ -1138,7 +1209,7 @@ uint32_t RDNA4Compute::requestedGfxPm() {
 // rdna4-gfxcap=0 (soft max back to automatic) or a cold power cycle.
 bool RDNA4Compute::requestedGfxCap(uint32_t &mhz) {
 	uint32_t v = 0;
-	if (!PE_parse_boot_argn("rdna4-gfxcap", &v, sizeof(v)))
+	if (!Trial::option("rdna4-gfxcap", v))
 		return false;
 	mhz = v;
 	return true;
@@ -1244,13 +1315,16 @@ void RDNA4Compute::gfxOffPreflight(bool attach) {
 	for (int attempt = 0; attempt < 2 && resp != kSmuRespOk; attempt++)
 		resp = smuSend(kSmuMsgDisallowGfxOff, 0, ret, 100);
 	if (resp == kSmuRespOk) {
-		gfxOffFlagSet(false);
-		CLOG("gfxoff: DisallowGfxOff -> 0x%02x; flag cleared", resp);
+		// The flag is left set: written here (attach, before NVRAM is published) the forced sync never returned and the
+		// bring-up never ran (card, 2026-11-25). A set flag costs the next boot one DisallowGfxOff; the Allow writes it again.
+		CLOG("gfxoff: DisallowGfxOff -> 0x%02x (the flag is left as it is)", resp);
 		return;
 	}
-	gcState = kGcHold;
-	CLOG("gfxoff: the SMU did not answer DisallowGfxOff (0x%02x): every GC register and doorbell access is "
-	     "dropped for the rest of this boot and the bring-up is skipped", resp);
+	// No answer: on the card (warm restart, 2026-11-25) the SMU answers neither at attach nor at the bring-up start, only once
+	// stage 3 has set it up, and stage 3 sends DisallowGfxOff on every boot. Holding GC here skipped the whole bring-up after
+	// every GFXOFF boot, so it goes on; an SMU that does not answer has most likely been reset with the rest of the GPU.
+	CLOG("gfxoff: the SMU did not answer DisallowGfxOff %s (0x%02x): going on (stage 3 sends it once the SMU runs)",
+	     attach ? "at attach" : "at the bring-up start", resp);
 }
 
 // ---------------------------------------------------------------------------
@@ -1283,11 +1357,12 @@ void RDNA4Compute::gfxOffPreflight(bool attach) {
 //     after the state change see it and wait on gcLock; accessors that were already
 //     inside are waited for. If anything is still inside after the bound, Allow is
 //     not sent.
-//   - The wake is sticky: once any GC access happens, GFXOFF stays disallowed until
-//     the next boot (or the next bring-up after sleep, which begins with gcWake()).
-//     So GFXOFF only ever covers the idle window between the end of bring-up and
-//     the first GC access; the rdna4-run info/sensors path is SMU-only and does not
-//     end it, the selftest, bench, IH stop, quiesce, flip-with-GC and dispatch do.
+//   - Without re-arming the wake is sticky: once any GC access happens, GFXOFF stays
+//     disallowed until the next boot (or the next bring-up after sleep, which begins
+//     with gcWake()). With rdna4-gfxoff=1 since 2026-11-25 it is re-armed: gfxOffTick
+//     allows it again after 100 ms without a GC access, and gfxOffAfterWake rebuilds
+//     what the power-down lost (registers, every compute queue, the gfx ring); every
+//     packet writer wakes GFX before it writes (gcEnsureAwake).
 //   - smuSend is serialized with smuLock so that a wake from any thread cannot
 //     interleave with another SMU message.
 // Not covered on purpose: interrupt context (nothing there touches GC; IH uses
@@ -1313,8 +1388,10 @@ RDNA4Compute::GcAccess::GcAccess(const RDNA4Compute &comp, uint32_t what) : c(co
 }
 
 RDNA4Compute::GcAccess::~GcAccess() {
-	if (counted)
+	if (counted) {
+		c.gcLastUse = mach_absolute_time();
 		OSDecrementAtomic(&c.gcBusy);
+	}
 }
 
 void RDNA4Compute::gcWake(uint32_t what) const {
@@ -1330,19 +1407,30 @@ void RDNA4Compute::gcWake(uint32_t what) const {
 	if (gcState == kGcOff || gcState == kGcAllowing) {
 		uint32_t ret = 0, resp = 0;
 		for (int attempt = 0; attempt < 2 && resp != kSmuRespOk; attempt++)
-			resp = self->smuSend(kSmuMsgDisallowGfxOff, 0, ret, 100);
+			resp = self->smuSend(kSmuMsgDisallowGfxOff, 0, ret, kSmuBusyMs);   // amdgpu's 2 s: a busy SMU is no failure
 		const char *who = what == 0xffffffffu ? "the start of a bring-up" : what == 0xfffffffeu ? "the shutdown quiesce" : what == 0xfffffff0u ? "a dispatch/queue test (before it emitted)" :
 		                  (what >> 24) == 0xdb ? "a doorbell write, dword" : "a GC register access, seg<<16|dword";
 		if (resp == kSmuRespOk) {
-			CLOG("gfxoff: GFXOFF ended by %s 0x%x (thread %p): DisallowGfxOff -> 0x%02x; GFXOFF stays "
-			     "disallowed until the next boot", who, what & 0xffffff, current_thread(), resp);
+			const uint32_t n = ++gfxOffWakes;
+			gfxOffLastWake = mach_absolute_time();
+			gfxOffBy[what == 0xfffffff1u ? 0 : what == 0xfffffff2u ? 1 : what == 0xfffffff3u ? 2 : what == 0xfffffff4u ? 3 :
+			         (what >> 24) == 0xdb ? 4 : what < 0xfffffff0u ? 5 : 6]++;
+			if (gfxOffSince) {
+				uint64_t ns = 0;
+				absolutetime_to_nanoseconds(mach_absolute_time() - gfxOffSince, &ns);
+				gfxOffNs += ns, gfxOffSince = 0;
+			}
+			if (!gfxOffRearm || n <= 3 || !(n % 500))
+				CLOG("gfxoff: GFXOFF ended by %s 0x%x (thread %p): DisallowGfxOff -> 0x%02x (wake %u)%s", who, what & 0xffffff,
+				     current_thread(), resp, n, gfxOffRearm ? "; allowed again after 100 ms without GC work" : "; GFXOFF stays disallowed until the next boot");
 			// GC state does not survive the power-down: wait for the RLC to finish restoring, then
 			// bring the boot HQD back, before any other thread can use GC (gcState is still not On).
 			gcOwner = current_thread();
 			self->gfxOffAfterWake(what);
 			gcOwner = nullptr;
 			gcState = kGcOn;
-			gfxOffFlagSet(false);
+			if (!gfxOffRearm)
+				gfxOffFlagSet(false);       // (re-arming: the flag stays set for the boot; a write each wake would wear the NVRAM)
 		} else {
 			gcState = kGcHold;
 			CLOG("gfxoff: WAKE FAILED for %s 0x%x (DisallowGfxOff -> 0x%02x): every GC register and doorbell "
@@ -1374,6 +1462,9 @@ static const GcSnapReg kGcSnap[] = {
 	{ CpRbWptrPollCntl,    "CP_RB_WPTR_POLL_CNTL",        true  },
 	{ Sdma0RlcCgcgCtrl,    "SDMA0_RLC_CGCG_CTRL",         true  },
 	{ Sdma1RlcCgcgCtrl,    "SDMA1_RLC_CGCG_CTRL",         true  },
+	// The gfx CP's halt bits: the power-up clears them, and a halted PFP/ME (no gfx ring) then ran unprogrammed, GFX
+	// 100 % busy at 3.3 GHz and 67 W after every wake (card, 2026-11-25)
+	{ CpMeCntl,            "CP_ME_CNTL",                  false },
 };
 static constexpr uint32_t kGcSnapCount = sizeof(kGcSnap) / sizeof(kGcSnap[0]);
 static_assert(kGcSnapCount <= 16, "RDNA4Compute::kGcSnapMax");
@@ -1382,6 +1473,105 @@ void RDNA4Compute::gfxOffSnapshot() {
 	for (uint32_t i = 0; i < kGcSnapCount; i++)
 		gcSnapVal[i] = rdGc(kGcSnap[i].reg);
 	gcSnapValid = true;
+	gfxOffSnapshotQueues();
+}
+
+// An HQD's registers in the order hqdInitFor writes them (ACTIVE last): what the restore replays.
+static const Reg kHqdSnapList[] = {
+	CpHqdEopBase, CpHqdEopBaseHi, CpHqdEopControl, CpHqdPqDoorbell, CpHqdPqRptr, CpMqdBaseAddr, CpMqdBaseAddrHi,
+	CpMqdControl, CpHqdPqBase, CpHqdPqBaseHi, CpHqdPqControl, CpHqdPqRptrReport, CpHqdPqRptrReportHi, CpHqdPqWptrPoll,
+	CpHqdPqWptrPollHi, CpHqdPqWptrLo, CpHqdPqWptrHi, CpHqdVmid, CpHqdPersistent, CpHqdEopRptr, CpHqdActive,
+};
+static_assert(sizeof(kHqdSnapList) / sizeof(kHqdSnapList[0]) == 21, "kHqdSnapRegs (compute.hpp)");
+
+// Every active compute queue (ME1: 2 pipes x 4 queues) and every VMID's SH_MEM state, read with GC up and idle
+// (gfxOffAllow waits for no accessor): the pointers are where the queues stopped.
+void RDNA4Compute::gfxOffSnapshotQueues() {
+	uint32_t n = 0;
+	for (uint32_t pipe = 0; pipe < 2; pipe++)
+		for (uint32_t queue = 0; queue < 4; queue++) {
+			HqdSnap &h = hqdSnap[pipe][queue];
+			grbmSelect(1, pipe, queue, 0);
+			h.active = (rdGc(CpHqdActive) & 1) != 0;
+			for (uint32_t i = 0; h.active && i < kHqdSnapRegs; i++)
+				h.v[i] = rdGc(kHqdSnapList[i]);
+			n += h.active;
+		}
+	for (uint32_t vmid = 0; vmid < 16; vmid++) {
+		grbmSelect(0, 0, 0, vmid);
+		shMemSnap[vmid][0] = rdGc(ShMemConfig);
+		shMemSnap[vmid][1] = rdGc(ShMemBases);
+	}
+	grbmSelect(0, 0, 0, 0);
+	schedSnap = rdGc(RlcCpSchedulers);
+	queueSnapValid = true;
+	if (gfxOffWakes <= 3)
+		CLOG("gfxoff: %u active compute queue(s) and 16 VMIDs' SH_MEM state saved for the wake", n);
+}
+
+// After the wake (gcOwner): each saved queue that is no longer active programmed again from its saved registers,
+// as hqdInitFor does (wptr polling off while it is written, the doorbell range and polling back by the register
+// check before this). Returns how many queues were restored.
+uint32_t RDNA4Compute::gfxOffRestoreQueues() {
+	if (!queueSnapValid)
+		return 0;
+	for (uint32_t vmid = 0; vmid < 16; vmid++) {
+		grbmSelect(0, 0, 0, vmid);
+		wr(IpDiscovery::HwGc, ShMemConfig, shMemSnap[vmid][0]);
+		wr(IpDiscovery::HwGc, ShMemBases, shMemSnap[vmid][1]);
+	}
+	grbmSelect(0, 0, 0, 0);
+	if (rdGc(RlcCpSchedulers) != schedSnap)
+		wr(IpDiscovery::HwGc, RlcCpSchedulers, schedSnap);
+	uint32_t restored = 0, kept = 0, failed = 0;
+	const uint32_t poll = rdGc(CpPqWptrPollCntl);
+	for (uint32_t pipe = 0; pipe < 2; pipe++)
+		for (uint32_t queue = 0; queue < 4; queue++) {
+			const HqdSnap &h = hqdSnap[pipe][queue];
+			if (!h.active)
+				continue;
+			grbmSelect(1, pipe, queue, 0);
+			if (rdGc(CpHqdActive) & 1) {
+				kept++;
+				continue;
+			}
+			// A queue saved with its read pointer short of its write pointer had work when GFXOFF was allowed (it is meant to be idle).
+			const uint32_t savedRptr = h.v[4], savedWptr = h.v[15];
+			if (savedRptr != (savedWptr & 0x3ff) && ++gfxOffPendingRestores <= 20)
+				CLOG("gfxoff: HQD ME1/pipe%u/queue%u restored with rptr 0x%x short of wptr 0x%x (work pending when GFXOFF was allowed; wake %u)",
+				     pipe, queue, savedRptr, savedWptr, gfxOffWakes);
+			wr(IpDiscovery::HwGc, CpPqWptrPollCntl, poll & ~kPqWptrPollEn);
+			// The read pointer the CP reports to memory, made the saved one: the restored queue took its read pointer from there, which
+			// lagged by a packet, and ran a fence again first (2026-11-29).
+			const uint64_t report = (static_cast<uint64_t>(h.v[12] & 0xffff) << 32) | (h.v[11] & ~3u);
+			if (report >= pool.mcAddress && report + 4 <= pool.mcAddress + pool.size)
+				*poolDw(static_cast<uint32_t>(report - pool.mcAddress)) = savedRptr;
+			// The EOP queue started afresh, as hqdInitFor starts it: an empty buffer, read pointer 0 and INIT_FETCHER. GFXOFF is only
+			// allowed with the queues idle, so no end-of-pipe event is pending; the power-down reset the EOP queue's write side, so its saved
+			// read pointer named entries that were gone. Replayed as saved, the fetcher stayed off and the queue never got past its next
+			// RELEASE_MEM (the shared queues' wedges of 2026-11-29: the MEC idle, the queue not, the read pointer at a fence packet, each
+			// within a second or two after a GFXOFF wake); started at the saved pointer, the fetcher waited for those entries for good.
+			constexpr uint32_t kEopBytes = 0x800;   // hqdInitFor's EOP size: 2^(8+1) dwords
+			const uint64_t eop = ((static_cast<uint64_t>(h.v[1]) << 32) | h.v[0]) << 8;
+			if (eop >= pool.mcAddress && eop + kEopBytes <= pool.mcAddress + pool.size)
+				for (uint32_t off = 0; off < kEopBytes; off += 4)
+					*poolDw(static_cast<uint32_t>(eop - pool.mcAddress) + off) = 0;
+			flushHdp();   // (the read pointer above and the EOP buffer)
+			for (uint32_t i = 0; i < kHqdSnapRegs; i++)
+				wr(IpDiscovery::HwGc, kHqdSnapList[i], kHqdSnapList[i].dword == CpHqdEopRptr.dword ? kEopInitFetcher : h.v[i]);
+			wr(IpDiscovery::HwGc, CpPqStatus, rdGc(CpPqStatus) | kPqStatusDoorbellEnable);
+			const bool up = rdGc(CpHqdActive) & 1;
+			restored += up;
+			failed += !up;
+			if (!up)
+				CLOG("gfxoff: HQD ME1/pipe%u/queue%u did NOT come back active after its registers were restored", pipe, queue);
+		}
+	grbmSelect(0, 0, 0, 0);
+	wr(IpDiscovery::HwGc, CpPqWptrPollCntl, poll);
+	if (failed || gfxOffWakes <= 3)
+		CLOG("gfxoff: queues after the wake: %u restored, %u survived, %u failed (SH_MEM of 16 VMIDs written back)", restored,
+		     kept, failed);
+	return restored;
 }
 
 // After the wake, on the waking thread (gcOwner): compare and write back, clock-gating registers
@@ -1414,21 +1604,25 @@ uint32_t RDNA4Compute::gfxOffRestoreRegs() {
 		}
 		wr(IpDiscovery::HwGc, kGcSnap[i].reg, gcSnapVal[i]);
 		const uint32_t back = rdGc(kGcSnap[i].reg);
-		CLOG("gfxoff: %s changed across the power-down: 0x%08x -> restored 0x%08x (read back 0x%08x%s)",
-		     kGcSnap[i].name, now, gcSnapVal[i], back, back == gcSnapVal[i] ? "" : ", DID NOT STICK");
+		if (back != gcSnapVal[i] || gfxOffWakes <= 3)
+			CLOG("gfxoff: %s changed across the power-down: 0x%08x -> restored 0x%08x (read back 0x%08x%s)",
+			     kGcSnap[i].name, now, gcSnapVal[i], back, back == gcSnapVal[i] ? "" : ", DID NOT STICK");
 		if (back != gcSnapVal[i])
 			stuck++;
 	}
 	if (safeTried && (rdGc(RlcCntl) & kRlcEnableF32))
 		rlcSafeMode(false);                         // the exit is sent even after a missed acknowledgement, as amdgpu does
-	CLOG("gfxoff: register check after the wake: %u of %u registers differed, %u did not stick, %u left as found",
-	     lost, kGcSnapCount, stuck, skipped);
+	if (stuck || skipped || gfxOffWakes <= 3)
+		CLOG("gfxoff: register check after the wake: %u of %u registers differed, %u did not stick, %u left as found",
+		     lost, kGcSnapCount, stuck, skipped);
 	return lost;
 }
 
 // The wake is only safe for what we can restore: refuse the Allow while the gfx ring is up or a
 // runtime client (VM queue, VMID state) is open.
 bool RDNA4Compute::gfxOffAllowedNow(const char **why) {
+	if (gfxOffRearm)
+		return true;                                // (the wake rebuilds the gfx ring and every queue: gfxOffAfterWake)
 	if (gfxMode != 0) {
 		*why = "the gfx ring (rdna4-gfx) is up and its CP_RB0/doorbell registers are not restored after a wake";
 		return false;
@@ -1486,34 +1680,35 @@ void RDNA4Compute::gfxOffAfterWake(uint32_t what) {
 			break;
 		IODelay(100);
 	}
-	CLOG("gfxoff: after the wake RLC_GPM_STAT 0x%08x after %u us (%s)", stat, us,
-	     us >= 200000 ? "NOT settled within 200 ms, continuing" : "settled");
+	if (us >= 200000 || gfxOffWakes <= 3)
+		CLOG("gfxoff: after the wake RLC_GPM_STAT 0x%08x after %u us (%s)", stat, us,
+		     us >= 200000 ? "NOT settled within 200 ms, continuing" : "settled");
 	gfxOffRestoreRegs();
-	if (!bootQueueLive || bootQueueGen != bringupGen)
-		return;                                     // no boot queue in THIS bring-up
+	gfxOffRestoreQueues();
+	if (gfxMode && !gfxRingRestoreAfterWake())
+		CLOG("gfxoff: the gfx ring did not come back after the wake (wake %u)", gfxOffWakes);
+	if (!bootQueueLive || bootQueueGen != bringupGen || gfxOffWakes > 3)
+		return;                                     // no boot queue in THIS bring-up (and its proof only on the first wakes)
 	if (what == (0xdb000000u | kComputeDoorbellDword)) {
-		// The boot queue's own doorbell woke GFX: its packet is already in pm4Queue and its wptr is
-		// already computed, so re-initialising the queue here would discard the packet and then
-		// publish a stale wptr (S5). Every submitter calls gcEnsureAwake() first, so this should
-		// not happen; if it does, leave the HQD to the hang recovery. (A wake by the SDMA doorbell,
-		// which the selftest's first transfer rings, has no packet in the boot queue: restore.)
-		CLOG("gfxoff: woken by the boot queue's doorbell: the boot HQD is NOT restored here (a packet is in flight)");
+		// Its own doorbell woke GFX: the restored HQD resumes from where it stopped, and the doorbell write that follows
+		// this wake carries the new packet's wptr. A write test here would put a packet behind it: none.
+		CLOG("gfxoff: woken by the boot queue's doorbell: restored, no write test (a packet is in flight)");
 		return;
 	}
 	grbmSelect(1, 0, 0, 0);
 	const uint32_t active = rdGc(CpHqdActive);
 	grbmSelect(0, 0, 0, 0);
-	if (active != kBad && (active & 1)) {
-		CLOG("gfxoff: the boot HQD survived the power-down (CP_HQD_ACTIVE 0x%08x)", active);
-		return;
+	if (active != kBad && (active & 1) && queueWriteTest("gfxoff wake"))
+		CLOG("gfxoff: the boot HQD runs after the wake (fenced WRITE_DATA landed)");
+	else {
+		CLOG("gfxoff: the boot HQD does not run after the wake (CP_HQD_ACTIVE 0x%08x): programming it afresh", active);
+		logComputeQueueState("gfxoff wake", 0, 0, 0);
+		if (pm4Queue.init(poolDw(kPqOffset), poolMc(kPqOffset), kPqSize) && hqdInit(hqdMode == 2) &&
+		    queueWriteTest("gfxoff wake"))
+			CLOG("gfxoff: the boot HQD is back (fenced WRITE_DATA landed)");
+		else
+			CLOG("gfxoff: the boot HQD could not be restored; the first dispatch will need the hang recovery");
 	}
-	CLOG("gfxoff: the boot HQD was lost in the power-down (CP_HQD_ACTIVE 0x%08x): programming it again", active);
-	logComputeQueueState("gfxoff wake", 0, 0, 0);
-	if (pm4Queue.init(poolDw(kPqOffset), poolMc(kPqOffset), kPqSize) && hqdInit(hqdMode == 2) &&
-	    queueWriteTest("gfxoff wake"))
-		CLOG("gfxoff: the boot HQD is back (fenced WRITE_DATA landed)");
-	else
-		CLOG("gfxoff: the boot HQD could not be restored; the first dispatch will need the hang recovery");
 }
 
 bool RDNA4Compute::gfxOffAllow() {
@@ -1528,14 +1723,25 @@ bool RDNA4Compute::gfxOffAllow() {
 		IOSleep(1);
 		waited++;
 	}
-	if (gcBusy != 0) {
-		CLOG("gfxoff: %d GC accessors still inside after 50 ms; AllowGfxOff not sent", static_cast<int>(gcBusy));
+	const char *busyWhy = nullptr;
+	if (gcBusy == 0 && gfxOffRearm) {
+		// Nobody is inside a GC access and none can start (gcState is Allowing): read what the wake must rebuild, and that
+		// nothing is running, as the waker would (its accesses bypass the guard)
+		gcOwner = current_thread();
+		if (gfxOffIdle(&busyWhy))
+			gfxOffSnapshot();
+		gcOwner = nullptr;
+	}
+	if (gcBusy != 0 || busyWhy) {
+		gfxOffRefusals++, gfxOffLastWhy = busyWhy ? busyWhy : "GC accessors still inside after 50 ms";
+		if (!gfxOffRearm || gfxOffWakes <= 3)
+			CLOG("gfxoff: AllowGfxOff not sent: %s", busyWhy ? busyWhy : "GC accessors still inside after 50 ms");
 		gcState = kGcOn;
 	} else {
 		uint32_t ret = 0;
 		// Persist "GFXOFF may be allowed" BEFORE the message: the next boot reads it and
 		// sends DisallowGfxOff before it touches GC, even after a crash or a hard reset.
-		if (!gfxOffFlagSet(true)) {
+		if (!gfxOffFlagOn && !(gfxOffFlagOn = gfxOffFlagSet(true))) {
 			// S5: without the flag the next boot cannot know; do not allow GFXOFF at all.
 			CLOG("gfxoff: the persistent flag could not be written (read-back is not 1); AllowGfxOff NOT sent");
 			gcState = kGcOn;
@@ -1543,23 +1749,89 @@ bool RDNA4Compute::gfxOffAllow() {
 			return false;
 		}
 		const uint32_t resp = smuSend(kSmuMsgAllowGfxOff, 0, ret, 100);
-		CLOG("gfxoff: AllowGfxOff -> 0x%02x", resp);
+		if (resp != kSmuRespOk || gfxOffWakes <= 3)
+			CLOG("gfxoff: AllowGfxOff -> 0x%02x", resp);
 		if (resp == kSmuRespOk) {
 			gcState = kGcOff;
 			ok = true;
+			gfxOffAllows++, gfxOffSince = gfxOffLastAllow = mach_absolute_time();
 		} else if (resp == 0) {
 			// S6: a timeout is ambiguous, the SMU may still have processed the message. Treat it as
 			// possibly allowed: keep the flag set and go through the guard as if allowed.
 			CLOG("gfxoff: AllowGfxOff timed out: treated as possibly allowed (flag kept, the guard stays armed)");
 			gcState = kGcOff;
 			ok = true;
+
+			// An SMU that takes seconds to answer holds the next GC access back as long (its DisallowGfxOff waits for this
+			// answer): the RX 9070 on the Sequoia rig answered after 2 to 4 s, 205 times in 16 minutes, and the desktop froze
+			// each time (2026-11-28).
+			if (++gfxOffLate == kGfxOffLateMax)
+				CLOG("gfxoff: %u AllowGfxOff messages unanswered after 100 ms: not allowed again this boot", gfxOffLate);
 		} else {
 			gcState = kGcOn;
-			gfxOffFlagSet(false);
+			if (!gfxOffRearm)
+				gfxOffFlagSet(false), gfxOffFlagOn = false;
 		}
 	}
 	IOLockUnlock(gcLock);
 	return ok;
+}
+
+// Nothing running on GC and nothing queued (the re-arm's condition, read by the allowing thread as gcOwner): the GUI idle,
+// the CP and compute engines idle, the gfx ring consumed up to what was written, no client gfx work outstanding.
+void RDNA4Compute::gfxOffDescribe(char *out, size_t size) const {
+	uint64_t ns = gfxOffNs, since = gfxOffSince, now = 0;
+	if (since && gcState == kGcOff)
+		absolutetime_to_nanoseconds(mach_absolute_time() - since, &now), ns += now;
+	snprintf(out, size, "%s; allows %u, wakes %u (compute %u, gfx %u, copy %u, vulkan %u, doorbell %u, register %u, other %u), "
+	         "refusals %u (last: %s), allowed %llu ms in all", gfxOffRearm ? "re-arming" : gcState == kGcOff ? "allowed once" : "off",
+	         gfxOffAllows, gfxOffWakes, gfxOffBy[0], gfxOffBy[1], gfxOffBy[2], gfxOffBy[3], gfxOffBy[4], gfxOffBy[5], gfxOffBy[6],
+	         gfxOffRefusals, gfxOffLastWhy[0] ? gfxOffLastWhy : "none", ns / 1000000);
+}
+
+bool RDNA4Compute::gfxOffIdle(const char **why) {
+	if (rdGc(GrbmStatus) >> 31)
+		return *why = "GFX is busy (GRBM GUI_ACTIVE)", false;
+	if (rdGc(CpStat) || rdGc(CpCpcStatus) >> 31)
+		return *why = "the CP is busy", false;
+	if (gfxMode && (rdGc(CpRb0Rptr) & (gfxRing.sizeDwords() - 1)) != (gfxRing.wptr() & (gfxRing.sizeDwords() - 1)))
+		return *why = "the gfx ring has unread packets", false;
+	for (RtClient &o : clients)
+		gfxClientRetire(o);
+	if (gfxClientPending)
+		return *why = "client gfx work is outstanding", false;
+	return true;
+}
+
+// rdna4-gfxoff=1: from the end of bring-up, GFXOFF is allowed again whenever no GC access has happened for 100 ms. The
+// tick takes rtLock without waiting (every submission holds it: none is half written when the Allow goes out), then the
+// allow takes gcLock, waits for no accessor, checks idleness and saves what the wake rebuilds.
+void RDNA4Compute::gfxOffArm() {
+	if (gfxOffTimer || !requestedGfxOff())
+		return;
+	gfxOffRearm = true;
+	gfxOffTimer = thread_call_allocate(gfxOffTick, this);
+	if (gfxOffTimer) {
+		gfxOffTick(this, nullptr);   // (the first tick: it schedules the next)
+		CLOG("gfxoff: re-armed GFXOFF on: allowed whenever GC has been unused for 100 ms");
+	}
+}
+
+void RDNA4Compute::gfxOffTick(thread_call_param_t self, thread_call_param_t) {
+	RDNA4Compute *c = static_cast<RDNA4Compute *>(self);
+	uint64_t idle = 0;
+	absolutetime_to_nanoseconds(mach_absolute_time() - c->gcLastUse, &idle);
+	if (c->gcState == kGcOn && c->gcBusy == 0 && idle >= 100000000ull && !c->powerSleeping && !c->shutdownQuiesced &&
+	    !c->bringupRunning && c->gfxOffLate < kGfxOffLateMax && !c->gfxQ1Up && !c->mesUp && c->rtLock && IOLockTryLock(c->rtLock)) {
+		if (c->gcState == kGcOn)
+			c->gfxOffAllow();
+		IOLockUnlock(c->rtLock);
+	}
+	if (!c->shutdownQuiesced) {
+		uint64_t deadline = 0;
+		clock_interval_to_deadline(100, kMillisecondScale, &deadline);
+		thread_call_enter_delayed(c->gfxOffTimer, deadline);
+	}
 }
 
 // The end-of-bring-up GFXOFF probe: allow, wait, sample the SMU table only (no GC
@@ -1628,7 +1900,7 @@ uint32_t RDNA4Compute::gfxOffHook() {
 
 uint32_t RDNA4Compute::gfxOffMode() {
 	uint32_t v = 0;
-	if (!PE_parse_boot_argn("rdna4-gfxoff", &v, sizeof(v)))
+	if (!Trial::bootArg("rdna4-gfxoff", v))   // on by default (Trial's built-in defaults); rdna4-gfxoff=0 turns it off
 		return 0;
 	return v;
 }
@@ -1813,8 +2085,9 @@ void RDNA4Compute::gfxCgApply(uint32_t mask) {
 // MEC pipe/queue and CP_GFX_HQD_ACTIVE for the gfx queues (gfx_v12_0_kiq/kcq
 // setup); RLC_CGTT_MGCG_OVERRIDE / RLC_CGCG_CGLS_CTRL for the gating state
 // (gfx_v12_0_update_coarse_grain_clock_gating, gfx_v12_0.c:4151-4268). All reads.
-void RDNA4Compute::gfxPmSurvey(const char *tag) {
-	trail("pm: survey");
+void RDNA4Compute::gfxPmSurvey(const char *tag, bool trailed) {
+	if (trailed)
+		trail("pm: survey");
 	CLOG("pm: survey %s: GRBM 0x%08x GRBM2 0x%08x SE0-3 0x%08x/0x%08x/0x%08x/0x%08x", tag,
 	     rdGc(GrbmStatus), rdGc(GrbmStatus2), rdGc(GrbmStatusSe0), rdGc(GrbmStatusSe1),
 	     rdGc(GrbmStatusSe2), rdGc(GrbmStatusSe3));
@@ -1975,7 +2248,7 @@ void RDNA4Compute::gfxPmExperiment(uint32_t mask) {
 
 bool RDNA4Compute::stagePsp() {
 #ifdef AMDRadeonRDNA4_NO_FIRMWARE
-	CLOG("psp: this build carries no firmware (firmware/amdgpu/ was empty at build time)");
+	CLOG("psp: this build carries no firmware (lib/linux-firmware/amdgpu/ was empty at build time)");
 	publishResult("firmware", "FAIL none in this kext: tools/build/fetch-firmware.sh, then make clean && make");
 	return false;
 #else
@@ -2384,6 +2657,7 @@ uint64_t RDNA4Compute::smuEnableFeatures(uint64_t allowed, uint32_t domain) {
 	// (2026-11-15, trail "s3: SMU features (display-safe mask)"); these name the message.
 	trail("s3: SMU GetDriverIfVersion");
 	resp = smuSend(kSmuMsgGetDriverIfVersion, 0, ret, 100);
+	const uint32_t driverIf = resp == kSmuRespOk ? ret : 0;
 	CLOG("smu: driver interface version 0x%x (resp 0x%02x; amdgpu expects 0x2e)", ret, resp);
 	CLOG("smu: running features before: 0x%016llx", running());
 
@@ -2419,7 +2693,493 @@ uint64_t RDNA4Compute::smuEnableFeatures(uint64_t allowed, uint32_t domain) {
 	     "FCLK DPM %s, DCN DPM %s, GFXOFF %s, FW_CTF %s, fan %s (DisallowGfxOff 0x%02x)", now,
 	     on(kSmuFeatGfxImu), on(kSmuFeatDpmGfxclk), on(kSmuFeatDpmUclk), on(kSmuFeatDpmFclk),
 	     on(kSmuFeatDpmDcn), on(kSmuFeatGfxoff), on(kSmuFeatFwCtf), on(kSmuFeatFanControl), resp);
+	// The OverDrive layouts are 0x2E's; retail RX 9070 firmware reports 0x33 and amdgpu drives its fans with them (no public 0x33 header)
+	if (driverIf == RDNA4_SMU_DRIVER_IF_VERSION || driverIf == RDNA4_SMU_DRIVER_IF_RETAIL)
+		logOverdrive();
+	else
+		CLOG("smu: OverDrive not read: driver interface 0x%x, the layouts known are 0x%x's", driverIf, RDNA4_SMU_DRIVER_IF_VERSION);
 	return now;
+}
+
+// Fan control (docs/fan-control-plan.md): what the board allows (the basic OverDrive limits of the PPTable in the combo table) and what
+// the SMU runs (its OverDrive table), logged and, the first time, kept; custom fan settings are applied again after (a wake, a reset).
+void RDNA4Compute::logOverdrive() {
+	{
+		TableHold hold(smuTableLock);
+		if (!readOverdrive())
+			return;
+	}
+	if (odMask && !uploadOverdrive())
+		CLOG("fan: the custom fan settings could not be applied again: the vBIOS's run");
+}
+
+// (logOverdrive, under smuTableLock) the reads and the log; false when a table could not be read
+bool RDNA4Compute::readOverdrive() {
+	const uint8_t *t = poolCpu + kSmuTableOffset;
+	auto u8 = [t](uint32_t off) -> uint32_t { return *reinterpret_cast<const volatile uint8_t *>(t + off); };
+	auto u16 = [t](uint32_t off) -> uint32_t { return *reinterpret_cast<const volatile uint16_t *>(t + off); };
+	auto u32 = [t](uint32_t off) -> uint32_t { return *reinterpret_cast<const volatile uint32_t *>(t + off); };
+	auto fetch = [this](uint32_t table) {
+		uint32_t ret = 0;
+		flushHdp();
+		const uint32_t resp = smuSend(kSmuMsgGetMetricsTable, table, ret, 100);   // (0x12: TransferTableSmu2Dram, any table)
+		flushHdp();
+		return resp;
+	};
+	if (const uint32_t resp = fetch(RDNA4_SMU_TABLE_COMBO_PPTABLE); resp != kSmuRespOk) {
+		CLOG("smu: combo pptable not read (resp 0x%02x)", resp);
+		return false;
+	}
+	const uint32_t pp = RDNA4_SMU_COMBO_PPTABLE;
+	CLOG("smu: pptable FeaturesToRun 0x%08x%08x (fan control %s)", u32(pp + RDNA4_SMU_PP_FEATURES_TO_RUN + 4),
+	     u32(pp + RDNA4_SMU_PP_FEATURES_TO_RUN), u32(pp + RDNA4_SMU_PP_FEATURES_TO_RUN) >> kSmuFeatFanControl & 1 ? "on" : "off");
+	static const uint32_t kLimits[] = { RDNA4_SMU_PP_OD_LIMITS_MIN, RDNA4_SMU_PP_OD_LIMITS_MAX };
+	for (const uint32_t which : kLimits) {
+		const uint32_t l = pp + which;
+		CLOG("smu: OverDrive limits %s: features 0x%x (fan curve %u, fan legacy %u, zero fan %u); fan curve PWM %u %u %u %u %u %u %%, "
+		     "temperatures %u %u %u %u %u %u C; minimum PWM %u, acoustic target %u, limit %u RPM, target temperature %u C, zero RPM %u",
+		     which == RDNA4_SMU_PP_OD_LIMITS_MIN ? "min" : "max", u32(l + RDNA4_SMU_ODL_FEATURE_MASK),
+		     u32(l) >> RDNA4_SMU_OD_FEATURE_FAN_CURVE & 1, u32(l) >> RDNA4_SMU_OD_FEATURE_FAN_LEGACY & 1, u32(l) >> RDNA4_SMU_OD_FEATURE_ZERO_FAN & 1,
+		     u8(l + RDNA4_SMU_ODL_FAN_PWM), u8(l + RDNA4_SMU_ODL_FAN_PWM + 1), u8(l + RDNA4_SMU_ODL_FAN_PWM + 2), u8(l + RDNA4_SMU_ODL_FAN_PWM + 3),
+		     u8(l + RDNA4_SMU_ODL_FAN_PWM + 4), u8(l + RDNA4_SMU_ODL_FAN_PWM + 5), u8(l + RDNA4_SMU_ODL_FAN_TEMP), u8(l + RDNA4_SMU_ODL_FAN_TEMP + 1),
+		     u8(l + RDNA4_SMU_ODL_FAN_TEMP + 2), u8(l + RDNA4_SMU_ODL_FAN_TEMP + 3), u8(l + RDNA4_SMU_ODL_FAN_TEMP + 4), u8(l + RDNA4_SMU_ODL_FAN_TEMP + 5),
+		     u16(l + RDNA4_SMU_ODL_FAN_MIN_PWM), u16(l + RDNA4_SMU_ODL_ACOUSTIC_TARGET), u16(l + RDNA4_SMU_ODL_ACOUSTIC_LIMIT),
+		     u16(l + RDNA4_SMU_ODL_FAN_TARGET_TEMP), u8(l + RDNA4_SMU_ODL_FAN_ZERO_RPM));
+	}
+	if (!odKnown) {   // the board's limits, kept
+		memcpy(odMin, t + pp + RDNA4_SMU_PP_OD_LIMITS_MIN, sizeof(odMin));
+		memcpy(odMax, t + pp + RDNA4_SMU_PP_OD_LIMITS_MAX, sizeof(odMax));
+		odStopMin = static_cast<uint16_t>(u16(pp + RDNA4_SMU_PP_FAN_STOP_TEMP_MIN));
+		odStopMax = static_cast<uint16_t>(u16(pp + RDNA4_SMU_PP_FAN_STOP_TEMP_MAX));
+	}
+	if (const uint32_t resp = fetch(RDNA4_SMU_TABLE_OVERDRIVE); resp != kSmuRespOk) {
+		CLOG("smu: OverDrive table not read (resp 0x%02x)", resp);
+		return false;
+	}
+	CLOG("smu: OverDrive table: features 0x%x, fan mode %u (0 auto, 1 curve); fan curve PWM %u %u %u %u %u %u %%, temperatures %u %u %u %u %u %u C; "
+	     "minimum PWM %u, acoustic target %u, limit %u RPM, target temperature %u C, zero RPM %u (stop %u C), max operating %u C",
+	     u32(RDNA4_SMU_OD_FEATURE_MASK), u8(RDNA4_SMU_OD_FAN_MODE), u8(RDNA4_SMU_OD_FAN_PWM), u8(RDNA4_SMU_OD_FAN_PWM + 1),
+	     u8(RDNA4_SMU_OD_FAN_PWM + 2), u8(RDNA4_SMU_OD_FAN_PWM + 3), u8(RDNA4_SMU_OD_FAN_PWM + 4), u8(RDNA4_SMU_OD_FAN_PWM + 5),
+	     u8(RDNA4_SMU_OD_FAN_TEMP), u8(RDNA4_SMU_OD_FAN_TEMP + 1), u8(RDNA4_SMU_OD_FAN_TEMP + 2), u8(RDNA4_SMU_OD_FAN_TEMP + 3),
+	     u8(RDNA4_SMU_OD_FAN_TEMP + 4), u8(RDNA4_SMU_OD_FAN_TEMP + 5), u16(RDNA4_SMU_OD_FAN_MIN_PWM), u16(RDNA4_SMU_OD_ACOUSTIC_TARGET),
+	     u16(RDNA4_SMU_OD_ACOUSTIC_LIMIT), u16(RDNA4_SMU_OD_FAN_TARGET_TEMP), u8(RDNA4_SMU_OD_FAN_ZERO_RPM), u8(RDNA4_SMU_OD_FAN_ZERO_RPM_STOP),
+	     u8(RDNA4_SMU_OD_MAX_OP_TEMP));
+	if (!odKnown) {   // the vBIOS's settings, kept as the way back (reset) and as what custom settings start from
+		memcpy(odBoot, t, sizeof(odBoot));
+		memcpy(odCur, t, sizeof(odCur));
+		odKnown = true;
+		CLOG("smu: zero-RPM stop temperature limits %u-%u C; debug.rdna4_fan sets the fan (docs/fan-control-plan.md)", odStopMin, odStopMax);
+		gFanCompute = this;
+		registerFanSysctl();
+	}
+	return true;
+}
+
+// odCur with the OverDrive features odMask (filtered by what the board allows) to the SMU. The SMU checks every value too: a refusal
+// comes back as TABLE_TRANSFER_FAILED (0xff) with an OD_FAIL_e code in bits 16 and up.
+bool RDNA4Compute::uploadOverdrive() {
+	TableHold hold(smuTableLock);
+	uint8_t *t = poolCpu + kSmuTableOffset;
+	uint32_t supported = 0;
+	memcpy(&supported, odMax + RDNA4_SMU_ODL_FEATURE_MASK, sizeof(supported));
+	const uint32_t mask = odMask & supported;
+	for (uint32_t i = 0; i < sizeof(odCur); i++)
+		reinterpret_cast<volatile uint8_t *>(t)[i] = i < 4 ? static_cast<uint8_t>(mask >> (8 * i)) : odCur[i];
+	flushHdp();
+	uint32_t ret = 0;
+	const uint32_t resp = smuSend(kSmuMsgTransferTableDram2Smu, RDNA4_SMU_TABLE_OVERDRIVE, ret, 500);
+	if (resp != kSmuRespOk || (ret & 0xff) == 0xff) {
+		CLOG("fan: OverDrive table refused (resp 0x%02x, 0x%x: OD error %u)", resp, ret, ret >> 16);
+		return false;
+	}
+	char what[160];
+	fanDescribe(what, sizeof(what));
+	CLOG("fan: applied: %s (OverDrive features 0x%x)", what, mask);
+	return true;
+}
+
+// The board's limits as "key min max" pairs for the app: curve temperatures and speeds, the zero-RPM stop temperature, target
+// temperature, minimum speed, acoustic target and limit, and which OverDrive features it allows (curve, legacy, zero RPM: 0 or 1)
+void RDNA4Compute::fanLimits(char *out, size_t size) {
+	auto lo16 = [this](uint32_t off) { return static_cast<uint32_t>(odMin[off] | odMin[off + 1] << 8); };
+	auto hi16 = [this](uint32_t off) { return static_cast<uint32_t>(odMax[off] | odMax[off + 1] << 8); };
+	const uint32_t features = static_cast<uint32_t>(odMax[0] | odMax[1] << 8 | odMax[2] << 16 | odMax[3] << 24);
+	snprintf(out, size, "temp %u %u; pwm %u %u; stop %u %u; target %u %u; minpwm %u %u; acoustic %u %u; curve %u; legacy %u; zero %u",
+	         odMin[RDNA4_SMU_ODL_FAN_TEMP], odMax[RDNA4_SMU_ODL_FAN_TEMP], odMin[RDNA4_SMU_ODL_FAN_PWM], odMax[RDNA4_SMU_ODL_FAN_PWM],
+	         odStopMin, odStopMax, lo16(RDNA4_SMU_ODL_FAN_TARGET_TEMP), hi16(RDNA4_SMU_ODL_FAN_TARGET_TEMP), lo16(RDNA4_SMU_ODL_FAN_MIN_PWM),
+	         hi16(RDNA4_SMU_ODL_FAN_MIN_PWM), lo16(RDNA4_SMU_ODL_ACOUSTIC_TARGET), hi16(RDNA4_SMU_ODL_ACOUSTIC_LIMIT),
+	         features >> RDNA4_SMU_OD_FEATURE_FAN_CURVE & 1, features >> RDNA4_SMU_OD_FEATURE_FAN_LEGACY & 1, features >> RDNA4_SMU_OD_FEATURE_ZERO_FAN & 1);
+}
+
+void RDNA4Compute::fanDescribe(char *out, size_t size) {
+	const uint8_t *c = odCur;
+	auto u16at = [c](uint32_t off) { return static_cast<uint32_t>(c[off] | c[off + 1] << 8); };
+	if (!odKnown) {
+		snprintf(out, size, "unknown (the OverDrive table was not read)");
+		return;
+	}
+	if (!odMask) {
+		snprintf(out, size, "auto (the vBIOS's settings)");
+		return;
+	}
+	if (c[RDNA4_SMU_OD_FAN_MODE] == 1)
+		snprintf(out, size, "curve %u:%u,%u:%u,%u:%u,%u:%u,%u:%u; zero %u stop %u", c[RDNA4_SMU_OD_FAN_TEMP], c[RDNA4_SMU_OD_FAN_PWM],
+		         c[RDNA4_SMU_OD_FAN_TEMP + 1], c[RDNA4_SMU_OD_FAN_PWM + 1], c[RDNA4_SMU_OD_FAN_TEMP + 2], c[RDNA4_SMU_OD_FAN_PWM + 2],
+		         c[RDNA4_SMU_OD_FAN_TEMP + 3], c[RDNA4_SMU_OD_FAN_PWM + 3], c[RDNA4_SMU_OD_FAN_TEMP + 4], c[RDNA4_SMU_OD_FAN_PWM + 4],
+		         c[RDNA4_SMU_OD_FAN_ZERO_RPM], c[RDNA4_SMU_OD_FAN_ZERO_RPM_STOP]);
+	else
+		snprintf(out, size, "auto: target %u C, acoustic %u/%u RPM, minimum %u %%; zero %u stop %u", u16at(RDNA4_SMU_OD_FAN_TARGET_TEMP),
+		         u16at(RDNA4_SMU_OD_ACOUSTIC_TARGET), u16at(RDNA4_SMU_OD_ACOUSTIC_LIMIT), u16at(RDNA4_SMU_OD_FAN_MIN_PWM),
+		         c[RDNA4_SMU_OD_FAN_ZERO_RPM], c[RDNA4_SMU_OD_FAN_ZERO_RPM_STOP]);
+}
+
+// Changes on top of what is applied, as amdgpu's od_edit_dpm_table and its commit: one command, or several separated by ';' (or new
+// lines), all staged and then uploaded once (RDNA4Gadget's Apply: reset, the curve and zero RPM together, so the card never runs the
+// steps between). Each value checked against the board's limits, the feature bits amdgpu sets for it (a curve: FAN_CURVE, manual mode;
+// the minimum speed: FAN_LEGACY, which excludes the curve; the target and acoustic values: FAN_CURVE in auto mode; zero RPM: ZERO_FAN);
+// any invalid command refuses them all, and nothing changes when the SMU refuses the table.
+int RDNA4Compute::fanCommand(const char *cmd) {
+	if (!odKnown)
+		return ENODEV;
+	auto word = [&cmd](const char *w) {
+		const size_t n = strlen(w);
+		if (strncmp(cmd, w, n) || (cmd[n] && cmd[n] != ' ' && cmd[n] != ';' && cmd[n] != '\n'))
+			return false;
+		cmd += n;
+		return true;
+	};
+	auto number = [&cmd](uint32_t &v) {
+		while (*cmd == ' ' || *cmd == ',' || *cmd == ':')
+			cmd++;
+		if (*cmd < '0' || *cmd > '9')
+			return false;
+		for (v = 0; *cmd >= '0' && *cmd <= '9' && v < 100000; cmd++)
+			v = v * 10 + static_cast<uint32_t>(*cmd - '0');
+		return true;
+	};
+	auto lim16 = [this](uint32_t off, uint32_t v) {
+		return v >= static_cast<uint32_t>(odMin[off] | odMin[off + 1] << 8) && v <= static_cast<uint32_t>(odMax[off] | odMax[off + 1] << 8);
+	};
+	auto put16 = [](uint8_t *t, uint32_t off, uint32_t v) { t[off] = static_cast<uint8_t>(v), t[off + 1] = static_cast<uint8_t>(v >> 8); };
+	constexpr uint32_t kCurve = 1u << RDNA4_SMU_OD_FEATURE_FAN_CURVE, kLegacy = 1u << RDNA4_SMU_OD_FEATURE_FAN_LEGACY,
+	                   kZero = 1u << RDNA4_SMU_OD_FEATURE_ZERO_FAN;
+	uint8_t next[sizeof(odCur)];
+	memcpy(next, odCur, sizeof(next));
+	uint32_t mask = odMask, a = 0, b = 0, commands = 0;
+	for (;;) {
+		while (*cmd == ' ' || *cmd == ';' || *cmd == '\n')
+			cmd++;
+		if (!*cmd)
+			break;
+		commands++;
+		if (word("reset")) {
+			memcpy(next, odBoot, sizeof(next));
+			mask = 0;
+		} else if (word("curve")) {   // five points T:P, temperatures rising, speeds not falling, each within the limits
+			for (uint32_t i = 0, lastT = 0, lastP = 0; i < 5; i++, lastT = a, lastP = b) {
+				if (!number(a) || !number(b) || a < odMin[RDNA4_SMU_ODL_FAN_TEMP] || a > odMax[RDNA4_SMU_ODL_FAN_TEMP] ||
+				    b < odMin[RDNA4_SMU_ODL_FAN_PWM] || b > odMax[RDNA4_SMU_ODL_FAN_PWM] || (i && (a <= lastT || b < lastP)))
+					return EINVAL;
+				next[RDNA4_SMU_OD_FAN_TEMP + i] = static_cast<uint8_t>(a);
+				next[RDNA4_SMU_OD_FAN_PWM + i] = static_cast<uint8_t>(b);
+			}
+			next[RDNA4_SMU_OD_FAN_MODE] = 1;
+			mask = (mask | kCurve) & ~kLegacy;
+		} else if (word("zero")) {
+			if (!number(a) || a < odMin[RDNA4_SMU_ODL_FAN_ZERO_RPM] || a > odMax[RDNA4_SMU_ODL_FAN_ZERO_RPM])
+				return EINVAL;
+			next[RDNA4_SMU_OD_FAN_ZERO_RPM] = static_cast<uint8_t>(a);
+			mask |= kZero;
+		} else if (word("stop")) {
+			if (!number(a) || a < odStopMin || a > odStopMax)
+				return EINVAL;
+			next[RDNA4_SMU_OD_FAN_ZERO_RPM_STOP] = static_cast<uint8_t>(a);
+			mask |= kZero;
+		} else if (word("target")) {
+			if (!number(a) || !lim16(RDNA4_SMU_ODL_FAN_TARGET_TEMP, a))
+				return EINVAL;
+			put16(next, RDNA4_SMU_OD_FAN_TARGET_TEMP, a);
+			next[RDNA4_SMU_OD_FAN_MODE] = 0;
+			mask = (mask | kCurve) & ~kLegacy;
+		} else if (word("minpwm")) {
+			if (!number(a) || !lim16(RDNA4_SMU_ODL_FAN_MIN_PWM, a))
+				return EINVAL;
+			put16(next, RDNA4_SMU_OD_FAN_MIN_PWM, a);
+			next[RDNA4_SMU_OD_FAN_MODE] = 0;
+			mask = (mask | kLegacy) & ~kCurve;
+		} else if (word("acoustic")) {
+			if (!number(a) || !number(b) || !lim16(RDNA4_SMU_ODL_ACOUSTIC_TARGET, a) || !lim16(RDNA4_SMU_ODL_ACOUSTIC_LIMIT, b) || a > b)
+				return EINVAL;
+			put16(next, RDNA4_SMU_OD_ACOUSTIC_TARGET, a);
+			put16(next, RDNA4_SMU_OD_ACOUSTIC_LIMIT, b);
+			next[RDNA4_SMU_OD_FAN_MODE] = 0;
+			mask = (mask | kCurve) & ~kLegacy;
+		} else {
+			return EINVAL;
+		}
+		while (*cmd == ' ')
+			cmd++;
+		if (*cmd && *cmd != ';' && *cmd != '\n')   // (something after a command's values)
+			return EINVAL;
+	}
+	if (!commands)
+		return EINVAL;
+	uint8_t was[sizeof(odCur)];
+	const uint32_t wasMask = odMask;
+	memcpy(was, odCur, sizeof(was));
+	memcpy(odCur, next, sizeof(odCur));
+	odMask = mask;
+	if (uploadOverdrive())
+		return 0;
+	memcpy(odCur, was, sizeof(odCur));
+	odMask = wasMask;
+	return EIO;
+}
+
+namespace {
+int fanSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
+	char value[256] = "";
+	if (gFanCompute)
+		gFanCompute->fanDescribe(value, sizeof(value));
+	const int err = sysctl_handle_string(oidp, value, sizeof(value), req);
+	if (err || !req->newptr)
+		return err;
+	return gFanCompute ? gFanCompute->fanCommand(value) : ENODEV;
+}
+SYSCTL_PROC(_debug, OID_AUTO, rdna4_fan, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, fanSysctl, "A",
+            "AMDRadeonRDNA4: the fan (root to set): reset | curve T:P,T:P,T:P,T:P,T:P | zero 0|1 | stop C | target C | minpwm P | acoustic T L");
+
+int fanLimitsSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
+	char value[200] = "";
+	if (gFanCompute)
+		gFanCompute->fanLimits(value, sizeof(value));
+	return sysctl_handle_string(oidp, value, sizeof(value), req);
+}
+SYSCTL_PROC(_debug, OID_AUTO, rdna4_fan_limits, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, fanLimitsSysctl, "A",
+            "AMDRadeonRDNA4: the board's fan limits (RDNA4Gadget's Fan Control tab)");
+
+// Reading it logs the GC power survey (pm: survey on request ...): what the block is doing now (GFXOFF work, 2026-11-25)
+int pmSurveySysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
+	int done = 0;
+	if (gFanCompute && !req->newptr)
+		gFanCompute->pmSurveyNow(), done = 1;
+	return sysctl_handle_int(oidp, &done, 0, req);
+}
+int gfxOffSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
+	char value[320] = "";
+	if (gFanCompute)
+		gFanCompute->gfxOffDescribe(value, sizeof(value));
+	return sysctl_handle_string(oidp, value, sizeof(value), req);
+}
+SYSCTL_PROC(_debug, OID_AUTO, rdna4_gfxoff, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, gfxOffSysctl, "A",
+            "AMDRadeonRDNA4: GFXOFF this boot: allows, wakes, refusals (the last reason), time allowed");
+
+SYSCTL_PROC(_debug, OID_AUTO, rdna4_pmsurvey, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, pmSurveySysctl, "I",
+            "AMDRadeonRDNA4: read to log the GC power survey (GRBM, CP, RLC, gating, HQDs, SMU)");
+}
+
+// debug.rdna4_gputimeline: 1 turns the timeline of gfx submissions and rtLock waits on (root), 0 off; debug.rdna4_gputimeline_read hands out
+// what it recorded since the last read (root; GpuTimeline::Header, then the records; tools/rig/gpu-timeline.py decodes it).
+namespace {
+RDNA4Compute *gTimelineSysctl;
+
+int timelineOnSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
+	int on = gTimelineSysctl && gTimelineSysctl->timelineOn;
+	const int err = sysctl_handle_int(oidp, &on, 0, req);
+	if (err || !req->newptr)
+		return err;
+	if (!rdna4Root())
+		return EPERM;
+	return gTimelineSysctl ? gTimelineSysctl->timelineSet(on != 0) : ENODEV;
+}
+
+int timelineReadSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+	constexpr size_t kBytes = sizeof(GpuTimeline::Header) + sizeof(GpuTimeline::Record) * RDNA4Compute::kTimelineRecords;
+
+	if (!rdna4Root())
+		return EPERM;
+	if (!gTimelineSysctl)
+		return ENODEV;
+	if (req->oldptr == USER_ADDR_NULL) {   // sysctl(8) asks the size first: nothing is drained for that
+		req->oldidx = kBytes;
+		return 0;
+	}
+
+	auto *buffer = static_cast<uint8_t *>(IOMalloc(kBytes));
+	if (!buffer)
+		return ENOMEM;
+
+	auto *header = reinterpret_cast<GpuTimeline::Header *>(buffer);
+	auto *records = reinterpret_cast<GpuTimeline::Record *>(buffer + sizeof(GpuTimeline::Header));
+	const size_t room = (req->oldlen > sizeof(GpuTimeline::Header) ? req->oldlen - sizeof(GpuTimeline::Header) : 0) / sizeof(GpuTimeline::Record);
+	uint64_t dropped = 0;
+	const size_t n = gTimelineSysctl->timelineRead(records, room < RDNA4Compute::kTimelineRecords ? room : RDNA4Compute::kTimelineRecords, dropped);
+	mach_timebase_info_data_t timebase {};
+	clock_timebase_info(&timebase);
+	*header = { GpuTimeline::kMagic, 1, sizeof(GpuTimeline::Record), static_cast<uint32_t>(n), dropped, timebase.numer, timebase.denom,
+	            GpuTimeline::kGpuHz, RDNA4Compute::kTimelineRecords };
+	const int err = SYSCTL_OUT(req, buffer, sizeof(GpuTimeline::Header) + n * sizeof(GpuTimeline::Record));
+	IOFree(buffer, kBytes);
+
+	return err;
+}
+}
+
+SYSCTL_PROC(_debug, OID_AUTO, rdna4_gputimeline, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, timelineOnSysctl, "I",
+            "AMDRadeonRDNA4: 1 records a timeline of the gfx submissions and of the runtime lock's long waits and holds (root to change)");
+SYSCTL_PROC(_debug, OID_AUTO, rdna4_gputimeline_read, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, timelineReadSysctl, "S",
+            "AMDRadeonRDNA4: the timeline's records since the last read (root; tools/rig/gpu-timeline.py)");
+
+// debug.rdna4_gfxq1 (gfxring.cpp gfxQueue1Test, root): 1 maps gfx queue 1 and tests it beside ring 0, 2 the same and unmaps it after, 3 like
+// 1 writing CP_GFX_HQD_MAPPED too, 0 unmaps it; reads 1 while it is up
+namespace {
+int gfxQ1Sysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
+	int mode = gTimelineSysctl && gTimelineSysctl->gfxQueue1Up();
+	const int err = sysctl_handle_int(oidp, &mode, 0, req);
+	if (err || !req->newptr)
+		return err;
+	if (!rdna4Root())
+		return EPERM;
+	return gTimelineSysctl ? gTimelineSysctl->gfxQueue1Test(mode) : ENODEV;
+}
+}
+SYSCTL_PROC(_debug, OID_AUTO, rdna4_gfxq1, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, gfxQ1Sysctl, "I",
+            "AMDRadeonRDNA4: gfx queue 1 beside ring 0 (root): 1 map and test, 2 test and unmap, 3 like 1 with MAPPED, 0 unmap");
+
+// debug.rdna4_gfxq0depth (root): with gfx queue 1 up, ring 0 kept to that many IBs (1 to 16), the rest held in the kext; 0 = not kept
+namespace {
+int gfxQ0DepthSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
+	int depth = gTimelineSysctl ? static_cast<int>(gTimelineSysctl->gfxQ0DepthNow()) : 0;
+	const int err = sysctl_handle_int(oidp, &depth, 0, req);
+	if (err || !req->newptr)
+		return err;
+	if (!rdna4Root())
+		return EPERM;
+	return gTimelineSysctl ? gTimelineSysctl->gfxQ0DepthSet(depth) : ENODEV;
+}
+}
+// debug.rdna4_mes (root, docs/mes-plan.md): 1 starts the MES pipes loaded at boot (M1), 2 also brings up MES's KIQ and sends it
+// SET_HW_RESOURCES (M2), 3 also its scheduler pipe's queue, SET_HW_RESOURCES and a status query (M3), 4 also a gfx queue added through MES for a test
+// client, which runs a fence and is removed again (M4a), 5 then every client but WindowServer and the kext gets an MES gfx queue of its own,
+// 6 WindowServer too (M4b), 0 halts them; reads 1 while they run
+namespace {
+int mesSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
+	int on = gTimelineSysctl && gTimelineSysctl->mesUp;
+	const int err = sysctl_handle_int(oidp, &on, 0, req);
+	if (err || !req->newptr)
+		return err;
+	if (!rdna4Root())
+		return EPERM;
+	return gTimelineSysctl ? gTimelineSysctl->mesStart(on) : ENODEV;
+}
+}
+SYSCTL_PROC(_debug, OID_AUTO, rdna4_mes, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, mesSysctl, "I",
+            "AMDRadeonRDNA4: MES (root): 1 starts the pipes the PSP loaded, 2 also its KIQ with SET_HW_RESOURCES, 3 also its scheduler queue, 4 also a test gfx queue through it, 5/6 clients on MES queues, 0 halts (docs/mes-plan.md)");
+
+// debug.rdna4_mesprio (root, M4c): the MES priority level (0 low .. 4 realtime; 1 normal, the default) of the gfx queues M4b gives
+// clients other than WindowServer, from the next one added (WindowServer's stays normal)
+namespace {
+int mesPrioSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
+	int prio = gTimelineSysctl ? gTimelineSysctl->mesAppPriority : 1;
+	const int err = sysctl_handle_int(oidp, &prio, 0, req);
+	if (err || !req->newptr)
+		return err;
+	if (!rdna4Root())
+		return EPERM;
+	if (prio < 0 || prio > 4)
+		return EINVAL;
+	if (gTimelineSysctl)
+		gTimelineSysctl->mesAppPriority = static_cast<uint8_t>(prio);
+	return 0;
+}
+}
+SYSCTL_PROC(_debug, OID_AUTO, rdna4_mesprio, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, mesPrioSysctl, "I",
+            "AMDRadeonRDNA4: MES priority of clients' gfx queues other than WindowServer's (root; 0-4, 1 normal)");
+// debug.rdna4_mesquantum (root, M4c): CP_GFX_HQD_QUANTUM's DURATION for the clients' MES gfx queues added from now (0: no quantum; 10 the
+// default)
+namespace {
+int mesQuantumSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
+	int q = gTimelineSysctl ? gTimelineSysctl->mesQuantum : 10;
+	const int err = sysctl_handle_int(oidp, &q, 0, req);
+	if (err || !req->newptr)
+		return err;
+	if (!rdna4Root())
+		return EPERM;
+	if (q < 0 || q > 255)
+		return EINVAL;
+	if (gTimelineSysctl)
+		gTimelineSysctl->mesQuantum = static_cast<uint8_t>(q);
+	return 0;
+}
+}
+// debug.rdna4_messhadow (root, M4c): 1 gives the clients' MES gfx queues added from now a register shadow (what preemption saves to)
+namespace {
+int mesShadowSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
+	int on = gTimelineSysctl ? gTimelineSysctl->mesShadow : 0;
+	const int err = sysctl_handle_int(oidp, &on, 0, req);
+	if (err || !req->newptr)
+		return err;
+	if (!rdna4Root())
+		return EPERM;
+	if (gTimelineSysctl)
+		gTimelineSysctl->mesShadow = on ? 1 : 0;
+	return 0;
+}
+}
+SYSCTL_PROC(_debug, OID_AUTO, rdna4_messhadow, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, mesShadowSysctl, "I",
+            "AMDRadeonRDNA4: register shadow for clients' MES gfx queues (root; 0 off, 1 on)");
+
+// debug.rdna4_mesdepth (root, M4c): WindowServer's MES gfx queue kept to this many IBs (0: not kept), the rest held in the kext
+namespace {
+int mesDepthSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
+	int d = gTimelineSysctl ? gTimelineSysctl->mesDepth : 0;
+	const int err = sysctl_handle_int(oidp, &d, 0, req);
+	if (err || !req->newptr)
+		return err;
+	if (!rdna4Root())
+		return EPERM;
+	if (d < 0 || d > 64)
+		return EINVAL;
+	if (gTimelineSysctl)
+		gTimelineSysctl->mesDepthSet(static_cast<uint8_t>(d));
+	return 0;
+}
+}
+SYSCTL_PROC(_debug, OID_AUTO, rdna4_mesdepth, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, mesDepthSysctl, "I",
+            "AMDRadeonRDNA4: IBs WindowServer's MES gfx queue is kept to (root; 0 = not kept)");
+
+SYSCTL_PROC(_debug, OID_AUTO, rdna4_mesquantum, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, mesQuantumSysctl, "I",
+            "AMDRadeonRDNA4: quantum duration of clients' MES gfx queues (root; 0 off, 10 default)");
+
+SYSCTL_PROC(_debug, OID_AUTO, rdna4_gfxq0depth, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, gfxQ0DepthSysctl, "I",
+            "AMDRadeonRDNA4: with gfx queue 1 up, the IBs ring 0 is kept to (root; 0 = not kept)");
+
+void RDNA4Compute::registerTimelineSysctl() {
+	static bool done;
+	if (!done) {
+		done = true;
+		gTimelineSysctl = this;
+		sysctl_register_oid(&sysctl__debug_rdna4_gputimeline);
+		sysctl_register_oid(&sysctl__debug_rdna4_gputimeline_read);
+		sysctl_register_oid(&sysctl__debug_rdna4_gfxq1);
+		sysctl_register_oid(&sysctl__debug_rdna4_gfxq0depth);
+		sysctl_register_oid(&sysctl__debug_rdna4_mes);
+		sysctl_register_oid(&sysctl__debug_rdna4_mesprio);
+		sysctl_register_oid(&sysctl__debug_rdna4_mesquantum);
+		sysctl_register_oid(&sysctl__debug_rdna4_mesdepth);
+		sysctl_register_oid(&sysctl__debug_rdna4_messhadow);
+	}
+}
+
+void RDNA4Compute::registerFanSysctl() {
+	static bool done;
+	if (!done) {
+		done = true;
+		sysctl_register_oid(&sysctl__debug_rdna4_fan);
+		sysctl_register_oid(&sysctl__debug_rdna4_fan_limits);
+		sysctl_register_oid(&sysctl__debug_rdna4_pmsurvey);
+		sysctl_register_oid(&sysctl__debug_rdna4_gfxoff);
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -2851,7 +3611,103 @@ bool RDNA4Compute::stageSdma() {
 	put("FillBadDwords", bad);
 	put("FillGuardsIntact", guards);
 	publish();
+
+	uint32_t presentAsync = 0;
+	sdma1Up = !bad && guards && PE_parse_boot_argn("rdna4-presentasync", &presentAsync, sizeof(presentAsync)) && presentAsync && sdma1Start();
+
 	return !bad && guards;
+}
+
+/* rdna4-presentasync=1 (docs/gpu-parallel-plan.md): SDMA1 queue 0 for the presents' copies, so they leave the gfx ring and a copy waiting on the
+ * engine for its frame does not hold up the runtime's own DMA on SDMA0. Its MCU was unhalted with SDMA0's (sdmaStartMcus). */
+bool RDNA4Compute::sdma1Start() {
+	const uint32_t status = rdGc(sdma(1, SdmaStatusReg));
+
+	if (status == kBad || !(status & kSdmaUcodeInitDone)) {
+		CLOG("sdma1: status 0x%08x (ucode init NOT done): presents keep their copies in the gfx ring", status);
+		return false;
+	}
+
+	// As SDMA0's (stageSdma, P7): after a wake without a power loss the engine keeps its 64-bit pointers, which only grow
+	uint64_t startPtr = 0;
+	if (resumePending) {
+		const uint32_t rl = rdGc(sdma(1, SdmaQ0RbRptr)), rh = rdGc(sdma(1, SdmaQ0RbRptrHi));
+		const uint32_t wl = rdGc(sdma(1, SdmaQ0RbWptr)), wh = rdGc(sdma(1, SdmaQ0RbWptrHi));
+		if (rl != kBad && rh != kBad && wl != kBad && wh != kBad) {
+			const uint64_t rp = (static_cast<uint64_t>(rh) << 32) | rl, wp = (static_cast<uint64_t>(wh) << 32) | wl;
+			startPtr = (rp > wp ? rp : wp) & ~3ull;
+		}
+	}
+
+	if (!sdma1Ring.init(poolDw(kSdma1RingOffset), poolMc(kSdma1RingOffset), kSdma1RingSize, startPtr))
+		return false;
+
+	*poolDw(kSdma1RptrOffset) = static_cast<uint32_t>(startPtr);
+	*poolDw(kSdma1RptrOffset + 4) = static_cast<uint32_t>(startPtr >> 32);
+	*poolDw(kSdma1TestOffset) = 0xCAFEDEAD;
+	*poolDw(kSdma1FenceOffset) = sdma1Seq;   // (after a wake: the copies before it count as done)
+	*poolDw(kSdma1WptrOffset) = static_cast<uint32_t>(startPtr);
+	*poolDw(kSdma1WptrOffset + 4) = static_cast<uint32_t>(startPtr >> 32);
+	flushHdp();
+	sdma1QueueInit(startPtr);
+
+	uint32_t pkt[8];
+	sdma1Ring.emit(pkt, Sdma::writeDword(pkt, poolMc(kSdma1TestOffset), 0xDEADBEEF));
+	sdma1Kick(sdma1Ring.wptr());
+
+	bool landed = false;
+	for (uint32_t ms = 0; ms < 200 && !landed; ms++) {
+		landed = *poolDw(kSdma1TestOffset) == 0xDEADBEEF;
+		if (!landed)
+			IOSleep(1);
+	}
+
+	CLOG("sdma1: queue 0 for the presents' copies (rdna4-presentasync=1), from 0x%llx: WRITE_LINEAR %s", static_cast<unsigned long long>(startPtr),
+	     landed ? "landed" : "did NOT land: presents keep their copies in the gfx ring");
+
+	return landed;
+}
+
+// sdmaQueueInit's sequence for SDMA1, without a doorbell: the RB_WPTR registers kick it (sdma1Kick).
+void RDNA4Compute::sdma1QueueInit(uint64_t startPtr) {
+	const uint64_t ring = poolMc(kSdma1RingOffset), wpoll = poolMc(kSdma1WptrOffset), rwb = poolMc(kSdma1RptrOffset);
+	uint32_t rb = rdGc(sdma(1, SdmaQ0RbCntl));
+
+	rb = (rb & ~(kSdmaRbSizeMask | kSdmaRbEnable)) | (sdma1Ring.sizeLog2Dwords() << kSdmaRbSizeShift) | kSdmaRbPriv;
+	wr(IpDiscovery::HwGc, sdma(1, SdmaQ0RbCntl), rb);
+	wr(IpDiscovery::HwGc, sdma(1, SdmaQ0RbRptr), static_cast<uint32_t>(startPtr));
+	wr(IpDiscovery::HwGc, sdma(1, SdmaQ0RbRptrHi), static_cast<uint32_t>(startPtr >> 32));
+	wr(IpDiscovery::HwGc, sdma(1, SdmaQ0RbWptr), static_cast<uint32_t>(startPtr));
+	wr(IpDiscovery::HwGc, sdma(1, SdmaQ0RbWptrHi), static_cast<uint32_t>(startPtr >> 32));
+	wr(IpDiscovery::HwGc, sdma(1, SdmaQ0WptrPollLo), static_cast<uint32_t>(wpoll));
+	wr(IpDiscovery::HwGc, sdma(1, SdmaQ0WptrPollHi), static_cast<uint32_t>(wpoll >> 32));
+	wr(IpDiscovery::HwGc, sdma(1, SdmaQ0RptrAddrHi), static_cast<uint32_t>(rwb >> 32));
+	wr(IpDiscovery::HwGc, sdma(1, SdmaQ0RptrAddrLo), static_cast<uint32_t>(rwb) & ~3u);
+
+	rb = (rb | kSdmaRbRptrWriteback | kSdmaRbMcuWptrPoll) & ~kSdmaRbWptrPoll;
+	wr(IpDiscovery::HwGc, sdma(1, SdmaQ0RbBase), static_cast<uint32_t>(ring >> 8));
+	wr(IpDiscovery::HwGc, sdma(1, SdmaQ0RbBaseHi), static_cast<uint32_t>(ring >> 40));
+	wr(IpDiscovery::HwGc, sdma(1, SdmaQ0MinorPtrUpd), 1);
+	wr(IpDiscovery::HwGc, sdma(1, SdmaQ0RbWptr), static_cast<uint32_t>(startPtr));
+	wr(IpDiscovery::HwGc, sdma(1, SdmaQ0RbWptrHi), static_cast<uint32_t>(startPtr >> 32));
+	wr(IpDiscovery::HwGc, sdma(1, SdmaQ0Doorbell), rdGc(sdma(1, SdmaQ0Doorbell)) & ~kSdmaDoorbellEnable);
+	wr(IpDiscovery::HwGc, sdma(1, SdmaQ0MinorPtrUpd), 0);
+
+	wr(IpDiscovery::HwGc, sdma(1, SdmaWatchdogCntl), (rdGc(sdma(1, SdmaWatchdogCntl)) & ~kSdmaWatchdogHangMask) | 1);
+	wr(IpDiscovery::HwGc, sdma(1, SdmaUtcl1Cntl),
+	   (rdGc(sdma(1, SdmaUtcl1Cntl)) & ~(kSdmaUtcl1RespMask | kSdmaUtcl1RedoMask)) | (3u << 9) | 9);
+	wr(IpDiscovery::HwGc, sdma(1, SdmaUtcl1Page), (rdGc(sdma(1, SdmaUtcl1Page)) & kSdmaUtcl1PagePolicyKeep) | kSdmaUtcl1PagePolicy);
+	wr(IpDiscovery::HwGc, sdma(1, SdmaMcuCntl), rdGc(sdma(1, SdmaMcuCntl)) & ~(kSdmaMcuHalt | kSdmaMcuReset));
+
+	wr(IpDiscovery::HwGc, sdma(1, SdmaQ0RbCntl), rb | kSdmaRbEnable);
+}
+
+void RDNA4Compute::sdma1Kick(uint64_t wptrBytes) {
+	*poolDw(kSdma1WptrOffset) = static_cast<uint32_t>(wptrBytes);
+	*poolDw(kSdma1WptrOffset + 4) = static_cast<uint32_t>(wptrBytes >> 32);
+	flushHdp();
+	wr(IpDiscovery::HwGc, sdma(1, SdmaQ0RbWptr), static_cast<uint32_t>(wptrBytes));
+	wr(IpDiscovery::HwGc, sdma(1, SdmaQ0RbWptrHi), static_cast<uint32_t>(wptrBytes >> 32));
 }
 
 // ---------------------------------------------------------------------------
@@ -3420,8 +4276,13 @@ bool RDNA4Compute::launch(const Launch &l, const char *tag, uint64_t &ns) {
 		pm4Fence = fenceValue;
 		pm4Kick(q.wptr());
 	}
-	bool done = false;
-	if (irq) {
+	if (vm && l.afterKick)
+		l.afterKick(this, l.waitCtx);
+	// A client's dispatch waits with rtLock let go (rtDispatch): WindowServer's presents and other clients' work go on meanwhile. The
+	// interrupt wait sleeps under the lock, so such a wait polls.
+	const bool unlocked = vm && l.waitValid;
+	bool done = false, aborted = false, faulted = false;
+	if (irq && !unlocked) {
 		done = ihWaitFence(fenceCpu, fenceValue, (timeoutUs + 999) / 1000, true, nullptr, ns);
 		// Time the whole dispatch, from before the kick (the emulator even
 		// runs it inside the kick), like the polling path below.
@@ -3432,20 +4293,32 @@ bool RDNA4Compute::launch(const Launch &l, const char *tag, uint64_t &ns) {
 			if (done || mach_absolute_time() - t0 > span)
 				break;
 			if (vm && sleepAbortWanted()) {              // P7: a client dispatch ends when a sleep is requested
-				waitAborted = true;
+				aborted = true;
 				break;
 			}
 			if (vm && vmJobFaulted(l.vmid)) {            // its job is dead: no point in the rest of the timeout (runtime.cpp)
-				waitFaulted = true;
+				faulted = true;
 				break;
 			}
+			if (unlocked)
+				IOLockUnlock(rtLock);
 			// spun for 20 ms, then asleep a millisecond at a time: with 2 ms, a kernel a little longer (vkQuake's depth pyramid, 8 ms) ended
 			// at the next sleep's end, and its timedemo ran 42.0 frames a second for 43.5 (2026-11-18)
 			if (polls < kSpinPolls)
 				IODelay(10);
 			else
 				IOSleep(1);
+			if (unlocked) {
+				IOLockLock(rtLock);
+				if (!l.waitValid(this, l.waitCtx)) {     // closed meanwhile (its fence page may be gone) or a sleep began
+					aborted = true;
+					break;
+				}
+			}
 		}
+		// Set under rtLock, which the caller holds from here until it reads them (other launches ran while it was let go).
+		waitAborted = aborted;
+		waitFaulted = faulted;
 		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
 	}
 	if (!done && waitAborted) {
@@ -3699,4 +4572,182 @@ bool RDNA4Compute::stageKernel() {
 		     *poolDw(kVaddC + 4 * (kVaddItems - 1)), ns / 1000, sentinel ? "intact" : "OVERWRITTEN");
 	publish();
 	return !bad && sentinel;
+}
+
+// (rtLock held, MES halted) MES's four images (both pipes' code and data) into the TMR again through the PSP, as stageGfx loaded them
+bool RDNA4Compute::mesReloadLocked() {
+#ifdef AMDRadeonRDNA4_NO_FIRMWARE
+	return false;
+#else
+	const AmdFw::GfxBlobs blobs { FW_BLOB(sdma), FW_BLOB(pfp), FW_BLOB(me), FW_BLOB(mec), FW_BLOB(mes), FW_BLOB(imu), FW_BLOB(rlc) };
+	AmdFw::GfxImage img[AmdFw::kMaxGfxImages];
+	const uint32_t n = AmdFw::buildGfxImages(blobs, img, AmdFw::kMaxGfxImages, nullptr);
+	uint32_t loaded = 0;
+
+	for (uint32_t i = 0; i < n; i++) {
+		if (strncmp(img[i].name, "CP_MES", 6))
+			continue;
+		Psp::Response resp;
+		const Psp::Result r = psp.loadIpFw(img[i].payload, img[i].pspType, resp);
+		CLOG("mes: LOAD_IP_FW %s again: %s (0x%x)", img[i].name, r.what, r.value);
+		if (!r.ok)
+			return false;
+		loaded++;
+	}
+	return loaded == 4;
+#endif
+}
+
+/*
+ * debug.rdna4_mes (docs/mes-plan.md step M1): the two MES pipes, whose firmware the PSP loads at every boot (CP_MES, CP_MES1: amdfw.cpp),
+ * started as mes_v12_0_enable(true) does with PSP loading: per pipe (me 3) a reset, the program counter's start from the firmware header
+ * (mes_uc_start_addr, bytes 56/60 of mes_firmware_header_v1_0), then the active bits. Nothing else: no queue, no SET_HW_RESOURCES. Then
+ * whether each pipe runs (its instruction pointer, five times 2 ms apart), and whether ring 0 and the boot compute queue still answer;
+ * halted again (as mes_v12_0_enable(false)) if either does not. GFXOFF is held off while it runs.
+ */
+int RDNA4Compute::mesStart(int mode) {
+	constexpr uint32_t kPipeReset0 = 1u << 16, kPipeActive0 = 1u << 26;
+#ifdef AMDRadeonRDNA4_NO_FIRMWARE
+	const AmdFw::Blob mes { nullptr, 0 };   // (no firmware in this build: ENODEV below)
+#else
+	const AmdFw::Blob mes = FW_BLOB(mes);
+#endif
+
+	if (mode < 0 || mode > 6)
+		return EINVAL;
+	if (!rtLock || !poolCpu || !mes.data || mes.size < 64)
+		return ENODEV;
+	if (mode >= 4 && vmShared != 2)
+		return ENOTSUP;   // (MES's VMIDs are pinned in the VMID pool)
+
+	// M4: the test queue's process, a kext-owned client with its own page table, opened once MES runs (below)
+	static char uqOwner;
+	struct ReleaseOwner {
+		RDNA4Compute *self; bool on;
+		~ReleaseOwner() { if (on) self->rtRelease(&uqOwner); }
+	} releaseOwner { this, false };
+
+	auto le32 = [&](uint32_t off) {
+		uint32_t v = 0;
+		memcpy(&v, mes.data + off, sizeof(v));
+		return v;
+	};
+	const uint64_t start = static_cast<uint64_t>(le32(60)) << 32 | le32(56);
+
+	IOLockLock(rtLock);
+	(void)gcEnsureAwake(0xfffffff6u);
+
+	if (mode == 0) {
+		mesHaltLocked("asked for");
+		IOLockUnlock(rtLock);
+		return 0;
+	}
+
+	if (mesUp || gfxWedged || bringupRunning || powerSleeping) {
+		IOLockUnlock(rtLock);
+		return EBUSY;
+	}
+
+	// M2: the RLC told MES's KIQ is pipe 1 of MES (mes_v12_0_kiq_setting), before MES runs
+	if (mode >= 2) {
+		mesSchedulersBefore = rdGc(RlcCpSchedulers);
+		mesSchedulersTaken = true;
+		wr(IpDiscovery::HwGc, RlcCpSchedulers, (mesSchedulersBefore & 0xffffff00u) | (3u << 5) | (1u << 3) | 0x80);
+	}
+
+	// Started from a clean halt (mes_v12_0_enable(false): pipes reset, instruction cache invalidated), never from the bare HALT the
+	// kext leaves at bring-up: from that, the pipes never ran on four boots of 2026-12-02 (pointers at 0/1, firmware version 0; all with
+	// mode 4, whose code before this point is the same as mode 3's: why those boots and not M1-M3's is not known), while a start after
+	// the halt in the same boot ran, and the first boot with this order passed. Once more if the pipes still do not run.
+	uint32_t pc[2][5] = {};
+	for (uint32_t attempt = 1; attempt <= 2; attempt++) {
+		mesCntlHaltLocked();
+		// A start after an earlier one this boot: MES's data memory still holds that run's state, and its KIQ then never answered
+		// (2026-12-02). amdgpu never restarts MES without the PSP loading it again (resume, reset): so here too.
+		if (mesRan && !mesReloadLocked()) {
+			mesHaltLocked("its firmware did not load again");
+			IOLockUnlock(rtLock);
+			return EIO;
+		}
+		mesRan = true;
+		const uint32_t before = rdGc(CpMesCntl);
+
+		for (uint32_t pipe = 0; pipe < 2; pipe++) {
+			grbmSelect(3, pipe, 0, 0);
+			wr(IpDiscovery::HwGc, CpMesCntl, rdGc(CpMesCntl) | kPipeReset0 << pipe);
+			wr(IpDiscovery::HwGc, CpMesPrgrmCntrStart, static_cast<uint32_t>(start >> 2));
+			wr(IpDiscovery::HwGc, CpMesPrgrmCntrStartHi, static_cast<uint32_t>(start >> 34));
+			wr(IpDiscovery::HwGc, CpMesCntl, kPipeActive0 | (pipe ? kPipeActive0 << 1 : 0));   // (unhalted, pipes 0..n active)
+		}
+		grbmSelect(0, 0, 0, 0);
+		IODelay(500);
+		mesUp = true;
+
+		for (uint32_t i = 0; i < 5; i++) {
+			for (uint32_t pipe = 0; pipe < 2; pipe++) {
+				grbmSelect(3, pipe, 0, 0);
+				pc[pipe][i] = rdGc(CpMesInstrPntr);
+			}
+			grbmSelect(0, 0, 0, 0);
+			IODelay(2000);
+		}
+		CLOG("mes: started from 0x%llx (attempt %u, CP_MES_CNTL 0x%08x -> 0x%08x): pipe 0 pc 0x%x 0x%x 0x%x 0x%x 0x%x, pipe 1 pc 0x%x 0x%x 0x%x "
+		     "0x%x 0x%x", static_cast<unsigned long long>(start), attempt, before, rdGc(CpMesCntl), pc[0][0], pc[0][1], pc[0][2], pc[0][3],
+		     pc[0][4], pc[1][0], pc[1][1], pc[1][2], pc[1][3], pc[1][4]);
+		if (pc[0][4] > 1 && pc[1][4] > 1)   // (not running: the pointers sit at 0 and 1)
+			break;
+	}
+
+	// M4: the test client opened (rtOpen takes rtLock: let go for it) and VMIDs pinned for MES (the pool never grants them while pinned:
+	// one for M4a's test, three for M4b's clients), flushed, given the shader memory state the kext gives its own (gfxEmitNow), named in
+	// the scheduler's SET_HW_RESOURCES
+	if (mode >= 4) {
+		IOLockUnlock(rtLock);
+		releaseOwner.on = rtOpen(&uqOwner) == kIOReturnSuccess;
+		IOLockLock(rtLock);
+
+		RtClient *c = releaseOwner.on && mesUp ? clientFor(&uqOwner) : nullptr;
+		const uint32_t want = mode == 4 ? 1 : 3;
+		for (uint32_t i = 0; c && i < want; i++) {
+			Vmid::Grant g;
+			const uintptr_t pinOwner = reinterpret_cast<uintptr_t>(&mesVmidMask) + i;
+			if (vmPool.pin(pinOwner, c->rootPhys, 0, g) != Vmid::Result::Ok || !vmInvalidate(g.vmid, "mes: pinned for MES"))
+				break;
+			(void)vmPool.flushComplete(pinOwner, g.vmid, g.flushSeq);
+			mesVmidMask |= 1u << g.vmid;
+			grbmSelect(0, 0, 0, g.vmid);
+			wr(IpDiscovery::HwGc, ShMemConfig, kShMemConfigDefault);
+			wr(IpDiscovery::HwGc, ShMemBases, kShMemBasesDefault);
+			grbmSelect(0, 0, 0, 0);
+		}
+		if (__builtin_popcount(mesVmidMask) != static_cast<int>(want)) {
+			mesHaltLocked("its VMIDs could not be pinned");
+			IOLockUnlock(rtLock);
+			return EBUSY;
+		}
+		CLOG("mes: VMIDs pinned for MES: mask 0x%04x", mesVmidMask);
+	}
+
+	const bool kiq = mode < 2 || mesKiqStartLocked();
+	const bool sched = mode < 3 || (kiq && mesSchedStartLocked());
+	const bool uq = mode < 4 || (sched && mesUserQueueTestLocked(&uqOwner));
+	if (mode >= 5 && uq)
+		mesClients = static_cast<uint8_t>(mode - 4);   // M4b: clients' gfx IBs onto MES queues of their own from their next one
+	uint32_t scratch = 0;
+	const bool ring0 = gfxRing0Answers(scratch), compute = queueWriteTest("mes: compute queue beside MES");
+
+	const char *what = "pipes only";
+	if (mode >= 2)
+		what = !kiq ? "its KIQ did NOT answer" : mode == 2 ? "its KIQ took SET_HW_RESOURCES" : !sched ? "its scheduler did NOT come up" :
+		       mode == 3 ? "its scheduler answered its status query" : !uq ? "its gfx queue did NOT run" :
+		       mode == 4 ? "a gfx queue it mapped ran a fence" : mode == 5 ? "clients but WindowServer get MES gfx queues" : "every client gets an MES gfx queue";
+	CLOG("mes: %s: ring 0 %s, compute queue %s", what, ring0 ? "runs" : "did NOT run", compute ? "answers" : "did NOT answer");
+
+	const bool ok = kiq && sched && uq && ring0 && compute;
+	if (!ok)
+		mesHaltLocked(!kiq ? "its KIQ did not answer" : !sched ? "its scheduler did not come up" : !uq ? "its gfx queue did not run" :
+		              !ring0 ? "ring 0 stopped beside it" : "the compute queue stopped beside it");
+
+	IOLockUnlock(rtLock);
+	return ok ? 0 : EIO;
 }

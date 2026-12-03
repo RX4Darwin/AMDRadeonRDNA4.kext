@@ -26,6 +26,7 @@ enum Op : uint32_t {
 	OpFence     = 5,
 	OpTrap      = 6,
 	OpConstFill = 11,
+	OpPollRegmem = 8,
 };
 
 constexpr uint32_t kSubLinear = 0;
@@ -43,6 +44,7 @@ constexpr uint32_t kTrapDwords  = 2;   // header, interrupt context
 constexpr uint32_t kFillDwords  = 5;   // header, addr lo/hi, pattern, bytes - 1
 constexpr uint32_t kCopyDwords  = 8;   // header, count, param, src lo/hi, dst lo/hi, DCC
 constexpr uint32_t kIndirectDwords = 6;   // header, buffer lo/hi, its dwords, context-save area lo/hi
+constexpr uint32_t kPollDwords  = 6;   // header, addr lo/hi, reference, mask, interval and retries
 
 // Build into `out`; return the dwords written.
 uint32_t writeDword(uint32_t *out, uint64_t addr, uint32_t value);
@@ -50,6 +52,9 @@ uint32_t fence(uint32_t *out, uint64_t addr, uint32_t value);
 uint32_t trap(uint32_t *out);
 uint32_t constFill(uint32_t *out, uint64_t addr, uint32_t pattern, uint32_t bytes);
 uint32_t copyLinear(uint32_t *out, uint64_t src, uint64_t dst, uint32_t bytes);
+// The engine waits until the dword at `addr` (memory) is at least `value`: POLL_REGMEM as sdma_v7_0_ring_emit_pipeline_sync emits it
+// (memory poll, mask all ones, interval 4, retry count 0xfff), with FUNC 5 (>=) where it has 3 (==): a fence may have moved on past it.
+uint32_t pollMemAtLeast(uint32_t *out, uint64_t addr, uint32_t value);
 // Run `dwords` of packets at `buffer` (32-byte aligned, a multiple of 8 dwords long), with every address in them
 // and `buffer` itself read in address space `vmid` (sdma_v7_0_ring_emit_ib).
 uint32_t indirect(uint32_t *out, uint64_t buffer, uint32_t dwords, uint32_t vmid);

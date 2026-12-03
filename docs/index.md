@@ -28,7 +28,7 @@ are in the [README](../README.md).
 | `src/gfxregs.hpp` | Register map of the compute side (GC 12.0.1, SDMA 7, GC/MM hubs, NBIF HDP remap, PSP and SMU mailboxes) as segment + dword offset pairs. |
 | `src/amdfw.{hpp,cpp}` | Freestanding parser for AMD firmware containers: common header, LOAD_IP_FW payloads, the PSP secure-OS package. Host-tested against the real blobs. |
 | `src/psp.{hpp,cpp}` | Freestanding PSP driver: bootloader component loading, GPCOM ring, command submission with fences, LOAD_TOC, LOAD_IP_FW. Host-tested against a simulated PSP. |
-| `src/fwblobs.S` | Embeds the PSP sOS, SMU, SDMA and GC firmware from `firmware/amdgpu/` (linux-firmware, AMD redistributable license) into the kext: the Navi 48 set (GC 12.0.1) and the Navi 44 set (GC 12.0.0). |
+| `src/fwblobs.S` | Embeds the PSP sOS, SMU, SDMA and GC firmware from `lib/linux-firmware/amdgpu/` (linux-firmware, AMD redistributable license) into the kext: the Navi 48 set (GC 12.0.1) and the Navi 44 set (GC 12.0.0). |
 | `src/fwset.hpp` | Which of the two firmware sets a card takes, from the GC version in its IP discovery table. |
 | `src/sdma.{hpp,cpp}` | SDMA 7 packet builders (WRITE, FENCE, CONST_FILL, COPY) and ring writer. Host-tested. |
 | `src/ih.{hpp,cpp}`, `src/ihdecode.cpp` | IH v7 ring setup, PCI MSI filter/action, bounded fence waits, vector decode and source accounting. Host-tested decode and ring arithmetic. |
@@ -64,7 +64,7 @@ are in the [README](../README.md).
 | `src/regsnap.{hpp,cpp}` | Register snapshots of what a plan wrote, compared after display sleep and wake (`rdna4-wakediff`). |
 | `src/vrambench.{hpp,cpp}` | CPU write and read speed of VRAM through BAR0, per cache mode (`rdna4-vrambench`). |
 | `src/cursor_linux_ref.inc` | The cursor registers as Linux leaves them on this card, for the cursor's comparison log. |
-| `src/gfxring.cpp`, `src/amdgpu/clearstate_*.h` | The graphics ring (PFP/ME) brought up as amdgpu's gfx_v12_0 does, with Linux's clear-state data. |
+| `src/gfxring.cpp` | The graphics ring (PFP/ME) brought up as amdgpu's gfx_v12_0 does, with Linux's clear-state data (`clearstate_gfx12.h`, compiled from `lib/linux`). |
 | `src/gpuvm.{hpp,cpp}`, `src/gpuvmtable.{hpp,cpp}`, `src/ptpages.{hpp,cpp}`, `src/vmid.{hpp,cpp}` | The GPU's page tables for the runtime's clients: entry encoders, the table writer, demand-allocated table pages, the VMID pool. Freestanding and host-tested. |
 | `src/vmshared.cpp`, `src/vmtest.cpp` | Clients' jobs on kernel-owned compute queues (`rdna4-vmshared`), and the address-space self-test (`rdna4-vmid-test`). |
 | `src/pmidle.cpp` | Idle accounting and the GFX power items of `docs/power-gfx.md`. |

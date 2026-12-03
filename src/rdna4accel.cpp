@@ -17,12 +17,17 @@
 #include <Headers/kern_patcher.hpp>
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceTreeSupport.h>
+#include <IOKit/IOMessage.h>
+#include <libkern/c++/OSUnserialize.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <libkern/OSKextLib.h>
 #include <sys/sysctl.h>
+#include <sys/vnode.h>
 
 #include <IOKit/graphics/IOFramebuffer.h>
 
 #include "accelcensus.hpp"
+#include "compute.hpp"
 #ifdef AMDRadeonRDNA4_PVGPU
 #include "pvgpu.hpp"
 #include "pvhooks.hpp"
@@ -189,14 +194,57 @@ public:
 			litFirst = true;
 			IOService *gpu = RDNA4AccelCensus::gpu();
 			IORegistryIterator *it = gpu ? IORegistryIterator::iterateOver(gpu, gIOServicePlane, kIORegistryIterateRecursively) : nullptr;
-			while (IORegistryEntry *e = it ? it->getNextObject() : nullptr)
-				if (e->metaCast("IOFramebuffer") && RDNA4Accel::showsFramebuffer(e)) {
-					rdna4Log("AMDRadeonRDNA4: accel: display machine: framebuffer %s 0x%llx (lit) first\n", e->getName(), e->getRegistryEntryID());
-					super::found_framebuffer(static_cast<IOFramebuffer *>(e));
+			// Among them the ones with a display first: the boot framebuffer whose monitor a head took over (boot4k) stays shown
+			// (hidden, the heads lit after their open never got a display in WindowServer, 2026-11-28: the controller's connection
+			// changes seem to reach it through its first framebuffer), but has none, and must not take a display's place among
+			// the pipes.
+			// In the same order every boot, once every head knows whether it has a monitor (waited for before the machine starts):
+			// the lit ones by their port, the others by dependent index. The pipe index is part of WindowServer's display ID: with
+			// a head taken late, or the registry's order another, the IDs changed from boot to boot and the saved arrangement was
+			// not found ("no saved conf", 2026-11-29). Not the lit ones' dependent index: wrapFbOpen gives each framebuffer the
+			// first free slot as it opens, in no fixed order.
+			for (int pass = 0; pass < 2; pass++) {
+				for (uint32_t place = 0; place < 8; place++) {
+					while (IORegistryEntry *e = it ? it->getNextObject() : nullptr) {
+						if (!e->metaCast("IOFramebuffer") || !RDNA4Accel::showsFramebuffer(e) || hasDisplay(e) != !pass ||
+						    placeOf(e, !pass) != place)
+							continue;
+
+						rdna4Log("AMDRadeonRDNA4: accel: display machine: framebuffer %s 0x%llx (%s %u) first\n", e->getName(),
+						         e->getRegistryEntryID(), pass ? "shown, no display, dependent" : "lit, port", place);
+						super::found_framebuffer(static_cast<IOFramebuffer *>(e));
+					}
+
+					if (it)
+						it->reset();
 				}
+			}
 			OSSafeReleaseNULL(it);
 		}
 		return super::found_framebuffer(fb);
+	}
+	// Where a shown framebuffer goes among its kind: a lit head by its port, else by its dependent index
+	static uint32_t placeOf(IORegistryEntry *e, bool lit)
+	{
+#ifdef AMDRadeonRDNA4_PVGPU
+		if (lit)
+			return static_cast<uint32_t>(PvScanout::portOf(OSDynamicCast(IOService, e)));
+#else
+		(void)lit;
+#endif
+		auto *index = OSDynamicCast(OSNumber, e->getProperty("IOFBDependentIndex"));
+
+		return index ? index->unsigned32BitValue() : 0;
+	}
+	// Whether a shown framebuffer is a head with a display (its port known), not only shown
+	static bool hasDisplay(IORegistryEntry *e)
+	{
+#ifdef AMDRadeonRDNA4_PVGPU
+		return PvScanout::portOf(OSDynamicCast(IOService, e)) >= 0;
+#else
+		(void)e;
+		return true;
+#endif
 	}
 	bool litFirst = false;
 	using super = IOAccelDisplayMachine;
@@ -342,6 +390,9 @@ RDNA4_ACCEL_STRUCTORS(RDNA4Context2D, IOAccel2DContext2)
 // WindowServer's presents ask of a driver (AMD's pipe overrides these), before they go to the DCN.
 // IOAccelSysMemory::withMemoryDescriptor (static: no thunk), solved with the family (familyLoaded); our accelerator (below gAccel)
 mach_vm_address_t gWithMemoryDescriptor;
+// IOAccelStatistics2::writePerformanceStats and its vtable's last slot (the KDK's 36 and 47), solved with the family: our accelerator's
+// statistics object gets a copy of its vtable with slot 36 ours (patchStatistics)
+mach_vm_address_t gWritePerformanceStats, gStatisticsLastSlot;
 mach_vm_address_t gPlaneIOSurface;   // IOAccelDisplayPipeTransaction2::getPlaneIOSurface(unsigned, unsigned) const (not virtual)
 IOGraphicsAccelerator2 *ourAccelerator();
 const uint8_t *gPipes[8];   // (diagnostic, debug.rdna4_accelpipes) our display pipes by framebuffer index (init)
@@ -526,11 +577,24 @@ class RDNA4DeviceControl : public AppleGraphicsDeviceControl {
 		IORegistryEntry *fb[20];
 		const uint32_t n = framebuffers(fb, 20);
 		uint32_t width = 0, height = 0, port = 0;
-		if (in[0] < n) {   // its mode: its head's (the dependent index is the head), else the console's
+		if (in[0] < n) {   // its mode: its head's, else the console's
+			uint32_t dependent = 0;
 			if (auto *dep = OSDynamicCast(OSNumber, fb[in[0]]->getProperty("IOFBDependentIndex")))
-				port = dep->unsigned32BitValue();
+				dependent = port = dep->unsigned32BitValue();
 #ifdef AMDRadeonRDNA4_PVGPU
-			(void)PvScanout::mode(port, width, height);
+			// The head by the framebuffer, not its dependent index: wrapFbOpen gives each the first free slot as it opens, in no fixed order
+			// (the boots whose HDR twin frames came at 1280x1024 had the Samsung at index 1; whether this was why is not known yet)
+			const int head = PvScanout::portOf(OSDynamicCast(IOService, fb[in[0]]));
+			if (head >= 0)
+				port = static_cast<uint32_t>(head);
+			if (!PvScanout::scaledFrame(port, width, height))   // (a scaled mode's: the frame WindowServer presents)
+				(void)PvScanout::mode(port, width, height);
+			static uint32_t loggedW[20], loggedH[20];
+			if (in[1] == 0x10 && in[0] < 20 && (loggedW[in[0]] != width || loggedH[in[0]] != height)) {
+				loggedW[in[0]] = width, loggedH[in[0]] = height;
+				rdna4Log("AMDRadeonRDNA4: accel: framebuffer %u (dependent index %u) is head %d: mode %ux%u\n", in[0], dependent, head, width,
+				         height);
+			}
 #endif
 			if (!width || !height) {
 				auto *w = OSDynamicCast(OSNumber, fb[in[0]]->getProperty("Console,Width"));
@@ -681,6 +745,22 @@ public:
 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
 	void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
 	IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler) APPLE_KEXT_OVERRIDE;
+	// AppleGVAHEVCEncoder finds its accelerator by name (IOServiceNameMatching, one of AMD's and Intel's class names) and takes only
+	// the one that is the Metal device's own (acceleratorPort, for the MetalRegistryID VideoToolbox gives it): ours answers to Navi
+	// 21's too, keeping its own name. No kext matches that name (checked on the rig, Tahoe 26.6.2).
+	static constexpr const char *kGVAName = "AMDRadeonX6000_AMDNavi21GraphicsAccelerator";
+	bool compareName(OSString *name, OSString **matched = nullptr) const APPLE_KEXT_OVERRIDE
+	{
+		if (gvaName && name && name->isEqualTo(kGVAName)) {
+			if (matched) {
+				name->retain();
+				*matched = name;
+			}
+			return true;
+		}
+		return super::compareName(name, matched);
+	}
+	bool gvaName = false;   // rdna4-gva=1
 
 	// what every accelerator must have (IOGraphicsAccelerator2's pure virtuals). The family's start needs the device configured (the
 	// kext's own: nothing to do), the config (the family's defaults), an event machine (its init by the family), a display machine
@@ -713,6 +793,7 @@ public:
 	IOAccelSysMemory *newSysMemory() APPLE_KEXT_OVERRIDE { return OSTypeAlloc(RDNA4SysMemory); }
 	IOAccelVidMemory *newVidMemory() APPLE_KEXT_OVERRIDE { return OSTypeAlloc(RDNA4VidMemory); }
 	uintptr_t newDisplayPipe() APPLE_KEXT_OVERRIDE { return reinterpret_cast<uintptr_t>(OSTypeAlloc(RDNA4DisplayPipe)); }
+	uintptr_t newStatistics() APPLE_KEXT_OVERRIDE;
 	IOAccelResource2 *newResource() APPLE_KEXT_OVERRIDE { return OSTypeAlloc(RDNA4Resource); }
 	IOAccelMemoryMap *newMemoryMap() APPLE_KEXT_OVERRIDE { return OSTypeAlloc(RDNA4MemoryMap); }
 };
@@ -744,6 +825,96 @@ IOAccelTask *RDNA4Accelerator::createKernelGPUTask()
 	return t;
 }
 
+// The card's sensors in the accelerator's PerformanceStatistics, under the keys Apple's AMD drivers use: Activity Monitor's GPU history,
+// AMD Power Gadget, iStat and the like read them there. The family builds the dictionary each time it is read (writePerformanceStats,
+// virtual in IOAccelStatistics2, whose object the family makes): that object gets a vtable whose slot 36 calls the family's, then adds
+// ours. The SMU is asked at most once a second.
+namespace {
+using WriteStats = uintptr_t (*)(OSObject *, OSDictionary *, bool);
+WriteStats gFamilyWriteStats;
+IOLock *gStatsLock;
+struct {
+	uint64_t at;   // mach_absolute_time of the sample, 0: none yet
+	bool ok;
+	RDNA4Sensors s;
+	RDNA4SensorsEx ex;
+	uint64_t heapBytes, heapFree, vramBytes;
+} gStats;
+
+void putNumber(OSDictionary *d, const char *key, uint64_t value)
+{
+	if (OSNumber *n = OSNumber::withNumber(value, 64)) {
+		d->setObject(key, n);
+		n->release();
+	}
+}
+
+uintptr_t writePerformanceStats(OSObject *self, OSDictionary *d, bool reset)
+{
+	const uintptr_t r = gFamilyWriteStats(self, d, reset);
+	if (!d || !gStatsLock)
+		return r;
+	IOLockLock(gStatsLock);
+	uint64_t second = 0;
+	nanoseconds_to_absolutetime(1000000000ull, &second);
+	const uint64_t now = mach_absolute_time();
+	if (!gStats.at || now - gStats.at >= second) {
+		RDNA4Compute *c = gComputeService ? gComputeService->compute : nullptr;
+		gStats.ok = c && c->statisticsSample(gStats.s, gStats.ex, gStats.heapBytes, gStats.heapFree);
+		gStats.vramBytes = c ? c->vramBytes() : 0;
+		gStats.at = now;
+	}
+	if (gStats.ok) {
+		putNumber(d, "Device Utilization %", gStats.ex.gfxActivity > 100 ? 100 : gStats.ex.gfxActivity);
+		putNumber(d, "Temperature(C)", gStats.s.edgeTempC);
+		putNumber(d, "Hotspot Temperature(C)", gStats.s.hotspotTempC);
+		putNumber(d, "Total Power(W)", gStats.s.socketPowerW);
+		putNumber(d, "Fan Speed(RPM)", gStats.s.fanRpm);
+		putNumber(d, "Core Clock(MHz)", gStats.s.gfxClockMHz);
+		putNumber(d, "Memory Clock(MHz)", gStats.s.memoryClockMHz);
+		putNumber(d, "inUseVidMemoryBytes", gStats.heapBytes - gStats.heapFree);
+		putNumber(d, "vramUsedBytes", gStats.heapBytes - gStats.heapFree);   // (the family writes its own inUseVidMemoryBytes after these)
+		putNumber(d, "vramFreeBytes", gStats.heapFree);
+		putNumber(d, "VRAM,totalBytes", gStats.vramBytes ? gStats.vramBytes : gStats.heapBytes);   // the card's; used and free are the heap's
+	}
+	IOLockUnlock(gStatsLock);
+	return r;
+}
+
+// Only when slots 36 and 47 hold the family's functions (the KDK 26.5.2 layout); else the family's statistics as they are.
+void patchStatistics(OSObject *stats)
+{
+	constexpr size_t kStatSlots = 48, kAbove = 2;   // the vtable's functions, and the offset-to-top and type words before its address point
+	void **vt = *reinterpret_cast<void ***>(stats);
+	if (!gWritePerformanceStats || reinterpret_cast<mach_vm_address_t>(vt[36]) != gWritePerformanceStats ||
+	    reinterpret_cast<mach_vm_address_t>(vt[kStatSlots - 1]) != gStatisticsLastSlot) {
+		rdna4Log("AMDRadeonRDNA4: accel: statistics: not the layout known (slot 36 %p): no sensors in PerformanceStatistics\n", vt[36]);
+		return;
+	}
+	static void **copy;
+	if (!copy) {
+		gStatsLock = IOLockAlloc();
+		void **mem = gStatsLock ? static_cast<void **>(IOMalloc((kStatSlots + kAbove) * sizeof(void *))) : nullptr;   // kept for good
+		if (!mem)
+			return;
+		memcpy(mem, vt - kAbove, (kStatSlots + kAbove) * sizeof(void *));
+		gFamilyWriteStats = reinterpret_cast<WriteStats>(vt[36]);
+		copy = mem + kAbove;
+		copy[36] = reinterpret_cast<void *>(&writePerformanceStats);
+	}
+	*reinterpret_cast<void ***>(stats) = copy;
+	rdna4Log("AMDRadeonRDNA4: accel: statistics: the card's sensors added to PerformanceStatistics\n");
+}
+}   // namespace
+
+uintptr_t RDNA4Accelerator::newStatistics()
+{
+	const uintptr_t stats = super::newStatistics();
+	if (stats)
+		patchStatistics(reinterpret_cast<OSObject *>(stats));
+	return stats;
+}
+
 bool RDNA4Accelerator::start(IOService *provider)
 {
 	rdna4Log("AMDRadeonRDNA4: accel: the family's start\n");
@@ -768,6 +939,8 @@ IOReturn RDNA4Accelerator::newUserClient(task_t task, void *security, UInt32 typ
 {
 	if (type == RDNA4_NATIVE_UC_TYPE)
 		return rdna4AcceleratorClient(this, task, security, handler);
+	if (type == 0x4E34384Eu)   // N48N_UC_TYPE: RADV, in a sandboxed process (n48nkext.cpp n48nClient)
+		return n48nClient(this, task, security, nullptr, handler);
 	const IOReturn r = gFamilyClients ? super::newUserClient(task, security, type, handler) : kIOReturnUnsupported;
 	static uint32_t logged;
 	if (logged++ < 64) {
@@ -818,6 +991,10 @@ void familyLoaded(uint32_t kext, KernelPatcher &patcher, size_t index, mach_vm_a
 		gEnableAccelerator = patcher.solveSymbol(index, "__ZN22IOGraphicsAccelerator217enableAcceleratorEv", address, size);
 		patcher.clearError();
 		gPlaneIOSurface = patcher.solveSymbol(index, "__ZNK30IOAccelDisplayPipeTransaction217getPlaneIOSurfaceEjj", address, size);
+		patcher.clearError();
+		gWritePerformanceStats = patcher.solveSymbol(index, "__ZN18IOAccelStatistics221writePerformanceStatsEP12OSDictionaryb", address, size);
+		patcher.clearError();
+		gStatisticsLastSlot = patcher.solveSymbol(index, "__ZN18IOAccelStatistics227_RESERVEDIOAccelStatistics5Ev", address, size);
 		patcher.clearError();
 		gWithMemoryDescriptor = patcher.solveSymbol(index,
 		                                            "__ZN16IOAccelSysMemory20withMemoryDescriptorEP22IOGraphicsAccelerator2P16IOAccelResource2P18IOMemoryDescriptor",
@@ -903,6 +1080,41 @@ uint32_t accelFlags() { return gAccel ? *reinterpret_cast<const uint32_t *>(rein
 bool gStarted;              // the family's start ran (debug.rdna4_accel=2)
 bool gDisplays;             // the display machine started (debug.rdna4_accel=3)
 
+// rdna4-vpanub=1, a spike (docs/jpeg-plan.md, step 2): what AppleVPA, ImageIO's hardware JPEG path on Intel Macs, looks for before it
+// loads a VA bundle. It takes IOService:/AppleACPIPlatformExpert/PCI0@0/AppleACPIPCI/IGPU@2, walks that entry's children for one named
+// IntelAccelerator, and reads IOGVACodec ("Gen7" to "Gen11"), IOVARendererID (above a per-service table: 0x01080001, 0x01080003,
+// 0x01080007, 0x01080001) and IODVDBundleName from it; then it dlopens /Library/GPUBundles/<name>.bundle/Contents/MacOS/<name> and
+// calls its AVD_CreateAVDAccelerator (AppleVPA, Tahoe 26.6.2). On the rig an ImageIO JPEG decode got that far (docs/jpeg-plan.md).
+// Both entries are attached, not registered, so no driver matches on them; other Apple code that looks for IGPU@2 may still find
+// it, hence off by default. ponytail: a spike to see how far AppleVPA gets with our bundle; nothing behind it decodes yet.
+void publishVpaNub()
+{
+	IORegistryEntry *pci = IORegistryEntry::fromPath("IOService:/AppleACPIPlatformExpert/PCI0@0/AppleACPIPCI");
+	IOService *bridge = OSDynamicCast(IOService, pci);
+	IORegistryEntry *taken = IORegistryEntry::fromPath("IOService:/AppleACPIPlatformExpert/PCI0@0/AppleACPIPCI/IGPU@2");
+	if (!bridge || taken) {
+		rdna4Log("AMDRadeonRDNA4: accel: vpa: no IGPU@2 published (%s)\n", taken ? "one exists already" : "no AppleACPIPCI");
+		OSSafeReleaseNULL(taken);
+		OSSafeReleaseNULL(pci);
+		return;
+	}
+	IOService *igpu = OSTypeAlloc(IOService), *child = OSTypeAlloc(IOService);
+	bool up = igpu && child && igpu->init() && child->init();
+	if (up) {
+		igpu->setName("IGPU");
+		igpu->setLocation("2");
+		child->setName("IntelAccelerator");
+		child->setProperty("IOGVACodec", "Gen9");
+		child->setProperty("IOVARendererID", 0x01080008ull, 32);   // (above every per-service minimum, 0x01080001..0x01080007)
+		child->setProperty("IODVDBundleName", "AMDRadeonRDNA4MTLDriver");
+		up = igpu->attach(bridge) && child->attach(igpu);
+	}
+	rdna4Log("AMDRadeonRDNA4: accel: vpa: IGPU@2 with an IntelAccelerator child %s (rdna4-vpanub=1)\n", up ? "published" : "NOT published");
+	OSSafeReleaseNULL(child);   // (the registry keeps attached ones)
+	OSSafeReleaseNULL(igpu);
+	OSSafeReleaseNULL(pci);
+}
+
 // In steps, each logged: 1 makes one (the family's own constructor runs) and attaches it under the GPU; 2 runs the family's start;
 // 3 initialises and starts the display machine on the GPU (the family's: a display pipe for each framebuffer it finds); 4 (a test boot
 // whose WindowServer is to use us: rdna4-accel=4 with the paravirtual GPU off) also names our Metal bundle, hands out the family's
@@ -952,6 +1164,13 @@ int accelTo(int value)
 		if (!dm)
 			return ENODEV;
 		// (init and start return nothing: what rax held, the lock's address: not a result; the framebuffers' IOAccelIndex tell)
+		// (not waited for in found_framebuffer: the heads are not lit while the machine holds its lock)
+		uint32_t waited = 0;
+#ifdef AMDRadeonRDNA4_PVGPU
+		for (; !PvScanout::settled() && waited < 20000; waited += 100)
+			IOSleep(100);
+#endif
+		rdna4Log("AMDRadeonRDNA4: accel: the heads %s after %u ms\n", waited < 20000 ? "know their monitors" : "did NOT settle", waited);
 		rdna4Log("AMDRadeonRDNA4: accel: display machine init and start on the GPU\n");
 		dm->init(gAccel);
 		dm->start(reinterpret_cast<IOPCIDevice *>(gpu));   // (gpu is the GPU's IOPCIDevice)
@@ -978,6 +1197,61 @@ int accelTo(int value)
 		uint32_t gl = 0;
 		if (Trial::bootArg("rdna4-accelgl", gl) && gl)
 			gAccel->setProperty("IOGLBundleName", "AppleMetalOpenGLRenderer");
+		// Video (docs/vcn-plan.md route 3), rdna4-gva=1 while the driver side is written: what AMD's Navi accelerators publish for
+		// AppleGVA, HEVC decode, with our driver bundle as the VA driver (AppleGVA opens /Library/GPUBundles/<IODVDBundleName>.bundle/
+		// Contents/MacOS/<IODVDBundleName>: the Metal driver, which exports AVD_CreateAVDAccelerator). VideoToolbox's HEVC plug-in
+		// needs IOGVAHEVCDecode; its capabilities are AMD's (profiles 1-3, level 5.1), within Linux's VCN 5 table (level 6.2). The VP9
+		// one (AppleGVAVPXDecoder) needs IOGVAXDecode, as Intel's accelerators publish it: the driver decodes VP9 for AppleGVA too.
+		uint32_t gva = 0;
+		if (Trial::bootArg("rdna4-gva", gva) && gva) {
+			gAccel->setProperty("IOVARendererID", 0x01020000ull, 32);
+			gAccel->setProperty("IODVDBundleName", "AMDRadeonRDNA4MTLDriver");
+			gAccel->setProperty("IOGVACodec", "AMDVCN2");
+			gAccel->setProperty("IOGVAHEVCDecode", "1");
+			gAccel->setProperty("IOGVAXDecode", "1");
+			if (OSObject *caps = OSUnserializeXML(
+				"<dict><key>VTSupportedProfileArray</key><array><integer>1</integer><integer>2</integer><integer>3</integer></array>"
+				"<key>VTPerProfileDetails</key><dict>"
+				"<key>1</key><dict><key>VTMaxDecodeLevel</key><integer>153</integer></dict>"
+				"<key>2</key><dict><key>VTMaxDecodeLevel</key><integer>153</integer></dict>"
+				"<key>3</key><dict><key>VTMaxDecodeLevel</key><integer>153</integer></dict></dict></dict>")) {
+				gAccel->setProperty("IOGVAHEVCDecodeCapabilities", caps);
+				caps->release();
+			}
+			// Encode, as AMD's Navi accelerators publish it: VideoToolbox's H.264 (GVA) encoder reads IOGVAH264EncodeCapabilities,
+			// its HEVC one (AppleGVAHEVCEncoder) needs IOGVAHEVCEncode. Until the driver lists an encode function AppleGVA finds
+			// none and VideoToolbox encodes on the CPU.
+			gAccel->setProperty("IOGVAHEVCEncode", "1");
+			if (OSObject *caps = OSUnserializeXML(
+				"<dict><key>VTQualityRating</key><integer>50</integer><key>VTRating</key><integer>350</integer></dict>")) {
+				gAccel->setProperty("IOGVAH264EncodeCapabilities", caps);
+				caps->release();
+			}
+			if (OSObject *caps = OSUnserializeXML(
+				"<dict><key>VTSupportedProfileArray</key><array><integer>1</integer></array>"
+				"<key>VTPerProfileDetails</key><dict><key>1</key><dict><key>VTMaxEncodeLevel</key><integer>153</integer></dict></dict>"
+				"<key>VTQualityRating</key><integer>50</integer><key>VTRating</key><integer>350</integer></dict>")) {
+				gAccel->setProperty("IOGVAHEVCEncodeCapabilities", caps);
+				caps->release();
+			}
+			// AppleGVAHEVCEncoder: the accelerator it finds by name (compareName) must carry IOGVACodec (with "AMD": it loads
+			// AMDRadeonVADriver2, an alias of our driver) and IOVARendererID itself; it reads them off that entry alone.
+			gAccel->gvaName = true;
+			gAccel->setProperty("IOGVACodec", "AMDVCN2");
+			gAccel->setProperty("IOVARendererID", 0x01020000ull, 32);
+			rdna4Log("AMDRadeonRDNA4: accel: AppleGVA keys published (rdna4-gva=1): HEVC decode, H.264 + HEVC encode through AMDRadeonRDNA4MTLDriver\n");
+		}
+		// The driver's own VideoToolbox decoders (route 4, tools/metal/native/RDNA4VTDecoder.mm): the Metal driver registers them in a
+		// process only where this key says the video engine was started (rdna4-vcn=1). When VCN did not come up, RADV has no decode
+		// queue and the plug-in declines its sessions: VideoToolbox decodes on the CPU instead. Named with AppleGVA's prefix: WebKit's
+		// GPU process may read only properties on its sandbox's list, which takes any "IOGVA" one (a plain RDNA4VideoDecode read
+		// failed there, 2026-11-29).
+		uint32_t vcn = 0;
+		if (Trial::bootArg("rdna4-vcn", vcn) && vcn)
+			gAccel->setProperty("IOGVARDNA4VideoDecode", "1");
+		uint32_t vpa = 0;
+		if (vcn && Trial::bootArg("rdna4-vpanub", vpa) && vpa)
+			publishVpaNub();
 		gAccel->setProperty("IOAccelRevision", 2ull, 32);
 		gAccel->setProperty("AccelCaps", 7ull, 32);
 		if (OSDictionary *caps = OSDictionary::withCapacity(2)) {
@@ -1063,6 +1337,18 @@ void guardSet(const char *what)
 	OSSafeReleaseNULL(nvram);
 }
 
+// A restart or power off while the guard is "pending" is no hang: the next boot tries again. Without this, shutting down within
+// kGuardSeconds of a boot skipped acceleration on every boot after it, until debug.rdna4_accel=0 (issue 34).
+IOReturn guardAtShutdown(void *, void *, UInt32 type, IOService *, void *, vm_size_t)
+{
+	if ((type == kIOMessageSystemWillPowerOff || type == kIOMessageSystemWillRestart) && guardIs("pending")) {
+		guardSet("shut down");
+		rdna4Log("AMDRadeonRDNA4: accel: %s before the guard's %u s: guard cleared\n",
+		         type == kIOMessageSystemWillRestart ? "restart" : "power off", kGuardSeconds);
+	}
+	return kIOReturnSuccess;
+}
+
 // rdna4-accel (a boot-arg, or a test boot's: rdna4-trial "armed rdna4-accel=4"): the steps at boot, before WindowServer if it can,
 // once the family is solved, the GPU known and its first framebuffer up (the rest of the boot heads a moment later).
 // The boot thread's end (whatever the outcome): what WindowServer's first wrangler open waits for (RDNA4Accel::waitForWindowServer)
@@ -1071,6 +1357,64 @@ void bootDone()
 {
 	gBootDone = true;
 }
+
+#ifdef AMDRadeonRDNA4_NO_FIRMWARE
+#define RDNA4_FW_STATE "not built in"
+#else
+#define RDNA4_FW_STATE "built in"
+#endif
+
+#ifndef AMDRadeonRDNA4_VM_TEST
+// WindowServer has reached its first wrangler open (waitForWindowServer): by then the data volume, and with it /Library, is mounted.
+bool gServerAtDoor;
+
+bool metalBundleInstalled()
+{
+	static const char kBundle[] = "/Library/GPUBundles/AMDRadeonRDNA4MTLDriver.bundle/Contents/MacOS/AMDRadeonRDNA4MTLDriver";
+	vfs_context_t ctx = vfs_context_create(nullptr);
+	vnode_t vn = NULLVP;
+	const bool there = ctx && !vnode_lookup(kBundle, 0, &vn, ctx);
+	if (vn != NULLVP)
+		vnode_put(vn);
+	if (ctx)
+		vfs_context_rele(ctx);
+	return there;
+}
+
+// The accelerator names this bundle as its Metal driver, and the macOS installer and Recovery do not have it. /Library is empty until
+// the data volume is mounted, so "not there" counts only once WindowServer is at the door (10 minutes at most: a boot without one).
+bool waitForMetalBundle()
+{
+	for (int ms = 0; ms < 600000; ms += 200) {
+		const bool atDoor = __atomic_load_n(&gServerAtDoor, __ATOMIC_ACQUIRE);   // read first: the last look comes after it was set
+		if (metalBundleInstalled())
+			return true;
+		if (atDoor)
+			return false;
+		IOSleep(200);
+	}
+	return false;
+}
+
+// The stage asked for does not say the runtime comes: the boot after one that died in the bring-up skips it (runStages), and a stage can
+// fail. WindowServer's Metal device opens the runtime at once, so the accelerator waits for it, or for the bring-up to end without it.
+// Inside WindowServer's 60 s at the door (waitForWindowServer).
+bool waitForRuntime()
+{
+	OSDictionary *match = IOService::serviceMatching(RDNA4_COMPUTE_SERVICE);
+	bool up = false;
+	for (int ms = 0; match && !up && ms < 55000; ms += 200) {
+		const bool ended = RDNA4Compute::bringupEnded();   // read first: the last look comes after it ended
+		IOService *svc = IOService::waitForMatchingService(match, 200ull * kMillisecondScale);
+		up = svc;
+		OSSafeReleaseNULL(svc);
+		if (ended)
+			break;
+	}
+	OSSafeReleaseNULL(match);
+	return up;
+}
+#endif
 
 void accelAtBoot(void *, wait_result_t)
 {
@@ -1083,6 +1427,22 @@ void accelAtBoot(void *, wait_result_t)
 		thread_terminate(current_thread());
 		return;
 	}
+#ifndef AMDRadeonRDNA4_VM_TEST
+	// Without the runtime WindowServer's Metal device has nothing to open (RDNA4ComputeService comes with stage 6 or 7, and needs the
+	// firmware: a kext built without it stops at stage 2 whatever the stage asked for).
+#ifdef AMDRadeonRDNA4_NO_FIRMWARE
+	const bool runtimePossible = false;
+#else
+	const bool runtimePossible = RDNA4Compute::requestedStage() >= RDNA4Compute::StageDispatch;
+#endif
+	if (want == 4 && !runtimePossible) {
+		rdna4Log("AMDRadeonRDNA4: accel: no compute runtime this boot (rdna4-compute=%u, firmware %s): WindowServer stays on the plain "
+		         "framebuffers\n", RDNA4Compute::requestedStage(), RDNA4_FW_STATE);
+		bootDone();
+		thread_terminate(current_thread());
+		return;
+	}
+#endif
 	if (guardIs("pending")) {
 		rdna4Log("AMDRadeonRDNA4: accel: rdna4-accel=%u: the last attempt did not survive %u s (guard \"pending\"): skipped; "
 		         "debug.rdna4_accel=0 clears the guard\n", want, kGuardSeconds);
@@ -1091,6 +1451,7 @@ void accelAtBoot(void *, wait_result_t)
 		return;
 	}
 	guardSet("pending");
+	(void)registerPrioritySleepWakeInterest(guardAtShutdown, nullptr);   // (stays: a no-op once the guard is not pending)
 	// Without the paravirtual GPU nothing loads the family (our kext cannot depend on it): loaded here, solved when it comes
 	for (const KextName &k : kKexts) {
 		const OSReturn loaded = OSKextLoadKextWithIdentifier(k.bundle);
@@ -1103,8 +1464,29 @@ void accelAtBoot(void *, wait_result_t)
 	OSSafeReleaseNULL(match);
 	OSSafeReleaseNULL(fb);
 	IOSleep(2000);
+#ifndef AMDRadeonRDNA4_VM_TEST
+	if (want == 4 && !waitForMetalBundle()) {
+		rdna4Log("AMDRadeonRDNA4: accel: the Metal driver bundle is not installed (installer or Recovery?): WindowServer stays on the "
+		         "plain framebuffers\n");
+		guardSet("no bundle");   // not "pending": the boot after the package is installed must try
+		bootDone();
+		thread_terminate(current_thread());
+		return;
+	}
+	if (want == 4 && !waitForRuntime()) {
+		rdna4Log("AMDRadeonRDNA4: accel: the compute runtime did not come up this boot: WindowServer stays on the plain framebuffers\n");
+		guardSet("no runtime");   // not "pending": the next boot must try
+		bootDone();
+		thread_terminate(current_thread());
+		return;
+	}
+#endif
 	const int err = accelTo(static_cast<int>(want));
 	rdna4Log("AMDRadeonRDNA4: accel: rdna4-accel=%u at boot: %s (%d)\n", want, err ? "FAILED" : "done", err);
+#ifdef AMDRadeonRDNA4_PVGPU
+	if (!err && want == 4)
+		PvScanout::offerScaled();
+#endif
 	bootDone();
 	IOSleep(kGuardSeconds * 1000);
 	guardSet("survived");
@@ -1239,6 +1621,18 @@ bool wranglerHasUs()
 
 namespace {
 // An IODisplayConnect under framebuffer `fb`: IOFramebuffer's display, made when it found a monitor
+// Whether a lit framebuffer is a head with a display (its port known), not only shown
+bool hasDisplay(IOService *fb)
+{
+#ifdef AMDRadeonRDNA4_PVGPU
+	return PvScanout::portOf(fb) >= 0;
+#else
+	(void)fb;
+
+	return true;
+#endif
+}
+
 bool hasDisplayConnect(IORegistryEntry *fb)
 {
 	bool has = false;
@@ -1292,6 +1686,9 @@ void RDNA4Accel::waitForWindowServer()
 	if (!Trial::bootArg("rdna4-accel", want) || want != 4)
 		return;
 	rdna4Log("AMDRadeonRDNA4: accel: WindowServer opens the GPU wrangler: held until the accelerator is registered\n");
+#ifndef AMDRadeonRDNA4_VM_TEST
+	__atomic_store_n(&gServerAtDoor, true, __ATOMIC_RELEASE);
+#endif
 	for (int ms = 0; ms < 60000 && !gBootDone; ms += 50)
 		IOSleep(50);
 	// the GPU wrangler takes our accelerator as the GPU's asynchronously (its own work loop, on our registerService): until its
@@ -1312,39 +1709,83 @@ void RDNA4Accel::waitForWindowServer()
 	// and each lit framebuffer's IODisplayConnect (its monitor as IOFramebuffer knows it): IOFramebuffer::open makes them. One that
 	// WindowServer opened first got mode 0 and no display for half a minute (the Samsung, runs 19 and 29 of 2026-11-21: the boot
 	// framebuffer opened ahead, pvhooks.cpp, is the oldest IONDRV one, there a monitorless display nub's): opened here first.
-	uint32_t connectMs = 0, missing = 0;
+	// Not waited for on a shown framebuffer without a display (the boot framebuffer whose monitor a head took over): it never gets
+	// one, and WindowServer was let go 15 s late, the displays black meanwhile (2026-11-29).
+	// Given up after 2 s when none has come by then: with the boot display taken over by a head, the heads' come only once
+	// WindowServer has them, and the full 15 s went by on every boot.
+	// By framebuffer, not by count: one that is lit later is opened then, and the wait is over when the same ones miss theirs for 2 s.
+	enum { kPending = 8 };
+	uint64_t opened[kPending] {}, was[kPending] {};
+	uint32_t connectMs = 0, missing = 0, sameMs = 0;
 	for (; gFamilyClients && connectMs <= 15000; connectMs += 100) {
+		uint64_t now[kPending] {};
+
 		missing = 0;
 		eachFramebuffer([&](IORegistryEntry *e) {
 			auto *fb = OSDynamicCast(IOService, e);
-			if (fb && isLit(fb) && !hasDisplayConnect(e)) {
+			if (fb && isLit(fb) && hasDisplay(fb) && !hasDisplayConnect(e)) {
+				const uint64_t id = e->getRegistryEntryID();
+				bool fresh = true;
+
+				for (uint64_t &o : opened) {
+					if (o == id)
+						fresh = false;
+				}
+
+				if (missing < kPending)
+					now[missing] = id;
+
 				missing++;
 #ifdef AMDRadeonRDNA4_PVGPU
-				if (!connectMs)
+				if (fresh)
 					rdna4Log("AMDRadeonRDNA4: accel: framebuffer %s 0x%llx: lit, no IODisplayConnect yet: opened (0x%x)\n", e->getName(),
 					         e->getRegistryEntryID(), PvHooks::openFramebuffer(fb));
+
+				// Opened with the head still offline (IOFramebuffer opens a card's framebuffers together, the heads wait for the display
+				// clocks): its monitor's connection change waits for WindowServer, which then starts with displays it cannot name, lays
+				// them out by default and moves them to the saved arrangement at login: a display reconfiguration that ended
+				// loginwindow's transition early (a grey desktop, the windows animated in again, 2026-11-29).
+				if (fresh && !hasDisplayConnect(e))
+					rdna4Log("AMDRadeonRDNA4: accel: framebuffer %s 0x%llx: its connection change processed (0x%x)\n", e->getName(),
+					         e->getRegistryEntryID(), PvHooks::processConnectChange(fb));
 #endif
+				for (uint64_t &o : opened) {
+					if (fresh && !o) {
+						o = id;
+						break;
+					}
+				}
 			}
 			return true;
 		});
-		if (!missing)
+		sameMs = memcmp(now, was, sizeof(now)) ? 0 : sameMs + 100;
+		memcpy(was, now, sizeof(was));
+
+		if (!missing || sameMs >= 2000)
 			break;
+
 		IOSleep(100);
 	}
 	if (gFamilyClients)
 		rdna4Log("AMDRadeonRDNA4: accel: the lit framebuffers' IODisplayConnects: %s after %u ms\n", missing ? "NOT all there" : "all there",
 		         connectMs);
+	// Before Tahoe the framebuffers without a monitor stay shown, as any card's unused ports: WindowServer then takes a monitor
+	// plugged in later as a connection change of a framebuffer it knows (rdna4-accelbare=1 hides them, =0 shows them on Tahoe
+	// too). Sequoia 15.8.2 presents on the pipes of the ones with a display whatever their place among the others.
+	uint32_t hide = getKernelVersion() >= KernelVersion::Tahoe;
+	(void)PE_parse_boot_argn("rdna4-accelbare", &hide, sizeof(hide));
 	uint32_t lit = 0;
 	if (gFamilyClients) {
 		eachFramebuffer([&](IORegistryEntry *e) {
 			auto *fb = OSDynamicCast(IOService, e);
 			const bool on = fb && isLit(fb);
 			lit += on;
-			if (e->metaCast("IONDRVFramebuffer") && !on && gBareCount < 8) {
+			if (e->metaCast("IONDRVFramebuffer") && !on && hide && gBareCount < 8) {
 				gBare[gBareCount++] = e->getRegistryEntryID();
 				ndrvServerNeverOpens(fb);
 			}
-			rdna4Log("AMDRadeonRDNA4: accel: framebuffer %s 0x%llx: %s\n", e->getName(), e->getRegistryEntryID(), on ? "lit" : "bare");
+			rdna4Log("AMDRadeonRDNA4: accel: framebuffer %s 0x%llx: %s\n", e->getName(), e->getRegistryEntryID(),
+			         on ? "lit" : hide ? "bare" : "no monitor, shown");
 			return true;
 		});
 		__atomic_store_n(&gBareKnown, true, __ATOMIC_RELEASE);

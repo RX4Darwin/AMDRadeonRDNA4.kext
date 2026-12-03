@@ -53,6 +53,7 @@
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOUserClient.h>
+#include <sys/proc.h>
 
 using namespace GfxReg;
 
@@ -136,8 +137,12 @@ struct RDNA4Compute::N48nState {
 	uint32_t     vmid;           // its address space: the lowest of 8 to 15 no client of the runtime holds (vmidUsed)
 	uint64_t     copyTestPage;   // pool offset of the copy test's command page; 0 until the first test
 	uint64_t     fencePage;      // pool offset of the dword the graphics queue reports finished work in
-	uint32_t     ringDwords;     // what this client has on the graphics ring (part of n48nRingDwords) since its work last all finished
+	uint32_t     ringDwords;     // what this client has on the graphics ring (part of n48nRingDwords), its submissions not yet finished
 	uint32_t     ringSequence;   // the last sequence it put there
+	struct { uint32_t sequence, dwords; } ringUse[N48N_FENCE_SLOTS];   // those submissions, oldest at ringUseHead (N48N keeps at most
+	uint32_t     ringUseHead, ringUseCount;                           // N48N_FENCE_SLOTS a client in flight)
+	uint32_t     vcnSequence;    // the last sequence it put on the video queue (reported at fencePage + 8)
+	uint32_t     jpegSequence;   // the last sequence it put on the JPEG queue (reported at fencePage + 16)
 	bool         scanTaken;      // the client has the display's plane; scanSurface is what it showed before
 	Flip::Surface scanSurface;
 	N48N::Client client;         // a few hundred KiB
@@ -240,6 +245,8 @@ struct N48nBackend {
 		RDNA4Compute &c = of(context);
 		c.flushHdp();
 		(void)c.vmInvalidate(me(context).vmid, "vulkan client");
+		if (c.vcnReady)
+			(void)c.mmHubFlush(me(context).vmid);   // the video queue reads the same tables through the MM hub
 	}
 
 	static bool readRegs(void *context, uint32_t dword, uint32_t count, uint32_t *out) {
@@ -259,45 +266,111 @@ struct N48nBackend {
 	// Work on the kernel's graphics ring, as the runtime puts its own clients' there (gfxClientEmit;
 	// docs/w12k-gfx-submit.md has each packet against what Linux emits): the ring stays in address space 0, each
 	// command-buffer packet names the client's, and a last packet reports the sequence to the fence dword.
-	static uint32_t submit(void *context, const N48N::Ib *ibs, uint32_t count, uint32_t sequence) {
+	static uint32_t submit(void *context, uint32_t queue, const N48N::Ib *ibs, uint32_t count, uint32_t sequence) {
 		RDNA4Compute &c = of(context);
 		RDNA4Compute::N48nState &s = me(context);
+		if (queue == N48N::kQueueVcn) {   // the video queue (src/vcn.cpp): its own fence dword in the client's page
+			const uint32_t r = c.vcnSubmit(s.vmid, ibs, count, c.poolMc(static_cast<uint32_t>(s.fencePage) + 8), sequence);
+			if (r == N48N::kSuccess)
+				s.vcnSequence = sequence;
+			return r;
+		}
+		if (queue == N48N::kQueueJpeg) {   // the JPEG queue (src/jpeg.cpp): one checked command buffer, its fence at fencePage + 16
+			const uint32_t r = c.jpegSubmit(s.vmid, ibs[0].words, ibs[0].dwords, c.poolMc(static_cast<uint32_t>(s.fencePage) + 16), sequence);
+			if (r == N48N::kSuccess)
+				s.jpegSequence = sequence;
+			return r;
+		}
+		(void)c.gcEnsureAwake(0xfffffff4u);   // GFXOFF: the wake rebuilds the gfx ring, so before this writes to it
 		const IOReturn ready = c.gfxClientReady();
 		if (ready != kIOReturnSuccess)   // no graphics ring this boot (rdna4-gfx=2), not up yet, or halted after lost work
 			return ready == kIOReturnNotResponding ? N48N::kAborted : static_cast<uint32_t>(ready);
-		// ponytail: room on the ring is only counted back when all of a client's work has finished; per
-		// submission if a client ever keeps the Vulkan share busy. The share is what the runtime's own
-		// clients leave (kMaxGfxOutstanding submissions of at most 22 dwords).
-		if (*c.poolDw(static_cast<uint32_t>(s.fencePage)) == s.ringSequence) {
-			c.n48nRingDwords -= s.ringDwords;
-			s.ringDwords = 0;
+		// Room on the ring counted back submission by submission, as each one's fence passes. The share is what the runtime's own
+		// clients leave (kMaxGfxOutstanding submissions of at most 22 dwords). Counted back only once all of a client's work had
+		// finished, a client that keeps frames in flight (openmw-rtx) never got it back: every ~10 frames its submit found the share
+		// used up and waited for all of its work, a frame of 32 ms in ten (2026-12-03).
+		const uint32_t reached = *c.poolDw(static_cast<uint32_t>(s.fencePage));
+		while (s.ringUseCount) {
+			const auto &use = s.ringUse[s.ringUseHead];
+			if (static_cast<int32_t>(reached - use.sequence) < 0)
+				break;
+			c.n48nRingDwords -= use.dwords;
+			s.ringDwords -= use.dwords;
+			s.ringUseHead = (s.ringUseHead + 1) % N48N_FENCE_SLOTS;
+			s.ringUseCount--;
 		}
-		const uint32_t need = 3 + 4 * count + 8;
-		if (c.n48nRingDwords + need > c.gfxRing.sizeDwords() - RDNA4Compute::kMaxGfxOutstanding * 22)
+		const uint32_t need = 3 + 4 * count + 8 + 6 + 8;   // (+ the timeline's two stamps, debug.rdna4_gputimeline)
+		if (s.ringUseCount == N48N_FENCE_SLOTS || c.n48nRingDwords + need > c.gfxRing.sizeDwords() - RDNA4Compute::kMaxGfxOutstanding * 22)
 			return N48N::kBusy;
 		c.grbmSelect(0, 0, 0, s.vmid);     // the address space's shader memory setup, as gfx_v12_0_init_compute_vmid has it
 		c.wr(IpDiscovery::HwGc, ShMemConfig, kShMemConfigDefault);
 		c.wr(IpDiscovery::HwGc, ShMemBases, kShMemBasesDefault);
 		c.grbmSelect(0, 0, 0, 0);
 		uint32_t pkt[8];
+		// The timeline (debug.rdna4_gputimeline): its GPU start and end, as gfxEmitNow stamps the runtime's clients'
+		uint32_t slot = 0, dwords = 0;
+		GpuTimeline::Record *rec = c.timelineOn ? c.timeline.beginSubmit(slot) : nullptr;
+		const uint64_t stamps = c.poolMc(RDNA4Compute::kGfxTimelineOffset + slot * GpuTimeline::kSlotBytes);
+		bool ok = !rec || c.gfxRing.emit(pkt, Pm4::copyDataTimestamp(pkt, stamps));
 		// Load enable alone and no shadow word: what Navi48-MacOS puts on its ring for this driver, and Linux's
 		// third dword (Linux adds load bits for a context switch, 0x81018003; the driver's own command buffers
 		// start with their own CONTEXT_CONTROL).
-		bool ok = c.gfxRing.emit(pkt, Pm4::contextControl(pkt, 0x80000000u, 0));
-		for (uint32_t i = 0; i < count; i++)
+		ok = ok && c.gfxRing.emit(pkt, Pm4::contextControl(pkt, 0x80000000u, 0));
+		for (uint32_t i = 0; i < count; i++) {
 			ok = ok && c.gfxRing.emit(pkt, Pm4::indirectBufferGfx(pkt, ibs[i].va, ibs[i].dwords, s.vmid));
+			dwords += ibs[i].dwords;
+		}
 		ok = ok && c.gfxRing.emit(pkt, Pm4::releaseMem(pkt, c.poolMc(static_cast<uint32_t>(s.fencePage)), sequence));
-		if (!ok)
+		ok = ok && (!rec || c.gfxRing.emit(pkt, Pm4::releaseMemTimestamp(pkt, stamps + 8)));
+		if (!ok) {
+			c.timeline.abandon(rec);
 			return N48N::kNoResources;
+		}
+		if (rec) {
+			rec->entered = rec->locked = rec->kicked = mach_absolute_time();
+			rec->pid = static_cast<uint32_t>(proc_selfpid());
+			proc_selfname(rec->name, sizeof(rec->name));
+			rec->fence = sequence;
+			rec->dwords = dwords;
+			rec->vmid = static_cast<uint8_t>(s.vmid);
+			rec->flags |= GpuTimeline::kN48n;
+		}
 		c.flushHdp();                      // what the CPU wrote through the BAR, command buffers included
 		c.gfxKick(c.gfxRing.wptr());
 		s.ringDwords += need;
 		c.n48nRingDwords += need;
 		s.ringSequence = sequence;
+		s.ringUse[(s.ringUseHead + s.ringUseCount++) % N48N_FENCE_SLOTS] = { sequence, need };
 		return N48N::kSuccess;
 	}
-	static uint32_t finished(void *context) {
-		return *of(context).poolDw(static_cast<uint32_t>(me(context).fencePage));
+	static uint32_t finished(void *context, uint32_t queue) {
+		const uint32_t f = *of(context).poolDw(static_cast<uint32_t>(me(context).fencePage) + 8 * queue);   // (gfx +0, video +8, JPEG +16)
+		// JPEG: the client's last job counts once the kext's own fence after it is in too (jpegIdle: the queue's one slot is free).
+		if (queue == N48N::kQueueJpeg && f == me(context).jpegSequence && !of(context).jpegIdle())
+			return f - 1;
+		return f;
+	}
+	static bool jpeg(void *context) { return of(context).jpegReady; }
+	static bool load(void *context, const N48N::Memory &m, uint64_t offset, void *out, uint64_t bytes) {
+		if (m.system) {
+			auto *s = reinterpret_cast<SystemMemory *>(m.token);
+			const void *p = s->memory ? s->memory->getBytesNoCopy() : nullptr;
+			if (!p)
+				return false;
+			memcpy(out, static_cast<const uint8_t *>(p) + offset, bytes);
+			return true;
+		}
+		if (!m.cpuVisible)
+			return false;
+		for (uint64_t i = 0; i < bytes; i += 4)   // (uncached BAR reads, a dword at a time)
+			*reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(out) + i) = *of(context).poolDw(static_cast<uint32_t>(m.token + offset + i));
+		return true;
+	}
+	static bool video(void *context, uint32_t &firmware, uint32_t &ipVersion) {
+		const RDNA4Compute &c = of(context);
+		firmware = c.vcnFirmware;
+		ipVersion = c.vcnIpVersion;
+		return c.vcnReady;
 	}
 	/* The client's work made no progress for ten seconds. The client is finished (n48n.cpp); the ring is kept for
 	 * everybody else if its hung waves can be removed (gfxRingRelease, runtime.cpp: verified with this client).
@@ -305,9 +378,23 @@ struct N48nBackend {
 	 * records only the first fault after a clear, every submission's own stray entry comes first, and a hung wave
 	 * here does not fault again when that is cleared (tried: no entry for the address space in 10 s of looking).
 	 * Noticing sooner needs the stray entry gone or the hub's fault interrupt. */
-	static void lost(void *context) {
+	static void lost(void *context, uint32_t queue) {
 		RDNA4Compute &c = of(context);
 		RDNA4Compute::N48nState &s = me(context);
+		// ponytail: a hung video job is only logged; the queue is left as it is (amdgpu stops and starts VCN,
+		// vcn_v5_0_0_ring_reset) until one is seen.
+		if (queue == N48N::kQueueVcn) {
+			VLOG("video work of address space %u did not finish (fence %u of %u)", s.vmid,
+			     *c.poolDw(static_cast<uint32_t>(s.fencePage) + 8), s.vcnSequence);
+			return;
+		}
+		if (queue == N48N::kQueueJpeg) {   // the block stopped and started again (jpeg_v5_0_0_ring_reset): the queue is everyone's again
+			VLOG("JPEG work of address space %u did not finish (fence %u of %u)", s.vmid,
+			     *c.poolDw(static_cast<uint32_t>(s.fencePage) + 16), s.jpegSequence);
+			if (!c.jpegIdle())   // (else a reset already took the job away; another client's picture may be decoding now)
+				c.jpegReset("a job did not finish");
+			return;
+		}
 		if (!c.gfxRingRelease(s.vmid, c.poolDw(static_cast<uint32_t>(s.fencePage)), s.ringSequence, "vulkan client"))
 			c.gfxClientWedge("vulkan client");
 	}
@@ -316,8 +403,9 @@ struct N48nBackend {
 		absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
 		return ns;
 	}
-	// ponytail: rtLock stays held while a client waits, as in the runtime's own waits, so a second thread's call
-	// waits behind it (at most N48N_WAIT_CAP_NS at a time); drop the lock around the sleep if that shows.
+	// The waits that can last (WAITSEQ, a closing client's work) sleep with rtLock released (n48nCall, n48nClose); this one is left
+	// for a submission waiting for a free fence slot, with rtLock held. ponytail: a slot frees within a job's time, unless the job is
+	// lost (up to N48N's 10 s): release it there too if that shows.
 	static void pause(void *) { IOSleep(1); }
 	static void store(void *context, const N48N::Memory &m, uint64_t offset, uint64_t value) {
 		if (m.system) {
@@ -433,6 +521,9 @@ struct N48nBackend {
 		b.submit = submit;
 		b.finished = finished;
 		b.lost = lost;
+		b.video = video;
+		b.jpeg = jpeg;
+		b.load = load;
 		b.now = now;
 		b.pause = pause;
 		b.store = store;
@@ -573,6 +664,8 @@ IOReturn RDNA4Compute::n48nOpen(const void *owner) {
 		return kIOReturnNoMemory;
 	}
 	N48nBackend::zero(*this, s->fencePage, kPage);
+	if (vcnReady)
+		(void)mmHubContextSet(vmid, s->client.root());   // the video queue's view of the same address space
 	N48nBackend::flush(s);
 	n48n[slot] = s;
 	if (vmShared != 2)
@@ -596,10 +689,28 @@ void RDNA4Compute::n48nClose(const void *owner) {
 		n48nDrop(s);       // the card is off: nothing to write to
 		return;
 	}
-	if (!s->client.quiesce())          // its work first: that still needs the address space
-		VLOG("client closes with work on the graphics queue that did not finish");
+	// Its work first: that still needs the address space. Waited for with rtLock released between looks, as WAITSEQ is (n48nCall): a
+	// job that never ends kept every other client's submission, WindowServer's too, waiting for up to N48N's 10 s (2026-11-29). The
+	// session is out of the table already, so no other thread reaches it meanwhile.
+	const uint32_t gen = bringupGen;
+	uint32_t left;
+	while ((left = s->client.settle()) == N48N::kBusy && !powerSleeping) {
+		IOLockUnlock(rtLock);
+		IOSleep(1);
+		IOLockLock(rtLock);
+		if (bringupGen != gen)
+			break;
+	}
+	if (powerSleeping || bringupGen != gen) {
+		n48nDrop(s);       // the card went to sleep (or slept and woke, its memory made anew) meanwhile: nothing to write to
+		return;
+	}
+	if (left != N48N::kSuccess)
+		VLOG("client closes with work that did not finish");
 	n48nRingDwords -= s->ringDwords;
 	wr(IpDiscovery::HwGc, Reg { 0, static_cast<uint16_t>(GcCtx1Cntl.dword + s->vmid - 1) }, 0);   // the context goes off before its table does
+	if (vcnReady)
+		(void)mmHubContextSet(s->vmid, 0);
 	n48nReleaseVmid(s);
 	if (((rdGc(GcL2FaultStatusLo) >> 20) & 0xf) == s->vmid)
 		gcFaultClear();                // a fault of this client's left in the hub would hide the next client's (vmJobFaulted)
@@ -619,6 +730,40 @@ void RDNA4Compute::n48nDiscard() {
 		if (s)
 			n48nDrop(s);
 		s = nullptr;
+	}
+}
+
+// sleepRestoreLocked, rtLock held, the kept heaps back (their page tables and buffers in them): each session's address space
+// again. The pool forgot every pin at the wake's reset (vmPool.unbindAll), so a session may come back under another VMID; the
+// client only reports it. Work on the ring at the sleep was dropped (gfxSleepDrain): its fence reads as reached.
+void RDNA4Compute::n48nResume() {
+	n48nRingDwords = 0;
+	for (N48nState *&s : n48n) {
+		if (!s)
+			continue;
+		s->ringDwords = 0;
+		s->ringUseCount = 0;
+		Vmid::Grant grant;           // only kept with rdna4-vmshared=2 (sleepSaveLocked)
+		bool ok = vmPool.pin(reinterpret_cast<uintptr_t>(s), reinterpret_cast<uintptr_t>(s), 0, grant) == Vmid::Result::Ok;
+		if (ok)
+			s->vmid = grant.vmid;
+		RtClient context {};
+		context.vmid = s->vmid;
+		context.rootPhys = s->client.root();
+		ok = ok && vmContextInit(context);
+		if (!ok) {
+			VLOG("a client could not get its address space back after the sleep");
+			n48nDrop(s);
+			s = nullptr;
+			continue;
+		}
+		*poolDw(static_cast<uint32_t>(s->fencePage)) = s->ringSequence;
+		*poolDw(static_cast<uint32_t>(s->fencePage) + 8) = s->vcnSequence;
+		*poolDw(static_cast<uint32_t>(s->fencePage) + 16) = s->jpegSequence;
+		if (vcnReady)
+			(void)mmHubContextSet(s->vmid, s->client.root());
+		N48nBackend::flush(s);
+		VLOG("client kept across the sleep: address space %u", s->vmid);
 	}
 }
 
@@ -646,6 +791,34 @@ IOReturn RDNA4Compute::n48nCall(const void *owner, uint32_t selector, IOExternal
 	} else if (selector == RDNA4_VULKAN_SEL_COPY_TEST) {
 		r = a->scalarInputCount == 3 && !a->scalarOutputCount && !a->structureInputSize && !a->structureOutputSize
 			? n48nCopyTest(*s, a->scalarInput[0], a->scalarInput[1], a->scalarInput[2]) : kIOReturnBadArgument;
+	} else if (selector == N48N_SEL_WAITSEQ && a->scalarInputCount == 3) {
+		// Asked again and again with no time to wait, rtLock released between looks: a wait held the lock for up to its 2 s, and every
+		// submission of every client, WindowServer's too, waited behind it (a JPEG job that never ended stalled the desktop, 2026-11-29).
+		// Lost work is still found (N48N counts from the last progress, not from the call). The session is looked up again after each
+		// sleep; once it is gone or the card is going to sleep, the last answer (busy) stands.
+		const uint64_t limit = a->scalarInput[1] < N48N_WAIT_CAP_NS ? a->scalarInput[1] : N48N_WAIT_CAP_NS;
+		uint64_t look[3] = { a->scalarInput[0], 0, a->scalarInput[2] };
+		uint64_t start = 0, now = 0;
+		absolutetime_to_nanoseconds(mach_absolute_time(), &start);
+		for (;;) {
+			uint32_t scalars = a->scalarOutputCount;
+			size_t bytes = a->structureOutputSize;
+			r = static_cast<IOReturn>(s->client.call(selector, look, 3, a->structureInput, a->structureInputSize, a->scalarOutput,
+			                                         &scalars, a->structureOutput, &bytes));
+			absolutetime_to_nanoseconds(mach_absolute_time(), &now);
+			if (r != kIOReturnSuccess || scalars < 1 || !a->scalarOutput[0] || now - start >= limit)
+				break;
+			if (look[0] == N48N_SEQ_LAST && scalars >= 3)
+				look[0] = a->scalarOutput[2];   // "the last emitted at entry", not work another thread submits meanwhile
+			const uint32_t gen = bringupGen;
+			IOLockUnlock(rtLock);
+			IOSleep(1);
+			IOLockLock(rtLock);
+			if (n48nOf(owner) != s || !rtReady || powerSleeping || bringupGen != gen)
+				break;
+		}
+		if (n48nOf(owner) == s)
+			n48nSweep();
 	} else {
 		uint32_t scalars = a->scalarOutputCount;
 		size_t bytes = a->structureOutputSize;
@@ -769,7 +942,7 @@ public:
 OSDefineMetaClassAndStructors(RDNA4VulkanClient, IOUserClient)
 
 bool RDNA4VulkanClient::start(IOService *provider) {
-	auto *svc = OSDynamicCast(RDNA4ComputeService, provider);
+	auto *svc = OSDynamicCast(RDNA4ComputeService, provider) ?: gComputeService;   // (the accelerator: n48nClient)
 	if (!svc || !svc->compute || !IOUserClient::start(provider)) {
 		opened = kIOReturnNotReady;
 		return false;
@@ -801,7 +974,10 @@ IOReturn RDNA4VulkanClient::externalMethod(uint32_t selector, IOExternalMethodAr
                                            IOExternalMethodDispatch *, OSObject *, void *) {
 	if (!privileged && (selector >= 32 || !(kLocalCalls >> selector & 1)))
 		return kIOReturnNotPrivileged;
-	return compute ? compute->n48nCall(this, selector, args) : kIOReturnNotReady;
+	if (!compute)
+		return kIOReturnNotReady;
+	compute->waitAwake();   // a call during a sleep waits for the wake (a refused submit's semaphore never signals: vkcube froze)
+	return compute->n48nCall(this, selector, args);
 }
 
 IOReturn RDNA4VulkanClient::clientMemoryForType(UInt32 type, IOOptionBits *, IOMemoryDescriptor **memory) {
@@ -816,6 +992,12 @@ IOReturn RDNA4ComputeService::newUserClient(task_t owningTask, void *securityID,
 #endif
 	if (type != N48N_UC_TYPE)
 		return IOService::newUserClient(owningTask, securityID, type, properties, handler);
+	return n48nClient(this, owningTask, securityID, properties, handler);
+}
+
+// The N48N client, on the compute service or on our accelerator: a sandboxed process may open an IOAccelerator's clients only
+// ((iokit-connection "IOAccelerator"); VideoToolbox's decoder service, where the VA driver runs RADV, was refused ours, 2026-11-29).
+IOReturn n48nClient(IOService *provider, task_t owningTask, void *securityID, OSDictionary *properties, IOUserClient **handler) {
 	// Root, or the console user as the runtime's clients (rdna4-client-policy; then only kLocalCalls, in an address space of its own):
 	// Vulkan applications in windows on the accelerated desktop (docs/vulkan-port.md, "What a client may reach").
 	const bool privileged = IOUserClient::clientHasPrivilege(securityID, kIOClientPrivilegeAdministrator) == kIOReturnSuccess;
@@ -825,13 +1007,13 @@ IOReturn RDNA4ComputeService::newUserClient(task_t owningTask, void *securityID,
 	if (!client)
 		return kIOReturnNoMemory;
 	client->privileged = privileged;
-	if (!client->initWithTask(owningTask, securityID, type, properties) || !client->attach(this)) {
+	if (!client->initWithTask(owningTask, securityID, N48N_UC_TYPE, properties) || !client->attach(provider)) {
 		client->release();
 		return kIOReturnNoResources;
 	}
-	if (!client->start(this)) {
+	if (!client->start(provider)) {
 		const IOReturn why = client->opened;
-		client->detach(this);
+		client->detach(provider);
 		client->release();
 		return why != kIOReturnSuccess ? why : kIOReturnError;
 	}

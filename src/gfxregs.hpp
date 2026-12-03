@@ -71,6 +71,15 @@ constexpr Reg CpMeCntl            { 1, 0x0803 };
 constexpr Reg CpMecRs64Cntl       { 1, 0x2904 };
 constexpr Reg CpMecRs64InstrPntr  { 1, 0x2908 };
 constexpr Reg CpMesCntl           { 1, 0x2807 };
+// debug.rdna4_mes (docs/mes-plan.md M1): MES pipe n's start address and where it runs, banked by GRBM_GFX_CNTL me 3 pipe n
+constexpr Reg CpMesPrgrmCntrStart   { 1, 0x2800 };
+constexpr Reg CpMesPrgrmCntrStartHi { 1, 0x289d };
+constexpr Reg CpMesInstrPntr        { 1, 0x2813 };
+constexpr Reg CpMesGp3Lo            { 1, 0x2849 };
+constexpr Reg CpUnmappedDoorbell    { 1, 0x0880 };   // ENABLE [0], PROC_LSB [12:8]: MES handles doorbells no HQD catches (M4b)   // a MES pipe's firmware version, once its queue is up (mes_v12_0_queue_init)
+// AMDGPU_NAVI10_DOORBELL_MES_RING0/1 (0x00B, 0x00C) in 64-bit doorbell dwords: MES's scheduler and KIQ pipes (debug.rdna4_mes), inside
+// the MEC doorbell range
+constexpr uint32_t kMesDoorbellDword[2] = { 0x00B * 2, 0x00C * 2 };
 constexpr Reg CpMe1Pipe0IntCntl   { 0, 0x1e25 };
 constexpr Reg CpMe1Pipe1IntCntl   { 0, 0x1e26 };   // gfx12 has these two only
 constexpr Reg RlcCntl             { 1, 0x4c00 };
@@ -368,11 +377,26 @@ constexpr Reg CpHqdEopRptr        { 0, 0x1fd1 };   // INIT_FETCHER [31]
 constexpr Reg RlcCpSchedulers     { 1, 0x098a };   // scheduler0 [7:0]: 0x80 | me<<5 | pipe<<3 | queue
 constexpr uint32_t kEopInitFetcher  = 1u << 31;
 constexpr Reg CpHqdPqWptrLo       { 0, 0x1fdf };
+// Where the CP waits (gc_12_0_0_offset.h): the stall and busy summaries, the HQD's indirect-buffer state.
+constexpr Reg CpCpcStalledStat1   { 0, 0x0e26 };
+constexpr Reg CpCpfStalledStat1   { 0, 0x0e29 };
+constexpr Reg CpCpcBusyStat2      { 0, 0x0e2a };
+constexpr Reg CpHqdIbBase         { 0, 0x1fbb };
+constexpr Reg CpHqdIbBaseHi       { 0, 0x1fbc };
+constexpr Reg CpHqdIbRptr         { 0, 0x1fbd };
+constexpr Reg CpHqdIbControl      { 0, 0x1fbe };
+constexpr Reg CpHqdError          { 0, 0x1fdc };
+constexpr Reg CpMecMe1HeaderDump  { 0, 0x0e2e };   // the MEC's recent packet headers, one a read
+constexpr Reg CpMeHeaderDump      { 0, 0x0f41 };
+constexpr Reg GcL2StatusReg       { 0, 0x15c7 };
 constexpr Reg CpHqdPqWptrHi       { 0, 0x1fe0 };
 constexpr Reg ScratchReg0         { 1, 0x2040 };   // UCONFIG: absolute dword 0xa000 + 0x2040
 constexpr Reg SpiComputeQueueReset { 0, 0x1f73 };  // SPI_COMPUTE_QUEUE_RESET (gc_12_0_0_offset.h): 1 ends the selected queue's waves
+constexpr Reg CpGfxIndexMutex     { 0, 0x1e78 };   // REQUEST [0], CLIENTID [3:1]: GRBM_GFX_INDEX shared with the CP firmware (MES)
 constexpr Reg CpVmidReset         { 0, 0x1e53 };   // RESET_REQUEST [15:0] one bit an address space, PIPE0_QUEUES [23:16], PIPE1_QUEUES [31:24]
 constexpr Reg GrbmGfxIndex        { 1, 0x2200 };   // SE_BROADCAST_WRITES [31]
+constexpr Reg SqIndIndex          { 0, 0x1118 };   // WAVE_ID [4:0], INDEX [31:16] (gc_12_0_0_sh_mask.h)
+constexpr Reg SqIndData           { 0, 0x1119 };
 constexpr Reg SqCmd               { 0, 0x111b };   // gfx12 SQ_CMD: kill waves selected by VMID
 
 // CP_MEC_RS64_CNTL
@@ -482,7 +506,8 @@ constexpr uint32_t kSmuMsgGetRunningFeaturesLow = 0x0c;
 constexpr uint32_t kSmuMsgGetRunningFeaturesHigh = 0x0d;
 constexpr uint32_t kSmuMsgSetDriverDramAddrHigh = 0x0e;
 constexpr uint32_t kSmuMsgSetDriverDramAddrLow  = 0x0f;
-constexpr uint32_t kSmuMsgGetMetricsTable       = 0x12;
+constexpr uint32_t kSmuMsgGetMetricsTable       = 0x12;   // PPSMC_MSG_TransferTableSmu2Dram: param = the table id
+constexpr uint32_t kSmuMsgTransferTableDram2Smu = 0x13;   // the other way (fan control: TABLE_OVERDRIVE)
 constexpr uint32_t kSmuMsgSetSoftMinByFreq      = 0x19;   // param (PPCLK_e << 16) | MHz
 constexpr uint32_t kSmuMsgSetSoftMaxByFreq      = 0x1a;
 constexpr uint32_t kSmuMsgSetWorkloadMask       = 0x24;   // param: WORKLOAD_PPLIB_*_BIT mask
@@ -538,6 +563,8 @@ constexpr Reg CpGfxHpdOspreFenceHi { 0, 0x1e75 };
 constexpr Reg CpGfxMqdBaseLo      { 0, 0x1e7e };
 constexpr Reg CpGfxMqdBaseHi      { 0, 0x1e7f };
 constexpr Reg CpGfxHqdVmid        { 0, 0x1e81 };
+constexpr Reg CpGfxHqdQueuePriority { 0, 0x1e84 };   // debug.rdna4_gfxq1 (banked by GRBM_GFX_CNTL, as CpGfxHqdActive): PRIORITY_LEVEL [0], 1 high
+constexpr Reg CpGfxHqdQuantum     { 0, 0x1e85 };   // QUANTUM_EN [0], SCALE [4:3], DURATION [15:8]
 constexpr Reg CpGfxHqdBase        { 0, 0x1e86 };
 constexpr Reg CpGfxHqdBaseHi      { 0, 0x1e87 };
 constexpr Reg CpGfxHqdRptr        { 0, 0x1e88 };
@@ -546,6 +573,9 @@ constexpr Reg CpGfxHqdRptrAddrHi  { 0, 0x1e8a };
 constexpr Reg CpGfxHqdCntl        { 0, 0x1e8f };
 constexpr Reg CpGfxHqdWptr        { 0, 0x1e91 };
 constexpr Reg CpGfxHqdWptrHi      { 0, 0x1e92 };
+constexpr Reg CpGfxHqdDequeueRequest { 0, 0x1e93 };   // DEQUEUE_REQ [0]
+constexpr Reg CpGfxHqdMapped      { 0, 0x1e94 };
+constexpr Reg CpGfxHqdQueMgrControl { 0, 0x1e95 };
 constexpr Reg CpGfxHqdHqStatus0   { 0, 0x1e98 };
 constexpr Reg CpGfxHqdHqControl0  { 0, 0x1e99 };
 constexpr Reg CpGfxMqdControl     { 0, 0x1e9a };
@@ -555,6 +585,8 @@ constexpr uint32_t kCpRbDoorbellRangeMask = 0x00000ffc;
 // AMDGPU_NAVI10_DOORBELL_GFX_RING0 (0x08B) in 64-bit doorbell dwords, as
 // gfx_v12_0 sets ring->doorbell_index = doorbell_index.gfx_ring0 << 1.
 constexpr uint32_t kGfxDoorbellDword      = 0x08B * 2;
+constexpr uint32_t kGfxQ1DoorbellDword    = 0x08C * 2;   // AMDGPU_NAVI10_DOORBELL_GFX_RING1: gfx queue 1 (debug.rdna4_gfxq1)
+constexpr uint32_t kMesUqDoorbellDword    = 0x08D * 2;   // the gfx queue debug.rdna4_mes=4 adds through MES (inside CP_RB_DOORBELL_RANGE)
 constexpr uint32_t kGfxMaxHwContexts      = 8;          // gfx.config.max_hw_contexts
 // Read-only: NUM_SHADER_ENGINES [22:19] = log2(SEs), as gfx_v12_0 reads it.
 constexpr Reg GbAddrConfig        { 0, 0x13de };

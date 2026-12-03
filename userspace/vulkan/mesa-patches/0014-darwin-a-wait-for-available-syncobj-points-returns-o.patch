@@ -1,0 +1,35 @@
+From 363f82836cad7a6cf9ea49ba00c44da6e6285cbb Mon Sep 17 00:00:00 2001
+From: "Sunneva N. Mariu" <sunnevanattsol@gmail.com>
+Date: Thu, 3 Dec 2026 01:14:57 +0000
+Subject: [PATCH] darwin: a wait for available syncobj points returns once they
+ are submitted
+
+Generated-by: LLM
+---
+ src/amd/common/darwin/ac_darwin_sync.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/src/amd/common/darwin/ac_darwin_sync.c b/src/amd/common/darwin/ac_darwin_sync.c
+index 4f0dc18..6c8896e 100644
+--- a/src/amd/common/darwin/ac_darwin_sync.c
++++ b/src/amd/common/darwin/ac_darwin_sync.c
+@@ -223,6 +223,7 @@ wait_generic(struct acd_sync *s, uint32_t *handles, const uint64_t *points, unsi
+              unsigned flags, uint32_t *first_signaled)
+ {
+    const bool infinite = timeout_nsec == INT64_MAX;
++   const bool available = flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE;
+    const uint64_t deadline = infinite ? UINT64_MAX : timeout_nsec < 0 ? 0 : (uint64_t)timeout_nsec;
+    bool final_poll = false;
+ 
+@@ -240,7 +241,7 @@ wait_generic(struct acd_sync *s, uint32_t *handles, const uint64_t *points, unsi
+          }
+          uint64_t seq;
+          enum pstate st = point_state(s, o, points ? points[i] : 0, &seq);
+-         if (st == P_DONE) {
++         if (st == P_DONE || (available && st == P_PENDING)) {
+             done++;
+             if (first < 0)
+                first = i;
+-- 
+2.55.0
+

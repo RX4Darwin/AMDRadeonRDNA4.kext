@@ -38,6 +38,47 @@ template <typename T> T read(const void *p) {
 	return v;
 }
 
+// A JPEG command buffer the kext may run: pairs of a packet and its value, each a write (type 0, no condition) or a
+// register wait (type 3, condition 3), or a no-op, as amdgpu_jpeg_dec_parse_cs allows. Its register range (0x4000..0x41c2
+// outside the atomic 0x4120..0x412a) also holds the decoder's address-space and ring registers (UVD_LMI_JPEG_VMID 0x40a6,
+// the IB, ring and fence addresses), with which a command buffer could reach another client's memory or physical memory;
+// so only the registers Mesa's decode command writes are taken: the decoder's own 0x4000..0x405f without the fence command
+// and its data (UVD_JPEG_GPCOM_CMD/DATA0/DATA1 0x404d..0x404f: command 8 writes the data to the ring's or the IB's write
+// address, which are the kext's, in address space 0), the IB's wait timer and reference 0x408e..0x408f, the bitstream and
+// picture addresses 0x40b2..0x40b5 (in the client's address space) and the plane bases 0x41c0..0x41c2.
+bool jpegPacketsValid(const uint32_t *w, uint32_t dwords) {
+	for (uint32_t i = 0; i < dwords; i += 2) {
+		const uint32_t reg = w[i] & 0x3ffff, res = w[i] >> 18 & 0x3f, cond = w[i] >> 24 & 0xf, type = w[i] >> 28 & 0xf;
+		const bool allowed = (reg >= 0x4000 && reg <= 0x405f && (reg < 0x404d || reg > 0x404f)) || reg == 0x408e || reg == 0x408f ||
+		                     (reg >= 0x40b2 && reg <= 0x40b5) || (reg >= 0x41c0 && reg <= 0x41c2);
+		if (w[i] == 0x60000000)   // type 6: a no-op
+			continue;
+		if (res || !allowed || !((type == 0 && cond == 0) || (type == 3 && cond == 3)))
+			return false;
+	}
+	return true;
+}
+
+// The copy of a checked JPEG command buffer that runs. Mesa's ends a decode with register waits (the bitstream read, the
+// picture written), but a wait on this block gives up when its timer runs out, without a sign: 9.6 ms at most, with
+// JRBC_IB_COND_RD_TIMER 0x00ffffff, and continuous poll is not honoured (card, 2026-12-01, docs/jpeg-plan.md); Mesa's
+// 0x01400200 gives up after microseconds, so the fence came before the picture. Here every timer write gets the maximum and
+// each wait is repeated as often as the room allows (a wait that is met passes at once). Returns the copy's dwords.
+// ponytail: Mesa's command (4 waits in some 72 dwords) gets 24 of each, some 0.23 s; a slower picture is still read early.
+uint32_t jpegLengthenWaits(const uint32_t *in, uint32_t dwords, uint32_t *out) {
+	constexpr uint32_t kIbCondRdTimer = 0x408e, kLongest = 0x00ffffff;
+	auto isWait = [](uint32_t packet) { return (packet >> 28) == 3; };   // (type 3: the only waits jpegPacketsValid lets through)
+	uint32_t waits = 0;
+	for (uint32_t i = 0; i < dwords; i += 2)
+		waits += isWait(in[i]);
+	const uint32_t repeats = waits ? 1 + (kJpegMaxIbDwords - dwords) / 2 / waits : 1;
+	uint32_t n = 0;
+	for (uint32_t i = 0; i < dwords; i += 2)
+		for (uint32_t k = isWait(in[i]) ? repeats : 1; k; k--)
+			out[n++] = in[i], out[n++] = in[i] == kIbCondRdTimer ? kLongest : in[i + 1];
+	return n;
+}
+
 } // namespace
 
 bool Client::open(const Backend &backend, uint32_t id, uint32_t kextBuild, uint32_t gc) {
@@ -245,6 +286,14 @@ void Client::info(n48n_info &out) {
 	retire();
 	out = n48n_info {};
 	out.flags = lost ? N48N_INFO_HUNG : 0;
+	uint32_t vcnFirmware = 0, vcnIp = 0;
+	if (be.video && be.video(be.context, vcnFirmware, vcnIp)) {
+		out.flags |= N48N_INFO_VCN;
+		out.reserved[3] = vcnFirmware;
+		out.reserved[4] = vcnIp;
+	}
+	if (be.jpeg && be.jpeg(be.context))
+		out.flags |= N48N_INFO_JPEG;
 	out.seq_emitted = emitted;
 	out.seq_retired = retired;
 	out.abi_version = N48N_ABI_VERSION;
@@ -286,20 +335,32 @@ bool Client::covered(uint64_t va, uint64_t bytes) const {
 	return true;
 }
 
+bool Client::readVa(uint64_t va, void *out, uint64_t bytes) const {
+	for (const Map &m : maps)
+		if (m.bytes && va >= m.va && va + bytes <= m.va + m.bytes) {
+			const Buffer *b = buffer(m.handle);
+			return b && b->memory.cpuVisible && be.load(be.context, b->memory, m.offset + (va - m.va), out, bytes);
+		}
+	return false;
+}
+
 // Take note of what the card has finished, and write the fences those submissions asked for.
 void Client::retire() {
 	if (retired == emitted)
 		return;
-	// The card reports 32 bits of a sequence; far fewer than 2^31 submissions are ever on the queue.
-	const uint64_t now = emitted - static_cast<uint32_t>(static_cast<uint32_t>(emitted) - be.finished(be.context));
-	if (now <= retired)
-		return;
-	retired = now;
-	progressAt = be.now(be.context);
+	// Each queue reports 32 bits of a sequence; far fewer than 2^31 submissions are ever on a queue.
+	uint32_t finished[kQueues];
+	for (uint32_t q = 0; q < kQueues; q++)
+		finished[q] = be.finished(be.context, q);
 	uint32_t done = 0;
-	for (; done < jobCount && jobs[done].sequence <= retired; done++)
+	for (; done < jobCount && static_cast<int32_t>(finished[jobs[done].queue] - static_cast<uint32_t>(jobs[done].sequence)) >= 0;
+	     done++)
 		if (const Buffer *b = buffer(jobs[done].fenceHandle))
 			be.store(be.context, b->memory, jobs[done].fenceOffset, jobs[done].sequence);
+	if (!done)
+		return;
+	retired = jobs[done - 1].sequence;
+	progressAt = be.now(be.context);
 	for (uint32_t i = done; i < jobCount; i++)
 		jobs[i - done] = jobs[i];
 	jobCount -= done;
@@ -318,8 +379,9 @@ uint32_t Client::waitFor(uint64_t sequence, uint64_t timeoutNs) {
 		const uint64_t now = be.now(be.context);
 		if (now - progressAt >= kLostAfterNs) {
 			lost = true;
+			const uint32_t queue = jobCount ? jobs[0].queue : kQueueGfx;   // (the oldest job's: the one that did not finish)
 			jobCount = 0;          // their fences are never written
-			be.lost(be.context);
+			be.lost(be.context, queue);
 			return kTimeout;
 		}
 		if (now - start >= timeoutNs)
@@ -329,6 +391,13 @@ uint32_t Client::waitFor(uint64_t sequence, uint64_t timeoutNs) {
 }
 
 bool Client::quiesce() { return opened && waitFor(emitted, ~0ull) == kSuccess; }
+
+uint32_t Client::settle() {
+	if (!opened)
+		return kSuccess;
+	const uint32_t r = waitFor(emitted, 0);
+	return r != kSuccess ? r : retired >= emitted ? kSuccess : kBusy;
+}
 
 uint32_t Client::submit(const void *structIn, size_t structInSize, uint64_t *out) {
 	if (lost)
@@ -343,10 +412,25 @@ uint32_t Client::submit(const void *structIn, size_t structInSize, uint64_t *out
 		return kNotFound;
 
 	Ib ibs[N48N_MAX_IBS];
+	uint32_t ipType = 0, queue = kQueueGfx;
 	for (uint32_t i = 0; i < h.num_ibs; i++) {
 		const n48n_cs_ib ib =
 			read<n48n_cs_ib>(static_cast<const uint8_t *>(structIn) + sizeof(h) + i * sizeof(n48n_cs_ib));
-		if (ib._pad || ib.ip_type != N48N_HW_IP_GFX || ib.ip_instance || ib.ring)
+		if (i == 0) {
+			ipType = ib.ip_type;
+			queue = ipType == N48N_HW_IP_VCN_ENC ? kQueueVcn : ipType == N48N_HW_IP_VCN_JPEG ? kQueueJpeg : kQueueGfx;
+			uint32_t vcnFirmware = 0, vcnIp = 0;
+			if (queue == kQueueVcn && (!be.video || !be.video(be.context, vcnFirmware, vcnIp)))
+				return kUnsupported;
+			if (queue == kQueueJpeg && (!be.jpeg || !be.load || !be.jpeg(be.context)))
+				return kUnsupported;
+		}
+		if (ib._pad || ib.ip_type != ipType || ib.ip_instance || ib.ring ||
+		    (ipType != N48N_HW_IP_GFX && ipType != N48N_HW_IP_VCN_ENC && ipType != N48N_HW_IP_VCN_JPEG))
+			return kBadArgument;
+		if (queue != kQueueGfx && ib.flags)
+			return kBadArgument;
+		if (queue == kQueueJpeg && (h.num_ibs != 1 || ib.ib_bytes > kJpegMaxIbDwords * 4 || (ib.ib_bytes & 7)))
 			return kBadArgument;
 		if (!ib.ib_bytes || (ib.ib_bytes & 3) || ib.ib_bytes > 0xfffffu * 4)   // the packet's length field is 20 bits of dwords
 			return kBadArgument;
@@ -358,7 +442,13 @@ uint32_t Client::submit(const void *structIn, size_t structInSize, uint64_t *out
 			return kBadArgument;
 		if (!covered(ib.va_start & kVaMask, ib.ib_bytes))
 			return kBadArgument;
-		ibs[i] = Ib { ib.va_start, ib.ib_bytes / 4 };
+		ibs[i] = Ib { ib.va_start, ib.ib_bytes / 4, nullptr };
+		if (queue == kQueueJpeg) {   // read and checked here, run from the kext's copy (amdgpu_jpeg_dec_parse_cs)
+			if (!readVa(ib.va_start & kVaMask, jpegWords, ib.ib_bytes) || !jpegPacketsValid(jpegWords, ib.ib_bytes / 4))
+				return kBadArgument;
+			ibs[i].dwords = jpegLengthenWaits(jpegWords, ib.ib_bytes / 4, jpegRun);
+			ibs[i].words = jpegRun;
+		}
 	}
 
 	if (h.flags & N48N_CS_HAS_FENCE) {
@@ -377,15 +467,15 @@ uint32_t Client::submit(const void *structIn, size_t structInSize, uint64_t *out
 	if (r != kSuccess)
 		return r;
 	const uint32_t sequence = static_cast<uint32_t>(emitted + 1);
-	r = be.submit(be.context, ibs, h.num_ibs, sequence);
+	r = be.submit(be.context, queue, ibs, h.num_ibs, sequence);
 	if (r == kBusy && (r = waitFor(emitted, ~0ull)) == kSuccess)
-		r = be.submit(be.context, ibs, h.num_ibs, sequence);
+		r = be.submit(be.context, queue, ibs, h.num_ibs, sequence);
 	if (r != kSuccess)
 		return r;
 	if (retired == emitted)
 		progressAt = be.now(be.context);    // the clock for "lost" starts when work goes onto an idle queue
 	emitted++;
-	jobs[jobCount++] = Job { emitted, (h.flags & N48N_CS_HAS_FENCE) ? h.fence_handle : 0, h.fence_offset };
+	jobs[jobCount++] = Job { emitted, (h.flags & N48N_CS_HAS_FENCE) ? h.fence_handle : 0, h.fence_offset, queue };
 	out[0] = emitted;
 	return kSuccess;
 }

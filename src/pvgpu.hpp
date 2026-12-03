@@ -208,5 +208,13 @@ IOReturn pvPresentSource(const void *client, uint32_t sid, uint64_t handle);
 // card: from the native device's VRAM, flipped at vblank; else copied by the CPU), on a host without a guest made the first time.
 bool pvPresent(uint32_t port, uint32_t sid);
 void pvPresentSourcesOf(const void *client);
+// An app's drawable kept in its VRAM: surface `sid`'s pixels in runtime client `client`'s VRAM buffer `handle` while the surface's seed is
+// `seed` (0 handle: no longer). `import` is the caller's own host import of the surface (rtImportHost), which must be the surface's memory.
+// Another client's source of the surface stays (refused). WindowServer reads it from there: pvMapSource maps it into the caller's GPU address
+// space (a buffer of the caller's, freed with rtFree; the app's VRAM is kept while mapped), pvSourceToken says whether that source is still the
+// surface's (the token pvMapSource gave, else another or 0).
+IOReturn pvShareSource(const void *client, uint32_t sid, uint64_t handle, uint64_t import, uint32_t seed);
+IOReturn pvMapSource(const void *client, uint32_t sid, uint32_t seed, uint64_t &handle, uint64_t &gpu, uint64_t &bytes, uint64_t &token);
+uint64_t pvSourceToken(const void *client, uint32_t sid, uint32_t seed);
 
 #endif /* RDNA4PvGpu_hpp */

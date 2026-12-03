@@ -43,6 +43,7 @@ constexpr uint32_t kSlots = kLast + 1;    // indexed by VMID; slot 0 is never gr
 constexpr uint32_t kMaxDomains = 4;       // gfx ring + shared compute queues
 constexpr uint32_t kDomainGfx = 2;        // the gfx ring (W12k client IBs); domains 0 and 1 are the two shared compute queues
 static_assert(kDomainGfx < kMaxDomains, "the gfx ring is a fence domain of the pool");
+static_assert(kDomainGfx + 1 < kMaxDomains, "gfx queue 1 (debug.rdna4_gfxq1) is a fence domain of the pool");
 
 // Has `seq` been reached on fence domain `domain`? (wrap-aware compare is the caller's)
 using FenceReached = bool (*)(void *context, uint32_t domain, uint32_t seq);

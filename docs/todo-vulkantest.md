@@ -102,7 +102,7 @@ If the machine does not get to the desktop at all, take `rdna4-compute` out of t
    Anything but `0x00c0`: stop and say so.
 
 2. The firmware into the build. This downloads 13 files and AMD's licence text from the linux-firmware repository
-   into `firmware/amdgpu/`, which git ignores:
+   into `lib/linux-firmware/amdgpu/`, which git ignores:
 
    ```bash
    tools/build/fetch-firmware.sh
@@ -189,7 +189,7 @@ What failure looks like, from the bottom layer up:
 
 Only if boot 1 ended in `all ok`.
 
-The driver and its test program, on the development Mac (the first time this downloads Mesa, about 150 MB, into
+The driver and its test program, on the development Mac (the first time this fetches the `lib/Mesa` submodule, about 150 MB, and copies it into
 `Build/radv-build`, and needs clang, ninja, bison, flex, pkg-config and glslangValidator; `make distclean` removes all
 of it again):
 

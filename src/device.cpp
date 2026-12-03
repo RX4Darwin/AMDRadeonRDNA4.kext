@@ -10,6 +10,7 @@
 #include "device.hpp"
 #include "klog.hpp"
 #include "dpphy.hpp"
+#include "drr.hpp"
 #include "edid.hpp"
 #include "dmub.hpp"
 #include "sku.hpp"
@@ -17,6 +18,9 @@
 #include "dpdual.hpp"
 #include "dcninit.hpp"
 #include "compute.hpp"
+#include "hdr.hpp"
+#include "audio.hpp"
+#include "mmio_guard.hpp"
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOMessage.h>
@@ -332,8 +336,20 @@ bool RDNA4Device::mapRegisters() {
 		return false;
 	}
 
-	rmmio = reinterpret_cast<volatile uint32_t *>(rmmioMap->getVirtualAddress());
-	rmmioSize = rmmioMap->getLength();
+	// Do not publish a register aperture until the mapping is demonstrably
+	// usable. A failed/empty mapping must leave all register access disabled.
+	const mach_vm_address_t address = rmmioMap->getVirtualAddress();
+	const IOByteCount length = rmmioMap->getLength();
+	if (!address || !RDNA4::validRegisterAperture(length)) {
+		FBLOG("mmio: rejecting invalid BAR5 mapping (address 0x%llx, length %llu)",
+		      static_cast<uint64_t>(address), static_cast<uint64_t>(length));
+		rmmioMap->release();
+		rmmioMap = nullptr;
+		return false;
+	}
+
+	rmmio = reinterpret_cast<volatile uint32_t *>(address);
+	rmmioSize = static_cast<size_t>(length);
 	FBLOG("mmio: BAR5 mapped, %zu KiB", rmmioSize / 1024);
 	return true;
 }
@@ -348,9 +364,11 @@ void RDNA4Device::unmapRegisters() {
 }
 
 uint32_t RDNA4Device::regRead32(uint32_t byteOffset) const {
-	if (!rmmio || byteOffset + 4 > rmmioSize)
+	// Subtract only after checking the aperture size: byteOffset + 4 can
+	// wrap at UINT32_MAX and accidentally pass an out-of-range access.
+	if (!rmmio || !RDNA4::validRegisterRead32(rmmioSize, byteOffset))
 		return 0xFFFFFFFF;
-	return rmmio[byteOffset / 4];
+	return rmmio[byteOffset / sizeof(uint32_t)];
 }
 
 uint32_t RDNA4Device::regReadDmu(uint8_t baseIdx, uint32_t dwordOffset) const {
@@ -662,8 +680,7 @@ bool RDNA4Device::readEDID(uint8_t inst, uint8_t *edid, size_t count,
 	return true;
 }
 
-// The extension blocks past the first (E-DDC segments) into edidMore, in order, logged with their DisplayID timings:
-// the mode table takes them, macOS's EDID stays the base block and the first extension.
+// Cache blocks 2 and 3 from E-DDC segment 1 in wire order.
 void RDNA4Device::readMoreEdidBlocks(uint8_t inst, uint8_t blocks) {
 	edidMoreLen = 0;
 	for (uint8_t b = 2; b <= blocks && b <= 3; b++) {
@@ -742,6 +759,21 @@ bool RDNA4Device::dpcdWrite(uint8_t aux, uint32_t address, const uint8_t *data, 
 	return true;
 }
 
+// debug.rdna4_hpdmask (rdna4-hpdmask at boot): the hot-plug pins taken as low, bit 0 HPD1: a monitor "unplugged" and "plugged in"
+// without touching its cable, to test hot-plug (not the boot display's own pin: the firmware lit it).
+static int gHpdMask;
+SYSCTL_INT(_debug, OID_AUTO, rdna4_hpdmask, CTLFLAG_RW | CTLFLAG_LOCKED, &gHpdMask, 0,
+           "AMDRadeonRDNA4: hot-plug pins taken as low (bit 0 HPD1), to test hot-plug");
+
+static uint32_t unmaskedHpd(uint32_t hpdY)
+{
+	for (uint32_t i = 0; i < 4; i++)
+		if (gHpdMask >> i & 1)
+			hpdY &= ~(0xffu << (8 * i));
+
+	return hpdY;
+}
+
 void RDNA4Device::probeEDID() {
 	// Default-on since the AUX path was verified on hardware (2026-07-11);
 	// "rdna4-noedid=1" opts out if a sink misbehaves.
@@ -757,7 +789,8 @@ void RDNA4Device::probeEDID() {
 
 	// Hot-plug detect pin states (DC_GPIO_HPD_Y, hpd1-4 at bits 0/8/16/24):
 	// distinguishes "no monitor asserting presence" from engine failures.
-	uint32_t hpdY = regReadDmu(2, 0x28f7);
+	(void)PE_parse_boot_argn("rdna4-hpdmask", &gHpdMask, sizeof(gHpdMask));
+	uint32_t hpdY = unmaskedHpd(regReadDmu(2, 0x28f7));
 	FBLOG("edid: HPD_Y=0x%08x (hpd1=%u hpd2=%u hpd3=%u hpd4=%u)", hpdY,
 	      (hpdY >> 0) & 1, (hpdY >> 8) & 1, (hpdY >> 16) & 1, (hpdY >> 24) & 1);
 	auto hpdHigh = [&](uint8_t pin) {
@@ -780,6 +813,14 @@ void RDNA4Device::probeEDID() {
 		AtomBios::PathRecords rec {};
 		atomBios.getPathRecords(paths[i], rec);
 		uint8_t inst = rec.ddcLine;  // AUX engine / DDC line index
+
+		// (not the lit boot display's pin: its EDID is the boot framebuffer's, and without it another connector's was taken for it)
+		const bool bootPin = pipe.valid() && rec.hasHpd && rec.hpdPin == pipe.hpd;
+
+		if (!bootPin && rec.hasHpd && rec.hpdPin >= 1 && rec.hpdPin <= 4 && (gHpdMask >> (rec.hpdPin - 1) & 1)) {
+			FBLOG("edid: connector %zu: HPD%u taken as low (rdna4-hpdmask): not read", i, rec.hpdPin);
+			continue;
+		}
 
 		// A DisplayPort connector behind a passive DP++ (DP-to-HDMI)
 		// adapter carries TMDS, and the sink's DDC is on the AUX pads in
@@ -1331,6 +1372,18 @@ uint64_t RDNA4Device::liveFramePeriodNs() const {
 // only way to learn the exact rate the GOP chose. Edges are detected by
 // polling every 10 us, so 10 frames give ~0.01 % precision. Returns 0 if the
 // counter does not move (OTG stopped / unreadable).
+uint32_t RDNA4Device::otgFramesInASecond(uint8_t otg) {
+	const uint32_t reg = Pipe::Reg::kOtgFrameCount + otg * Pipe::Reg::kOtgStride;
+	const uint32_t c0 = regReadDmu(2, reg);
+	IOSleep(1000);
+	const uint32_t c1 = regReadDmu(2, reg);
+	if (c0 == 0xFFFFFFFF || c1 == 0xFFFFFFFF)
+		return 0;
+	const uint32_t frames = (c1 - c0) & 0xffffff;
+	FBLOG("drr: OTG%u made %u frames in 1 s%s", otg, frames, Drr::active(otg) ? " (variable refresh)" : "");
+	return frames;
+}
+
 uint64_t RDNA4Device::measureFramePeriodNs(uint32_t otgOffset) {
 	if (!pipe.valid())
 		return 0;
@@ -1614,7 +1667,7 @@ void RDNA4Device::dumpPSP() {
 	auto psp = [&](uint32_t dword) -> uint32_t {
 		uint32_t off;
 		if (!ipDiscovery.regByteOffset(IpDiscovery::HwMp0, 0, 0, dword, off) ||
-		    off + 4 > rmmioSize)
+		    !RDNA4::validRegisterRead32(rmmioSize, off))
 			return 0xFFFFFFFF;
 		return rmmio[off / 4];
 	};
@@ -1648,7 +1701,7 @@ void RDNA4Device::dumpIH() {
 	auto ihRead = [&](uint32_t dword) -> uint32_t {
 		uint32_t off;
 		if (!ipDiscovery.regByteOffset(IpDiscovery::HwOsssys, 0, 0, dword, off) ||
-		    off + 4 > rmmioSize)
+		    !RDNA4::validRegisterRead32(rmmioSize, off))
 			return 0xFFFFFFFF;
 		return rmmio[off / 4];
 	};
@@ -1703,7 +1756,9 @@ void RDNA4Device::smuPing() {
 		return;
 	}
 	FBLOG("smu: mailbox msg@0x%x param@0x%x resp@0x%x", regMsg, regParam, regResp);
-	if (regMsg + 4 > rmmioSize || regParam + 4 > rmmioSize || regResp + 4 > rmmioSize) {
+	if (!RDNA4::validRegisterRead32(rmmioSize, regMsg) ||
+	    !RDNA4::validRegisterRead32(rmmioSize, regParam) ||
+	    !RDNA4::validRegisterRead32(rmmioSize, regResp)) {
 		FBLOG("smu: mailbox outside BAR5 aperture");
 		return;
 	}
@@ -2163,7 +2218,7 @@ bool RDNA4Device::regWriteDmu(uint8_t baseIdx, uint32_t dwordOffset, uint32_t va
 	if (!ipDiscovery.isValid() ||
 	    !ipDiscovery.regByteOffset(IpDiscovery::HwDmu, 0, baseIdx, dwordOffset, byteOffset))
 		return false;
-	if (!rmmio || byteOffset + 4 > rmmioSize)
+	if (!rmmio || !RDNA4::validRegisterRead32(rmmioSize, byteOffset))
 		return false;
 	rmmio[byteOffset / 4] = value;
 	return true;
@@ -2219,6 +2274,23 @@ int head2SleepSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *re
 SYSCTL_PROC(_debug, OID_AUTO, rdna4_head2sleep, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, head2SleepSysctl, "I",
 	    "AMDRadeonRDNA4: 1 puts the second display's pipe to sleep, 2 wakes it, each register step a breadcrumb");
 
+// debug.rdna4_otghz: write a pipe number, read back how many frames its OTG made in the next second (variable refresh
+// leaves no fixed rate to read; docs/freesync-plan.md). Registered with debug.rdna4_head2sleep, on its device.
+int gOtgHz;
+
+int otgHzSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
+	int value = gOtgHz;
+	const int err = sysctl_handle_int(oidp, &value, 0, req);
+	if (err || !req->newptr)
+		return err;
+	if (value < 0 || value >= static_cast<int>(Pipe::kMaxOtg) || !gSleepTestDev)
+		return EINVAL;
+	gOtgHz = static_cast<int>(gSleepTestDev->otgFramesInASecond(static_cast<uint8_t>(value)));
+	return 0;
+}
+SYSCTL_PROC(_debug, OID_AUTO, rdna4_otghz, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, otgHzSysctl, "I",
+	    "AMDRadeonRDNA4: write a pipe number, read the frames its OTG made in the following second");
+
 RDNA4Device *gColdDev;   // the device debug.rdna4_coldreset acts on (rdna4-coldprobe=1)
 
 int coldResetSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
@@ -2249,11 +2321,11 @@ void RDNA4Device::coldProbe() {
 	}
 	auto ip = [&](IpDiscovery::HwId hw, uint32_t seg, uint32_t dword) -> uint32_t {
 		uint32_t off;
-		if (!ipDiscovery.regByteOffset(hw, 0, seg, dword, off) || off + 4 > rmmioSize)
+		if (!ipDiscovery.regByteOffset(hw, 0, seg, dword, off) || !RDNA4::validRegisterRead32(rmmioSize, off))
 			return 0xFFFFFFFF;
 		return rmmio[off / 4];
 	};
-	auto mm = [&](uint32_t dword) { return dword * 4 + 4 <= rmmioSize ? rmmio[dword] : 0xFFFFFFFFu; };
+	auto mm = [&](uint32_t dword) { return RDNA4::validRegisterDword32(rmmioSize, dword) ? rmmio[dword] : 0xFFFFFFFFu; };
 	// MP0 C2PMSG_n at dword 0x40 + n (segment 0): 33 VMBX, 35 bootloader, 64 ring, 81 sOS
 	FBLOG("cold: psp C2PMSG_33 0x%08x (asic_init waits for bit 31), _35 0x%08x (bootloader, bit 31), _64 0x%08x, "
 	      "_81 0x%08x (sOS)", ip(IpDiscovery::HwMp0, 0, 0x61), ip(IpDiscovery::HwMp0, 0, 0x63),
@@ -2270,7 +2342,10 @@ void RDNA4Device::logPciState(const char *when) {
 	if (rmmio && ipDiscovery.isValid()) {
 		uint32_t off = 0;
 		auto ip = [&](uint16_t hw, uint8_t seg, uint32_t dword) {
-			return ipDiscovery.regByteOffset(hw, 0, seg, dword, off) && off + 4 <= rmmioSize ? rmmio[off / 4] : 0xdeadbeefu;
+			if (!ipDiscovery.regByteOffset(hw, 0, seg, dword, off) ||
+			    !rmmio || !RDNA4::validRegisterRead32(rmmioSize, off))
+				return 0xdeadbeefu;
+			return rmmio[off / sizeof(uint32_t)];
 		};
 		FBLOG("cold: %s: mmio: VRAM size 0x%08x, C2PMSG_35 0x%08x (bootloader), C2PMSG_81 0x%08x (sOS)", when,
 		      ip(IpDiscovery::HwNbif, 2, 0x00c3), ip(IpDiscovery::HwMp0, 0, 0x63), ip(IpDiscovery::HwMp0, 0, 0x91));
@@ -2354,6 +2429,7 @@ IOReturn RDNA4Device::sleepWakeMessage(void *target, void *, UInt32 type, IOServ
 	};
 	if (type == kIOMessageSystemWillSleep) {
 		dev->logPciState("before sleep");
+		dev->saveRebar();
 		dev->vramMark = vramWord(true, 0x5a5a1234) == 0x5a5a1234 ? 0x5a5a1234 : 0;
 		if (dev->drivesRuntimePower()) {   // the engines quiesced while the card has power
 			dev->compute->powerSleepRequest();
@@ -2380,6 +2456,49 @@ IOReturn RDNA4Device::sleepWakeMessage(void *target, void *, UInt32 type, IOServ
 }
 
 
+// The VBIOS's asic_init (table 0, decoded): wait for C2PMSG_33 to read 0x80000000 (4 s); if it does not and the strap (REG 0x50
+// bits 31:24) is 1, ask the bootloader with 0x70000 in C2PMSG_35 and wait again; then the tail: REG 6 = (REG 0xde3 - 1) >> 11,
+// REG 0x53 |= 0x200. The GOP runs it at boot; after a mode-1 reset (coldReset) and after a power loss (a system sleep) nothing
+// else does, as amdgpu_device_resume runs amdgpu_device_asic_init for a card that needs posting.
+bool RDNA4Device::asicInit(const char *when) {
+	if (!rmmio || !ipDiscovery.isValid() ||
+	    !RDNA4::validRegisterDword32(rmmioSize, 0x0006) ||
+	    !RDNA4::validRegisterDword32(rmmioSize, 0x0050) ||
+	    !RDNA4::validRegisterDword32(rmmioSize, 0x0053) ||
+	    !RDNA4::validRegisterDword32(rmmioSize, 0x0de3))
+		return false;
+	uint32_t c2p33 = 0, c2p35 = 0;
+	if (!ipDiscovery.regByteOffset(IpDiscovery::HwMp0, 0, 0, 0x61, c2p33) || !ipDiscovery.regByteOffset(IpDiscovery::HwMp0, 0, 0, 0x63, c2p35) ||
+	    !RDNA4::validRegisterRead32(rmmioSize, c2p33) || !RDNA4::validRegisterRead32(rmmioSize, c2p35))
+		return false;
+	c2p33 /= 4, c2p35 /= 4;
+	auto waitFor = [&](uint32_t dword, uint32_t mask, uint32_t want, uint32_t ms) {
+		for (uint32_t t = 0; t < ms; t++) {
+			if ((rmmio[dword] & mask) == want)
+				return true;
+			IOSleep(1);
+		}
+		return false;
+	};
+	const uint32_t before6 = rmmio[0x0006], before53 = rmmio[0x0053];
+	const uint32_t strap = rmmio[0x50] & 0xff000000;
+	bool vmbx = waitFor(c2p33, 0xffffffff, 0x80000000, 4000);
+	if (!vmbx && strap == 0x01000000) {
+		rmmio[c2p35] = 0x70000;
+		const bool done = waitFor(c2p35, 0xffffffff, 0x80000000, 4000);
+		rmmio[0x50] &= 0x00ffffff;
+		vmbx = done && waitFor(c2p33, 0xffffffff, 0x80000000, 4000);
+	}
+	const uint32_t de3 = rmmio[0x0de3];
+	if (de3) {
+		rmmio[0x0006] = (de3 - 1) >> 11;
+		rmmio[0x0053] |= 0x200;
+	}
+	FBLOG("cold: %s: asic_init: C2PMSG_33 %s (0x%08x, strap 0x%08x); [0x0006] 0x%08x -> 0x%08x [0x0053] 0x%08x -> 0x%08x [0x0de3] 0x%08x",
+	      when, vmbx ? "ready" : "NOT ready", rmmio[c2p33], strap, before6, rmmio[0x0006], before53, rmmio[0x0053], de3);
+	return vmbx;
+}
+
 // Stage (b): amdgpu_device_mode1_reset as Linux runs it on MP1 14.0.2/3, then the VBIOS's asic_init. Not the
 // IP blocks: the PSP's sOS, the SMU's features, DMUB, the display and the compute runtime are as dead afterwards as
 // after a power loss, and the displays dark: this shows whether the card comes back to where a cold start begins.
@@ -2388,15 +2507,16 @@ bool RDNA4Device::coldReset() {
 		return false;
 	auto ipOff = [&](uint16_t hw, uint8_t seg, uint32_t dword) {
 		uint32_t off = 0;
-		return ipDiscovery.regByteOffset(hw, 0, seg, dword, off) && off + 4 <= rmmioSize ? off / 4 : 0u;
+		return ipDiscovery.regByteOffset(hw, 0, seg, dword, off) && RDNA4::validRegisterRead32(rmmioSize, off) ? off / 4 : 0u;
 	};
 	const uint32_t c2p33 = ipOff(IpDiscovery::HwMp0, 0, 0x61), c2p35 = ipOff(IpDiscovery::HwMp0, 0, 0x63),
 	               c2p81 = ipOff(IpDiscovery::HwMp0, 0, 0x91);
 	const uint32_t dbgParam = ipOff(IpDiscovery::HwMp1, 1, 0x75), dbgResp = ipOff(IpDiscovery::HwMp1, 1, 0x76),
 	               dbgMsg = ipOff(IpDiscovery::HwMp1, 1, 0x8b);
 	uint32_t memsizeOff = 0;
-	if (!c2p33 || !c2p35 || !dbgParam || !dbgMsg || !dbgResp ||
-	    !ipDiscovery.regByteOffset(IpDiscovery::HwNbif, 0, 2, 0x00c3, memsizeOff)) {
+	if (!c2p33 || !c2p35 || !c2p81 || !dbgParam || !dbgMsg || !dbgResp ||
+	    !ipDiscovery.regByteOffset(IpDiscovery::HwNbif, 0, 2, 0x00c3, memsizeOff) ||
+	    !RDNA4::validRegisterRead32(rmmioSize, memsizeOff)) {
 		FBLOG("cold: reset not done: a register is not in the discovery table");
 		return false;
 	}
@@ -2461,24 +2581,7 @@ bool RDNA4Device::coldReset() {
 	      rmmio[c2p33], rmmio[c2p81], pciDevice->configRead16(kIOPCIConfigCommand),
 	      pciDevice->configRead32(kIOPCIConfigBaseAddress1), pciDevice->configRead32(kIOPCIConfigBaseAddress0));
 
-	// The VBIOS's asic_init (table 0, decoded): wait for C2PMSG_33 to read 0x80000000 (4 s); if it does not and the
-	// strap (REG 0x50 bits 31:24) is 1, ask the bootloader with 0x70000 in C2PMSG_35 and wait again; then the tail:
-	// REG 6 = (REG 0xde3 - 1) >> 11, REG 0x53 |= 0x200.
-	const uint32_t strap = rmmio[0x50] & 0xff000000;
-	bool vmbx = waitFor(c2p33, 0xffffffff, 0x80000000, 4000);
-	if (!vmbx && strap == 0x01000000) {
-		rmmio[c2p35] = 0x70000;
-		const bool done = waitFor(c2p35, 0xffffffff, 0x80000000, 4000);
-		rmmio[0x50] &= 0x00ffffff;
-		vmbx = done && waitFor(c2p33, 0xffffffff, 0x80000000, 4000);
-	}
-	const uint32_t de3 = rmmio[0x0de3];
-	if (de3) {
-		rmmio[0x0006] = (de3 - 1) >> 11;
-		rmmio[0x0053] |= 0x200;
-	}
-	FBLOG("cold: asic_init: C2PMSG_33 %s (0x%08x, strap 0x%08x); [0x0006] 0x%08x [0x0053] 0x%08x [0x0de3] 0x%08x",
-	      vmbx ? "ready" : "NOT ready", rmmio[c2p33], strap, rmmio[0x0006], rmmio[0x0053], de3);
+	const bool vmbx = asicInit("after the reset");
 
 	// VRAM after: whether the pattern survived, and whether a new one reads back.
 	if (vram) {
@@ -2492,12 +2595,52 @@ bool RDNA4Device::coldReset() {
 	return boot && sized && vmbx;
 }
 
+// The Resizable BAR controls (extended capability 0x15) before a system sleep. A power loss sets them to the card's defaults
+// (BAR0 256 MiB, BAR2 2 MiB), and neither the firmware's resume nor IOPCIFamily sets OpenCore's sizes again (ResizeAppleGpuBars:
+// 1 GiB on the rig): the VRAM beyond 256 MiB went out of reach of everything mapped through BAR0, and both displays stayed black
+// after the wake (2026-11-27).
+void RDNA4Device::saveRebar() {
+	IOByteCount rebar = 0;
+	sleepRebarCount = 0;
+	if (!pciDevice || !pciDevice->extendedFindPCICapability(-0x15, &rebar) || !rebar)
+		return;
+	const uint32_t count = (pciDevice->extendedConfigRead32(rebar + 8) >> 5) & 7;   // NBAR, in entry 0's control
+	for (; sleepRebarCount < count && sleepRebarCount < 6; sleepRebarCount++)
+		sleepRebar[sleepRebarCount] = pciDevice->extendedConfigRead32(rebar + 8 + 8 * sleepRebarCount);
+}
+
+// After the power loss, as amdgpu_device_resize_fb_bar does it: memory decoding off, the sizes, the BARs' addresses again (a size
+// change can clear their low address bits), decoding back on.
+void RDNA4Device::restoreRebar() {
+	IOByteCount rebar = 0;
+	if (!sleepRebarCount || !pciDevice || !pciDevice->extendedFindPCICapability(-0x15, &rebar) || !rebar)
+		return;
+	bool differ = false;
+	for (uint32_t i = 0; i < sleepRebarCount; i++)
+		differ |= ((pciDevice->extendedConfigRead32(rebar + 8 + 8 * i) ^ sleepRebar[i]) & 0x3f00) != 0;
+	if (!differ)
+		return;
+	uint32_t bars[6];
+	for (uint32_t i = 0; i < 6; i++)
+		bars[i] = pciDevice->configRead32(static_cast<uint8_t>(kIOPCIConfigBaseAddress0 + 4 * i));
+	const uint16_t command = pciDevice->configRead16(kIOPCIConfigCommand);
+	pciDevice->configWrite16(kIOPCIConfigCommand, static_cast<uint16_t>(command & ~kIOPCICommandMemorySpace));
+	for (uint32_t i = 0; i < sleepRebarCount; i++)
+		pciDevice->extendedConfigWrite32(rebar + 8 + 8 * i, sleepRebar[i]);
+	for (uint32_t i = 0; i < 6; i++)
+		pciDevice->configWrite32(static_cast<uint8_t>(kIOPCIConfigBaseAddress0 + 4 * i), bars[i]);
+	pciDevice->configWrite16(kIOPCIConfigCommand, command);
+	FBLOG("cold: pci powered on: Resizable BAR sizes set again as before the sleep (BAR0 2^%u MiB)", (sleepRebar[0] >> 8) & 0x3f);
+}
+
 // The card's IOPCIDevice powered on again after a sleep: IOPCIFamily has restored its config space, so its registers
 // answer (unposted). The runtime's wake bring-up (on its own thread) runs from here without rdna4-pm.
 IOReturn RDNA4Device::pciPowerMessage(void *target, void *, UInt32 type, IOService *, void *, vm_size_t) {
 	auto *dev = static_cast<RDNA4Device *>(target);
 	if (type == kIOMessageDeviceHasPoweredOn) {
+		dev->restoreRebar();
 		dev->logPciState("pci powered on");
+		(void)dev->asicInit("pci powered on");
 		// The card powered off with the system (it has no power states of its own): it lost its power. Said here too, not only
 		// at kIOMessageSystemWillPowerOn: in a dark wake (the system woken by a PCIe PME, a USB key press here) the card powers
 		// on long before that message, which only comes with the full wake, and the bring-up below would run warm (no displays).
@@ -2583,7 +2726,7 @@ bool RDNA4Device::init(IOPCIDevice *pci, IOService *ownerService) {
 #else
 	uint32_t pvCursor = 0;
 #endif
-	PE_parse_boot_argn("rdna4-pvcursor", &pvCursor, sizeof(pvCursor));
+	(void)Trial::option("rdna4-pvcursor", pvCursor);
 	hwCursorRequested = ndrvCursorRequested || pvCursor != 0;
 	if (hwCursorRequested)
 		FBLOG("cursor: hardware cursor plane requested (%s)", ndrvCursorRequested ? "rdna4-cursor=1" : "the paravirtual displays'");
@@ -2595,16 +2738,45 @@ bool RDNA4Device::init(IOPCIDevice *pci, IOService *ownerService) {
 	if (!isAmd)
 		model = "VM test (vmware-svga)";
 	else
-		pciDevice->setProperty("model", model);   // System Report / ioreg
+		// System Report / ioreg; as bytes with the NUL, as Apple's drivers and the firmware publish it: apps that read
+		// it as CFData (Chromium's GPU info among them) get nothing from a string.
+		pciDevice->setProperty("model", const_cast<char *>(model), static_cast<unsigned>(strlen(model) + 1));
 	owner->setProperty("GPU,Variant", model);
 
 	if (isAmd) {
-		// Enable memory space so the aperture is reachable; never bus
-		// mastering — nothing here issues DMA.
-		pciDevice->setMemoryEnable(true);
+		// Optional read-only PCI snapshot around the one configuration-space
+		// change made during normal attach. This helps distinguish a bad
+		// firmware/bridge hand-off from a failure caused by enabling MMIO.
+		uint32_t pciDiag = 0;
+		const bool tracePci = PE_parse_boot_argn("rdna4-pcidiag", &pciDiag, sizeof(pciDiag)) && pciDiag != 0;
+		if (tracePci)
+			logPciState("before-memory-enable");
+
+		// Only change PCI command space when firmware left memory decoding
+		// disabled. Rewriting an already-enabled command register is needless
+		// during framebuffer takeover, and some firmware/bridge combinations
+		// are sensitive to redundant configuration transactions. Never enable
+		// bus mastering — nothing here issues DMA.
+		const uint16_t pciCommand = pciDevice->configRead16(kIOPCIConfigCommand);
+		if (pciCommand == 0xFFFF) {
+			FBLOG("init: PCI command register is unreadable; leaving the framebuffer to IOBootNDRV");
+			return false;
+		}
+		if ((pciCommand & 0x0002) == 0) {
+			pciDevice->setMemoryEnable(true);
+			FBLOG("init: enabled PCI memory decoding (command 0x%04x -> 0x%04x)",
+			      pciCommand, pciDevice->configRead16(kIOPCIConfigCommand));
+		} else {
+			FBLOG("init: PCI memory decoding already enabled (command 0x%04x); no config write",
+			      pciCommand);
+		}
+		if (tracePci)
+			logPciState("after-memory-enable");
 
 		// Registers first: the on-die discovery fallback needs MMIO.
 		bool haveMmio = mapRegisters();
+		if (tracePci)
+			logPciState(haveMmio ? "after-bar5-map" : "bar5-map-failed");
 
 		// Connector layout and firmware info for mode setting; the display
 		// itself does not depend on this.
@@ -2658,6 +2830,8 @@ bool RDNA4Device::init(IOPCIDevice *pci, IOService *ownerService) {
 	if (!gSleepTestDev && rmmio) {
 		gSleepTestDev = this;
 		sysctl_register_oid(&sysctl__debug_rdna4_head2sleep);
+		sysctl_register_oid(&sysctl__debug_rdna4_otghz);
+		sysctl_register_oid(&sysctl__debug_rdna4_hpdmask);
 	}
 	if (systemSleepWanted() && !sleepWakeNotifier) {
 		if (rmmio && pipe.valid() && !coldBoot)   // what a cold start after the wake compares against
@@ -2678,6 +2852,8 @@ bool RDNA4Device::init(IOPCIDevice *pci, IOService *ownerService) {
 static uint32_t gSnapLines;   // wakediff lines of the current comparison
 
 RDNA4Device::~RDNA4Device() {
+	OSSafeReleaseNULL(dpAperture);
+	OSSafeReleaseNULL(dpVram);
 	freeHardwareCursor();
 	if (cursorTrailLock) {
 		IOLockFree(cursorTrailLock);
@@ -2739,8 +2915,9 @@ void RDNA4Device::buildModeTable() {
 	// Modes reuse the GOP framebuffer's memory and pitch, so none may be
 	// larger than it. TMDS stays at 340 MHz or less unless the sink takes
 	// HDMI 2.0 scrambling (SCDC and a higher character rate in its EDID), and
-	// within 25 % of the boot pixel clock, which the GOP's DISPCLK is known to
-	// carry, until DISPCLK is read and raised explicitly.
+	// within what DISPCLK carries: the clock the kext holds once the firmware
+	// runs (dispclkTargetKHz), else 25 % over the boot pixel clock, which the
+	// GOP's DISPCLK is known to carry.
 	Modes::Limits lim {};
 	lim.maxHActive = fbWidth;
 	lim.maxVActive = fbHeight;
@@ -2752,8 +2929,12 @@ void RDNA4Device::buildModeTable() {
 	lim.maxPixelClockKHz = ModeSet::kScrambleFromKHz;
 	if (hdmi2.scdc && hdmi2.maxTmdsKHz > lim.maxPixelClockKHz)
 		lim.maxPixelClockKHz = hdmi2.maxTmdsKHz < ModeSet::kMaxTmdsKHz ? hdmi2.maxTmdsKHz : ModeSet::kMaxTmdsKHz;
-	if (bootTimingValid && bootTiming.pixelClockKHz && bootTiming.pixelClockKHz * 5 / 4 < lim.maxPixelClockKHz)
-		lim.maxPixelClockKHz = bootTiming.pixelClockKHz * 5 / 4;
+	if (bootTimingValid && bootTiming.pixelClockKHz) {
+		// (the Dell AW2720HF's 1080p at 144 and 240 Hz over HDMI on a 148.5 MHz boot: issue 34)
+		const uint32_t carriedKHz = max(bootTiming.pixelClockKHz * 5 / 4, dispclkTargetKHz());
+		if (carriedKHz < lim.maxPixelClockKHz)
+			lim.maxPixelClockKHz = carriedKHz;
+	}
 	// A passive DP++ adapter carries no more than its ID block says; the
 	// boot mode stays, the firmware has shown that it gets through.
 	const uint32_t adaptorKHz = pipe.valid() ? dpDualMaxKHz(pipe.hpd) : 0;
@@ -2767,9 +2948,10 @@ void RDNA4Device::buildModeTable() {
 
 	// DisplayPort has no TMDS limit, but its link is not retrained: what the link carries, and DISPCLK.
 	if (pipe.valid() && pipe.signal == Pipe::Signal::DpSst && bootTimingValid && bootTiming.pixelClockKHz) {
-		DpTrain::Sink sink = bootDpSink;
-		DpTrain::Link link = bootDpLink;
-		const bool known = bootDpLinkKnown || readBootDpLink(sink, link);
+		if (!bootDpLinkKnown)   // (also for the DSC mode below; captureGopState reads it next anyway)
+			noteBootDpLink();
+		const DpTrain::Link link = bootDpLink;
+		const bool known = bootDpLinkKnown;
 		bootDpLinkKHz = known ? DpTrain::bandwidthKbps(link) / 24 : 0;
 		lim.maxPixelClockKHz = bootDpMaxKHz();
 		FBLOG("modes: DisplayPort modes up to %u kHz (link %u lane(s) at 0x%02x: %u kHz at 8 bpc; DISPCLK %u kHz; boot "
@@ -2777,13 +2959,12 @@ void RDNA4Device::buildModeTable() {
 		      bootTiming.pixelClockKHz);
 	}
 
-	// The EDID with its blocks past the first extension (DisplayID timings), for the table alone.
-	static uint8_t full[512];
-	memcpy(full, edidData, sizeof(edidData));
-	memcpy(full + sizeof(edidData), edidMore, sizeof(edidMore));
-	const size_t fullLen = edidLen == sizeof(edidData) ? edidLen + edidMoreLen : edidLen;
+	// The EDID with its blocks past the first extension (DisplayID timings), for the mode table and the boot framebuffer.
+	memcpy(edidAll, edidData, sizeof(edidData));
+	memcpy(edidAll + sizeof(edidData), edidMore, sizeof(edidMore));
+	edidAllLen = edidLen == sizeof(edidData) ? edidLen + edidMoreLen : edidLen;
 	if (modesetRequested && edidLen)
-		modeCount = Modes::build(full, fullLen, lim, modeTable, Modes::MaxModes);
+		modeCount = Modes::build(edidAll, edidAllLen, lim, modeTable, Modes::MaxModes);
 
 	Edid::BaseInfo base {};
 	if (edidLen && Edid::parseBaseBlock(edidData, edidLen, base)) {
@@ -2796,13 +2977,26 @@ void RDNA4Device::buildModeTable() {
 	// entry. Without a readable pipe (VM, unknown hardware), the EDID's
 	// preferred timing stands in when it matches the console geometry.
 	int bootIdx = -1;
+	const bool stretched = bootTimingValid && bootTiming.pixelClockKHz &&
+	                       (bootTiming.hActive > fbWidth || bootTiming.vActive > fbHeight);
 	if (bootTimingValid && bootTiming.pixelClockKHz) {
-		bootIdx = Modes::match(modeTable, modeCount, bootTiming);
-		if (bootIdx >= 0)
-			bootTiming.pixelClockKHz = modeTable[bootIdx].t.pixelClockKHz;
-		else
-			bootIdx = Modes::ensure(modeTable, modeCount, Modes::MaxModes, bootTiming,
-			                        Modes::SourceBoot);
+		const int wire = Modes::match(modeTable, modeCount, bootTiming);
+		if (wire >= 0)
+			bootTiming.pixelClockKHz = modeTable[wire].t.pixelClockKHz;
+		if (stretched) {
+			bootIdx = Modes::stretchedConsole(modeTable, modeCount, fbWidth, fbHeight, bootTiming);
+			if (bootIdx < 0) {
+				// No EDID mode describes the drawable console. Leave its geometry to IOBootNDRV.
+				modeCount = 0;
+				liveTiming = bootTiming;
+				liveTimingValid = true;
+				FBLOG("modes: no matching EDID mode for the stretched %ux%u console", fbWidth, fbHeight);
+				return;
+			}
+		} else {
+			bootIdx = wire >= 0 ? wire : Modes::ensure(modeTable, modeCount, Modes::MaxModes,
+			                                           bootTiming, Modes::SourceBoot);
+		}
 	} else if (edidLen) {
 		Edid::DetailedTiming pref {};
 		if (Edid::preferredTiming(edidData, edidLen, pref) &&
@@ -2822,8 +3016,19 @@ void RDNA4Device::buildModeTable() {
 	}
 
 	currentModeId = defaultModeId = modeTable[bootIdx].id;
-	liveTiming = modeTable[bootIdx].t;
+	liveTiming = stretched ? bootTiming : modeTable[bootIdx].t;
 	liveTimingValid = bootTimingValid;
+	// 3840x2160@144 over DSC, past what the link carries uncompressed: offered when the sink lists it and the boot
+	// display can run it (dscModeFits); switched to by lighting pipe 0 again from Linux's table (applyMode).
+	if (modesetRequested && dscModeFits(Pipe2::dscTiming())) {
+		Modes::Mode listed[Modes::MaxModes];
+		const Edid::DetailedTiming &dsc = Pipe2::dscTiming();
+		const size_t n = Modes::build(edidAll, edidAllLen, Modes::Limits { 0, 0, dsc.pixelClockKHz }, listed, Modes::MaxModes);
+		if (Modes::match(listed, n, dsc) >= 0) {
+			Modes::ensure(modeTable, modeCount, Modes::MaxModes, dsc, Modes::SourceBoot);
+			FBLOG("modes: 3840x2160@144 offered over DSC (DISPCLK raised to %u kHz for it)", dispclkForKHz(dsc.pixelClockKHz));
+		}
+	}
 	for (size_t i = 0; i < modeCount; i++) {
 		const Modes::Mode &m = modeTable[i];
 		FBLOG("modes: id %u %ux%u@%u.%03u %u kHz%s%s", m.id, m.t.hActive, m.t.vActive,
@@ -2993,13 +3198,17 @@ bool RDNA4Device::runSteps(const ModeSet::Step *steps, size_t count, const Dmub:
 // DisplayPort link training on the boot display
 // ---------------------------------------------------------------------------
 
-bool RDNA4Device::bootSinkPresent() {
+bool RDNA4Device::bootSinkPresent(uint32_t *sample) {
 	const uint32_t hpdY = regReadDmu(2, 0x28f7);   // DC_GPIO_HPD_Y: one byte per pin, HPD1 lowest
+	if (sample)
+		*sample = hpdY;
 	return hpdY != 0xFFFFFFFF && pipe.hpd >= 1 && pipe.hpd <= 4 && ((hpdY >> (8 * (pipe.hpd - 1))) & 1);
 }
 
 uint32_t RDNA4Device::bootDpMaxKHz() {
-	const uint32_t boot = bootTimingValid ? bootTiming.pixelClockKHz : 0, dispclk = dispclkTargetKHz();
+	// DISPCLK is raised for a faster mode (raiseDispclkFor): up to kDispclkCeilingKHz less its margin.
+	const uint32_t boot = bootTimingValid ? bootTiming.pixelClockKHz : 0;
+	const uint32_t dispclk = dispclkTargetKHz() ? kDispclkCeilingKHz - kDispclkCeilingKHz / 25 : 0;
 	if (!bootDpLinkKHz || !dispclk)
 		return boot;
 	const uint32_t most = bootDpLinkKHz < dispclk ? bootDpLinkKHz : dispclk;
@@ -3012,7 +3221,7 @@ void RDNA4Device::noteBootDpLink() {
 
 // The boot display's sink capabilities and the link the firmware trained (DPCD reads): whether that is a link the
 // sink says it has.
-bool RDNA4Device::readBootDpLink(DpTrain::Sink &sink, DpTrain::Link &link) {
+bool RDNA4Device::readBootDpLink(DpTrain::Sink &sink, DpTrain::Link &link, bool *aligned) {
 	if (!pipe.valid() || pipe.signal != Pipe::Signal::DpSst || !sinkAuxValid) {
 		FBLOG("dptrain: the boot display is not on DisplayPort: nothing to retrain");
 		return false;
@@ -3020,12 +3229,14 @@ bool RDNA4Device::readBootDpLink(DpTrain::Sink &sink, DpTrain::Link &link) {
 	// Receiver capability, then what the firmware told the sink: LINK_BW_SET,
 	// LANE_COUNT_SET, and from 0x202 on how the lanes are doing.
 	uint8_t caps[16] {}, set[2] {}, status[6] {};
-	if (!dpcdRead(sinkAuxInst, 0x000, caps, sizeof(caps)) || !dpcdRead(sinkAuxInst, 0x100, set, sizeof(set)) ||
+	if (!readReceiverCaps(sinkAuxInst, caps) || !dpcdRead(sinkAuxInst, 0x100, set, sizeof(set)) ||
 	    !dpcdRead(sinkAuxInst, 0x202, status, sizeof(status))) {
 		FBLOG("dptrain: the sink's DPCD did not answer on AUX%u", sinkAuxInst);
 		return false;
 	}
 	const bool parsed = DpTrain::parseCaps(caps, sizeof(caps), sink);
+	if (parsed)
+		readDscCaps(sinkAuxInst, sink, "dptrain");
 	link = DpTrain::Link { static_cast<uint8_t>(set[1] & 0x1f), set[0] };
 	FBLOG("dptrain: sink DPCD %u.%u, up to %u lane(s) at rate 0x%02x%s%s, reading interval 0x%02x; the firmware's "
 	      "link: %u lane(s) at rate 0x%02x (LANE_COUNT_SET 0x%02x); lanes %02x %02x, aligned %u", caps[0] >> 4,
@@ -3035,6 +3246,8 @@ bool RDNA4Device::readBootDpLink(DpTrain::Sink &sink, DpTrain::Link &link) {
 	const bool lanes = link.lanes == 1 || link.lanes == 2 || link.lanes == 4;
 	const bool known = parsed && lanes && link.lanes <= sink.maxLanes && link.rate >= DpTrain::kRbr &&
 	                   link.rate <= sink.maxRate;
+	if (aligned)
+		*aligned = known && DpTrain::linkUp(status, link.lanes);
 	if (!known)
 		FBLOG("dptrain: that is not a link this sink says it has: it will not be retrained");
 	return known;
@@ -3097,6 +3310,11 @@ DpTrain::Result RDNA4Device::trainLink(uint8_t aux, uint8_t link, uint8_t hpd, u
 		Dmub::Cmd cmd;
 		DpPhy::buildDrive(cmd, x->link, x->hpd, x->conn, x->settings, swing, preEmphasis);
 		return x->dmub(cmd);
+	};
+	io.fecReady = [](void *c, bool ready) {
+		auto *x = static_cast<Ctx *>(c);
+		ModeSet::Step s[DpPhy::kMaxSteps];
+		return x->steps(s, DpPhy::fecReadySteps(x->link, ready, s));
 	};
 	io.delayUs = [](void *, uint32_t us) {
 		if (us >= 10000)
@@ -3174,7 +3392,7 @@ bool RDNA4Device::consoleMcAddress(uint64_t &mc) {
 	uint32_t off = 0;
 	IODeviceMemory *bar0 = pciDevice ? pciDevice->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0) : nullptr;
 	if (!bar0 || !rmmio || !ipDiscovery.regByteOffset(IpDiscovery::HwMmhub, 0, 0, kMmFbLocationBase, off) ||
-	    off + 4 > rmmioSize)
+	    !RDNA4::validRegisterRead32(rmmioSize, off))
 		return false;
 	const uint64_t base = static_cast<uint64_t>(rmmio[off / 4] & 0xffffff) << 24;
 	const uint64_t bar = bar0->getPhysicalAddress();
@@ -3230,6 +3448,7 @@ void RDNA4Device::takeExtraDown() {
 		(void)runSteps(off, 1, nullptr, 0, "dcninit: extra off", c.pipe * Pipe::Reg::kOtgStride);
 	}
 	xp().lit = xp().on = false;
+	memoryClockFollowDisplays();
 }
 
 bool RDNA4Device::systemSleepWanted() {
@@ -3285,9 +3504,12 @@ void RDNA4Device::extraAuxPadsAfterPowerLoss() {
 }
 
 bool RDNA4Device::coldStart(uint32_t &relight) {
-	uint32_t on = 0;
+	uint32_t on = 0, dscBoot = 0;
 	relight = 0;
-	if ((!Trial::option("rdna4-dcninit", on) || !on) && !coldBoot)
+	// rdna4-dscboot=1: the card test of DSC (docs/dsc-plan.md): the cold start lights pipe 0 again from Linux's DSC
+	// table at 3840x2160@144 on four HBR3 lanes (DISPCLK and DPPCLK raised with rdna4-dispclk=1400 first).
+	(void)Trial::option("rdna4-dscboot", dscBoot);
+	if ((!Trial::option("rdna4-dcninit", on) || !on) && !coldBoot && !dscBoot)
 		return false;
 	ExtraHold hold(*this);
 	if (!uhdClocks) {   // a cold start's order: the 4K boot display lit on the kext's clocks, not the GOP's
@@ -3308,7 +3530,15 @@ bool RDNA4Device::coldStart(uint32_t &relight) {
 	// The one boot pipe there is a table for: the GOP's DisplayPort display on pipe 0 at its 4K timing. After a power
 	// loss it may have been switched to another mode since (2560x1440 on the native desktop, 2026-11-22: the cold start
 	// refused, neither display came back from sleep): lit at the table's timing, then switched back to that mode below.
-	const Edid::DetailedTiming wanted = liveTiming;
+	// A console smaller than the raster (the firmware's scaler stretches it: OpenCore's console resolution): the relit plane
+	// shows the table's full size at its pitch, so the console-sized mode macOS runs (Modes::stretchedConsole) is set after
+	// it instead (2026-11-26: rows of shrunken desktops behind a 1920x1080 console on the 4K Samsung).
+	const bool stretched = liveTiming.hActive > fbWidth || liveTiming.vActive > fbHeight;
+	const Modes::Mode *console = nullptr;
+	for (size_t i = 0; stretched && i < modeCount; i++)
+		if (modeTable[i].id == currentModeId && modeTable[i].t.hActive == fbWidth && modeTable[i].t.vActive == fbHeight)
+			console = &modeTable[i];
+	const Edid::DetailedTiming wanted = console ? console->t : liveTiming;
 	if (!pipe.valid() || pipe.otg != 0 || pipe.hubp != 0 || pipe.dig != 0 || pipe.link != 0 || pipe.hpd != 1 ||
 	    !bootDpLinkKnown || !pathForHpd(pipe.hpd, path) || !Pipe2::use(1, false, 0, true) ||
 	    (!coldBoot && !nearTiming(liveTiming, Pipe2::config().timing))) {
@@ -3324,7 +3554,7 @@ bool RDNA4Device::coldStart(uint32_t &relight) {
 	// on this warm card it has to be the address the GOP's HUBP0 scans.
 	const uint64_t gop = coldBoot ? coldGopSurface : bootScanout();
 	uint64_t surface = 0;
-	if (!consoleMcAddress(surface) || surface != gop) {
+	if (!consoleMcAddress(surface) || (surface != gop && !(dpAperture && gop == dpPlaneMc))) {
 		FBLOG("dcninit: not run: the console's computed address 0x%llx is not the GOP's 0x%llx", surface, gop);
 		useSlotTable();
 		return false;
@@ -3353,7 +3583,7 @@ bool RDNA4Device::coldStart(uint32_t &relight) {
 		if (!xp().lit)
 			continue;
 		if (Pipe2::config().dp && coldBoot)
-			xp().lit = xp().on = false;
+			xp().lit = xp().on = false, memoryClockFollowDisplays();
 		else
 			takeExtraDown();
 		relight |= 1u << i;
@@ -3369,6 +3599,19 @@ bool RDNA4Device::coldStart(uint32_t &relight) {
 	boot.aux = sinkAuxInst;
 	boot.sink = bootDpSink;
 	boot.link = bootDpLink;
+	if (dscBoot) {
+		if ((dscBoot != 3 && !bootDpSink.hasDsc) || bootDpSink.maxRate < DpTrain::kHbr3 || bootDpSink.maxLanes < 4) {
+			FBLOG("dscboot: not run: the boot display has no DSC decoder or no four HBR3 lanes (DSC %d, rate 0x%02x x%u)",
+			      bootDpSink.hasDsc, bootDpSink.maxRate, bootDpSink.maxLanes);
+			useSlotTable();
+			return false;
+		}
+		boot.link = DpTrain::Link { 4, DpTrain::kHbr3, dscBoot != 3 };
+		FBLOG("dscboot: pipe 0 to be lit again (test %u: %s) on four HBR3 lanes (DISPCLK target %u kHz)", dscBoot,
+		      dscBoot == 2 ? "3840x2160@60, DSC forced" : dscBoot == 3 ? "3840x2160 at 729 MHz, no DSC" :
+		      dscBoot == 4 ? "3840x2160@144, DSC, 10 bpc" : "3840x2160@144, DSC",
+		      dispclkTargetKHz());
+	}
 	boot.target.connectorObjId = connector;
 	xpOverride = &boot;
 
@@ -3377,9 +3620,10 @@ bool RDNA4Device::coldStart(uint32_t &relight) {
 	t.alone = true;   // its VM aperture left as the hardware has it, as amdgpu leaves it on a discrete card
 	t.encoderObjId = path.encoderObjId;
 	t.connectorObjId = connector;
-	t.surface = surface;
+	// The cold-light table fetches a full 4K plane even when the saved desktop is smaller.
+	t.surface = dpAperture ? dpPlaneMc : surface;
 	t.depth = Pipe2::Depth::Plane;
-	t.linkRate = bootDpLink.rate;
+	t.linkRate = boot.link.rate;
 	auto *plan = static_cast<Pipe2::Plan *>(IOMalloc(sizeof(Pipe2::Plan)));
 	static ModeSet::Step init[256], otgStop[16];
 	size_t ninit = 0, notg = 0;
@@ -3425,8 +3669,62 @@ bool RDNA4Device::coldStart(uint32_t &relight) {
 	if (ok)
 		breadcrumb("cold start: boot pipe light");
 	t.part = Pipe2::Part::Light;
+	if (dscBoot) {
+		Pipe2::useDsc(static_cast<int>(dscBoot));
+		// The memory clock held before the stream starts: free, the top of the picture was noise until it was
+		// (card, 2026-11-26).
+		liveTiming = Pipe2::config().timing;
+		liveTimingValid = true;
+		memoryClockFollowDisplays();
+	}
 	ok = ok && Pipe2::build(t, *plan, &why) &&
 	     runSteps(plan->steps, plan->count, plan->cmds, plan->ncmds, "dcninit: light", otgOff(), plan->aux);
+	if (ok && dscBoot) {
+		uint8_t status[2] {}, enabled = 0;
+		const bool read = dpcdRead(sinkAuxInst, 0x20f, status, sizeof(status)) && dpcdRead(sinkAuxInst, 0x160, &enabled, 1);
+		FBLOG("dscboot: lit: sink DSC_ENABLE 0x%02x, DSC_STATUS 0x%02x (bit 0: RC buffer under-run, 1: overflow, 2: chunk "
+		      "length error)%s", enabled, status[0], read ? "" : " (not read)");
+		// The status bits are sticky: what the sink saw while DSC was turned on before its PPS came. Cleared (written
+		// back as ones, in case the sink clears them that way, and read, in case reading does), then read 1 s and 3 s on.
+		const uint8_t clear = 0x07;
+		uint8_t later[2] {};
+		(void)dpcdWrite(sinkAuxInst, 0x20f, &clear, 1);
+		// The OPTC's sticky underflow flag cleared too (OPTC_UNDERFLOW_CLEAR [12]): whether it comes back tells a
+		// pipe that is late every frame from one that was late once while lighting.
+		regWriteDmu(2, 0x1aca, regReadDmu(2, 0x1aca) | (1u << 12));
+		for (int i = 0; i < 2; i++) {
+			IOSleep(i ? 2000 : 1000);
+			const bool r = dpcdRead(sinkAuxInst, 0x20f, &later[i], 1);
+			FBLOG("dscboot: DSC_STATUS %u s after clearing: 0x%02x%s", i ? 3u : 1u, later[i], r ? "" : " (not read)");
+			// What each block of the chain says (card diagnosis, rdna4-dscboot only).
+			static const struct { uint8_t seg; uint16_t dword; const char *name; } kRegs[] = {
+				{ 2, 0x008a, "DOMAIN16_PG_STATUS" }, { 1, 0x006c, "DSCCLK0_DTO_PARAM" }, { 1, 0x00a7, "DSCCLK_DTO_CTRL" },
+				{ 2, 0x3000, "DSC_TOP0_DSC_TOP_CONTROL" }, { 2, 0x3005, "DSCCIF0_DSCCIF_CONFIG0" },
+				{ 2, 0x300a, "DSCC0_DSCC_CONFIG0" }, { 2, 0x300d, "DSCC0_DSCC_STATUS" },
+				{ 2, 0x3010, "DSCC0_DSCC_INTERRUPT_STATUS0" }, { 2, 0x3013, "DSCC0_DSCC_PPS_CONFIG1" },
+				{ 2, 0x1a64, "DSCRM0_DSCRM_DSC_FORWARD_CONFIG" }, { 2, 0x1acc, "ODM0_OPTC_DATA_FORMAT_CONTROL" },
+				{ 2, 0x1acd, "ODM0_OPTC_BYTES_PER_PIXEL" }, { 2, 0x1ace, "ODM0_OPTC_WIDTH_CONTROL" },
+				{ 2, 0x211f, "DP0_DP_PIXEL_FORMAT" }, { 2, 0x2122, "DP0_DP_VID_STREAM_CNTL" },
+				{ 2, 0x212d, "DP0_DP_DPHY_CNTL" }, { 2, 0x2141, "DP0_DP_SEC_CNTL" }, { 2, 0x209b, "DIG0_DIG_FIFO_CTRL0" },
+				{ 2, 0x1aca, "ODM0_OPTC_INPUT_GLOBAL_CONTROL" },   // OPTC_UNDERFLOW_OCCURRED_STATUS
+			};
+			for (const auto &g : kRegs)
+				FBLOG("dscboot:   %-32s 0x%08x", g.name, regReadDmu(g.seg, g.dword));
+			// A plane that cannot keep up corrupts whole compressed slices: noise rather than a few bad lines (4K144
+			// against Linux's registers, 2026-11-26: its plane has more DET and other watermarks).
+			logUnderflow("dscboot");
+			uint8_t fec[3] {}, fecCfg = 0, fecCap = 0;
+			(void)dpcdRead(sinkAuxInst, 0x280, fec, sizeof(fec));
+			(void)dpcdRead(sinkAuxInst, 0x120, &fecCfg, 1);
+			(void)dpcdRead(sinkAuxInst, 0x090, &fecCap, 1);
+			FBLOG("dscboot:   sink FEC_CAPABILITY 0x%02x FEC_CONFIGURATION 0x%02x FEC_STATUS 0x%02x, error count 0x%02x%02x",
+			      fecCap, fecCfg, fec[0], fec[2], fec[1]);
+		}
+		dscLit = true;
+		dscVariant = static_cast<uint8_t>(dscBoot);
+		liveTiming = reqTiming = Pipe2::config().timing;
+		liveTimingValid = reqTimingValid = true;
+	}
 	xpOverride = nullptr;
 	if (plan)
 		IOFree(plan, sizeof(Pipe2::Plan));
@@ -3436,13 +3734,169 @@ bool RDNA4Device::coldStart(uint32_t &relight) {
 	FBLOG("dcninit: %s%s%s; OTG0 measured %u.%03u Hz, HUBP0_DCHUBP_CNTL 0x%08x", ok ? "boot pipe lit again" : "FAILED",
 	      *why ? ": " : "", why, mHz / 1000, mHz % 1000, regReadDmu(2, 0x05f4));
 	// Lit at the table's timing, with the table's request timing: the mode it ran before the power loss set again.
-	if (ok && !nearTiming(wanted, table)) {
+	const Modes::Mode *desktop = dpAperture ? findMode(currentModeId) : nullptr;
+	if (ok && !dscLit && (desktop || !nearTiming(wanted, table))) {
 		liveTiming = reqTiming = table;
 		liveTimingValid = reqTimingValid = true;
-		const IOReturn back = applyMode(Modes::Mode { currentModeId, wanted, wanted.refreshMilliHz(), false, Modes::SourceBoot });
+		const Modes::Mode previous {currentModeId, wanted, wanted.refreshMilliHz(), false, Modes::SourceBoot};
+		surfaceRecovery = false;   // a hardware reset invalidates a warm modeset snapshot
+		const IOReturn back = applyMode(desktop ? *desktop : previous);
+		if (desktop && back != kIOReturnSuccess)
+			ok = false;
 		FBLOG("dcninit: the mode before the power loss (%ux%u at %u kHz) set again: %s (0x%x)", wanted.hActive, wanted.vActive,
 		      wanted.pixelClockKHz, back == kIOReturnSuccess ? "done" : "FAILED, the table's timing kept", back);
 	}
+	if (ok)
+		keepArbiter();
+	return ok;
+}
+
+// DCHUBBUB's arbiter (watermarks, DRAM state, memory clock change control) as the boot's cold start leaves it running: the GOP's
+// values with what dcn401_init_hw changes (13 of the 46 on the rig). The kext programs none of it otherwise, so after a power
+// loss it was at its reset values, and the memory clock changed under the scanout: flickering lines on both displays after a
+// system sleep, which only a held memory clock calmed (card, 2026-11-27). Kept at a boot, set again after a power loss (change
+// control, 0x0524, last).
+void RDNA4Device::keepArbiter() {
+	constexpr uint32_t kChangeCntl = 0x0524 - kGopArbFirst;
+	if (!coldBoot || !coldGopArbKnown) {
+		for (uint32_t i = 0; i < kGopArbCount; i++)
+			coldGopArb[i] = regReadDmu(2, kGopArbFirst + i);
+		coldGopArbKnown = true;
+		return;
+	}
+	uint32_t differ = 0, first = 0, was = 0;
+	for (uint32_t i = 0; i < kGopArbCount; i++) {
+		const uint32_t now = regReadDmu(2, kGopArbFirst + i);
+		if (now == coldGopArb[i])
+			continue;
+		if (!differ++)
+			first = i, was = now;
+		if (i != kChangeCntl)
+			regWriteDmu(2, kGopArbFirst + i, coldGopArb[i]);
+	}
+	if (regReadDmu(2, kGopArbFirst + kChangeCntl) != coldGopArb[kChangeCntl])
+		regWriteDmu(2, kGopArbFirst + kChangeCntl, coldGopArb[kChangeCntl]);
+	FBLOG("dcninit: DCHUBBUB arbiter: %u of %u registers differed from the boot's, set again (first 0x%04x: 0x%08x, the boot's 0x%08x)",
+	      differ, kGopArbCount, kGopArbFirst + first, was, coldGopArb[first]);
+}
+
+// 3840x2160@144 needs DSC on four HBR3 lanes, a decoder that takes the table's 10 bpc RGB stream (relightBootPipe),
+// DISPCLK raised to DML's 1384.6 MHz (raiseDispclkFor, when switched to) and a console of that size for the plane
+// Linux's table shows, on the boot pipe the table is for (docs/dsc-plan.md).
+bool RDNA4Device::dscModeFits(const Edid::DetailedTiming &t) {
+	return pipe.valid() && pipe.signal == Pipe::Signal::DpSst && !pipe.otg && !pipe.hubp && !pipe.dig && !pipe.link &&
+	       pipe.hpd == 1 && bootDpLinkKnown && bootDpSink.hasDsc && DpTrain::dscDecodesRgb(bootDpSink.dsc, 10) &&
+	       bootDpSink.maxRate >= DpTrain::kHbr3 && bootDpSink.maxLanes >= 4 && dispclkTargetKHz() &&
+	       dispclkForKHz(t.pixelClockKHz) <= kDispclkCeilingKHz && fbDepth == 32 &&
+	       fbWidth == t.hActive && fbHeight == t.vActive && fbRowBytes == t.hActive * 4u;
+}
+
+// Pipe 0 taken down from the table it runs (the DSC one, or the 3840x2160 one at the mode it was switched to) and lit
+// again from the other, its link trained for it: the switch into and out of 3840x2160@144 over DSC. Each is Linux's
+// own sequence (tools/gen/pipegen). The memory clock is held before the DSC stream starts (memoryClockFollowDisplays).
+// False if a part was not built or did not run; the pipe may be dark then.
+// ponytail: not across a hot-plug of the boot display (its link comes back trained for the GOP's stream).
+bool RDNA4Device::relightBootPipe(bool dsc) {
+	constexpr uint8_t kVariant = 4;   // 10 bpc, as Linux runs it
+	// The plane keeps what it shows now: the console, or the native desktop's frame it was last flipped to.
+	AtomBios::DisplayPath path {};
+	const uint64_t surface = bootScanout();
+	if (!pipe.valid() || pipe.otg || pipe.hubp || pipe.dig || pipe.link || pipe.hpd != 1 || !bootDpLinkKnown ||
+	    !pathForHpd(pipe.hpd, path) || !surface) {
+		FBLOG("dsc: pipe 0 not lit again: not the DisplayPort boot pipe the tables are for, or no scanout address "
+		      "(0x%llx)", surface);
+		return false;
+	}
+	auto *plan = static_cast<Pipe2::Plan *>(IOMalloc(sizeof(Pipe2::Plan)));
+	if (!plan)
+		return false;
+	ExtraHold hold(*this);
+	const uint8_t connector = static_cast<uint8_t>(path.connectorObjId & 0xff);
+	ExtraPipe boot {};
+	boot.pipe = 0;
+	boot.hpd = pipe.hpd;
+	boot.aux = sinkAuxInst;
+	boot.sink = bootDpSink;
+	boot.link = dsc ? DpTrain::Link { 4, DpTrain::kHbr3, true } : bootDpLink;   // (set again for each light() below)
+	boot.target.connectorObjId = connector;
+	xpOverride = &boot;
+	Pipe2::Target t {};
+	t.litHubp = 0;
+	t.alone = true;
+	t.encoderObjId = path.encoderObjId;
+	t.connectorObjId = connector;
+	t.surface = surface;
+	t.depth = Pipe2::Depth::Plane;
+	const char *why = "";
+	if (dscLit)
+		Pipe2::useDsc(dscVariant);
+	else
+		(void)Pipe2::use(1, false, 0, true);
+	t.part = Pipe2::Part::Sleep;
+	t.now = liveTiming;
+	// Blender MPCC0 out of OPP0's tree, as mpc1_remove_mpcc leaves it and the cold start's dcn401_init_hw does: the
+	// lighting requires it (and sets it up itself after).
+	static constexpr ModeSet::Step kMpccOff[] = {
+		{ ModeSet::Op::Write, 3, false, 0x0000, 0, 0xf, 0, "MPCC0_MPCC_TOP_SEL: none" },
+		{ ModeSet::Op::Write, 3, false, 0x0001, 0, 0xf, 0, "MPCC0_MPCC_BOT_SEL: none" },
+		{ ModeSet::Op::Write, 3, false, 0x0002, 0, 0xf, 0, "MPCC0_MPCC_OPP_ID: none" },
+		{ ModeSet::Op::Update, 3, false, 0x02f2, 0xf, 0xf, 0, "MPC_OUT0_MUX: no blender" },
+	};
+	// Down, then the timing generator stopped (the sleep part leaves it running; the lighting requires it stopped),
+	// as the cold start does.
+	static ModeSet::Step otgStop[16];
+	size_t notg = 0;
+	const bool down = Pipe2::build(t, *plan, &why) &&
+	                  runSteps(plan->steps, plan->count, plan->cmds, plan->ncmds, "dsc: down", otgOff(), plan->aux) &&
+	                  DcnInit::steps(otgStop, 16, notg, DcnInit::Table::OtgOff) &&
+	                  runSteps(otgStop, notg, nullptr, 0, "dsc: otg off", otgOff()) &&
+	                  runSteps(kMpccOff, sizeof(kMpccOff) / sizeof(kMpccOff[0]), nullptr, 0, "dsc: blender off", 0);
+	dscLit = false;
+	auto light = [&](bool withDsc) {
+		if (withDsc)
+			Pipe2::useDsc(kVariant);
+		else
+			(void)Pipe2::use(1, false, 0, true);
+		boot.link = withDsc ? DpTrain::Link { 4, DpTrain::kHbr3, true } : bootDpLink;
+		liveTiming = reqTiming = Pipe2::config().timing;
+		liveTimingValid = reqTimingValid = true;
+		memoryClockFollowDisplays();
+		// The table gives pipe 0 DET segments for it alone (14 for the DSC stream): next to a lit second pipe it gets
+		// what is left, as a second pipe's lighting does (2026-11-26: both displays lost their picture without).
+		const Pipe2::Config &c = Pipe2::config();
+		freeIdleDet(c);
+		uint32_t others = 0;
+		for (uint32_t i = 0; i < 4; i++)
+			if (i != c.pipe)
+				others += regReadDmu(c.detSeg, c.detCtrl[i]) & 0x1f;
+		others += shrinkCompbuf(c, others);
+		t.detSegments = static_cast<uint8_t>(detShare(c.detSegments, others));
+		FBLOG("dsc: DET segments: %u for pipe 0 (the table's %u), %u held by the others", t.detSegments, c.detSegments, others);
+		if (!t.detSegments) {
+			why = "no DET segments left for pipe 0";
+			return false;
+		}
+		t.part = Pipe2::Part::Light;
+		t.now = {};
+		t.linkRate = boot.link.rate;
+		return Pipe2::build(t, *plan, &why) &&
+		       runSteps(plan->steps, plan->count, plan->cmds, plan->ncmds, "dsc: light", otgOff(), plan->aux);
+	};
+	bool ok = down && light(dsc);
+	// The DSC stream not lit: the 3840x2160 one again, so the display is not left dark.
+	const bool fellBack = down && !ok && dsc && light(false);
+	if (fellBack)
+		FBLOG("dsc: the DSC stream did not light (%s): pipe 0 lit from the 3840x2160 table again", why);
+	dscLit = ok && dsc;
+	dscVariant = dscLit ? kVariant : 0;
+	xpOverride = nullptr;
+	IOFree(plan, sizeof(Pipe2::Plan));
+	useSlotTable();
+	const uint64_t periodNs = ok ? measureFramePeriodNs(otgOff()) : 0;
+	const uint32_t mHz = periodNs ? static_cast<uint32_t>(1000000000000ULL / periodNs) : 0;
+	FBLOG("dsc: pipe 0 %s %s%s%s; OTG0 measured %u.%03u Hz", ok ? "lit again from" : "FAILED to light from",
+	      dsc ? "the DSC table (3840x2160@144, 10 bpc, four HBR3 lanes)" : "the 3840x2160 table", *why ? ": " : "", why,
+	      mHz / 1000, mHz % 1000);
 	return ok;
 }
 
@@ -3464,10 +3918,220 @@ bool RDNA4Device::bootPipeTarget(ModeSet::Target &t) {
 	// DSCL_AUTOCAL.AUTOCAL_MODE: the firmware stretching a smaller console.
 	const uint32_t autocal = regReadDmu(2, 0x0d19 + dppOff());
 	t.scalerOff = autocal != 0xFFFFFFFF && (autocal & 0x3) != 0;
+	t.pitchPx = fbRowBytes / 4;   // the console's, the surface macOS draws the boot display into
 	return true;
 }
 
+namespace {
+// DCN 4.01 DP0 MSA and pipe-zero HUBP registers.
+constexpr uint32_t kDpPixelFormat = 0x211f, kDpMsaColor = 0x2120, kDpMsaMisc = 0x2124;
+constexpr uint32_t kStreamControl = 0x2122, kEarliestLo = 0x061c, kEarliestHi = 0x061d;
+constexpr uint32_t kMasterUpdateLock = 0x1b89;
+}
+
+uint32_t RDNA4Device::dpSurfaceClockLimit() {
+	// Keep the running stream encoding. Bits per pixel affect bandwidth even for an ARGB8888 framebuffer.
+	const uint32_t format = regReadDmu(2, kDpPixelFormat), color = regReadDmu(2, kDpMsaColor);
+	const unsigned depth = (format >> 8) & 7;
+	const uint32_t misc = regReadDmu(2, kDpMsaMisc);
+	if ((format & 0x10031) || (misc & 0xc0) || (color & 0x06000000) ||
+	    (color >> 29) != depth || (depth != 1 && depth != 2)) {
+		FBLOG("modes: larger DP modes unavailable: unsupported stream format 0x%x, MSA color 0x%x misc 0x%x", format, color, misc);
+		return 0;
+	}
+	DpTrain::Link link {};
+	DpTrain::Sink sink {};
+	bool aligned = false;
+	if (!readBootDpLink(sink, link, &aligned)) {
+		FBLOG("modes: larger DP modes unavailable: AUX%u did not yield a valid boot link (see aux/dptrain above)", sinkAuxInst);
+		return 0;
+	}
+	if (!aligned) {
+		FBLOG("modes: larger DP modes unavailable: AUX%u DPCD 0x202 reports the trained lanes are not ready", sinkAuxInst);
+		return 0;
+	}
+	uint8_t compression = 0;
+	if (sink.rev >= 0x14) {
+		if (!dpcdRead(sinkAuxInst, 0x160, &compression, 1)) {
+			FBLOG("modes: larger DP modes unavailable: AUX%u could not read DSC_ENABLE (0x160)", sinkAuxInst);
+			return 0;
+		}
+		if (compression & 1) {
+			FBLOG("modes: larger DP modes unavailable: DSC is enabled on AUX%u", sinkAuxInst);
+			return 0;
+		}
+	}
+	return DpTrain::bandwidthKbps(link) / (depth == 1 ? 24u : 30u);
+}
+
+bool RDNA4Device::singleDpPipe() const {
+	for (unsigned i = 1; i < Pipe::kMaxOtg; i++)
+		if (regReadDmu(2, Pipe::Reg::kOtgControl + i * Pipe::Reg::kOtgStride) & 1)
+			return false;
+	return true;
+}
+
+bool RDNA4Device::bootEdidMatches() {
+	uint8_t block[Edid::BlockSize];
+	for (size_t offset = 0; offset < edidAllLen; offset += sizeof(block)) {
+		if (!readEDID(sinkAuxInst, block, sizeof(block), static_cast<uint8_t>(offset & 255),
+		              static_cast<uint8_t>(offset / 256)) || memcmp(block, edidAll + offset, sizeof(block)))
+			return false;
+	}
+	return edidAllLen != 0;
+}
+
+void RDNA4Device::prepareDpSurface(uint64_t extraSlotsBytes, uint64_t displayLimit, bool clocksExpected,
+                                  bool (*ensureRanges)()) {
+	ExtraHold hold(*this);
+	if (!modesetRequested || !extraLock || !modeCount || !liveTimingValid || !bootTimingValid || fbDepth != 32)
+		return FBLOG("modes: no larger DP surface: modeset %u, lock %u, modes %zu, live timing %u, boot timing %u, depth %u",
+		             modesetRequested, extraLock != nullptr, modeCount, liveTimingValid, bootTimingValid, fbDepth);
+	for (const auto &head : extra)
+		if (head.edidLen)
+			return FBLOG("modes: no larger DP surface: a second display is connected (HPD%u, %zu EDID bytes); single display only",
+			             head.hpd, head.edidLen);
+	if (!pipe.valid() || pipe.signal != Pipe::Signal::DpSst || pipe.otg || pipe.opp || pipe.dig || pipe.link ||
+	    pipe.hubp || pipe.hpd != 1)
+		return FBLOG("modes: no larger DP surface: unsupported boot pipe %s OTG%u OPP%u DIG%u link%u HUBP%u HPD%u",
+		             Pipe::signalName(pipe.signal), pipe.otg, pipe.opp, pipe.dig, pipe.link, pipe.hubp, pipe.hpd);
+	if (coldBoot || bootReleased || dscLit)
+		return FBLOG("modes: no larger DP surface: cold boot %u, boot pipe released %u, DSC lit %u", coldBoot, bootReleased, dscLit);
+	uint32_t hpd;
+	if (!bootSinkPresent(&hpd))
+		return FBLOG("modes: no larger DP surface: HPD%u not asserted or unreadable at attach (HPD_Y=0x%08x)", pipe.hpd, hpd);
+	if (!sinkAuxValid)
+		return FBLOG("modes: no larger DP surface: no boot AUX channel from the EDID probe at attach (HPD%u high)", pipe.hpd);
+	if (pipe.pitchPx * 4u != fbRowBytes || pipe.viewportW != fbWidth || pipe.viewportH != fbHeight ||
+	    fbLength < uint64_t(fbRowBytes) * fbHeight)
+		return FBLOG("modes: no larger DP surface: viewport %ux%u pitch %u px, console %ux%u stride %u length %llu",
+		             pipe.viewportW, pipe.viewportH, pipe.pitchPx, fbWidth, fbHeight, fbRowBytes, fbLength);
+	if (!consoleMcAddress(dpConsoleMc))
+		return FBLOG("modes: no larger DP surface: could not locate the console in VRAM");
+	const uint64_t scanout = bootScanout();
+	if (scanout != dpConsoleMc)
+		return FBLOG("modes: no larger DP surface: scanout 0x%llx differs from console 0x%llx", scanout, dpConsoleMc);
+	if (!singleDpPipe())
+		return FBLOG("modes: no larger DP surface: another timing generator is active or unreadable; single display only");
+	if (!Pipe2::use(1, false, 0, true))
+		return FBLOG("modes: no larger DP surface: the boot pipe DP table is unavailable");
+	struct Restore { RDNA4Device &dev; ~Restore() { dev.useSlotTable(); } } restore { *this };
+	const auto &model = Pipe2::config().timing;   // the generator's backing surface for this table
+	const uint32_t dispclk = clocksExpected ? dispclkTargetKHz() : 0;
+	const uint32_t clock = max(dispclk, bootTiming.pixelClockKHz);
+	if (fbWidth >= model.hActive && fbHeight >= model.vActive)
+		return FBLOG("modes: no larger DP surface: console %ux%u already covers the %ux%u table", fbWidth, fbHeight, model.hActive, model.vActive);
+	if (!clock)
+		return FBLOG("modes: no larger DP surface: no display clock budget at attach");
+	// IOLib's min is a macro: sample the sink once, even when the link is the limiting clock.
+	const uint32_t linkClock = dpSurfaceClockLimit();
+	if (!linkClock)
+		return;   // dpSurfaceClockLimit logged the failed stream or link check.
+	const Modes::Limits limits {model.hActive, model.vActive, min(clock, linkClock)};
+	Modes::Mode candidates[Modes::MaxModes];
+	const size_t count = Modes::build(edidAll, edidAllLen, limits, candidates, Modes::MaxModes);
+	size_t kept = 0;
+	for (size_t i = 0; i < count && modeCount + kept < Modes::MaxModes; ++i)
+		if (largerThanConsole(candidates[i].t) && Pipe2::modeKnown(candidates[i].t))
+			candidates[kept++] = candidates[i];
+	if (!kept)
+		return FBLOG("modes: no larger DP surface: %zu EDID bytes, %zu candidates up to %ux%u at %u kHz, %zu free mode slots; no larger table timing fits",
+		             edidAllLen, count, limits.maxHActive, limits.maxVActive, limits.maxPixelClockKHz, Modes::MaxModes - modeCount);
+	auto *bar = pciDevice->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
+	if (!bar || bar->getPhysicalAddress() != fbPhysBase)
+		return FBLOG("modes: no larger DP surface: BAR0 does not map the console");
+	if (!Ndrv::spareSurface(fbPhysBase, fbLength, fbPhysBase, bar->getLength(), model.hActive, model.vActive, dpSurface))
+		return FBLOG("modes: no larger DP surface: BAR0 cannot fit the spare %ux%u plane", model.hActive, model.vActive);
+	const uint64_t offset = dpSurface.physBase - fbPhysBase;
+	const uint64_t length = round_page_64(uint64_t(dpSurface.rowBytes) * dpSurface.height + 128);
+	const uint64_t span = offset + length;
+	// Keep the primary plane in full. Offline heads may use the remaining space up to the
+	// compute window; their published mappings and future hot-plug modes obey the same limit.
+	const uint64_t reserved = Ndrv::displayReservation(span, extraSlotsBytes, displayLimit);
+	if (!reserved)
+		return FBLOG("modes: no larger DP surface: span %llu and head slots %llu exceed the display reservation (limit %llu)",
+		             span, extraSlotsBytes, displayLimit);
+	dpPlaneMc = dpConsoleMc + offset;
+	const uint32_t hi = regReadDmu(2, kDmcubRegion4OffsetHigh), lo = regReadDmu(2, kDmcubRegion4Offset);
+	const uint64_t mailbox = (uint64_t(hi) << 32) | lo;
+	if (reserved > bar->getLength())
+		return FBLOG("modes: no larger DP surface: reservation %llu exceeds BAR0 length %llu", reserved, bar->getLength());
+	if (mailbox >= (1ull << 48) || lo == ~0u || mailbox <= dpConsoleMc + reserved)
+		return FBLOG("modes: no larger DP surface: DMUB mailbox 0x%llx invalid or below reservation end 0x%llx", mailbox, dpConsoleMc + reserved);
+	dpVram = IODeviceMemory::withSubRange(bar, 0, span);
+	dpAperture = IODeviceMemory::withSubRange(bar, offset, length);
+	auto *map = dpAperture ? dpAperture->map(kIOMapWriteCombineCache) : nullptr;
+	if (!dpVram || !map || !map->getVirtualAddress() || !ensureRanges()) {
+		FBLOG("modes: no larger DP surface: VRAM range %u, aperture %u, CPU mapping %u (both framebuffer routes required)",
+		      dpVram != nullptr, dpAperture != nullptr, map && map->getVirtualAddress());
+		OSSafeReleaseNULL(map);
+		OSSafeReleaseNULL(dpVram);
+		OSSafeReleaseNULL(dpAperture);
+		return;
+	}
+	bzero(reinterpret_cast<void *>(map->getVirtualAddress()), length);
+	__asm__ volatile("sfence" ::: "memory");
+	map->release();
+	displayReserve = reserved;
+	for (size_t i = 0; i < kept; ++i)
+		Modes::ensure(modeTable, modeCount, Modes::MaxModes, candidates[i].t, candidates[i].source);
+	owner->setProperty("Modes,Count", static_cast<uint64_t>(modeCount), 32);
+	FBLOG("modes: %zu larger DisplayPort modes on a separate aperture, pitch %u", kept, dpSurface.rowBytes);
+}
+
+bool RDNA4Device::surfaceLatched(uint64_t mc, uint32_t pitch, uint32_t width, uint32_t height) {
+	for (unsigned i = 0; i < 60; ++i) {
+		const uint32_t stream = regReadDmu(2, kStreamControl);
+		const uint64_t shown = (uint64_t(regReadDmu(2, kEarliestHi) & 0xffff) << 32) |
+		                       (regReadDmu(2, kEarliestLo) & 0xffffff00);
+		if (shown == mc && bootScanout() == mc && (regReadDmu(2, Pipe::Reg::kHubpSurfacePitch) & 0xffff) + 1 == pitch &&
+		    regReadDmu(2, Pipe::Reg::kHubpViewportDim) == (width | (height << 16)) &&
+		    stream != ~0u && (stream & 0x10001) == 0x10001)
+			return true;
+		IOSleep(1);
+	}
+	return false;
+}
+
+bool RDNA4Device::restoreDpPlane() {
+	const uint32_t lock = regReadDmu(2, kMasterUpdateLock);
+	if (lock == ~0u)
+		return false;
+	if (lock & 1)
+		regWriteDmu(2, kMasterUpdateLock, lock & ~1u);
+	if (!runPlan(surfaceReturn) || !surfaceLatched(returnMc, returnPitch, returnWidth, returnHeight))
+		return false;
+	surfaceRecovery = false;
+	return true;
+}
+
+bool RDNA4Device::dpPlaneReady() {
+	ExtraHold hold(*this);
+	return !surfaceRecovery || (displayPowerOn && restoreDpPlane());
+}
+
 IOReturn RDNA4Device::applyMode(const Modes::Mode &m) {
+	// Into or out of the DSC stream: pipe 0 lit again from the other table; a mode other than the 3840x2160 table's is
+	// then switched to from there as usual.
+	if (!raiseDispclkFor(m.t.pixelClockKHz)) {
+		FBLOG("modes: switch to id %u refused: DISPCLK %u kHz for it not held (held %u)", m.id,
+		      dispclkForKHz(m.t.pixelClockKHz), dispclkHeldKHz);
+		return kIOReturnUnsupported;
+	}
+	const bool toDsc = Edid::sameTiming(m.t, Pipe2::dscTiming());
+	if (toDsc || dscLit) {
+		if (toDsc && dscLit)
+			return kIOReturnSuccess;
+		const char *refused = toDsc && !dscModeFits(m.t) ? ": the boot display cannot run it now" :
+		                      bootReleased ? ": the boot pipe is released" : nullptr;
+		if (refused || !relightBootPipe(toDsc)) {
+			FBLOG("modes: switch to id %u %s the DSC stream FAILED%s", m.id, toDsc ? "into" : "out of",
+			      refused ? refused : "");
+			return kIOReturnIOError;
+		}
+		if (toDsc || Edid::sameTiming(m.t, liveTiming))
+			return kIOReturnSuccess;
+	}
 	if (bootReleased) {
 		FBLOG("modes: switch to id %u refused: the boot pipe is released, its connector is a head's", m.id);
 		return kIOReturnUnsupported;
@@ -3477,13 +4141,18 @@ IOReturn RDNA4Device::applyMode(const Modes::Mode &m) {
 		FBLOG("modes: switch to id %u refused: no programmable HDMI or DisplayPort pipe", m.id);
 		return kIOReturnUnsupported;
 	}
-	// The plane scans the console's memory: a mode larger than that (the
-	// firmware's own timing over a console it stretches) would scan past it.
-	if (m.t.hActive > fbWidth || m.t.vActive > fbHeight) {
+	// Only an enumerated EDID mode can use the reserved larger plane.
+	ExtraHold hold(*this);
+	const bool larger = largerThanConsole(m.t);
+	const auto *listed = larger ? findMode(m.id) : nullptr;
+	if (larger && (!dpAperture || !listed || !Edid::sameTiming(listed->t, m.t))) {
 		FBLOG("modes: switch to id %u refused: %ux%u does not fit the %ux%u console", m.id, m.t.hActive, m.t.vActive,
 		      fbWidth, fbHeight);
 		return kIOReturnUnsupported;
 	}
+	if (surfaceRecovery && !restoreDpPlane())
+		return kIOReturnIOError;
+	const bool movePlane = dpAperture && (larger || activeDpMode() || bootScanout() == dpPlaneMc);
 	ModeSet::Target t {};
 	if (!bootPipeTarget(t)) {
 		FBLOG("modes: switch to id %u refused: no VBIOS path for HPD%u", m.id, pipe.hpd);
@@ -3514,13 +4183,19 @@ IOReturn RDNA4Device::applyMode(const Modes::Mode &m) {
 	// request timing it has, which is the GOP's boot mode's until a switch with values replaced it: a mode that has to
 	// deliver its lines faster than that underflows (2560x1440@120 on the 4K mode's, card, 2026-11-15), refused.
 	static ModeSet::Step modeRegs[Pipe2::kMaxModeSteps];
-	ExtraHold hold(*this);
 	struct TableBack {
 		RDNA4Device &dev;
 		bool used;
 		~TableBack() { if (used) dev.useSlotTable(); }
 	} back { *this, dp && pipe.otg == 0 && pipe.hubp == 0 && pipe.dig == 0 && pipe.hpd == 1 && Pipe2::use(1, false, 0, true) };
 	const bool known = back.used && Pipe2::modeKnown(m.t);
+	if (movePlane) {
+		if (!back.used || (larger && (!known || !singleDpPipe() || !bootSinkPresent() ||
+		                              !bootEdidMatches() || m.t.pixelClockKHz > dpSurfaceClockLimit())))
+			return kIOReturnUnsupported;
+		t.surface = larger ? dpPlaneMc : dpConsoleMc;
+		t.pitchPx = (larger ? dpSurface.rowBytes : fbRowBytes) / 4;
+	}
 	if (!reqTimingValid) {
 		reqTiming = bootTiming;
 		reqTimingValid = bootTimingValid;
@@ -3567,14 +4242,52 @@ IOReturn RDNA4Device::applyMode(const Modes::Mode &m) {
 		FBLOG("modes: DisplayPort, link untouched: DTO %u + %u / %u -> %u + %u / %u, DP_VID_M 0x%x -> 0x%x",
 		      dtoNow.integer, dtoNow.phase, dtoNow.modulo, t.dto.integer, t.dto.phase, t.dto.modulo,
 		      vidMNow, t.vidM);
-	if (runPlan(modePlan)) {
+	if (movePlane) {
+		ModeSet::Target undo = t;
+		undo.from = t.to;
+		undo.to = liveTiming;
+		undo.dto = dtoNow;
+		undo.vidM = vidMNow;
+		returnMc = bootScanout();
+		returnPitch = (regReadDmu(2, Pipe::Reg::kHubpSurfacePitch) & 0xffff) + 1;
+		const uint32_t viewport = regReadDmu(2, Pipe::Reg::kHubpViewportDim);
+		returnWidth = viewport & 0x3fff;
+		returnHeight = (viewport >> 16) & 0x3fff;
+		undo.pitchPx = max(returnPitch, static_cast<uint32_t>(liveTiming.hActive));
+		undo.dpMaxKHz = max(undo.dpMaxKHz, liveTiming.pixelClockKHz);
+		if ((regReadDmu(2, kMasterUpdateLock) & 1) || !surfaceLatched(returnMc, returnPitch, returnWidth, returnHeight) ||
+		    !ModeSet::build(undo, surfaceReturn, &why))
+			return kIOReturnUnsupported;
+		// Each locked field the forward plan touches, including the generated DML steps,
+		// goes back to its actual old value (the firmware may have left the scaler on).
+		if (!ModeSet::capturePlane(surfaceReturn, pipeRead, this))
+			return kIOReturnUnsupported;
+		surfaceRecovery = true;
+	}
+	bool applied = runPlan(modePlan);
+	uint64_t periodNs = 0;
+	if (applied && movePlane) {
+		applied = surfaceLatched(t.surface, t.pitchPx, m.t.hActive, m.t.vActive);
+		periodNs = applied ? measureFramePeriodNs() : 0;
+		const uint64_t measured = periodNs ? 1000000000000ull / periodNs : 0;
+		const uint64_t expected = m.t.refreshMilliHz();
+		applied = expected && measured * 100 >= expected * 99 && measured * 100 <= expected * 101;
+	}
+	if (applied) {
+		if (dpAperture) {
+			surfaceRecovery = false;
+			currentModeId = m.id;
+			__atomic_store_n(&dpActiveId, larger ? m.id : 0, __ATOMIC_RELEASE);
+		}
 		liveTiming = m.t;
+		memoryClockFollowDisplays();
 		if (t.nextra)
 			reqTiming = m.t;
 		// The firmware taking SET_PIXEL_CLOCK does not show the PLL runs at
 		// the new rate: time the OTG's frames. An unchanged clock would give
 		// the old pixel clock over the new totals, not this refresh.
-		const uint64_t periodNs = measureFramePeriodNs();
+		if (!movePlane)
+			periodNs = measureFramePeriodNs();
 		const uint32_t mHz = periodNs ? static_cast<uint32_t>(1000000000000ULL / periodNs) : 0;
 		FBLOG("modes: now %ux%u@%u.%03u, measured %u.%03u Hz", m.t.hActive, m.t.vActive,
 		      m.refreshMilliHz / 1000, m.refreshMilliHz % 1000, mHz / 1000, mHz % 1000);
@@ -3589,6 +4302,11 @@ IOReturn RDNA4Device::applyMode(const Modes::Mode &m) {
 		return kIOReturnSuccess;
 	}
 
+	if (movePlane) {
+		const bool restored = restoreDpPlane();
+		FBLOG("modes: surface switch failed, previous plane %s", restored ? "restored" : "recovery pending");
+		return kIOReturnIOError;
+	}
 	// Put the previous timing back so the display is not left dark.
 	aim(m.t, liveTiming);
 	bool restored = ModeSet::build(t, modePlan, &why) && runPlan(modePlan);
@@ -3678,8 +4396,63 @@ bool RDNA4Device::releaseBootPipe()
 	pipe.link = Pipe::kNone;
 	pipe.hpd = 0;
 	bootReleased = true;
+	freeBootDet();
 
 	return true;
+}
+
+bool RDNA4Device::scanPosition(uint8_t otg, uint32_t &line, uint32_t &lines, uint32_t &blankStart) const
+{
+	constexpr uint32_t kOtgStatusPosition = 0x1b4a;   // OTG_VERT_COUNT [30:16]
+
+	if (otg >= Pipe::kMaxOtg)
+		return false;
+
+	const uint32_t off = otg * Pipe::Reg::kOtgStride;
+	const uint32_t position = regReadDmu(2, kOtgStatusPosition + off);
+	const uint32_t total = regReadDmu(2, Pipe::Reg::kOtgVTotal + off);
+	const uint32_t blank = regReadDmu(2, Pipe::Reg::kOtgVBlank + off);
+
+	if (position == 0xffffffff || total == 0xffffffff || blank == 0xffffffff)
+		return false;
+
+	line = position >> 16 & 0x7fff;
+	lines = (total & 0x7fff) + 1;
+	blankStart = blank & 0x7fff;
+
+	return line < lines && blankStart < lines;
+}
+
+/*
+ * The released boot pipe's plane blanked and its DET segments given back, while its timing generator still runs: a DET
+ * size is taken at the pipe's own vupdate (dcn401_wait_for_det_update), so it must be 0 there before another plane may
+ * have the segments. Without them a third 3840x2160 head has no share left (3 10 7 of 21, card, 2026-11-28).
+ */
+void RDNA4Device::freeBootDet()
+{
+	constexpr uint32_t kHubpCntl = 0x05f4;      // HUBP0_DCHUBP_CNTL: HUBP_BLANK_EN bit 0, HUBP_IN_BLANK bit 3
+	constexpr uint32_t kDet0Ctrl = 0x04bb;      // DCHUBBUB_DET0_CTRL: DET0_SIZE bits 0-4, DET0_SIZE_CURRENT bits 8-12
+
+	if (pipe.hubp >= Pipe::kMaxOtg)
+		return;
+
+	const uint32_t det = kDet0Ctrl + pipe.hubp;
+	const uint32_t had = regReadDmu(2, det) & 0x1f;
+	uint32_t now = had, blank = 0;
+
+	regWriteDmu(2, kHubpCntl + hubpOff(), regReadDmu(2, kHubpCntl + hubpOff()) | 0x1);
+
+	for (int i = 0; i < 100 && !(blank = regReadDmu(2, kHubpCntl + hubpOff()) & 0x8); i++)
+		IOSleep(1);
+
+	regWriteDmu(2, det, regReadDmu(2, det) & ~0x1fu);
+
+	for (int i = 0; i < 100 && (now = regReadDmu(2, det) >> 8 & 0x1f) != 0; i++)
+		IOSleep(1);
+
+	bootDetFreed = now == 0;
+	FBLOG("boot4k: the boot plane %s, its %u DET segments %s", blank ? "blanked" : "did NOT blank", had,
+	      bootDetFreed ? "given back" : "set to 0, not taken by the pipe after 100 ms");
 }
 
 // ---------------------------------------------------------------------------
@@ -3846,6 +4619,7 @@ bool RDNA4Device::lightSecondPipe(uint32_t level, IOPhysicalAddress64 surfacePhy
 		ok = runSteps(plan->steps, plan->count, plan->cmds, plan->ncmds, "pipe2", c.pipe * Pipe::Reg::kOtgStride,
 		              plan->aux);
 		xp().lit = xp().on = ok;
+		memoryClockFollowDisplays();
 		xp().target.rgb = false;
 		// Whether it runs: the frame rate of its timing generator, and the
 		// underflow flags of the plane and the OPTC (HUBPn_DCHUBP_CNTL,
@@ -3955,7 +4729,7 @@ bool RDNA4Device::readSecondDpSink(uint8_t aux) {
 	uint8_t caps[16] {};
 	xp().aux = aux;
 	xp().sink = {};
-	if (!dpcdRead(aux, 0x000, caps, sizeof(caps)) || !DpTrain::parseCaps(caps, sizeof(caps), xp().sink)) {
+	if (!readReceiverCaps(aux, caps) || !DpTrain::parseCaps(caps, sizeof(caps), xp().sink)) {
 		xp().sink = {};
 		FBLOG("pipe2: no DisplayPort receiver capability on AUX%u", aux);
 		return false;
@@ -3963,7 +4737,46 @@ bool RDNA4Device::readSecondDpSink(uint8_t aux) {
 	FBLOG("pipe2: DisplayPort sink on AUX%u: DPCD %u.%u, up to %u lane(s) at rate 0x%02x%s%s", aux, caps[0] >> 4,
 	      caps[0] & 0xf, xp().sink.maxLanes, xp().sink.maxRate, xp().sink.tps3 ? ", TPS3" : "",
 	      xp().sink.tps4 ? ", TPS4" : "");
+	readDscCaps(aux, xp().sink, "pipe2");
 	return true;
+}
+
+// The receiver capability (DPCD 0x000..0x00F), as Linux's retrieve_link_cap reads it: when TRAINING_AUX_RD_INTERVAL has
+// EXT_RECEIVER_CAP_FIELD_PRESENT, the extended block at 0x2200 stands in for it (a DP 1.3+ sink may report 1.2 and HBR2
+// at 0x000 for old sources); if that read fails, the base block stays.
+bool RDNA4Device::readReceiverCaps(uint8_t aux, uint8_t (&caps)[16]) {
+	if (!dpcdRead(aux, 0x000, caps, sizeof(caps)))
+		return false;
+	uint8_t ext[16] {};
+	if ((caps[0x0e] & 0x80) && dpcdRead(aux, 0x2200, ext, sizeof(ext))) {
+		FBLOG("dpcd: AUX%u: extended receiver capability: DPCD %u.%u rate 0x%02x (at 0x000: %u.%u rate 0x%02x)", aux, ext[0] >> 4,
+		      ext[0] & 0xf, ext[1], caps[0] >> 4, caps[0] & 0xf, caps[1]);
+		memcpy(caps, ext, sizeof(ext));
+	}
+	return true;
+}
+
+// A DPCD 1.4 sink's DSC decoder (DPCD 0x060..0x06F, docs/dsc-plan.md step 1): into sink.dsc, logged. Read only; nothing uses
+// it yet.
+void RDNA4Device::readDscCaps(uint8_t aux, DpTrain::Sink &sink, const char *who) {
+	uint8_t dsc[16] {};
+	sink.hasDsc = false;
+	if (sink.rev < 0x14 || !dpcdRead(aux, 0x060, dsc, sizeof(dsc)))
+		return;
+	sink.hasDsc = DpTrain::parseDscCaps(dsc, sink.dsc);
+	if (!sink.hasDsc) {
+		FBLOG("%s: DPCD %u.%u sink on AUX%u: no DSC decoder (DP_DSC_SUPPORT 0x%02x)", who, sink.rev >> 4, sink.rev & 0xf, aux, dsc[0]);
+		return;
+	}
+	const DpTrain::DscCaps &c = sink.dsc;
+	FBLOG("%s: DSC decoder on AUX%u: version %u.%u, rate buffer %u bytes, slices 0x%02x/0x%02x up to %u wide, line buffer %u bits%s, "
+	      "colour formats 0x%02x depths 0x%02x, %u/%u MPixels/s, bpp step 1/%u", who, aux, c.version & 0xf, c.version >> 4,
+	      c.rcBufferBytes, c.sliceCaps1, c.sliceCaps2, c.maxSliceWidth, c.lineBufferBits, c.blockPrediction ? ", block prediction" : "",
+	      c.colorFormats, c.colorDepths, c.throughputMode0, c.throughputMode1, c.bppIncrementDiv);
+	char hex[33];
+	for (int i = 0; i < 16; i++)
+		snprintf(hex + 2 * i, 3, "%02x", dsc[i]);
+	FBLOG("%s: DSC caps (DPCD 0x060..0x06F) %s", who, hex);
 }
 
 // The smallest link of the sink's that carries a mode at 8 bpc: what the next
@@ -4117,8 +4930,8 @@ bool RDNA4Device::sinkTakesUhd(uint8_t hpd, bool *y420) const
 /* Whether a pipe scans out: the boot pipe, or an extra one that is lit. */
 bool RDNA4Device::pipeInUse(uint32_t p) const
 {
-	if (p == pipe.otg)   // released too, its timing generator runs on and its plane keeps its DET (releaseBootPipe)
-		return true;
+	if (p == pipe.otg)   // released too, its timing generator runs on; its plane keeps its DET unless it could be freed
+		return !bootDetFreed;
 
 	for (const ExtraPipe &x : extra) {
 		if (x.pipe == p && x.lit)
@@ -4183,6 +4996,16 @@ uint32_t RDNA4Device::shrinkCompbuf(const Pipe2::Config &c, uint32_t others)
 uint32_t RDNA4Device::detShare(uint32_t plan, uint32_t others) const
 {
 	const uint32_t left = others < Pipe2::kDetSegmentsTotal ? Pipe2::kDetSegmentsTotal - others : 0;
+
+	// An equal share of the buffer for each display there is, as Linux gives them (7 each for three): the plan's 10 for the
+	// first two 3840x2160 heads left the third none.
+	uint32_t sinks = 0;
+
+	for (uint32_t hpdY = regReadDmu(2, 0x28f7), i = 0; i < 4; i++)   // DC_GPIO_HPD_Y: hpd1-4 at bits 0, 8, 16, 24
+		sinks += hpdY >> (8 * i) & 1;
+
+	if (sinks > 2)
+		plan = min(plan, max(Pipe2::kDetSegmentsTotal / sinks, kMinDetSegments));
 
 	if (plan <= left)
 		return plan;
@@ -4264,13 +5087,15 @@ void RDNA4Device::secondLinkBack() {
 		runSecondPipePart(Pipe2::Part::Sleep);
 		xp().on = pickSecondLink(xp().target.now.pixelClockKHz) && runSecondPipePart(Pipe2::Part::Wake);
 	}
+	secondPipeKeepMsaIgnore();
 }
 
 uint8_t RDNA4Device::secondSinkHpd(bool orAnother) {
 	// DC_GPIO_HPD_Y: one byte per pin, HPD1 lowest (probeEDID).
-	const uint32_t hpdY = regReadDmu(2, 0x28f7);
-	if (hpdY == 0xFFFFFFFF)
+	const uint32_t raw = regReadDmu(2, 0x28f7);
+	if (raw == 0xFFFFFFFF)
 		return 0;
+	const uint32_t hpdY = unmaskedHpd(raw);
 	auto high = [&](uint8_t hpd) { return hpd && ((hpdY >> (8 * (hpd - 1))) & 1); };
 	const Pipe2::Config &now = Pipe2::config();
 	if (xp().lit && (high(now.hpd) || !orAnother))   // its own connector first
@@ -4477,7 +5302,13 @@ void RDNA4Device::setSecondPipePower(bool on) {
 	if (xp().on) {
 		scdcRefresh();
 		diffAfterWake();
+		secondPipeKeepMsaIgnore();
 	}
+}
+
+void RDNA4Device::secondPipeKeepMsaIgnore() {
+	if (xp().on && Pipe2::config().dp)
+		keepMsaIgnore(Pipe2::config().pipe, xp().aux);
 }
 
 void RDNA4Device::snapAfterLight(const Pipe2::Plan &plan)
@@ -4657,6 +5488,183 @@ bool RDNA4Device::relinkSecondPipe(uint32_t pixelClockKHz) {
 	return ok;
 }
 
+// Variable refresh on DisplayPort pipe `otg` (its sink on AUX `aux`) in timing `t`: down to `extLines` lines more than its
+// V total, or fixed (0).
+IOReturn RDNA4Device::setPipeRefresh(uint8_t otg, uint8_t aux, const Edid::DetailedTiming &t, uint32_t extLines) {
+	const bool on = extLines != 0;
+	uint8_t caps = 0, spread = 0;
+	if (on && (!dpcdRead(aux, Drr::kDpcdPortCount, &caps, 1) || !(caps & Drr::kMsaIgnoreCapable))) {
+		FBLOG("drr: pipe %u stays fixed: the sink cannot ignore the MSA timing (DPCD 0x007 = 0x%02x)", otg, caps);
+		return kIOReturnUnsupported;
+	}
+	const uint32_t vTotal = t.vActive + t.vBlank;
+	ModeSet::Step steps[8];
+	const size_t n = Drr::build(otg, on ? Drr::Phase::On : Drr::Phase::Off, vTotal, vTotal + extLines, steps, 8);
+	if (!n || !dpcdRead(aux, Drr::kDpcdDownspread, &spread, 1))
+		return kIOReturnUnsupported;
+	// As Linux's enable_stream_features: the sink told to ignore the MSA timing while the refresh is variable. It is set
+	// before the V total starts to move and cleared after it stops.
+	const uint8_t want = static_cast<uint8_t>(on ? spread | Drr::kMsaIgnore : spread & ~Drr::kMsaIgnore);
+	if (on && want != spread && !dpcdWrite(aux, Drr::kDpcdDownspread, &want, 1))
+		return kIOReturnIOError;
+	if (!runSteps(steps, n, nullptr, 0, "drr", otg * Pipe::Reg::kOtgStride))
+		return kIOReturnIOError;
+	Drr::setActive(otg, on);
+	if (!on && want != spread && !dpcdWrite(aux, Drr::kDpcdDownspread, &want, 1))
+		return kIOReturnIOError;
+	FBLOG("drr: pipe %u %s (V total %u..%u lines)", otg, on ? "variable" : "fixed", vTotal, vTotal + extLines);
+	return kIOReturnSuccess;
+}
+
+// While pipe `otg` runs variable, a sink whose DPCD 0x107 lost the ignore-MSA bit (it was switched off and on, or its
+// link was trained again, which writes 0x107 afresh) is told again; without it the monitor shows nothing (seen on the
+// card 2026-11-26: the Lenovo switched off and on stayed black).
+void RDNA4Device::keepMsaIgnore(uint8_t otg, uint8_t aux) {
+	uint8_t spread = 0;
+	if (!Drr::active(otg) || !dpcdRead(aux, Drr::kDpcdDownspread, &spread, 1) || (spread & Drr::kMsaIgnore))
+		return;
+	spread = static_cast<uint8_t>(spread | Drr::kMsaIgnore);
+	FBLOG("drr: pipe %u: the sink lost DPCD 0x107's ignore-MSA bit, set again: %s", otg,
+	      dpcdWrite(aux, Drr::kDpcdDownspread, &spread, 1) ? "ok" : "FAILED");
+}
+
+IOReturn RDNA4Device::setSecondPipeRefresh(const Modes::Mode &m, uint32_t extLines) {
+	const Pipe2::Config &c = Pipe2::config();
+	return xp().lit && c.dp ? setPipeRefresh(c.pipe, xp().aux, m.t, extLines) : kIOReturnUnsupported;
+}
+
+// The boot display: its pipe and the sink the firmware lit it on.
+IOReturn RDNA4Device::setBootRefresh(const Modes::Mode &m, uint32_t extLines) {
+	return pipe.valid() && !pipe.isTmds() ? setPipeRefresh(pipe.otg, sinkAuxInst, m.t, extLines) : kIOReturnUnsupported;
+}
+
+// The boot display's HDR static metadata on (EOTF = PQ) or off, as Linux sends it (vpg3_update_generic_info_packet into
+// packet 3, then DP_SEC_GSP3_ENABLE and the secondary stream's master enable), and, if the sink takes colorimetry from a
+// VSC SDP, BT.2020 in one (packet 0, GSP0) with MSA MISC1 bit 6 pointing the sink at it. Off restores the MSA's own
+// colorimetry. DP only.
+IOReturn RDNA4Device::setBootHdr(bool on) {
+	if (!pipe.valid() || pipe.isTmds())
+		return kIOReturnUnsupported;
+	using namespace Hdr;
+	const uint32_t o = digOff();
+	auto update = [&](uint32_t reg, uint32_t mask, uint32_t value) {
+		regWriteDmu(2, reg + o, (regReadDmu(2, reg + o) & ~mask) | value);
+	};
+	auto writePacket = [&](uint32_t index, const uint32_t (&sdp)[9]) {
+		for (int i = 0; i < 50 && (regReadDmu(2, kVpgStatus + o) & kStatusConflict); i++)
+			IODelay(10);
+		update(kVpgStatus, kStatusConflictClr, kStatusConflictClr);
+		update(kVpgAccessCtrl, 0xff, index * 9);
+		for (uint32_t d : sdp)
+			regWriteDmu(2, kVpgData + o, d);
+		update(kVpgImmediate, 1u << index, 1u << index);
+	};
+	uint8_t features = 0;
+	const bool vsc = on && dpcdRead(sinkAuxInst, kDpcdFeatureList, &features, 1) && (features & kVscColorimetrySupported);
+	// HDR at 10 bits a component where the link carries 30 bits a pixel at the mode's clock, as Linux drives the Samsung (8 bits
+	// banded PQ's gradients); SDR, or a mode that does not fit, at 8. A DSC stream is lit at 10 already and left alone.
+	const bool compressed = regReadDmu(2, Hdr::kDpPixelFormat + o) & kCompressed;
+	const uint64_t carried = static_cast<uint64_t>(bootDpLink.lanes) * DpTrain::symbolClockKHz(bootDpLink.rate) * 8;
+	const bool ten = on && !compressed && liveTimingValid && static_cast<uint64_t>(liveTiming.pixelClockKHz) * 30 <= carried;
+	const uint32_t depth = ten ? 2 : 1;
+	if (on) {
+		uint32_t sdp[9];
+		update(kVpgMemPwr, kMemLightSleepDis | kMemLightSleepForce, kMemLightSleepDis);   // vpg31_poweron
+		staticMetadataSdp(sdp);
+		writePacket(kPacket, sdp);
+		if (vsc) {
+			vscBt2020Sdp(sdp, depth);   // (the sink's format: it must say what the stream carries)
+			writePacket(kVscPacket, sdp);
+		}
+	}
+	update(kDpSecCntl, kSecGsp3Enable | kSecGsp0Enable, (on ? kSecGsp3Enable : 0) | (vsc ? kSecGsp0Enable : 0));
+	if (regReadDmu(2, kDpSecCntl + o))
+		update(kDpSecCntl, kSecStreamEnable, kSecStreamEnable);
+	update(kMsaMisc, kMisc1VscColorimetry, vsc ? kMisc1VscColorimetry : 0);
+	if (!compressed && ((regReadDmu(2, Hdr::kDpPixelFormat + o) & kPixelDepthMask) >> kPixelDepthShift) != depth) {
+		const uint32_t fmt = kFmtDynExp + Pipe::Reg::kOppStride * pipe.opp;
+		update(kDpVidStreamCntl, kVidStreamEnable, 0);
+		for (int i = 0; i < 500 && (regReadDmu(2, kDpVidStreamCntl + o) & kVidStreamStatus); i++)
+			IODelay(100);
+		regWriteDmu(2, fmt, (regReadDmu(2, fmt) & ~kFmtDynExpMode) | (ten ? 0 : kFmtDynExpMode));
+		update(Hdr::kDpPixelFormat, kPixelDepthMask, depth << kPixelDepthShift);
+		update(kMsaColorimetry, kMisc0DepthMask, depth << kMisc0DepthShift);
+		update(kDpSteerFifo, kSteerFifoReset, kSteerFifoReset);
+		IODelay(10);
+		update(kDpSteerFifo, kSteerFifoReset, 0);
+		update(kDpSteerFifo, kSteerFifoEnable, kSteerFifoEnable);
+		update(kDpVidStreamCntl, kVidStreamMask, kVidStreamOn);
+	}
+	FBLOG("hdr: boot display metadata %s, BT.2020 %s (DPCD 0x2210 = 0x%02x), %s: DP%u_DP_SEC_CNTL=0x%08x DP_MSA_MISC=0x%08x "
+	      "VPG_GENERIC_STATUS=0x%08x", on ? "on (PQ)" : "off", vsc ? "in a VSC SDP" : "not signalled", features,
+	      compressed ? "10 bits a component (DSC)" : ten ? "10 bits a component" : "8 bits a component",
+	      static_cast<unsigned>(o / Pipe::Reg::kDigStride), regReadDmu(2, kDpSecCntl + o), regReadDmu(2, kMsaMisc + o),
+	      regReadDmu(2, kVpgStatus + o));
+	return kIOReturnSuccess;
+}
+
+// Audio on a lit DisplayPort stream (docs/audio-plan.md): Linux's sequence for its stream encoder `dig` and that
+// encoder's Azalia endpoint (src/audio_linux.inc), with the monitor's audio from its EDID put into the endpoint's sink
+// description (Audio::sinkValue, at the writes to the endpoint's data register). The one-time setup goes first.
+IOReturn RDNA4Device::enableAudio(uint8_t dig, const uint8_t *edid, size_t edidLen) {
+	Audio::Sink sink;
+	if (dig >= 4 || !Audio::sinkFromEdid(edid, edidLen, sink) || !sink.sadCount) {
+		FBLOG("audio: DIG%u: no audio for this display (%s)", dig, dig >= 4 ? "no such encoder" : "its EDID lists none");
+		return kIOReturnUnsupported;
+	}
+	const uint32_t indexReg = Audio::kEndpointIndex[dig];
+	uint32_t index = 0;
+	size_t written = 0, total = Audio::kInitCount + Audio::kDigCount[dig];
+	auto run = [&](const Audio::Step &s) {
+		uint32_t value = s.value;
+		if (s.seg == 2 && s.reg == indexReg)
+			index = s.value;
+		else if (s.seg == 2 && s.reg == indexReg + 1)
+			(void)Audio::sinkValue(index, sink, value);
+		const uint32_t v = s.mask == 0xffffffff ? value : (regReadDmu(s.seg, s.reg) & ~s.mask) | (value & s.mask);
+		written += regWriteDmu(s.seg, s.reg, v);
+	};
+	for (size_t i = 0; i < Audio::kInitCount; i++)
+		run(Audio::kInit[i]);
+	index = 0;
+	for (size_t i = 0; i < Audio::kDigCount[dig]; i++)
+		run(Audio::kDigSteps[dig][i]);
+	FBLOG("audio: DIG%u (%s, %u SADs): %zu of %zu steps written; DP%u_DP_SEC_CNTL=0x%08x", dig, sink.name, sink.sadCount, written,
+	      total, dig, regReadDmu(2, Hdr::kDpSecCntl + dig * Pipe::Reg::kDigStride));
+	return written == total ? kIOReturnSuccess : kIOReturnError;
+}
+
+// The selected extra pipe's (selectExtra) stream encoder: the enabled DIG front end whose DIG_SOURCE_SELECT is its OTG, as
+// Pipe finds the boot pipe's; 0xff without one.
+uint8_t RDNA4Device::extraDig() {
+	for (uint8_t d = 0; d < Pipe::kMaxDig; d++) {
+		const uint32_t base = d * Pipe::Reg::kDigStride;
+		if ((regReadDmu(2, Pipe::Reg::kDigFeCntl + base) & 0x7) == xp().pipe && (regReadDmu(2, Pipe::Reg::kDigFeEnCntl + base) & 1))
+			return d;
+	}
+	return 0xff;
+}
+
+// enableAudio for the selected extra pipe, when it is lit on DisplayPort.
+IOReturn RDNA4Device::enableExtraAudio() {
+	const ExtraPipe &x = xp();
+	const uint8_t dig = x.lit && !x.hdmi ? extraDig() : 0xff;
+	return dig < 4 ? enableAudio(dig, x.edid, x.edidLen) : kIOReturnUnsupported;
+}
+
+IOReturn RDNA4Device::enableBootAudio() {
+	if (!pipe.valid() || pipe.isTmds()) {
+		FBLOG("audio: the boot display is %s: no audio for it now", pipe.valid() ? "on HDMI" : "not lit");
+		return kIOReturnUnsupported;
+	}
+	return enableAudio(pipe.dig, edidAll, edidAllLen);
+}
+
+void RDNA4Device::bootKeepMsaIgnore() {
+	if (pipe.valid() && !pipe.isTmds())
+		keepMsaIgnore(pipe.otg, sinkAuxInst);
+}
+
 IOReturn RDNA4Device::applySecondPipeMode(const Modes::Mode &m) {
 	if (!xp().lit)
 		return kIOReturnUnsupported;
@@ -4743,6 +5751,7 @@ IOReturn RDNA4Device::applySecondPipeMode(const Modes::Mode &m) {
 		// The sink's side of a scrambled link once more, with its clock
 		// running, as after a wake.
 		scdcRefresh();
+		memoryClockFollowDisplays();   // (a 4K-class mode holds the memory clock)
 		logUnderflow("pipe2: after the switch");
 		diffAfterWake();
 	}

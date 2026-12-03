@@ -16,17 +16,8 @@
 # through DIG0 on link 0 (HPD1) and DIG1 on link 1 (HPD2) into
 # src/pipe2_linux_dp1.inc and _dp2.inc. With one it writes only the first.
 #
-# The Linux tree only needs the display driver and its headers. A sparse
-# checkout is enough (the commit the checked-in table was made from is in its
-# first line):
-#
-#   git clone --depth 1 --filter=blob:none --no-checkout https://github.com/torvalds/linux.git
-#   cd linux && git sparse-checkout init --no-cone && git sparse-checkout set \
-#       /drivers/gpu/drm/amd/display/ '/drivers/gpu/drm/amd/include/*.h' \
-#       '/drivers/gpu/drm/amd/include/asic_reg/dcn/dcn_4_1_0_*' \
-#       '/drivers/gpu/drm/amd/include/asic_reg/dce/dce_11_0_*' \
-#       '/drivers/gpu/drm/amd/include/asic_reg/nbif/nbif_6_3_1_*' \
-#       /include/drm/display/drm_dp.h /include/drm/display/drm_dsc.h /include/linux/hdmi.h && git checkout
+# The Linux tree is lib/linux, a submodule at the commit the checked-in tables were made from (sparse, one commit deep,
+# "update = none" so that a recursive clone does not fetch all of Linux): tools/build/fetch-linux.sh sets it up.
 #
 # How it works: pipegen.c includes dcn401_resource.c for Linux's own register
 # tables and block constructors, builds one fake pipe (stream, plane, link),
@@ -76,6 +67,7 @@ cc() { # source, object: compile if the object is older
 cc "$here/pipegen.c" "$B/obj/pipegen.o"
 cc "$here/rec.c" "$B/obj/rec.o"
 while read -r f; do cc "$D/$f" "$B/obj/L_$(echo "$f" | tr / _ | sed 's/\.c$/.o/')"; done < "$here/linux-sources.txt"
+cc "$L/drivers/gpu/drm/display/drm_dsc_helper.c" "$B/obj/L_drm_dsc_helper.o"   # DSC's PPS (the "dsc" scenario)
 for f in $(find "$M/src" -name '*.c' ! -name dml2_top_legacy.c | sort); do cc "$f" "$B/obj/M_$(basename "$f" .c).o"; done
 
 # Whatever is still undefined is Linux code this path never reaches: stub it.
@@ -102,12 +94,41 @@ if [ "${1:-}" = init ]; then
 	exit 0
 fi
 
+# "drr": variable refresh on, off and its per-flip trigger (pipegen.c sequence_drr) for each pipe, into
+# src/drr_linux.inc (mkdrr.py). Also part of the full run.
+drr_table() {
+	for p in 0 1 2 3; do
+		"$B/pipegen" drr $p $p $p $((p + 1))  1920 48 32 80  1080 3 5 37  333070 1 0 0 > "$B/drr$p.txt"
+	done
+	python3 "$here/mkdrr.py" "$(git -C "$L" rev-parse HEAD)" "$B"/drr[0-3].txt > "$B/drr_linux.inc"
+	cp -f "$B/drr_linux.inc" "$repo/src/drr_linux.inc"
+	echo "wrote src/drr_linux.inc"
+}
+if [ "${1:-}" = drr ]; then
+	drr_table
+	exit 0
+fi
+
+# "audio": audio on a lit DisplayPort stream (pipegen.c sequence_audio) through each stream encoder DIG0-3 and its
+# Azalia endpoint (the Samsung's 2560x1440@144 and EDID audio; the kext puts in the monitor's own), into
+# src/audio_linux.inc (mkaudio.py; docs/audio-plan.md). PIPEGEN_AUDIO="<sink>": the reference test/ref/audio_*.txt.
+if [ "${1:-}" = audio ]; then
+	for d in 0 1 2 3; do
+		"$B/pipegen" audio $d $d $d $((d + 1))  2560 48 32 80  1440 3 5 95  604250 1 0 0 > "$B/audio$d.txt"
+	done
+	python3 "$here/mkaudio.py" "$(git -C "$L" rev-parse HEAD)" "$B"/audio[0-3].txt > "$B/audio_linux.inc"
+	cp -f "$B/audio_linux.inc" "$repo/src/audio_linux.inc"
+	echo "wrote src/audio_linux.inc"
+	exit 0
+fi
+
 # table <file under src> [dplink <sink>] <configuration>: one table. With "dplink a 0 0" it is for a DisplayPort
 # stream, the link trained against the simulated sink that needs no lane adjustment.
 table() {
 	out=$1; shift
 	pre=""
 	if [ "$1" = dplink ]; then pre="$1 $2 $3 $4"; shift 4; fi
+	if [ "$1" = dsc ]; then pre="$pre $1"; shift; fi
 	if [ "$1" = dpdual ]; then pre="$1"; shift; fi
 	if [ "$1" = y420 ]; then pre="$pre $1"; shift; fi
 	# shellcheck disable=SC2086
@@ -130,7 +151,7 @@ table() {
 			grep -q 'DML: mode not supported' "$B/mode.err" || { cat "$B/mode.err" >&2; exit 1; }
 			echo "modes.txt: DML does not support${line##*#}: it stays on the 25 % rule"
 		fi
-	done < <(cat "$here/modes.txt" ${MODES_MORE:+"$here/$MODES_MORE"})
+	done < <([ -n "${MODES_NONE:-}" ] || cat "$here/modes.txt" ${MODES_MORE:+"$here/$MODES_MORE"})
 
 	# A 4:2:0 table also gets what changes with the encoding: the same pipe and timing lit in RGB.
 	rgb=""
@@ -184,9 +205,23 @@ if [ $# -eq 0 ]; then
 	# lights it again after the display hardware was started from nothing (src/dcninit.cpp, rdna4-dcninit).
 	# Its own monitor's modes besides modes.txt (MODES_MORE): the boot display's mode switches use this table's.
 	MODES_MORE=modes-boot-dp.txt table pipe2_linux_p0_dp1_uhd.inc   dplink a 0 0  0 0 0 1  3840 48 32 80  2160 3 5 54  533250 1 0 0
+	# The card tests of DSC (rdna4-dscboot, docs/dsc-plan.md): pipe 0 lit again by the cold start for the rig's Samsung (its
+	# DPCD 0x060 DSC caps) on four HBR3 lanes, one mode each: 1 = 3840x2160@144 with DSC; 2 = 3840x2160@60 with DSC forced
+	# on and four slices (the 2-slice caps bit hidden); 3 = 3840x2160 at 729 MHz without DSC (two pixels a cycle).
+	PIPEGEN_DSC_CAPS=012100762b010100000f0e0108000000 MODES_NONE=1 \
+		table pipe2_linux_p0_dp1_dsc144.inc  dplink d 0 0 dsc  0 0 0 1  3840 48 32 80  2160 3 5 146  1332750 1 0 0
+	# 4 = the 144 Hz one at 10 bits a component, as Linux runs it (test/ref/dsc_linux_4k144_snapshot.txt).
+	PIPEGEN_DSC_CAPS=012100762b010100000f0e0108000000 PIPEGEN_BPC=10 MODES_NONE=1 \
+		table pipe2_linux_p0_dp1_dsc144_10.inc  dplink d 0 0 dsc  0 0 0 1  3840 48 32 80  2160 3 5 146  1332750 1 0 0
+	PIPEGEN_DSC_CAPS=0121007629010100000f0e0108000000 PIPEGEN_DSC_FORCE=1 MODES_NONE=1 \
+		table pipe2_linux_p0_dp1_dsc60.inc   dplink d 0 0 dsc  0 0 0 1  3840 48 32 80  2160 3 5 54  533250 1 0 0
+	PIPEGEN_DP_LINK="4 30" MODES_NONE=1 \
+		table pipe2_linux_p0_dp1_hi.inc      dplink a 0 0  0 0 0 1  3840 48 32 80  2160 3 5 54  729000 1 0 0
 else
 	table pipe2_linux.inc "$@"
 fi
+
+drr_table
 
 # The reference for the host test of the DisplayPort mode switch (src/modeset.cpp): the same Linux code
 # retiming a lit DP stream on pipe 0 to 2560x1440@60 (CVT reduced blanking).
@@ -211,3 +246,31 @@ done
 python3 "$here/mktrain.py" "$(git -C "$L" rev-parse HEAD)" $runs > "$B/dp_train_linux.inc"
 cp -f "$B/dp_train_linux.inc" "$repo/test/ref/dp_train_linux.inc"
 echo "wrote test/ref/dp_train_linux.inc"
+
+# The reference for the host test of DSC (src/dsc.cpp, docs/dsc-plan.md step 3): Linux lighting a compressed DisplayPort
+# stream on pipe 1 (DIG0, link 0, HPD1) for a sink with a DSC 1.2 decoder (kind d), on links from HBR3 x4 down to HBR3 x1.
+# mkdsc.py keeps the DSC engine's registers, the OPTC's bytes per pixel and slice width, and the PPS packets.
+runs=""
+n=0
+while read -r lanes rate t; do
+	n=$((n + 1))
+	# shellcheck disable=SC2086
+	PIPEGEN_DP_LINK="$lanes $rate" "$B/pipegen" dplink d 0 0 dsc 1 0 0 1 $t 0 > "$B/dsc-$n.txt"
+	runs="$runs $lanes:$rate:$B/dsc-$n.txt"
+done <<'TIMINGS'
+4 30 3840 176 88 296 2160 8 10 72 1188000 1 1
+4 30 3840 48 32 80 2160 3 5 146 1332750 1 0
+4 20 3840 176 88 296 2160 8 10 72 1188000 1 1
+4 20 3840 48 32 80 2160 3 5 146 1332750 1 0
+2 20 3840 176 88 296 2160 8 10 72 594000 1 1
+2 20 2560 48 32 80 1440 3 5 33 645000 1 0
+2 30 3840 176 88 296 2160 8 10 72 1188000 1 1
+2 30 3840 48 32 80 2160 3 5 146 1332750 1 0
+2 30 2560 48 32 80 1440 3 5 33 645000 1 0
+1 30 3840 176 88 296 2160 8 10 72 594000 1 1
+1 30 2560 48 32 80 1440 3 5 33 645000 1 0
+TIMINGS
+# shellcheck disable=SC2086
+python3 "$here/mkdsc.py" "$(git -C "$L" rev-parse --short=12 HEAD)" $runs > "$B/dsc_regs_linux.inc"
+cp -f "$B/dsc_regs_linux.inc" "$repo/test/ref/dsc_regs_linux.inc"
+echo "wrote test/ref/dsc_regs_linux.inc ($n timings)"

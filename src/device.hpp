@@ -68,10 +68,11 @@ public:
 	// present. 0 length = no DDC sink found.
 	uint8_t edidData[256] {};
 	size_t  edidLen { 0 };
-	// Its blocks 2 and 3 (E-DDC segment 1; DisplayID on a 144 Hz DisplayPort monitor), for the mode table only:
-	// macOS is given the two above.
+	// Blocks 2 and 3 from E-DDC segment 1, assembled in edidAll for the boot framebuffer.
 	uint8_t edidMore[256] {};
 	size_t  edidMoreLen { 0 };
+	uint8_t edidAll[512] {};   // edidData and edidMore together: every block the sink has (up to four)
+	size_t  edidAllLen { 0 };
 	// A display beyond the boot one (rdna4-head2, plugin.cpp): the sink on
 	// another connector, the pipe it is lit on and what the kext lit for it.
 	// The second-pipe functions below act on the selected one (selectExtra).
@@ -158,9 +159,7 @@ public:
 
 	// Display mode table (modes.hpp). By default it holds only the boot mode;
 	// with boot-arg "rdna4-modeset=1" it also carries the sink's EDID modes.
-	// Modes never exceed the GOP framebuffer, and every mode keeps the boot
-	// surface's pitch and memory, so a mode change only moves the timing
-	// and viewport — the scanout surface itself never moves. modeCount 0 =
+	// Larger DP modes have a separate, permanently reserved aperture. modeCount 0 =
 	// the live timing is unknown and the display is left to the boot NDRV.
 	Modes::Mode modeTable[Modes::MaxModes] {};
 	size_t      modeCount { 0 };
@@ -169,6 +168,17 @@ public:
 	bool        modesetRequested { false };
 	// Physical image size from the EDID. 0 = unknown.
 	uint32_t    imageWidthMm { 0 }, imageHeightMm { 0 };
+	bool dpPlaneReady();
+	void prepareDpSurface(uint64_t extraSlotsBytes, uint64_t displayLimit, bool clocksExpected, bool (*ensureRanges)());
+	uint64_t displayReserve {};
+	IODeviceMemory *dpVram {}, *dpAperture {};
+	Ndrv::Surface dpSurface {};
+	bool largerThanConsole(const Edid::DetailedTiming &t) const { return t.hActive > fbWidth || t.vActive > fbHeight; }
+	const Modes::Mode *activeDpMode() const {
+		const uint32_t id = __atomic_load_n(&dpActiveId, __ATOMIC_ACQUIRE);
+		return id ? findMode(id) : nullptr;
+	}
+	uint64_t displaySpan() const { return dpVram ? dpVram->getLength() : fbLength; }
 	const Modes::Mode *findMode(uint32_t id) const;
 	// Program mode `m` on the lit HDMI pipe (modeset.hpp). On failure the
 	// previous timing is programmed back and an error returned.
@@ -183,7 +193,11 @@ public:
 	// pipe has no connector from then on.
 	bool bootUhdPipe(uint8_t pipeIndex) const;
 	bool releaseBootPipe();
+	// Where pipe `otg`'s timing generator is in its frame: the line, the lines of a frame and the line the vertical blank starts on.
+	bool scanPosition(uint8_t otg, uint32_t &line, uint32_t &lines, uint32_t &blankStart) const;
 	bool bootReleased { false };
+	bool bootDetFreed { false };   // the released boot plane's DET segments are back in the pool (freeBootDet)
+	void freeBootDet();
 
 	// The second pipe (pipe2.hpp), for a head whose surface is at CPU
 	// address `surfacePhys` in the console's memory range. `level` is
@@ -224,6 +238,7 @@ public:
 	static uint32_t snapRead(void *ctx, uint8_t seg, uint32_t dword);
 	static void snapDiff(void *ctx, const RegSnap::Reg &was, uint32_t now);
 	volatile bool uhdClocks { false };   // set by smuStarted, on the compute thread
+	bool uclkHeld { false }, uclkKnown { false };   // memoryClockFollowDisplays: what UCLK's hard minimum is now
 	bool pipe2DpAllowed { false };
 	bool readSecondEdid(uint8_t hpd);
 	// Display sleep and wake of the pipe lightSecondPipe lit, as amdgpu does
@@ -240,6 +255,22 @@ public:
 	// then the AVI infoframe for the new timing. The surface and its pitch
 	// stay; modes are held to secondPipeModeLimits() and secondPipeModeOk().
 	IOReturn applySecondPipeMode(const Modes::Mode &m);
+	// Variable refresh on the second pipe's DisplayPort stream in mode `m`: down to `extLines` lines more than its V
+	// total, or fixed (0). src/drr.hpp.
+	IOReturn setSecondPipeRefresh(const Modes::Mode &m, uint32_t extLines);
+	void secondPipeKeepMsaIgnore();
+	// The same for the boot display (the firmware keeps its link: the bit is looked at after its pin comes back).
+	IOReturn setBootRefresh(const Modes::Mode &m, uint32_t extLines);
+	IOReturn setBootHdr(bool on);
+	IOReturn enableAudio(uint8_t dig, const uint8_t *edid, size_t edidLen);   // Linux's DP audio sequence for a lit stream
+	IOReturn enableBootAudio();     // enableAudio for the boot display (docs/audio-plan.md)
+	uint8_t  bootDig() const { return pipe.dig; }
+	IOReturn enableExtraAudio();    // enableAudio for the selected extra pipe, lit on DisplayPort
+	uint8_t  extraDig();            // the selected extra pipe's DIG, 0xff without one   // HDR static metadata (PQ) to the boot display, DP only (docs/hdr-plan.md)
+	void bootKeepMsaIgnore();
+	uint32_t otgFramesInASecond(uint8_t otg);   // debug.rdna4_otghz
+	IOReturn setPipeRefresh(uint8_t otg, uint8_t aux, const Edid::DetailedTiming &t, uint32_t extLines);
+	void keepMsaIgnore(uint8_t otg, uint8_t aux);
 	Modes::Limits secondPipeModeLimits() const;
 	// Whether the pipe can be switched to `t` (Pipe2::modeSteps): Linux's
 	// values for it are in the table or it is near the lit mode's pixel
@@ -260,12 +291,17 @@ public:
 	// the kext's own training on that link: stream off, transmitter off,
 	// DpTrain::bringUp, stream encoder tied to the link, video restarted.
 	void noteBootDpLink();
-	bool readBootDpLink(DpTrain::Sink &sink, DpTrain::Link &link);
+	bool readBootDpLink(DpTrain::Sink &sink, DpTrain::Link &link, bool *aligned = nullptr);
 	// What a DisplayPort boot display's mode may clock at: what its trained link carries at 8 bpc, and the DISPCLK
 	// the kext holds (dispclkTargetKHz); the boot pixel clock if either is not known. The link is not retrained.
 	uint32_t bootDpMaxKHz();
 	uint32_t bootDpLinkKHz { 0 };   // what the firmware's link carries at 8 bpc, read when the mode table is built
 	uint32_t dispclkTargetKHz();
+	// DISPCLK raised for a mode (clk.cpp): what it needs, and up to what the kext raises it.
+	static constexpr uint32_t kDispclkCeilingKHz = 1400000;
+	uint32_t dispclkHeldKHz { 0 };
+	uint32_t dispclkForKHz(uint32_t pixelKHz);
+	bool raiseDispclkFor(uint32_t pixelKHz);
 	DpTrain::Result retrainBootLink(const char *why);
 	// rdna4-dcninit=1, a test of lighting the displays when nothing set them up, on a warm card, in a cold start's
 	// order: once the kext's DMUB firmware runs and the display clocks are raised (smuStarted). The lit extra pipes
@@ -298,16 +334,22 @@ public:
 	bool coldStartPending { false };   // a wake's power loss whose cold start (coldStartHeads) has not run yet
 	void captureGopState();    // the GOP's scanout address, DCHUB timer and boot link, for a later cold start
 	uint32_t vramMark { 0 };   // what sleepWakeMessage wrote into VRAM before sleep (0: nothing)
+	uint32_t sleepRebar[6] {};   // the Resizable BAR controls before sleep (OpenCore's sizes: a power loss sets the defaults)
+	uint32_t sleepRebarCount { 0 };
 	uint64_t coldGopSurface { 0 };
 	// Where HUBP0 scans (HUBPREQ0_DCSURF_PRIMARY_SURFACE_ADDRESS and _HIGH): the GOP's console on a warm card.
 	uint64_t bootScanout() const { return regReadDmu(2, 0x060a) | static_cast<uint64_t>(regReadDmu(2, 0x060b) & 0xffff) << 32; }
 	uint32_t coldGopTimer { 0 };
+	// DCHUBBUB's arbiter (DCHUBBUB_ARB_DF_REQ_OUTSTAND 0x04f9 to _TIMEOUT_ENABLE 0x0526) as the boot runs it (keepArbiter)
+	static constexpr uint32_t kGopArbFirst = 0x04f9, kGopArbCount = 0x0526 - 0x04f9 + 1;
+	uint32_t coldGopArb[kGopArbCount] {};
+	bool coldGopArbKnown { false };
 	void takeExtraDown();
 	bool consoleMcAddress(uint64_t &mc);
 	void logBootLink(const char *when);
 	const char *auxWhy { "" };   // why the last AUX transaction gave no reply, and the status it ended with
 	uint32_t    auxSts { 0 };
-	bool bootSinkPresent();              // the boot display's HPD pin
+	bool bootSinkPresent(uint32_t *sample = nullptr);              // the boot display's HPD pin
 	DpTrain::Sink bootDpSink {};
 	DpTrain::Link bootDpLink {};
 	bool bootDpLinkKnown { false };
@@ -395,6 +437,10 @@ private:
 	// The card's PCI config space (and its PCIe link, power state, Resizable BAR), the two bridges of its own PCIe
 	// switch above it, and three registers over MMIO: what a reset or a sleep leaves (`when` names the moment).
 	void logPciState(const char *when);
+	void saveRebar();
+	bool asicInit(const char *when);
+	void keepArbiter();
+	void restoreRebar();
 	// rdna4-syssleep=1: logPciState at the system's sleep and wake (roadmap item 5, stage 2).
 	IONotifier *sleepWakeNotifier { nullptr };
 	// Without rdna4-pm the runtime's own sleep and wake are driven from here: powerWillSleep at the system's sleep
@@ -448,6 +494,13 @@ private:
 	const SmuMailbox *smuFind();
 	bool smuHardMinMet(uint32_t clk);
 	bool smuSetHardMin(uint32_t clk, const char *name, uint32_t mhz);
+	uint8_t dscVariant { 0 };   // the useDsc table pipe 0 was lit from while dscLit
+	bool dscModeFits(const Edid::DetailedTiming &t);   // the boot display can run t (the DSC table's) over DSC
+	bool relightBootPipe(bool dsc);   // pipe 0 lit again from Linux's DSC table or its 3840x2160 one (applyMode)
+	bool dscLit { false };   // rdna4-dscboot: pipe 0 runs Linux's DSC test stream (coldStart); mode switches refused
+	bool readReceiverCaps(uint8_t aux, uint8_t (&caps)[16]);   // DPCD 0x000, or the extended block at 0x2200 (Linux's rule)
+	void readDscCaps(uint8_t aux, DpTrain::Sink &sink, const char *who);   // DPCD 1.4: the sink's DSC decoder, logged
+	void memoryClockFollowDisplays();   // UCLK held at its top level for a 4K-class extra display or a fast boot mode (clk.cpp)
 	bool raiseDisplayClocks();
 	uint32_t topDpmLevel(uint32_t clk);
 	void logDisplayClocks();
@@ -503,7 +556,17 @@ private:
 	// The mode whose request timing (HUBP DLG/TTU) the boot plane has: the GOP's, until a switch with Linux's values.
 	Edid::DetailedTiming reqTiming {};
 	bool reqTimingValid { false };
-	ModeSet::Plan modePlan {};
+	ModeSet::Plan modePlan {}, surfaceReturn {};
+	uint64_t dpPlaneMc {}, dpConsoleMc {};
+	uint32_t dpActiveId {};
+	bool surfaceRecovery {};
+	uint32_t dpSurfaceClockLimit();
+	bool singleDpPipe() const;
+	bool bootEdidMatches();
+	bool surfaceLatched(uint64_t mc, uint32_t pitch, uint32_t width, uint32_t height);
+	bool restoreDpPlane();
+	uint64_t returnMc {};
+	uint32_t returnPitch {}, returnWidth {}, returnHeight {};
 	bool pathForHpd(uint8_t hpdPin, AtomBios::DisplayPath &out, uint8_t *ddcLine = nullptr);
 	// The lit pipe and its connector's wiring as a mode-set target (timings not filled in).
 	bool bootPipeTarget(ModeSet::Target &t);

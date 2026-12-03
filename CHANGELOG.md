@@ -3,6 +3,342 @@
 What each version adds, and what of it has run on the card (RX 9070 XT, macOS Big Sur 11.6.6 unless a line says
 otherwise). The newest version is on top. How versions and branches work is in `CONTRIBUTING.md`.
 
+## 0.5.0 (2026-12-03)
+
+**In short** (all on the RX 9070 XT, macOS Tahoe 26.6.2; the sections below and the commits have the details)
+- **Hardware video, on by default**: VideoToolbox decodes H.264, HEVC (Main, Main 10, HEIC), VP9 and AV1 (8 and 10 bits, up to 4K)
+  and motion JPEG on the card, and encodes H.264 and HEVC through its own hardware encoders; QuickTime Player, Safari and AVFoundation
+  exports use it. Vulkan Video through RADV (`ffmpeg -hwaccel vulkan`). `rdna4-vcn=0` / `rdna4-gva=0` turn it off.
+- **Games much faster**: apps' window frames and the textures their compute shaders write are kept in VRAM, WindowServer composites
+  the frames from there, and Metal apps' kernels no longer hold the driver's lock: vkQuake 18 -> 47 fps at 5120x2880 and 29 -> 71 fps
+  in a window; OpenMW about 15 -> 65 fps; openmw-rtx's Vulkan presents no longer wait for the frame (Mesa 0013/0014).
+- **MES schedules the apps' graphics work**, each app on a hardware queue of its own (`rdna4-mes`, on by default).
+- **Displays**: HDR, variable refresh, DisplayPort audio and the HiDPI "looks like" sizes on by default; 3840x2160 at 144 Hz over DSC;
+  HDMI boot displays at their high refresh rates; HDR at 10 bits a component.
+- **Upscaling and game settings**: MetalFX's spatial and temporal upscalers as AMD FSR 1 and FSR 3.1; Super Resolution and Anti-Lag in
+  RDNA4Gadget; RDNA4Gadget also has fan control and update notices.
+- **Power**: the memory clock scales under the displays again; GFXOFF (powered down when idle) where MES is off.
+- **Sequoia 15.8.2** on the driver's own accelerator (Jan Claußen, PR 39), three 4K displays on an RX 9070.
+- **RX 9060 XT (Navi 44)**: its firmware in every build; users run the accelerated desktop on it.
+- Resizable BAR with OpenCore's `ResizeAppleGpuBars` at 10; settings that last (`rdna4-settings`); `tools/package/efi.sh` for the
+  OpenCore side of the install; the licences of what the driver carries.
+
+
+- **Hardware video on by default** (`rdna4-vcn`, `rdna4-gva`; `=0` turns either off): VideoToolbox decodes H.264, HEVC, VP9 and AV1
+  and encodes H.264 and HEVC on the card, as described below.
+- **Games and apps draw into VRAM**: an app's window frames (CAMetalLayer drawables) are drawn in VRAM and WindowServer composites them
+  from there, and textures a game's compute shaders write (with their mip levels) live in VRAM. vkQuake's timedemo at 5120x2880
+  went from 18 to 47 fps, in a 1920x1080 window from 29 to 71 fps; WindowServer's share of the card fell from a third to 7 %.
+  `rdna4-appheld=0` keeps apps' frames in host memory as before.
+- A Metal app's compute work no longer holds the driver's lock while the card runs it: WindowServer's presents went on beside
+  vkQuake's kernels (494 -> 17 ms of waiting in 6 s).
+
+- **Each app's graphics work on a hardware queue of its own, scheduled by the card's MES firmware**, on by default
+  (`rdna4-mes`, `docs/mes-plan.md`): the kext starts MES (the PSP loads it), its scheduler takes the clients' gfx queues, and
+  WindowServer's queue is kept to one command buffer (`rdna4-mesdepth=1`), so an app's frame waits behind at most one of
+  WindowServer's: kitty's submissions waited 0.28 ms instead of 0.54 ms while the desktop drew glass. MES is halted for a system
+  sleep and started again after it. `rdna4-mes=0` puts every app on the graphics ring as before. Not yet: preemption (no register
+  shadow), and a draw that hangs on an app's queue still needs a reboot. On the rig since 2026-12-02, by default since 2026-12-03.
+- **A GPU timeline** (`debug.rdna4_gputimeline=1`, `tools/rig/gpu-timeline.py`): when each graphics and Vulkan submission came
+  in, got the driver's lock, started and finished on the card, and whom it waited behind, also as a Perfetto trace.
+- **Vulkan windows present without waiting for the frame** (Mesa patches 0013 and 0014): RADV's presents into a Metal surface
+  run on a thread of their own, and a present no longer blocks the app until the frame's GPU work is done. openmw-rtx: 64 -> 99
+  fps offscreen at 1920x1080, 28 -> 33 fps in game at 4K.
+- **AV1 from the first lookup**: in a process that has not made a Metal device yet, VideoToolbox's first decoder lookup loads
+  the driver bundle while it runs and missed the driver's AV1 decoder (error -12906); the decoder now joins that lookup.
+- **Safer register access** (PR 38): every register read and write is checked against the mapped register
+  BAR without overflow, a BAR that maps badly is refused, PCI memory decoding is only turned on when the firmware left it off,
+  and `rdna4-off=1` now starts nothing at all, not even the driver's log. `rdna4-pcidiag=1` logs the card's PCI state around
+  the attach.
+- `tools/rig/inspect-opencore.py` (PR 37) prints an OpenCore config's boot-relevant settings without its
+  serial numbers, for bug reports (`docs/opencore-audit-report.md`).
+
+- Hardware H.264 encoding through VideoToolbox (`docs/vcn-plan.md` step 3): with `rdna4-gva=1` the kext publishes AMD's
+  encode keys, and VideoToolbox's own H.264 hardware encoder ("Apple H.264 (HW)") runs through AppleGVA into the VA driver,
+  which encodes on the card with RADV's Vulkan Video at the QP AppleGVA's rate control picks. On the rig: 720p to 4K and odd
+  sizes decode back cleanly (44-52 dB PSNR), requested bitrates and key-frame intervals are kept, and an AVFoundation export
+  (`avconvert`) re-encodes through it. HEVC too, through VideoToolbox's own HEVC plug-in ("Apple HEVC (HW)"): the kext's
+  accelerator also answers to AMD's Navi 21 name, and the installer links the plug-in's fixed AMD driver path
+  (`/Library/GPUBundles/AMDRadeonVADriver2.bundle`) to ours; on the rig 720p to 4K decode back cleanly (44-52 dB PSNR) and
+  `avconvert` exports HEVC through it. Also fixed: processes that only asked AppleGVA what the card can do (avconferenced,
+  mediaanalysisd) each held one of the kext's three Vulkan sessions, so new Vulkan users were refused; and a crash in the
+  decoder service when AppleGVA left an invalid slice pointer behind.
+
+- The card's JPEG decoder (JPEG 5.0.0) starts with the video engine (`rdna4-vcn=1`, `docs/jpeg-plan.md`), and the Vulkan
+  interface has a JPEG queue (ABI 1.11) whose command buffers the kext checks and runs from its own copy. The driver's
+  VideoToolbox plug-in decodes motion JPEG on it, and the Metal driver registers it in every process. On the rig (run staged
+  through vtdecode, the bundle not yet installed): 12 still JPEGs (4:2:0, 4:2:2, 4:4:4, greyscale, 4K, odd sizes, restart
+  markers), a 30-frame 720p and a 300-frame 1080p movie, and two processes at once, all within ±1 of a CPU decode. Also fixed:
+  work lost on the video queue was reported to the kext as the graphics queue's, so the graphics ring's recovery ran for it.
+  ImageIO's hardware JPEG path on Intel Macs (AppleVPA) and what a driver would need to serve it are written up there.
+  Command buffers on the JPEG queue may no longer write the block's fence command and its data (`GPCOM_CMD`/`DATA0`/`DATA1`),
+  with which a client could have made the block write a word into the kext's memory; Mesa's decode command never writes
+  them (host-tested). VideoToolbox now reports the driver's decoders as hardware decoders: its property queries had reached
+  the wrong function of the plug-in, so every session said "not hardware" (on the rig: JPEG and AV1 report it, decoding
+  unchanged). `rdna4-jpegprobe=1` runs a boot test for when a JPEG job is really done; on the card it showed that
+  this block's register waits give up after their timer (9.6 ms at most), so the kext now runs each JPEG command buffer
+  with the longest timer and every wait repeated, so a job's fence comes after its picture (the kext no longer polls the
+  decoder's status for it).
+
+- Sequoia 15.8.2 on the driver's own accelerator, on an RX 9070 with two Dell P2723QE behind passive DP++ adapters and an LG
+  TV on HDMI (Jan Claußen's machine; none of it on Tahoe yet):
+  - GFXOFF is left off for the boot once the SMU has answered AllowGfxOff late three times: there it took 2 to 4 s each time,
+    and the desktop froze as long at the next GC access (205 times in 16 minutes).
+  - Three 3840x2160 displays: each head gets an equal share of the DET buffer (7 of 21 segments, as Linux gives them), and the
+    released boot plane gives its segments back. The third head used to get none.
+  - `rdna4-boot4k` on macOS's own displays too: a head takes the HDMI boot display behind a DP++ adapter over at 3840x2160
+    with all of its modes; the boot framebuffer stays shown to WindowServer without a display, with a hardware cursor
+    nothing shows (WindowServer wants one on every framebuffer).
+  - Hot-plug before Tahoe: the framebuffers without a monitor stay shown to WindowServer (`rdna4-accelbare`), and a head lit
+    later gets a port. The LG TV, masked from the boot (`rdna4-hpdmask`), came up as a third accelerated display.
+  - No HDR modes on a head: only the boot pipe sends the HDR metadata, and macOS had the LG TV in HDR10 while the TV showed
+    its desktop as SDR, dark and dull.
+  - OpenGL windows: before Tahoe a GL window's surface is WindowServer's, and the drawable had no size (kitty's window stayed
+    empty). It now takes the size from the window system and draws into buffers of its own. kitty runs, resizing included.
+  - A client may hold 4 GiB of host memory (1 GiB before), all of them 8 GiB: with three 4K displays WindowServer needed more
+    than 1 GiB when the screen saver or the lock screen came up, MPS retried the refused allocation without end on its main
+    thread, and the watchdog killed WindowServer.
+  - OpenGL through Apple's renderer: a strip's and a fan's index kernel are replayed on the CPU as their own forms (as a
+    list's, Mixxx's level meters came out as triangles; left on the card, every quad of Mixxx's waveforms and kitty's
+    cells cost two barriers), and index memory counts as in use only until the card is done with it. A GL window's two
+    buffers are one where the surface is WindowServer's (every other frame was the one before: Mixxx's waveforms jumped
+    back and forth). Small buffers are pieces of 1 MiB slabs, not a kext buffer each: Mixxx behind the lock screen ran
+    into the 8192 buffers a client and was aborted.
+  - Smoother frames: 256 surfaces may be presented from the card's memory (32 before; with three 4K displays the rest went
+    through host memory, 2.4 to 3.9 ms a frame). WindowServer no longer writes surfaces back that only it samples (3 GB/s)
+    and its command buffers end beside the work queue, as a GL app's do; 512 draw slots (128 before). A GL window's buffers
+    have rows the card draws in place, and small shadowed surfaces are written back by the card, not by the CPU after a
+    wait. WindowServer's presents wait for its draws to be on the ring and its commits no longer do
+    (`rdna4-earlypresent=0` turns that off), and the driver bundle is compiled with `-O2`. Mixxx's waveform, grabbed 149
+    times in 5 s: frames shown twice 4 to 12 before, 0 to 1 now; 18 to 21 before and 0 to 12 now while System Settings is
+    dragged on the display beside it (the grabs themselves load that display).
+  - The boot: a head's scanout is cleared before it is lit (the card's memory kept the last session's desktop, shown after
+    the boot log). The framebuffers get the same order on every boot, and the heads' monitors are known to IOFramebuffer
+    before WindowServer starts: its display IDs changed from boot to boot, it started with the default arrangement and moved
+    the displays at login, which ended loginwindow's transition early (a grey desktop, the windows animated in again).
+    WindowServer is no longer held 15 s for display connects that never come.
+  - Frame pacing: the heads' vertical blanks reach IOFramebuffer as VBL interrupts (`rdna4-headvbl=0` turns that off), so
+    display links tick with the display: Mixxx, which paces its frames by one, drew 47 to 53 frames a second on a 60 Hz
+    head. A frame whose copy is done no longer replaces one that still waits for its vertical blank (5 to 11 of 60 frames a
+    second were never shown). The present statistics count the intervals between presents in the head's frames. Mixxx on
+    a 60 Hz head, 10 s: 465 presents with 130 vertical blanks without a new frame before, 580 to 599 with 1 to 19 now.
+  - OpenGL through Apple's renderer, Mixxx's high-detail waveforms (a 14056x1312 framebuffer object): a managed texture of
+    4 MiB or more moves to the card's memory when a pass first draws into it (the renderer makes every texture managed,
+    so it was drawn over PCIe), and a colour clear of 1 MiB or more is a draw. A command buffer from commit to done:
+    20 ms before, 3 ms now. A commit that waits runs its command buffer on its own thread (`RDNA4_INPLACE=0` in the app's
+    environment hands it to the work queue as before), a draw slot whose fence is known to have passed is not asked for
+    in the kext again, and what AppKit asks WindowServer about a GL surface at every swap is kept for 250 ms
+    (`RDNA4_SURFACEASK=0`). Not solved: the waveforms still miss one or two vertical blanks a second.
+
+- The card's name (`model` in the I/O Registry) is published as bytes, as Apple's drivers and the firmware publish it,
+  not as text: apps that read it as data got no GPU name. On the rig: `ioreg` shows `<"AMD Radeon RX 9070 XT">`, System
+  Report the name as before.
+
+- Hardware H.264, VP9 and AV1 decoding through the driver's own VideoToolbox decoder plug-in (`docs/vcn-plan.md` route
+  4), in the Metal driver bundle: it parses each stream's headers itself and decodes on the card through RADV's Vulkan
+  Video. Film grain is not applied; frame size changes and superres are declined. On the rig, with the plug-in registered
+  in a test process: 6 H.264, 5 VP9 and 6 AV1 clips (8 and 10 bits, up to 4K) came out as the CPU decode's bytes. macOS
+  loads plug-ins from `/Library/Video/Plug-Ins` only when Apple signed them, so the driver reaches macOS's players
+  another way:
+  - VP9 goes through AppleGVA, as HEVC does: with `rdna4-gva=1` the kext publishes `IOGVAXDecode` and the VA driver decodes
+    AppleGVA's VP9 frames. On the rig, 7 clips up to 4K 10-bit came out as the CPU decode's bytes, and Safari's VP9 (WebM)
+    played through it.
+  - H.264 and AV1: the Metal driver registers the decoders in each process that makes its Metal device. On the rig,
+    QuickTime Player played a 4K 10-bit AV1 clip through it, and Safari offers and plays AV1.
+  - H.264 in QuickTime and Safari runs in VideoToolbox's decoder service, through VideoToolbox's own GVA decoder: the VA driver
+    now serves it too. On the rig, 6 clips (up to 4K, four slices per picture, CAVLC, Apple's encoder) came out as the CPU
+    decode's bytes, and QuickTime and Safari played H.264 on the card.
+
+- Hardware HEVC decoding for macOS's own video (VideoToolbox), with `rdna4-vcn=1 rdna4-gva=1`, off by default
+  (`docs/vcn-plan.md` route 3): the Metal driver bundle is also AppleGVA's video driver and decodes on the card through RADV's
+  Vulkan Video in VideoToolbox's decoder service, H.265 Main and Main 10, scaling lists, several slices per picture, and
+  HEIC images (tile decoding). On the rig: 8-bit 720p/1080p/4K clips (x265 with B-frames, custom and default scaling
+  lists, four slices; Apple's encoder) and a 1080p Main 10 clip came out as the CPU decode's bytes, a 4K60 clip at 74
+  frames/s, and the Wallpaper settings' HEIC previews drew. Not yet: long-term references, H.264, VP9.
+
+- Hardware video on the card through Vulkan Video, with `rdna4-vcn=1`, off by default (`docs/vcn-plan.md` step 0): the
+  video engine (VCN 5.0.0) starts on the kext's own firmware, the MM hub translates the Vulkan clients' address spaces for
+  it, and RADV gets a video queue (Mesa patch 0011, built with every codec). Not yet used by macOS's own video playback. On
+  the rig (Tahoe 26.6.2): `ffmpeg -hwaccel vulkan` decoded H.264, H.265, VP9 and AV1 clips to the same bytes as a CPU
+  decoder, and encoded H.264 and H.265 (56-58 dB PSNR at QP 18); the displays unaffected.
+
+- A restart or shutdown in the first two minutes after a boot no longer turns acceleration off for good: the boot guard was
+  left "pending" as after a hang, so every boot after it skipped the accelerator until `debug.rdna4_accel=0` (reported in
+  issue 34). On the rig: a restart 62 s after boot, and the next boot accelerated.
+
+- An HDMI boot display gets its high refresh modes: the mode table held them to 25 % over the boot pixel clock, below the
+  display clock the driver raises itself, so a 1080p monitor offered 60 Hz only. Found and fixed by the reporter of issue 34
+  (Dell AW2720HF at 144 and 240 Hz on an RX 9060 XT); not run on the rig, which has no HDMI display.
+
+- HDR in the HiDPI "looks like" sizes, and those sizes at the monitor's top refresh too (on the 4K144 mode over DSC), with
+  variable refresh: "looks like 2560x1440" on the 4K Samsung at 144 Hz with HDR, drawn at 5120x2880 and scaled down, is as
+  sharp as SDR, where 2560x1440 HDR (scaled up 1.5x) looked soft. Scaling up uses a bicubic filter now. On the rig: seen sharp,
+  48-144 Hz (49 frames/s idle).
+
+- HDR at 10 bits a component on the link (as Linux drives it), also without DSC (3840x2160@60): banding in PQ's gradients
+  was the cost of 8. On the rig: 4K60 HDR at 10 bits and back to 8 with HDR off, both seen right.
+
+- On by default now: variable refresh (`rdna4-vrr`), HDR (`rdna4-hdr`), audio over DisplayPort (`rdna4-audio`) and GFXOFF
+  (`rdna4-gfxoff`); each turns off with `=0`. On the rig: a boot without any of them in the boot-args had all four.
+
+- Variable refresh with HDR (`rdna4-vrr=1`, `rdna4-hdr=1`): macOS installs no variable timings on a display it counts as
+  HDR-capable, so the Samsung had lost Variable altogether; the driver now lists variable copies of the top-refresh modes and
+  their HDR twins itself. HDR switched on from a variable mode stays variable, and an HDR twin below 4K runs on the 4K mode
+  nearest its refresh (2560x1440@144 HDR on 3840x2160@144 over DSC). On the rig: 48 frames/s idle at 2560x1440 variable,
+  50 frames/s with HDR on; not yet looked at by eye.
+
+- The hardware cursor is scaled with the frames in scaled modes: with HDR at 2560x1440 on a 4K monitor it was two thirds of
+  its size (the "looks like" sizes had it too large). On the rig the Samsung's cursor came out at its size and on target.
+
+- System sleep again with the 1 GiB BAR, HDR and audio: after the card's power loss the wake now sets the Resizable BAR
+  sizes back (they came back at 256 MiB: both displays black), runs the VBIOS's asic_init, sets the display arbiter
+  (watermarks, memory clock change control) back to the boot's (flickering lines on both displays), puts each display
+  back into macOS's mode (a 144 Hz Lenovo relit at 60 Hz stayed black) and sets its audio up again. On the rig: both
+  displays clean after the wake, with the memory clock held and free (HDR on), audio outputs back.
+
+- Audio over DisplayPort, first steps (`rdna4-audio=1`, off by default): the boot display's audio is programmed as
+  Linux does it, and the card's audio function is handed to Apple's AppleGFXHDA, which then lists the monitor as a
+  sound output; each DisplayPort display gets its own, from its EDID. On the rig the Samsung Odyssey G70D and the
+  Lenovo G25-10 appear in Sound settings, and Music plays through the Samsung (heard; the Lenovo not listened to).
+  docs/audio-plan.md.
+
+- HDR, first step (`rdna4-hdr=1`, off by default, needs `rdna4-vrr=1`): on a display whose EDID takes PQ the driver lists
+  an HDR10 copy of every mode, which is what macOS needs to offer HDR, and switching HDR on sends the boot display (DP)
+  the HDR static metadata (PQ) and, where the sink takes it, BT.2020 in a VSC SDP. The link stays 8 bits a component. On Tahoe 26.6.2 with the rig's Samsung Odyssey G70D,
+  macOS reported HDR support, and the monitor's HDR Tone Mapping went active with HDR on and greyed out with it off; the
+  picture looked normal. In a mode below a 4K monitor's size, HDR keeps the monitor on its 4K mode and scales the
+  desktop up (as Windows does): the Samsung showed a real 2560x1440 HDR signal shrunk into its upper-left.
+  The Lenovo (no HDR) got no copies. Display sleep and wake with HDR on passed; system sleep not
+  run. Plan in docs/hdr-plan.md.
+
+- Native Metal can copy a full shadowed video plane from its IOSurface to mip level zero with a compute dispatch.
+  An offscreen RX 9070 XT test on Tahoe copied the 4K R16 and RG16 planes with two GPU dispatches, and every mip
+  matched the CPU reference. Partial blits retained the previous path and preserved the surrounding pixels.
+
+- Native Metal can sample large, shader-read-only Managed R16Unorm and RG16Unorm 2D textures at an implicit mip level.
+  The whole chain fits in one GFX12 linear VRAM image. On an RX 9070 XT under Tahoe, a minified draw selected the expected
+  levels from both planes and respected a two-level texture view. All levels of a decoded 4K frame matched the CPU reference.
+
+- Native Metal generates mip levels directly in VRAM for large Managed R16Unorm and RG16Unorm 2D textures,
+  keeping level 0 CPU-accessible. The host fallback walks rows directly. The reported working set includes
+  cached host buffers, and Metal can release them and retry a refused allocation. The per-client host limit
+  remains 1 GiB. The kext logs the first host allocation refusal for each client and resource immediately.
+  Further refusals trigger at most one summary per second with the number of repeats since the previous report.
+  The new bundle passed an on-card comparison against the CPU reference on an RX 9070 XT
+  under Tahoe, including an odd-sized RG16 texture, texture views, blits and the small-texture host fallback.
+
+- The primary DisplayPort framebuffer can offer EDID modes larger than the firmware console using a separate scanout
+  surface and the boot pipe’s Linux DML table. This requires a single connected display. A second display at attach
+  keeps the boot framebuffer on its console-sized surface. Host tests cover QHD and UHD plane programming and restoration of a
+  stretched 1080p console. On Tahoe with an RX 9070 XT and a single Alienware AW2724DM, OpenCore supplied a 1920×1080
+  console and Displays switched the desktop to 2560×1440 at 60 Hz (59.950 Hz measured). Bounding offline head mappings
+  kept the 128 MiB compute pool at VRAM+128 MiB. SDMA passed its write and fill tests, and WindowServer used Metal.
+
+- The boot framebuffer serves up to four EDID blocks over DisplayPort. On the maintainer's Samsung 4K display, macOS
+  received the full 384-byte EDID, including the DisplayID extension.
+
+- **AMD's firmware comes from a submodule**: `lib/linux-firmware` (upstream linux-firmware, pinned at the commit the firmware
+  shipped so far came from, sparse: only the amdgpu files the driver embeds and AMD's licence) replaces the download in
+  `tools/build/fetch-firmware.sh`, which now sets the submodule up. The Navi 48 firmware is byte for byte what it was; builds now
+  also carry the Navi 44 set (RX 9060 XT) wherever that was missing.
+- **amdgpu's code is no longer copied into the repository**: the GFX 12 clear-state tables are compiled from the `lib/linux`
+  submodule; `tools/build/fetch-linux.sh` sets it up (sparse, one commit deep), and `make` says so when it is missing.
+- **MetalFX's spatial upscaler works on the card, as AMD FSR 1**: MetalFX's own came back empty on our device, so games that ask
+  for it got no upscaling. Quake II's Metal port with `r_metalfx 1` draws its view at half size and FSR brings it to full size, in 8-bit
+  and in HDR colour.
+- **MetalFX's temporal upscaler works on the card, as AMD FSR 3.1**: MetalFX's own ran nothing on our device. Its temporal scaler is
+  now FSR 3.1's upscaler from AMD's FidelityFX SDK (v1.1.4, a submodule), its passes built into the driver bundle. Quake II's Metal port
+  with `r_metalfx 2` draws at half size and gets a full-size, temporally anti-aliased picture, about 2.4 ms a frame at 3200x1800,
+  in 8-bit and HDR colour; MetalQuake's MetalFX presets work too. RDNA4Gadget's Tweaks tab has a switch for it ("MetalFX upscaling:
+  AMD FSR", on by default). Building it needs glslang and spirv-cross (Homebrew).
+- **GFXOFF, opt-in (`rdna4-gfxoff=1`)**: the graphics block is powered down whenever it has been unused for 100 ms and
+  woken for the next job; everything the power-down loses (every compute queue, the graphics ring, the gfx command
+  processor's state) is set up again at each wake. About 3 W less while the screen is still or the displays sleep (15 W with
+  the displays asleep on the test machine); `sysctl debug.rdna4_gfxoff` counts the cycles. A boot after a GFXOFF boot no
+  longer skips the driver when the power firmware does not answer early.
+- **The memory clock scales again under the displays**: the driver no longer holds it at its top level with one display or a
+  4K one beside a smaller one, only while a second 4K-class display is lit. Idle power on the test machine (4K + 1080p): 47 -> about
+  21 W. `rdna4-uclk=<MHz>` holds a minimum as before.
+- **OpenGL games run further ahead of the card**: an OpenGL app may queue up to 32 command buffers while it holds under 3000 driver
+  buffers (4 before). OpenMW at Seyda Neen: 21 -> 25 fps; a dozen cell loads in a row with no allocation failures.
+- **Command buffers report GPU start and end times** (`GPUStartTime`, `GPUEndTime`), so games' own frame timings work.
+- **Fan Control** in RDNA4Gadget's new Fans tab: Auto (the card's own) or a custom five-point curve, zero RPM and its stop
+  temperature, within the card's limits, through the SMU's OverDrive table as Linux's amdgpu sets it. The package's root job
+  `org.rdna4.fan` applies the settings at once and at every boot, without a password; each Apply is one change on the card.
+- **Super Resolution (AMD FSR 1)**: games that draw below the screen's resolution are upscaled on the card with FSR 1 and sharpened,
+  instead of stretched; a render scale (Ultra Quality 77 % to Performance 50 %) makes games draw fewer pixels for more frames. Off by
+  default: RDNA4Gadget's Tweaks tab.
+- **Anti-Lag**: keeps a game's CPU at most one frame ahead of the card (Tweaks tab). Anti-Lag 2 for Vulkan games that build it in, through
+  Mesa's Anti-Lag layer, which the package now installs.
+- **Faster page-table updates when apps allocate memory**: a changed page of an app's sparse page tables is staged through the
+  write-combined mapping (PR 26 by cosminolaru-collab). In the PR's Quick Look test, the driver's lock was held 84 µs instead of 855 µs
+  per allocation.
+- **Apps no longer fail now and then at the end of a frame**: the last draw's own fence could show 2 µs after the batch's, and the command
+  buffer failed with "the last stream's fence reads 0" (MetalGraphicsPlayground's MSAA sample, about one drain in a thousand).
+- **Cube and array textures with mip levels, layered render passes**: every level of a cube or 2D array is kept (only level 0 was),
+  drawn into a face and level at a time, sampled at an explicit LOD and counted by `get_num_mip_levels`; mipmapped depth cubes as
+  attachments; a vertex shader's `[[render_target_array_index]]` draws into that layer (all six cube faces went into the first). With these
+  MetalGraphicsPlayground's image-based lighting works: all twelve of its samples now draw.
+- **More Metal shaders translate**: depth sampling with a sampler declared in the shader, `reverse_bits`, a cube texture's size and
+  mip count, and depth reads without a sampler; RG32Float and R32Sint textures; a pipeline with no format at a colour attachment the
+  pass has draws without writing it there, as Metal does (it was refused: MetalQuake's 5000 refused draws a run). Four of
+  MetalGraphicsPlayground's samples that were black now draw (shadow mapping, IZB shadows, the scene graph, post-processing's lighting).
+- **3D apps much faster: render targets in VRAM, clears on the card**: MetalQuake at 4K went from about 18 to about 110 fps. Private
+  render targets were in host memory and drawn over PCIe; clear colours no 32-bit fill makes (16-bit float targets) were cleared by the
+  CPU every frame with the card idle.
+- **Apps that use multisampling no longer hang the GPU**: a view of a multisampled texture had address 0, so a shader reading
+  through it faulted and its draw hung the graphics ring (Chess, within a few launches; issue 23).
+- **Closing an app holds the driver's lock for less time**: its page-table changes are published once instead of once per
+  buffer (PR 25 by cosminolaru-collab). In the PR's host test, 562 buffers took 18 page copies instead of 562.
+- **GPU sensors where macOS tools look**: temperature, hotspot, power, fan, clocks, load and VRAM in the accelerator's
+  `PerformanceStatistics` (AMD Power Gadget shows the card's temperature and power with no change to it).
+- **RDNA4Gadget**: a menu bar app for the card's readings, driver updates (a notification when a release is out), install and
+  removal (`make gadget`). The installer puts `RDNA4Gadget.app` in /Applications (a choice of its own, on by default).
+- **Resizable BAR**: works with OpenCore's `ResizeAppleGpuBars` at 10 (a 1 GiB VRAM BAR for macOS). macOS gives a larger BAR no
+  address, which left no desktop; `efi.sh` now sets 10 when it is -1 or above 10, and the driver's log says what to change.
+- **Settings that last**: the `rdna4-settings` NVRAM variable (`debug.rdna4_settings`) for six options, turned off after a boot
+  that does not last.
+- **OpenMW about 15 -> 24 fps**: GL command buffers end off the work queue, Apple's `fixIndexBuffer` jobs run on the CPU, GL's
+  flush commits no longer wait for the work queue (at most 4 behind), buffer copies run on the graphics ring.
+- **Vulkan apps survive a system sleep**: RADV sessions are kept with the rest of the runtime (their page tables and buffers are
+  in the saved VRAM); each gets its address space back at the wake, and its calls during the sleep wait for the wake instead of
+  failing (a refused submit froze vkcube). The VRAM saved at sleep goes to host memory in 64 MiB pieces: one 542 MiB buffer
+  could not be had, and the wake then dropped every client, WindowServer's included.
+- **OpenMW's shader water works**: GL programs are compiled with their pipeline's stage data, as Metal's own requests are; the GL
+  state sent in its place was read as an offset and crashed Metal's compiler service. Identical render pipelines are now reused:
+  Apple's GL renderer asked for its blits thousands of times, until allocations failed and it aborted.
+- **GL apps run their compute work on the graphics ring**: Apple's renderer runs a kernel per draw, and each was a round trip through
+  the kext. OpenMW draws about twice as much (57k to 110k draws in 5 s). A dispatch on the ring waits for its kernel
+  (`CS_PARTIAL_FLUSH`). `RDNA4_RINGDISPATCH=0` turns it off for a process.
+- **OpenMW no longer hangs the GPU**: in about one launch in three its displays froze until a restart. A fragment shader whose wave
+  had all its pixels discarded could export `done` twice, an illegal instruction that stops the wave for good. Every discard now
+  comes before the shader's one final export.
+- **No more black boxes in OpenMW's menus**: the pool of freed buffers is limited to 1024. Without a limit on their number it could use
+  up the app's kext buffers, and new textures were refused.
+- **OpenMW runs about half again as fast** (about 10 to 15 fps at one spot in Seyda Neen): a GL app's draws into one target now
+  overlap on the card. Each used to wait for everything before it and flush the colour and depth caches behind it; now the end of
+  the run flushes them. Apple's per-draw index job stays inside the run when its memory is none the run has used, and finding a
+  draw's registers no longer walks its stream 60 times. `RDNA4_OVERLAP=0` turns the overlap off for a process.
+- **No accelerator without what it needs**: a boot whose compute runtime does not come up (`rdna4-compute` below 6, a kext built without
+  firmware, a failed bring-up, or the recovery boot after one that died)
+  or without the Metal driver bundle (the macOS installer, Recovery) now stays on the plain framebuffers and says why in the log.
+  WindowServer used to be sent to a device it could not open.
+- **A GPU hang's log says who and where**: each stuck shader wave's line names its process, and each pipeline's first draw logs its
+  code addresses, so a stuck program counter maps to a shader. The diagnostic boot-arg `rdna4-ih=1` also logs the address of a real GPU
+  page fault. It is for diagnosis only: with it, a faulted compute job ends by timeout instead of being stopped early.
+- **No more Metal aborts from precompiled archives**: Metal asserts when it loads a file-backed binary archive on a device with no target
+  architecture, which crashed `iconservicesagent` and the Dock's extra on Tahoe 26.7.3. The driver now returns an error for such an
+  archive and RenderBox carries on without it. From cosminolaru-collab's patch in issue 23.
+- **The "looks like" sizes are back on the native desktop**: Displays offers 2048x1152 to 3360x1890 on a 4K display again. macOS draws in
+  twice that size, the card scales each frame down to the display's largest mode, and the framebuffer's memory for such a mode is host
+  memory (up to 97 MiB, wired from the first scaled switch to the next boot), as VRAM's CPU-visible part has no room for it. The pointer
+  lands in the right place but is drawn at its unscaled size. `rdna4-pvscaled=0` turns these modes off.
+- **A script for the OpenCore side of the install** (`tools/package/efi.sh`): `check`, `install` and `remove`. It backs up
+  `config.plist` and the kext, adds the kext after Lilu, turns off drivers that claim the card, cleans old boot-args, lists
+  `boot-args` under `NVRAM → Delete`, and `remove` restores the backup byte for byte. Tested against sample configs, not yet on a real EFI.
+- **Licences**: the kext and driver bundle now carry the licence texts of what they contain (Lilu, MacKernelSDK, amdgpu, Mesa, LLVM,
+  Navi48-MacOS); earlier releases carried only AMD's firmware licence. The README has the OpenCore settings in one table.
+
 ## 0.4.0 (2026-11-22)
 
 **In short** (all on the RX 9070 XT, macOS Tahoe 26.6.2; the sections below and the commits have the details)

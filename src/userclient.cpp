@@ -182,8 +182,11 @@ const IOExternalMethodDispatch RDNA4ComputeClient::kMethods[kRDNA4MethodCount] =
 	{ sImportHost, 3,          0,                          2,           0 },
 	{ sTranslate,  5,          0,                          2,           0 },
 	{ sPresentSource, 2,       0,                          0,           0 },
+	{ sShareSource, 4,         0,                          0,           0 },
+	{ sMapSource,  2,          0,                          4,           0 },
+	{ sSourceToken, 2,         0,                          1,           0 },
 };
-static_assert(kRDNA4MethodCount == 25, "kMethods has one entry per selector");
+static_assert(kRDNA4MethodCount == 28, "kMethods has one entry per selector");
 
 // What a client that is not root may call: its own buffers, programs and submissions. Not the display (present, restore, vblank), the
 // sensors, the sleep test or the quiesce.
@@ -192,7 +195,8 @@ static constexpr uint32_t kLocalSelectors = 1u << kRDNA4MethodInfo | 1u << kRDNA
                                             1u << kRDNA4MethodUnload | 1u << kRDNA4MethodDispatch | 1u << kRDNA4MethodAllocHost |
                                             1u << kRDNA4MethodSubmitIb | 1u << kRDNA4MethodWaitFence |
                                             1u << kRDNA4MethodSubmitGfxIb | 1u << kRDNA4MethodWaitGfxFence | 1u << kRDNA4MethodImportHost |
-                                            1u << kRDNA4MethodTranslate | 1u << kRDNA4MethodPresentSource;
+                                            1u << kRDNA4MethodTranslate | 1u << kRDNA4MethodPresentSource | 1u << kRDNA4MethodShareSource |
+                                            1u << kRDNA4MethodMapSource | 1u << kRDNA4MethodSourceToken;
 
 IOReturn RDNA4ComputeClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
                                             IOExternalMethodDispatch *, OSObject *, void *) {
@@ -351,6 +355,48 @@ IOReturn RDNA4ComputeClient::sPresentSource(OSObject *t, void *, IOExternalMetho
 	if (strcmp(name, "WindowServer"))
 		return kIOReturnNotPrivileged;
 	return pvPresentSource(t, static_cast<uint32_t>(a->scalarInput[0]), a->scalarInput[1]);
+#else
+	(void)t, (void)a;
+	return kIOReturnUnsupported;
+#endif
+}
+
+// An app's drawable kept in its VRAM, for WindowServer to read there (pvShareSource checks the caller has the surface).
+IOReturn RDNA4ComputeClient::sShareSource(OSObject *t, void *, IOExternalMethodArguments *a) {
+#ifdef AMDRadeonRDNA4_PVGPU
+	return pvShareSource(t, static_cast<uint32_t>(a->scalarInput[0]), a->scalarInput[1], a->scalarInput[2],
+	                     static_cast<uint32_t>(a->scalarInput[3]));
+#else
+	(void)t, (void)a;
+	return kIOReturnUnsupported;
+#endif
+}
+
+// Another process's drawable mapped for reading: WindowServer only (it composites the apps' windows).
+static bool callerIsWindowServer() {
+	char name[32] = {};
+	proc_selfname(name, sizeof(name));
+	return !strcmp(name, "WindowServer");
+}
+
+IOReturn RDNA4ComputeClient::sMapSource(OSObject *t, void *, IOExternalMethodArguments *a) {
+#ifdef AMDRadeonRDNA4_PVGPU
+	if (!callerIsWindowServer())
+		return kIOReturnNotPrivileged;
+	return pvMapSource(t, static_cast<uint32_t>(a->scalarInput[0]), static_cast<uint32_t>(a->scalarInput[1]), a->scalarOutput[0],
+	                   a->scalarOutput[1], a->scalarOutput[2], a->scalarOutput[3]);
+#else
+	(void)t, (void)a;
+	return kIOReturnUnsupported;
+#endif
+}
+
+IOReturn RDNA4ComputeClient::sSourceToken(OSObject *t, void *, IOExternalMethodArguments *a) {
+#ifdef AMDRadeonRDNA4_PVGPU
+	if (!callerIsWindowServer())
+		return kIOReturnNotPrivileged;
+	a->scalarOutput[0] = pvSourceToken(t, static_cast<uint32_t>(a->scalarInput[0]), static_cast<uint32_t>(a->scalarInput[1]));
+	return kIOReturnSuccess;
 #else
 	(void)t, (void)a;
 	return kIOReturnUnsupported;

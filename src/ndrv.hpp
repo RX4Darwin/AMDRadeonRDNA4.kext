@@ -44,6 +44,7 @@ enum : uint16_t {
 	cscGetNextResolution  = 17,
 	cscGetVideoParameters = 18,
 	cscGetDDCBlock        = 27,
+	cscGetTimingRanges    = 30,
 	cscGetDetailedTiming  = 31,
 	cscSupportsHardwareCursor = 22,
 	cscGetHardwareCursorDrawState = 23,
@@ -52,6 +53,7 @@ enum : uint16_t {
 	cscSetGamma           = 4,
 	cscSwitchMode         = 10,
 	cscSetSync            = 11,
+	cscSetDetailedTiming  = 31,
 	cscSetHardwareCursor  = 22,
 	cscDrawHardwareCursor = 23,
 };
@@ -68,6 +70,7 @@ constexpr int32_t  kDisplayModeIDCurrent      = 0;
 constexpr int32_t  kDisplayModeIDInvalid      = -1;    // 0xFFFFFFFF
 constexpr int32_t  kDisplayModeIDFindFirst    = -2;    // kDisplayModeIDFindFirstResolution
 constexpr int32_t  kDisplayModeIDNoMore       = -3;    // kDisplayModeIDNoMoreResolutions
+constexpr int32_t  kDisplayModeIDFindFirstProgrammable = -4;
 constexpr uint16_t kDepthMode1                = 128;
 constexpr uint32_t kDeclROMtables             = 0x6465636c;   // 'decl'
 constexpr uint32_t kTimingInvalid             = 0;
@@ -83,6 +86,8 @@ constexpr uint32_t kConnectionInactive        = 1u << 9;    // nothing connected
 constexpr uint32_t kDDCBlockTypeEDID          = 0;
 constexpr uint32_t kSyncPositivePolarityMask  = 1;
 constexpr uint32_t kDMSModeReady              = 0;
+constexpr uint32_t kDMSModeNotReady           = 1;
+constexpr uint32_t kDMSModeFree               = 2;
 constexpr uint8_t  kDPMSSyncOn                = 0;
 constexpr uint8_t  kDPMSSyncOff               = 7;
 constexpr uint8_t  kDPMSSyncMask              = 7;     // H, V, composite sync
@@ -169,6 +174,31 @@ struct VDDDCBlockRec {
 	uint8_t  ddcBlockData[128];
 };
 
+// IONDRVFramebuffer publishes it as the property IOFBTimingRange (IODisplayTimingRange, the same layout).
+struct VDDisplayTimingRangeRec {
+	uint32_t csRangeSize, csRangeType, csRangeVersion, csRangeReserved;
+	uint32_t csRangeBlockIndex, csRangeGroup, csRangeBlockCount, csRangeFlags;
+	uint64_t csMinPixelClock, csMaxPixelClock;                        // Hz
+	uint32_t csMaxPixelError;
+	uint32_t csTimingRangeSyncFlags;                                  // kRangeSupports*
+	uint32_t csTimingRangeSignalLevels, csTimingRangeSupportedSignalConfigs;
+	uint32_t csMinFrameRate, csMaxFrameRate, csMinLineRate, csMaxLineRate;   // Hz
+	uint32_t csMaxHorizontalTotal, csMaxVerticalTotal, csMaxTotalReserved1, csMaxTotalReserved2;
+	uint8_t  csCharSize[14];                                          // h active .. v total
+	uint16_t csCharSizeReserved1;
+	uint32_t csMinMax[24];                                            // min/max h active .. v border bottom
+	uint32_t csMaxNumLinks, csMinLink0PixelClock, csMaxLink0PixelClock, csMinLink1PixelClock, csMaxLink1PixelClock;
+	uint16_t csSupportedPixelEncoding, csSupportedBitsPerColorComponent;      // IODisplayTimingRangeV2's names, kIORange*
+	uint16_t csSupportedColorimetryModes, csSupportedDynamicRangeModes;
+	uint32_t csReserved8;
+};
+// IOGraphicsTypes.h's supportedSyncFlags bits.
+constexpr uint32_t kRangeSupportsSeparateSyncs = 0x01, kRangeSupportsVRR = 0x10;
+// Its colour bits (kIORangePixelEncoding*, kIORangeBitsPerColorComponent*, kIORangeColorimetry*, kIORangeDynamicRange*),
+// the same values a timing's single fields take (kIOPixelEncoding*, ...).
+constexpr uint16_t kRangeEncodingRGB444 = 0x01, kRangeBpc8 = 0x02, kRangeBpc10 = 0x04, kRangeColorimetrySRGB = 0x02,
+                   kRangeColorimetryBT2020 = 0x100, kRangeDynamicSDR = 0x01, kRangeDynamicHDR10 = 0x02;
+
 struct VDDetailedTimingRec {
 	uint32_t csTimingSize;
 	uint32_t csTimingType;
@@ -200,7 +230,9 @@ struct VDDetailedTimingRec {
 	uint32_t csVerticalSyncConfig;
 	uint32_t csVerticalSyncLevel;
 	uint32_t csNumLinks;
-	uint32_t csReserved2, csReserved3, csReserved4;
+	uint32_t csReserved2;         // IODetailedTimingInformationV2::verticalBlankingExtension (lines)
+	uint16_t csPixelEncoding, csBitsPerColorComponent;   // IODetailedTimingInformationV2's colour fields (kIO*)
+	uint16_t csColorimetry, csDynamicRange;
 	uint32_t csReserved5, csReserved6, csReserved7, csReserved8;
 };
 
@@ -257,6 +289,10 @@ struct Backend {
 	int32_t (*setHardwareCursor)(void *ctx, void *cursorRef);
 	int32_t (*drawHardwareCursor)(void *ctx, int32_t x, int32_t y, uint32_t visible);
 	int32_t (*getHardwareCursorDrawState)(void *ctx, VDHardwareCursorDrawStateRec &state);
+	// `m` (the mode on) with variable refresh down to `extLines` lines more than its V total, or fixed (0).
+	int32_t (*setRefresh)(void *ctx, const Modes::Mode &m, uint32_t extLines);
+	// Optional (hdr): after each switch, whether the mode is an HDR10 twin; the sink is told (HDR metadata) or untold.
+	int32_t (*setHdr)(void *ctx, bool on);
 };
 
 class Translator {
@@ -271,21 +307,52 @@ public:
 	// is not ours to answer (the caller then passes it on to IOBootNDRV);
 	// otherwise `ret` holds the IOReturn for IONDRVFramebuffer.
 	bool status(uint16_t code, void *params, int32_t &ret);
+	// rdna4-vrr=1 (docs/freesync-plan.md): answer cscGetTimingRanges, with variable refresh between the EDID's rates, and
+	// take the timings macOS installs from the EDID (programmable slots); CoreDisplay offers variable refresh only on those.
+	bool adaptiveSync { false };
+	// rdna4-hdr=1 on a sink that takes PQ (docs/hdr-plan.md): the range (served only with adaptiveSync) also offers 10 bits
+	// a component, BT.2020 and HDR10, and every table mode is listed a second time as HDR10 (its ID | kHdrIdBit):
+	// CoreDisplay offers HDR only for a mode with such a twin. Switching to a twin calls Backend::setHdr.
+	bool hdr { false };
+	static constexpr int32_t kHdrIdBit = 0x20000000;
+	static bool isHdrId(int32_t id) { return id > 0 && (id & kHdrIdBit) && !isSlotId(id); }
+	// Variable copies of the modes within 1 Hz of the EDID's top refresh, ID | kVrrIdBit, listed by the driver itself with the
+	// blanking extension down to the EDID's lowest refresh in their timing, and their HDR10 twins (both bits). For a display
+	// with HDR twins: CoreDisplay installs no variable timings of its own on one it counts as HDR-capable (none in four boots
+	// on the rig's Samsung, whatever the range declared; the Lenovo gets them), so it had no Variable at all, and HDR switched on
+	// from a variable mode needs a twin with the same extension (CoreDisplay pairs twins by timing). Card, 2026-11-28: the copy
+	// runs 48-144 Hz, HDR on lands on its twin and stays variable (on the 4K144 base, 48-50 frames/s idle).
+	static constexpr int32_t kVrrIdBit = 0x10000000;
+	static bool isVrrId(int32_t id) { return id > 0 && (id & kVrrIdBit) && !isSlotId(id); }
+	bool vrrModes { false };
+	// An HDR twin of a mode smaller than a 3840x2160-class monitor (Modes::scaleBase) is listed with the mode's timing (CoreDisplay
+	// pairs the twins by timing) but runs as a scaled frame: the head on the base mode, macOS's frame of the mode's size scaled up
+	// to it when presented, as AMD's Windows driver does. A monitor then only ever gets its native HDR signal (docs/hdr-plan.md).
 	bool control(uint16_t code, void *params, int32_t &ret);
 
 	int32_t currentModeId() const { return current; }
+	const Modes::Mode *runningMode() const { return runFor(current); }   // the current mode as the pipe runs it
+	// The pipe was lit again from nothing (the cold start after a power loss) in a mode of the cold start's: the current one
+	// programmed again, with its refresh and HDR as switchMode leaves them.
+	void relit();
 
 	// Whether a display is on the connector. Without one cscGetConnection
 	// says so and there is no DDC block: macOS takes the framebuffer offline
 	// until a connect interrupt makes it ask again.
 	void setConnected(bool on) { connected = on; }
 	size_t  modeCount() const { return count; }
+	// Frames above the head's modes (Modes::buildScaled), listed after them. `scaled` must outlive the Translator; init clears them.
+	void setScaled(const Modes::Mode *scaled, size_t n);
+	// The frame size of the scaled mode macOS is in; false in a mode the head runs itself.
+	bool scaledFrame(uint32_t &width, uint32_t &height) const;
 	// NDRV mode ID of table entry `m`.
 	int32_t idFor(const Modes::Mode &m) const;
 
 private:
 	const Modes::Mode *modes { nullptr };
 	size_t   count { 0 };
+	const Modes::Mode *scaledModes { nullptr };
+	size_t   scaledCount { 0 };
 	uint32_t bootModeId { 0 };
 	const uint8_t *edid { nullptr };
 	size_t   edidLen { 0 };
@@ -293,8 +360,40 @@ private:
 	int32_t  current { kBootModeId };
 	uint8_t  syncState { kDPMSSyncOn };
 	bool     connected { true };
+	// Programmable timings (cscSetDetailedTiming): each holds a timing macOS installed under an arbitrary mode ID (the
+	// alias), accepted only if it is one of the table's modes, which it then stands for.
+	struct Slot {
+		VDDetailedTimingRec timing;
+		const Modes::Mode  *mode;
+	};
+	static constexpr size_t  kSlots = 8;
+	static constexpr int32_t kSlotIdBase = 0x40000000;   // the slots' own IDs, apart from the table's
+	Slot     slots[kSlots] {};
+	uint32_t slotSeed { 0 };
+	bool     variable { false };   // the backend runs the mode on with variable refresh
+	static bool isSlotId(int32_t id);
+	Slot *slotFor(int32_t id);
+	const Slot *slotFor(int32_t id) const { return const_cast<Translator *>(this)->slotFor(id); }
+	const Modes::Mode *tableMatch(const VDDetailedTimingRec &t) const;
+	int32_t setDetailedTiming(const VDDetailedTimingRec &r);
 
-	const Modes::Mode *modeFor(int32_t id) const;
+	size_t total() const { return count + __atomic_load_n(&scaledCount, __ATOMIC_ACQUIRE); }
+	// what macOS lists (the order in entryId)
+	size_t entries() const { return total() + (hdr ? total() : 0) + vrrCount() * (hdr ? 2 : 1); }   // HDR: the scaled frames' twins too
+	int32_t entryId(size_t i) const;
+	const Modes::Mode &entry(size_t i) const;
+	bool hasVrrCopy(const Modes::Mode &m) const;   // a mode within 1 Hz of the EDID's top refresh (vrrModes)
+	size_t vrrCount() const;
+	const Modes::Mode *vrrCopy(size_t k) const;     // the k-th mode with a variable copy
+	uint32_t minVHz() const;                        // the EDID's lowest refresh (0: none)
+	uint32_t extFor(const Edid::DetailedTiming &t, uint32_t minHz) const;   // lines of extension down to minHz
+	const Modes::Mode &at(size_t i) const { return i < count ? modes[i] : scaledModes[i - count]; }
+	const Modes::Mode *modeFor(int32_t id) const;   // the mode as listed
+	const Modes::Mode *runFor(int32_t id) const;    // as it runs: an HDR twin below the base mode as a scaled frame
+	const Modes::Mode *baseFor(uint32_t refreshMilliHz) const;   // the 3840x2160-class mode a frame scaled up runs on: nearest that refresh
+	const Modes::Mode *timingOf(const Modes::Mode &m) const;   // the table mode whose timing a mode runs (a scaled frame's base)
+	uint32_t refreshExt(int32_t id, const Modes::Mode &m) const;   // the blanking extension `id` runs with (0: fixed)
+	mutable Modes::Mode hdrFrames[Modes::MaxModes] {};
 	bool surface(const Modes::Mode &m, Surface &out) const;
 
 	int32_t getCurMode(VDSwitchInfoRec &r) const;
@@ -302,6 +401,7 @@ private:
 	int32_t getVideoParameters(VDVideoParametersInfoRec &r) const;
 	int32_t getModeTiming(VDTimingInfoRec &r) const;
 	int32_t getDetailedTiming(VDDetailedTimingRec &r) const;
+	int32_t getTimingRanges(VDDisplayTimingRangeRec &r) const;
 	int32_t getConnection(VDDisplayConnectInfoRec &r) const;
 	int32_t getDDCBlock(VDDDCBlockRec &r) const;
 	int32_t getSync(VDSyncInfoRec &r) const;
@@ -315,6 +415,21 @@ private:
 // CLUT and gamma writes succeed and do nothing, everything else is
 // unsupported (IOBootNDRV::doControl / doStatus).
 int32_t bootReply(bool isStatus, uint16_t code);
+
+// The primary plane must fit in full. Secondary slots may grow up to the start of compute.
+constexpr uint64_t displayReservation(uint64_t primary, uint64_t slots, uint64_t limit) {
+	if (primary > limit)
+		return 0;
+	return slots > limit - primary ? limit : primary + slots;
+}
+
+// Allow room for a future mode switch without exposing the compute window past the display range.
+constexpr uint64_t headMappingLength(uint64_t offset, uint64_t limit, uint64_t bytes, uint64_t preferred) {
+	if (offset >= limit || !bytes || bytes > limit - offset)
+		return 0;
+	const uint64_t requested = bytes > preferred ? bytes : preferred;
+	return requested < limit - offset ? requested : limit - offset;
+}
 
 // Place a width x height, 32 bpp surface for a second head in the memory
 // range [rangeBase, rangeBase + rangeLen) that holds the console framebuffer

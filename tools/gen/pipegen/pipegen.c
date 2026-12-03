@@ -73,6 +73,10 @@ struct cfg {
 	bool train;    /* the "dplink" scenario: light a DisplayPort stream on a dark pipe, training its link */
 	bool dual;     /* the "dpdual" scenario: an HDMI stream on a DisplayPort connector, through a passive DP++ adapter */
 	bool y420;     /* "y420": the HDMI stream in YCbCr 4:2:0, half the TMDS clock (amdgpu's force_yuv420_output) */
+	bool dsc;      /* "dsc" (after dplink, sink kind d): the stream compressed, as dc_dsc_compute_config chooses */
+	bool drr;      /* the "drr" scenario: variable refresh on a lit DisplayPort stream (sequence_drr) */
+	bool audio;    /* the "audio" scenario: audio on a lit DisplayPort stream (sequence_audio) */
+	struct dc_dsc_config dsc_cfg;
 	int sink_swing, sink_pre;     /* the drive the simulated sink asks for before it reports lock */
 	char sink_kind;               /* its capabilities: sink_reset() */
 	struct dc_crtc_timing t;      /* the new stream */
@@ -89,9 +93,11 @@ struct cfg {
 #include "bounding_boxes/dcn4_soc_bb.h"
 
 static struct dml2_display_cfg_programming *g_prog;
+static enum dml2_output_link_dp_rate g_dsc_rate = dml2_dp_rate_hbr3;   /* the "dsc" stream's link (dsc_choose) */
+static unsigned g_dsc_lanes = 4;
 
 static void dml_stream(struct dml2_display_cfg *d, int i, const struct dc_crtc_timing *t, bool hdmi,
-		       unsigned surf_w, unsigned surf_h)
+		       unsigned surf_w, unsigned surf_h, const struct dc_dsc_config *dsc)
 {
 	struct dml2_stream_parameters *s = &d->stream_descriptors[i];
 	struct dml2_plane_parameters *p = &d->plane_descriptors[i];
@@ -105,13 +111,19 @@ static void dml_stream(struct dml2_display_cfg *d, int i, const struct dc_crtc_t
 	s->timing.v_blank_end = t->v_total - t->v_front_porch - h;
 	s->timing.pixel_clock_khz = t->pix_clk_100hz / 10;
 	s->timing.bpc = 8;
-	s->timing.dsc.enable = dml2_dsc_disable;
+	s->timing.dsc.enable = dsc ? dml2_dsc_enable : dml2_dsc_disable;
+	if (dsc) {      /* what dml21_translation_helper takes from the stream: its DSC config, link HBR3 x4 */
+		s->timing.dsc.dsc_compressed_bpp_x16 = dsc->bits_per_pixel;
+		s->timing.dsc.overrides.num_slices = dsc->num_slices_h;
+		s->output.output_dp_link_rate = g_dsc_rate;
+	}
 	s->timing.drr_config.disallowed = true;
 	s->timing.vblank_nom = t->v_total - h;
-	s->output.output_dp_lane_count = 4;
+	s->output.output_dp_lane_count = dsc ? g_dsc_lanes : 4;
 	s->output.output_encoder = hdmi ? dml2_hdmi : dml2_dp;
 	s->output.output_format = t->pixel_encoding == PIXEL_ENCODING_YCBCR420 ? dml2_420 : dml2_444;
-	s->output.output_dp_link_rate = dml2_dp_rate_na;
+	if (!dsc)
+		s->output.output_dp_link_rate = dml2_dp_rate_na;
 	s->output.output_disabled = true;
 	s->overrides.odm_mode = dml2_odm_mode_auto;
 	s->overrides.disable_dynamic_odm = true;
@@ -169,8 +181,8 @@ static void run_dml(struct cfg *c)
 	d->minimize_det_reallocation = true;
 	d->overrides.enable_subvp_implicit_pmo = true;
 	d->num_streams = 2; d->num_planes = 2;
-	dml_stream(d, 0, &c->lit, false, 0, 0);
-	dml_stream(d, 1, &c->t, true, c->surf_w, c->surf_h);
+	dml_stream(d, 0, &c->lit, false, 0, 0, NULL);
+	dml_stream(d, 1, &c->t, !c->dsc, c->surf_w, c->surf_h, c->dsc ? &c->dsc_cfg : NULL);
 	bmp.dml2_instance = inst; bmp.display_config = d; bmp.programming = g_prog;
 	if (!dml2_build_mode_programming(&bmp)) { fprintf(stderr, "DML: mode not supported\n"); exit(1); }
 
@@ -178,6 +190,11 @@ static void run_dml(struct cfg *c)
 	c->vstartup = g->dcn4x.vstartup_lines; c->vupdate_offset = g->dcn4x.vupdate_offset_pixels;
 	c->vupdate_width = g->dcn4x.vupdate_vupdate_width_pixels; c->vready_offset = g->dcn4x.vready_offset_pixels;
 	c->pstate_keepout = g->dcn4x.pstate_keepout_start_lines;
+	if (g_prog->plane_programming[1].num_dpps_required != 1) {
+		fprintf(stderr, "DML: the new pipe needs %u DPPs (ODM): not modelled here\n",
+			g_prog->plane_programming[1].num_dpps_required);
+		exit(1);
+	}
 	fprintf(stderr, "DML: dispclk %lu kHz, dpprefclk %lu kHz, dcfclk %lu kHz; new pipe dppclk %lu kHz, det %u segments, "
 		"vstartup %d\n", g_prog->min_clocks.dcn4x.dispclk_khz, g_prog->min_clocks.dcn4x.dpprefclk_khz,
 		g_prog->min_clocks.dcn4x.active.dcfclk_khz, g_prog->plane_programming[1].min_clocks.dcn4x.dppclk_khz,
@@ -217,6 +234,17 @@ static void sink_reset(const struct cfg *c)
 	g_dpcd[0x002] = c->sink_kind == 'c' ? 0x84 : 0xc4;        /* enhanced framing, TPS3, four lanes */
 	g_dpcd[0x003] = c->sink_kind == 'a' ? 0x81 : 0x01;        /* TPS4, 0.5 % down-spread */
 	g_dpcd[0x00e] = c->sink_kind == 'b' ? 0x01 : 0x00;        /* TRAINING_AUX_RD_INTERVAL */
+	if (c->sink_kind == 'd') {     /* kind a with a DSC 1.2 decoder and FEC (dscgen.c's first sink) */
+		static const uint8_t dsc[16] = { 0x01, 0x21, 0x00, 0x05, 0x2b, 0x00, 0x01, 0x00,
+						 0x00, 0x07, 0x06, 0x11, 0x08, 0x00, 0x00, 0x00 };
+		const char *caps = getenv("PIPEGEN_DSC_CAPS");   /* a real sink's DPCD 0x060-0x06F, 32 hex digits */
+
+		g_dpcd[0x000] = 0x14; g_dpcd[0x003] = 0x81;
+		memcpy(&g_dpcd[0x060], dsc, sizeof(dsc));
+		for (int i = 0; caps && i < 16 && sscanf(caps + 2 * i, "%2hhx", &g_dpcd[0x060 + i]) == 1; i++)
+			;
+		g_dpcd[0x090] = 0x01;                                 /* FEC_CAPABLE */
+	}
 	g_sink_swing = c->sink_swing; g_sink_pre = c->sink_pre;
 }
 
@@ -271,6 +299,12 @@ bool dm_helpers_dp_write_dpcd(struct dc_context *ctx, const struct dc_link *link
 	return true;
 }
 
+bool dm_helpers_dp_write_dsc_enable(struct dc_context *ctx, const struct dc_stream_state *stream, bool enable)
+{	/* amdgpu_dm_helpers.c, SST: DP_DSC_ENABLE = 1 (decoding) or 0 on the sink */
+	const uint8_t v = enable;
+	return dm_helpers_dp_write_dpcd(ctx, stream->link, 0x160, &v, 1);
+}
+
 void write_scdc_data(struct ddc_service *ddc, uint32_t pix_clk, bool lte_340_scramble)
 {
 	rec_mark("scdc:write_tmds_config", pix_clk > 340000 ? 3 : lte_340_scramble ? 1 : 0);
@@ -279,8 +313,12 @@ void read_scdc_data(struct ddc_service *ddc) { rec_mark("scdc:read_status", 0); 
 static bool no_128b_132b(struct pipe_ctx *p) { return false; }
 static enum dp_link_encoding enc_8b_10b(const struct dc_link_settings *s) { return DP_8b_10b_ENCODING; }
 static void no_trace(struct dc_link *l, uint8_t s) { }
+static bool no_fec(const struct dc_link *l) { return false; }   /* (FEC only with DSC; the audio scenario has none) */
+uint32_t dp_link_bandwidth_kbps(const struct dc_link *link, const struct dc_link_settings *link_setting);
 static const struct link_service g_link_srv = {
 	.set_dpms_on = link_set_dpms_on,
+	.dp_link_bandwidth_kbps = dp_link_bandwidth_kbps,      /* the "audio" scenario's bandwidth check */
+	.dp_is_fec_supported = no_fec,
 	.dp_is_128b_132b_signal = no_128b_132b,
 	.dp_get_encoding_format = enc_8b_10b,
 	.dp_trace_source_sequence = no_trace,
@@ -333,6 +371,8 @@ static void make_state(const struct cfg *c)
 		}
 
 		sink_reset(c);
+		if (c->dsc && !other)   /* the link the DSC config was chosen against (dsc_choose) */
+			want.link_rate = LINK_RATE_HIGH3;
 		dc->link_srv = link_create_link_service();
 		link->dpcd_caps.dpcd_rev.raw = g_dpcd[0x000];
 		link->dpcd_caps.max_ln_count.raw = g_dpcd[0x002];
@@ -355,12 +395,19 @@ static void make_state(const struct cfg *c)
 
 	stream->ctx = &g_ctx; stream->link = link; stream->sink = sink; stream->signal = signal;
 	stream->timing = c->t;
+	if (c->dsc) {
+		stream->timing.flags.DSC = 1;
+		stream->timing.dsc_cfg = c->dsc_cfg;
+		pipe->stream_res.dsc = g_pool.dscs[c->pipe];
+		link->dpcd_caps.fec_cap.raw = g_dpcd[0x090];
+		memcpy(link->dpcd_caps.dsc_caps.dsc_basic_caps.raw, &g_dpcd[0x060], 16);
+	}
 	stream->phy_pix_clk = c->t.pix_clk_100hz / 10 / (c->y420 ? 2 : 1);
 	stream->src = (struct rect){ 0, 0, w, h }; stream->dst = stream->src;
 	stream->output_color_space = c->y420 ? COLOR_SPACE_YCBCR709 : COLOR_SPACE_SRGB;
 	stream->qs_bit = 1;                      /* send "full range" in the AVI infoframe: a desktop */
 	stream->content_type = DISPLAY_CONTENT_TYPE_GRAPHICS;
-	stream->clamping.c_depth = COLOR_DEPTH_888; stream->clamping.pixel_encoding = c->t.pixel_encoding;
+	stream->clamping.c_depth = c->t.display_color_depth; stream->clamping.pixel_encoding = c->t.pixel_encoding;
 	stream->clamping.clamping_level = CLAMPING_FULL_RANGE;
 	stream->out_transfer_func.type = TF_TYPE_BYPASS;
 	stream->test_pattern.type = DP_TEST_PATTERN_VIDEO_MODE;
@@ -405,10 +452,17 @@ static void make_state(const struct cfg *c)
 	pipe->stream_res.pix_clk_params.encoder_object_id = eid.encoder;
 	pipe->stream_res.pix_clk_params.signal_type = signal;
 	pipe->stream_res.pix_clk_params.controller_id = CONTROLLER_ID_D0 + c->pipe;
-	pipe->stream_res.pix_clk_params.color_depth = COLOR_DEPTH_888;
+	pipe->stream_res.pix_clk_params.color_depth = c->t.display_color_depth;
 	pipe->stream_res.pix_clk_params.pixel_encoding = c->t.pixel_encoding;
 	/* dcn401_build_pipe_pix_clk_params: a 4:2:0 TMDS stream enters the DIG two pixels a cycle */
-	pipe->stream_res.pix_clk_params.dio_se_pix_per_cycle = c->y420 ? 2 : 1;
+	/* dcn401_build_pipe_pix_clk_params: a DisplayPort stream enters the DIG 2, 4 or 8 pixels a cycle above 1, 2 or 4
+	 * times DPREFCLK (720 MHz, g_clk_mgr) */
+	{
+		const unsigned khz = c->t.pix_clk_100hz / 10, ref = 720000;
+
+		pipe->stream_res.pix_clk_params.dio_se_pix_per_cycle = c->y420 ? 2 : !c->dp ? 1 :
+			khz > 4 * ref ? 8 : khz > 2 * ref ? 4 : khz > ref ? 2 : 1;
+	}
 	pipe->pll_settings.actual_pix_clk_100hz = pipe->stream_res.pix_clk_params.requested_pix_clk_100hz;
 	pipe->pll_settings.adjusted_pix_clk_100hz = pipe->stream_res.pix_clk_params.requested_pix_clk_100hz;
 	pipe->pll_settings.calculated_pix_clk_100hz = pipe->stream_res.pix_clk_params.requested_pix_clk_100hz;
@@ -475,12 +529,36 @@ static void sequence(const struct cfg *c)
 		 * belongs to a lit pipe. */
 		rec_poke_field(TO_DCN10_MPC(g_pool.mpc)->mpc_regs->MPCC_OPP_ID[c->pipe], 0xf, 0xf);
 		rec_mark("require:mpcc_opp_id_none", TO_DCN10_MPC(g_pool.mpc)->mpc_regs->MPCC_OPP_ID[c->pipe]);
+		if (pipe->stream_res.dsc) {
+			/* dsc401_enable asserts that the engine is not running for another OPP: on a dark pipe it is
+			 * off and forwards nothing, which the plan requires (an engine in use belongs to a lit pipe) */
+			struct dcn401_dsc *d = TO_DCN401_DSC(pipe->stream_res.dsc);
+
+			rec_poke_field(d->dsc_regs->DSC_TOP_CONTROL, d->dsc_mask->DSC_CLOCK_EN, 0);
+			rec_poke_field(d->dsc_regs->DSCRM_DSC_FORWARD_CONFIG, d->dsc_mask->DSCRM_DSC_FORWARD_EN, 0);
+			rec_mark("require:dsc_off", d->dsc_regs->DSCRM_DSC_FORWARD_CONFIG);
+		}
 	}
 
 	/* What dcn401_init_hw does once for every block, lit or not, repeated for the blocks this pipe uses in case
 	 * the firmware's own start-up skipped the ones it did not light. The link encoder's hw_init is left out:
 	 * it programs the AUX channel, which a TMDS link does not use and whose instance is board wiring. */
 	rec_mark("begin:init", 0);
+	if (pipe->stream_res.dsc) {
+		/* dcn32_update_dsc_pg, as the commit runs it before the stream: the engine taken out of the power gating
+		 * dcn401_init_hw leaves every DSC domain in (DOMAIN16 + engine; DOMAIN_PGFSM_PWR_STATUS 2 = gated), through the
+		 * IP request window, open as the GOP leaves it (the plan requires that further down) */
+		const uint32_t status[4] = { hwseq_reg.DOMAIN16_PG_STATUS, hwseq_reg.DOMAIN17_PG_STATUS,
+					     hwseq_reg.DOMAIN18_PG_STATUS, hwseq_reg.DOMAIN19_PG_STATUS };
+		const int inst = pipe->stream_res.dsc->inst;
+
+		rec_poke_field(status[inst], DOMAIN16_PG_STATUS__DOMAIN_PGFSM_PWR_STATUS_MASK, 2u << 30);
+		rec_poke_field(hwseq_reg.DC_IP_REQUEST_CNTL, DC_IP_REQUEST_CNTL__IP_REQUEST_EN_MASK,
+			       DC_IP_REQUEST_CNTL__IP_REQUEST_EN_MASK);
+		rec_poll("dcn32_dsc_pg_control", status[inst], DOMAIN16_PG_STATUS__DOMAIN_PGFSM_PWR_STATUS_MASK, 0, 1000);
+		g_new->res_ctx.is_dsc_acquired[inst] = true;
+		dcn32_update_dsc_pg(dc, g_new, false);
+	}
 	g_pool.mpc->funcs->mpc_init_single_inst(g_pool.mpc, c->pipe);
 	pipe->stream_res.tg->funcs->tg_init(pipe->stream_res.tg);
 
@@ -551,6 +629,99 @@ static void sequence_dp(const struct cfg *c)
 	rec_mark("end", 0);
 }
 
+/* ---- the "drr" scenario: variable refresh (FreeSync, DisplayPort Adaptive-Sync) on a lit stream ----
+ *
+ * What amdgpu does when a stream's refresh becomes variable (dc_stream_adjust_vmin_vmax -> hwss.set_drr), when it
+ * becomes fixed again, and after each flip while it is variable (the manual trigger in dc.c's commit_planes_for_stream,
+ * which ends the stretched blank). V totals 0x2001 (minimum) and 0x3001 (maximum) mark the values the driver puts in for
+ * the mode's own (src/drr.cpp). */
+static void sequence_drr(void)
+{
+	struct dc *dc = &g_dc;
+	struct pipe_ctx *pipe = g_pipe;
+	struct timing_generator *tg = pipe->stream_res.tg;
+	struct dc_crtc_timing_adjust on = { .v_total_min = 0x2001, .v_total_max = 0x3001 }, off = { 0 };
+
+	rec_mark("begin:on", 0);
+	dc->hwss.set_drr(&pipe, 1, on);
+	rec_mark("begin:off", 0);
+	dc->hwss.set_drr(&pipe, 1, off);
+	rec_mark("begin:trigger", 0);
+	tg->funcs->program_manual_trigger(tg);
+	rec_mark("end", 0);
+}
+
+/* ---- the "audio" scenario: audio on a lit DisplayPort stream (docs/audio-plan.md) ----
+ *
+ * What amdgpu does for a stream with audio, on a pipe whose stream already runs: the Azalia endpoint's one-time
+ * setup (dce_aud_hw_init), the endpoint's sink description from the EDID (dce110_apply_single_controller_ctx_to_hw:
+ * build_audio_output, the link's setup_audio_output = the stream encoder's dp_audio_setup, az_configure), the audio
+ * wall-clock DTO (dce110_setup_audio_dto's DP branch: DCN 4.01's DCCG has no set_audio_dtbclk_dto, so
+ * wall_dto_setup) and the enable (dce110_enable_audio_stream: az_enable, the link's enable_audio_packet). The sink's
+ * audio is PIPEGEN_AUDIO="<mfr id> <product id> <SAD, 3 bytes hex> <speaker allocation> <name>", as
+ * dm_helpers_parse_edid_caps and amdgpu_dm_fill_audio_info read them (ids little endian from EDID bytes 8-11);
+ * default: the rig's Samsung (Odyssey G70D: LPCM 2 channels, 32/44.1/48 kHz, 16/20/24 bit, front left/right). */
+static int dp_ref_khz(struct clk_mgr *m) { return m->dprefclk_khz; }   /* (dce12_get_dp_ref_freq_khz, no spread) */
+
+static void sequence_audio(const struct cfg *c)
+{
+	struct dc *dc = &g_dc;
+	struct pipe_ctx *pipe = g_pipe;
+	struct dc_stream_state *stream = pipe->stream;
+	struct dcn10_stream_encoder *se = DCN10STRENC_FROM_STRENC(pipe->stream_res.stream_enc);
+	const char *spec = getenv("PIPEGEN_AUDIO");
+	unsigned mfr = 0x2d4c, product = 0xe06f, sad = 0x090707, speakers = 0x01;
+	char name[AUDIO_INFO_DISPLAY_NAME_SIZE_IN_CHARS] = "Odyssey G70D";
+
+	if (spec && (memset(name, 0, sizeof(name)),   /* zeroed as amdgpu's: no tail of the default name */
+		     sscanf(spec, "%x %x %x %x %19[^\n]", &mfr, &product, &sad, &speakers, name) != 5)) {
+		fprintf(stderr, "bad PIPEGEN_AUDIO\n"); exit(2);
+	}
+	struct audio *audio = dcn401_create_audio(&g_ctx, c->dig);   /* the stream encoder's own audio endpoint, as amdgpu picks it */
+	const struct dce_audio_registers *ar = ((struct dce_audio *)audio)->regs;   /* (DCE_AUD is dce_audio.c's) */
+	rec_indirect(ar->AZALIA_F0_CODEC_ENDPOINT_INDEX, ar->AZALIA_F0_CODEC_ENDPOINT_DATA);
+	g_pool.audios[c->dig] = audio; g_pool.audio_count = c->dig + 1;
+	pipe->stream_res.audio = audio;
+	stream->audio_info.manufacture_id = mfr;
+	stream->audio_info.product_id = product;
+	memcpy(stream->audio_info.display_name, name, sizeof(name));
+	stream->audio_info.mode_count = 1;
+	stream->audio_info.modes[0].format_code = (enum audio_format_code)((sad >> 19) & 0xf);
+	stream->audio_info.modes[0].channel_count = ((sad >> 16) & 7) + 1;
+	stream->audio_info.modes[0].sample_rates.all = (sad >> 8) & 0x7f;
+	stream->audio_info.modes[0].sample_size = sad & 0xff;
+	stream->audio_info.flags.all = speakers;
+
+	/* the stream is running (as sequence_dp) and no secondary packets are being sent yet */
+	rec_poke_field(se->regs->DP_VID_STREAM_CNTL, DP0_DP_VID_STREAM_CNTL__DP_VID_STREAM_ENABLE_MASK,
+		       DP0_DP_VID_STREAM_CNTL__DP_VID_STREAM_ENABLE_MASK);
+	rec_poke(se->regs->DP_SEC_CNTL, 0);
+
+	pipe->link_config.dp_link_settings = stream->link->cur_link_settings;   /* the link as it runs (make_state) */
+	const struct link_hwss *link_hwss = get_link_hwss(stream->link, &pipe->link_res);
+	struct audio_output out = { 0 };
+
+	/* build_audio_output asks the state's clock manager for DPREFCLK, the DP audio DTO's source (the DTO's module);
+	 * without one it is 0 and the DTO stops (no sound) */
+	static struct clk_mgr_funcs dp_ref_funcs;
+	dp_ref_funcs = *g_clk_mgr.funcs;
+	dp_ref_funcs.get_dp_ref_clk_frequency = dp_ref_khz;
+	g_clk_mgr.funcs = &dp_ref_funcs;
+	g_new->clk_mgr = &g_clk_mgr;
+
+	rec_mark("begin:init", 0);
+	audio->funcs->hw_init(audio);
+	rec_mark("begin:configure", 0);
+	build_audio_output(g_new, pipe, &out);
+	link_hwss->setup_audio_output(pipe, &out, audio->inst);
+	audio->funcs->az_configure(audio, stream->signal, &out.crtc_info, &stream->audio_info, &out.dp_link_info);
+	rec_mark("begin:dto", 0);
+	audio->funcs->wall_dto_setup(audio, stream->signal, &out.crtc_info, &out.pll_info);
+	rec_mark("begin:enable", 0);
+	dc->hwss.enable_audio_stream(pipe);
+	rec_mark("end", 0);
+}
+
 /* Two runs, unknown registers reading all-zeros then all-ones: a full write whose value differs between the runs
  * carries bits read back from the register, so it becomes an update that leaves those bits alone. A different
  * sequence of events means a read steered the code; that has to be settled with rec_poke(), not guessed. */
@@ -611,6 +782,11 @@ static void init_watermarks_as_copies(struct hubbub *hubbub)
 }
 /* dc.c's: this card has no eDP panel. */
 void dc_get_edp_links(const struct dc *dc, struct dc_link **edp_links, unsigned int *edp_num) { *edp_num = 0; }
+/* dc_link_exports.c's (that file also has dc_get_edp_links): what build_audio_output asks of the link */
+uint32_t dc_link_bandwidth_kbps(const struct dc_link *link, const struct dc_link_settings *link_settings)
+{
+	return link->dc->link_srv->dp_link_bandwidth_kbps(link, link_settings);
+}
 /* dc.c's: on this card it only turns idle power features (MALL as a cache, through DMUB) off and on again,
  * nothing a display needs to light: a mark. */
 void dc_allow_idle_optimizations_internal(struct dc *dc, bool allow, char const *caller_name)
@@ -697,6 +873,8 @@ static void sequence_init(void)
 	rec_mark("end", 0);
 }
 
+static bool g_dsc;     /* the "dsc" scenario: setup() creates the DSC engines */
+
 static void setup(void)
 {
 	struct dc_context *ctx = &g_ctx;
@@ -725,6 +903,12 @@ static void setup(void)
 		g_pool.opps[i] = dcn401_opp_create(ctx, i);
 		g_pool.timing_generators[i] = dcn401_timing_generator_create(ctx, i);
 	}
+	if (g_dsc) {    /* the "dsc" scenario's engines; their constructor's clock-gating writes are not the pipe's */
+		const int keep = nev;
+		for (int i = 0; i < 4; i++)
+			g_pool.dscs[i] = dcn401_dsc_create(ctx, i);
+		nev = keep;
+	}
 	for (int i = 0; i < 4; i++)        /* dcn401_init_hw */
 		g_pool.opps[i]->mpc_tree_params.opp_id = g_pool.opps[i]->inst;
 	g_pool.mpc = dcn401_mpc_create(ctx, 4, 4);
@@ -736,6 +920,45 @@ static void setup(void)
 	g_dc.caps.color.mpc.ocsc = 1; g_dc.caps.color.mpc.preblend = true; g_dc.caps.color.mpc.num_3dluts = 4;
 	g_dc.caps.post_blend_color_processing = true; g_dc.caps.vtotal_limited_by_fp2 = true;
 	g_dc.config.use_spl = true; g_dc.config.prefer_easf = true;
+}
+
+/* ---- "dsc": the configuration amdgpu chooses for the stream, as apply_dsc_policy_for_stream asks
+ * dc_dsc_compute_config for it: the sink's DPCD 0x060 caps (no branch device), the default options, the link (HBR3 x4
+ * or PIPEGEN_DP_LINK) with FEC
+ * (dp_link_bandwidth_kbps), DCN 4.01's encoder with the bounding box's top DISPCLK (2 GHz) and DSCCLK a third of it
+ * (dcn401_get_max_clock_khz), ODM combine up to 4 (dcn401_resource_construct). */
+static unsigned dsc_max_clock(struct clk_mgr *m, enum clk_type t) { return t == CLK_TYPE_DSCCLK ? 2000000 / 3 : 2000000; }
+
+static void dsc_choose(struct cfg *c)
+{
+	static const uint8_t no_branch[3];
+	static struct clk_mgr_funcs funcs = { .get_max_clock_khz = dsc_max_clock };
+	struct dsc_dec_dpcd_caps caps = { 0 };
+	struct dc_dsc_config_options opt;
+	const char *other = getenv("PIPEGEN_DP_LINK");          /* as make_state: "lanes rate", else HBR3 x4 */
+	unsigned lanes = 4, rate = LINK_RATE_HIGH3;
+
+	if (other && sscanf(other, "%u %u", &lanes, &rate) != 2) { fprintf(stderr, "bad PIPEGEN_DP_LINK\n"); exit(2); }
+	g_dsc_lanes = lanes;
+	g_dsc_rate = rate == LINK_RATE_HIGH3 ? dml2_dp_rate_hbr3 : rate == LINK_RATE_HIGH2 ? dml2_dp_rate_hbr2 : dml2_dp_rate_hbr;
+	const uint32_t kbps = rate * LINK_RATE_REF_FREQ_IN_KHZ * BITS_PER_DP_BYTE * lanes / 10000 *
+			      (DATA_EFFICIENCY_8b_10b_x10000 / 100 * DATA_EFFICIENCY_8b_10b_FEC_EFFICIENCY_x100);
+
+	setup();
+	sink_reset(c);
+	g_clk_mgr.funcs = &funcs;
+	g_dc.caps.max_odm_combine_factor = 4;
+	dc_dsc_get_default_config_option(&g_dc, &opt);
+	opt.force_dsc_when_not_needed = getenv("PIPEGEN_DSC_FORCE") != NULL;   /* a test: DSC on a stream that fits without */
+	if (!dc_dsc_parse_dsc_dpcd(&g_dc, &g_dpcd[0x060], no_branch, &caps) ||
+	    (!opt.force_dsc_when_not_needed && dc_bandwidth_in_kbps_from_timing(&c->t, DC_LINK_ENCODING_DP_8b_10b) <= kbps) ||
+	    !dc_dsc_compute_config(g_pool.dscs[c->pipe], &caps, &opt, kbps, &c->t, DC_LINK_ENCODING_DP_8b_10b, &c->dsc_cfg)) {
+		fprintf(stderr, "DSC: not used on this link (the stream fits uncompressed, or no configuration fits)\n");
+		exit(1);
+	}
+	fprintf(stderr, "DSC: %u x %u slices of %u lines, %u.%04u bpp, version 1.%u, line buffer %u\n", c->dsc_cfg.num_slices_h,
+		c->dsc_cfg.num_slices_v, c->t.v_addressable / c->dsc_cfg.num_slices_v, c->dsc_cfg.bits_per_pixel / 16,
+		c->dsc_cfg.bits_per_pixel % 16 * 625, c->dsc_cfg.version_minor, c->dsc_cfg.linebuf_depth);
 }
 
 int main(int argc, char **argv)
@@ -755,13 +978,16 @@ int main(int argc, char **argv)
 		emit();
 		return 0;
 	}
-	if (argc > 1 && !strcmp(argv[1], "dp")) { c.dp = true; argv++; argc--; }
+	if (argc > 1 && !strcmp(argv[1], "drr")) { c.dp = c.drr = true; argv++; argc--; }
+	else if (argc > 1 && !strcmp(argv[1], "audio")) { c.dp = c.audio = true; argv++; argc--; }
+	else if (argc > 1 && !strcmp(argv[1], "dp")) { c.dp = true; argv++; argc--; }
 	else if (argc > 1 && !strcmp(argv[1], "dpdual")) { c.dual = true; argv++; argc--; }
 	if (argc > 1 && !strcmp(argv[1], "y420")) { c.y420 = true; argv++; argc--; }
 	if (argc > 4 && !strcmp(argv[1], "dplink")) {
 		c.dp = c.train = g_link_detail = true;
 		c.sink_kind = argv[2][0]; c.sink_swing = atoi(argv[3]); c.sink_pre = atoi(argv[4]);
 		argv += 4; argc -= 4;
+		if (argc > 1 && !strcmp(argv[1], "dsc")) { c.dsc = g_dsc = true; argv++; argc--; }
 	}
 	if (argc > 3 && !strcmp(argv[1], "on")) {
 		c.surf_w = (unsigned)strtoul(argv[2], NULL, 0); c.surf_h = (unsigned)strtoul(argv[3], NULL, 0);
@@ -769,13 +995,15 @@ int main(int argc, char **argv)
 	}
 	verbose = argc > 17;
 	if (argc < 17) {
-		fprintf(stderr, "usage: pipegen [dp | dpdual | dplink K S P] [on W H] pipe dig link hpd  hactive hfront hsync hback  vactive vfront vsync "
+		fprintf(stderr, "usage: pipegen [dp | drr | audio | dpdual | dplink K S P] [on W H] pipe dig link hpd  hactive hfront hsync hback  vactive vfront vsync "
 				"vback  khz hpositive vpositive vic [verbose]\n  hpd counts from 1, as the VBIOS path records do\n"
 				"  dp: the reference for retiming a lit DisplayPort stream instead of the second-pipe plan\n"
+				"  drr: variable refresh on, off, and the trigger after a flip, on a lit DisplayPort stream\n"
+				"  audio: audio on a lit DisplayPort stream (PIPEGEN_AUDIO: the sink's audio, see sequence_audio)\n"
 				"  dpdual: an HDMI stream on a DisplayPort connector (a passive DP++ adapter)\n"
 				"  y420: (after dpdual, or alone for HDMI) the HDMI stream in YCbCr 4:2:0\n"
-				"  dplink K S P: light a DisplayPort stream, training its link against a simulated sink of kind\n"
-				"                K (a, b, c) that wants voltage swing S and pre-emphasis P\n"
+				"  dplink K S P [dsc]: light a DisplayPort stream, training its link against a simulated sink of kind\n"
+				"                K (a, b, c, d) that wants voltage swing S and pre-emphasis P; dsc (kind d): compressed\n"
 				"  on W H: the plane shows the top-left of a W x H surface, as after a mode switch\n");
 		return 2;
 	}
@@ -788,7 +1016,8 @@ int main(int argc, char **argv)
 	c.t.vic = v[15];
 	c.t.aspect_ratio = v[4] * 9 == v[8] * 16 ? ASPECT_RATIO_16_9 : v[4] * 3 == v[8] * 4 ? ASPECT_RATIO_4_3 : ASPECT_RATIO_NO_DATA;
 	c.t.pixel_encoding = c.y420 ? PIXEL_ENCODING_YCBCR420 : PIXEL_ENCODING_RGB;
-	c.t.display_color_depth = COLOR_DEPTH_888;
+	/* PIPEGEN_BPC=10: 10 bits a component on the wire (Linux's own choice for the Samsung at 4K144 with DSC) */
+	c.t.display_color_depth = getenv("PIPEGEN_BPC") && atoi(getenv("PIPEGEN_BPC")) == 10 ? COLOR_DEPTH_101010 : COLOR_DEPTH_888;
 	if (c.pipe < (c.dp ? 0 : 1) || c.pipe > 3 || c.dig > 3 || c.link > 3 || c.hpd > 5 || !v[12]) { fprintf(stderr, "bad configuration\n"); return 2; }
 
 	/* The display the firmware lit: the 3840x2160@60 CVT-RB raster the GOP uses on a 4K sink, the heaviest
@@ -796,6 +1025,8 @@ int main(int argc, char **argv)
 	c.lit.h_total = 4000; c.lit.h_addressable = 3840; c.lit.h_front_porch = 48; c.lit.h_sync_width = 32;
 	c.lit.v_total = 2222; c.lit.v_addressable = 2160; c.lit.v_front_porch = 3; c.lit.v_sync_width = 5;
 	c.lit.pix_clk_100hz = 5332500;
+	if (c.dsc)
+		dsc_choose(&c);
 	run_dml(&c);
 
 	for (int run = 0; run < 2; run++) {
@@ -803,7 +1034,7 @@ int main(int argc, char **argv)
 		rec_log_reads = verbose && run == 0;
 		setup();
 		make_state(&c);
-		if (c.dp && !c.train) sequence_dp(&c); else sequence(&c);
+		if (c.drr) sequence_drr(); else if (c.audio) sequence_audio(&c); else if (c.dp && !c.train) sequence_dp(&c); else sequence(&c);
 		if (run == 0) { memcpy(run0, evs, sizeof(struct ev) * nev); n0 = nev; }
 	}
 	printf("CONFIG %d %d %d %d  %u %u %u %u  %u %u %u %u  %u %d %d  %d %u  %d\n", c.pipe, c.dig, c.link, c.hpd + 1,

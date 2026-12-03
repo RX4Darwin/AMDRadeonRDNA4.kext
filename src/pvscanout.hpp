@@ -44,8 +44,18 @@ bool enabled();
  * display clocks are up). What our accelerator shows WindowServer (rdna4accel.cpp). */
 bool framebufferLit(IOService *fb);
 
+/* Whether framebuffer `fb` is the boot head's or an extra head's, with a monitor or not. */
+bool ours(IOService *fb);
+
 /* The port of framebuffer `fb` (0 the boot head's, 1.. the extra heads' as count() numbers them), -1 when it is no head's. */
 int portOf(IOService *fb);
+
+/*
+ * Whether every head knows what it has: none waits for the display clocks, and none has a monitor on its pin that it has not taken yet.
+ * The order of the framebuffers with a display (rdna4accel.cpp) is fixed when the display machine starts, and WindowServer's display IDs
+ * with it.
+ */
+bool settled();
 
 /* Whether decided() has been told yet. */
 bool known();
@@ -59,6 +69,9 @@ uint32_t count();
 
 /* The mode head `port` is lit in, or will be once it can (plugin.cpp). */
 bool mode(uint32_t port, uint32_t &width, uint32_t &height);
+
+/* The refresh rate of the mode head `port` runs, in mHz (plugin.cpp); 0 when it is not known (the boot display on its own pipe). */
+uint32_t refreshMilliHz(uint32_t port);
 
 /* The EDID of what is on head `port` (plugin.cpp); false when there is none. */
 bool edid(uint32_t port, const uint8_t *&data, size_t &len);
@@ -82,6 +95,12 @@ uint32_t modes(uint32_t port, Mode *out, uint32_t cap);
  */
 bool largest(uint32_t port, uint32_t &width, uint32_t &height);
 
+/* Our accelerator serves WindowServer: the heads' framebuffers also offer the "looks like" frames above their largest mode (plugin.cpp). */
+void offerScaled();
+
+/* The frame size of the scaled mode head `port`'s framebuffer is in; false in a mode the head runs itself (plugin.cpp). */
+bool scaledFrame(uint32_t port, uint32_t &width, uint32_t &height);
+
 /*
  * Head `port` switched to its mode of `width` x `height` (plugin.cpp): what
  * macOS presents in after the mode was chosen in the Displays settings.
@@ -96,6 +115,7 @@ bool setMode(uint32_t port, uint32_t width, uint32_t height);
 bool wantsMode(uint32_t port, uint32_t width, uint32_t height);
 
 /* The scanout of head `port` (plugin.cpp); false while it is not lit. */
+bool fixedFrontBuffer(uint32_t port);
 bool head(uint32_t port, Head &out);
 
 /*

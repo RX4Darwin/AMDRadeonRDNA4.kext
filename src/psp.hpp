@@ -58,7 +58,9 @@ enum Cmd : uint32_t {
 	CmdFbFwReservAddr    = 0x50,
 };
 enum FwType : uint32_t {
+	FwVcn = 13,    // GFX_FW_TYPE_VCN
 	FwSmu = 18,
+	FwVcn0Ram = 49,   // GFX_FW_TYPE_VCN0_RAM: VCN's DPG register writes (amdgpu_vcn_psp_update_sram)
 	FwDmub = 51,   // GFX_FW_TYPE_DMUB: the display microcontroller's instructions
 };
 

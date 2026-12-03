@@ -36,6 +36,12 @@ void hideFramebuffers(void *fb);
 /* IOFramebuffer::open of `fb` (which makes its IODisplayConnects): our accelerator's lit framebuffers before WindowServer comes. */
 int openFramebuffer(void *fb);
 
+/*
+ * IOFramebuffer's connection change of `fb` processed as WindowServer would have it (processConnectChange under its gates): a monitor plugged in
+ * after the framebuffer was opened gets its IODisplayConnect only then, and before WindowServer runs nobody asks.
+ */
+int processConnectChange(void *fb);
+
 } /* namespace PvHooks */
 
 #endif /* PvHooks_hpp */

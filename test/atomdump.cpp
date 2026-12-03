@@ -25,6 +25,7 @@
 #include "../src/dmub.hpp"
 #include "../src/pipe.hpp"
 #include "../src/ndrv.hpp"
+#include "../src/drr.hpp"
 #include "../src/modeset.hpp"
 #include "../src/pipe2.hpp"
 #include "../src/dptrain.hpp"
@@ -40,7 +41,10 @@
 #include "../src/pm4.hpp"
 #include "../src/codeobj.hpp"
 #include "../src/gpuheap.hpp"
+#include "../src/hostrefusals.hpp"
 #include "../src/flip.hpp"
+#include "../src/hdr.hpp"
+#include "../src/audio.hpp"
 #include "../src/gpuvm.hpp"
 #include "../src/vmid.hpp"
 #include "../src/ptpages.hpp"
@@ -1056,6 +1060,12 @@ struct PlanRegs {
 				return r.v;
 		return 0;
 	}
+	bool has(uint8_t seg, uint32_t dw) const {
+		for (const R &r : regs)
+			if (r.seg == seg && r.dw == dw)
+				return true;
+		return false;
+	}
 	void set(uint8_t seg, uint32_t dw, uint32_t v) {
 		for (R &r : regs)
 			if (r.seg == seg && r.dw == dw) {
@@ -1095,6 +1105,68 @@ static const ModeSet::Step *findWrite(const ModeSet::Plan &p, uint32_t dw, size_
 			last = &p.steps[i];
 		}
 	return last;
+}
+
+// Exercise the actual boot-pipe Linux rows and the locked surface writes, including a
+// 1080p drawable whose firmware timing and scaler were already set for QHD.
+static int testLargerDpSurface() {
+	if (!Pipe2::use(1, false, 0, true))
+		return check(false, "surface: boot DP table unavailable");
+	const auto uhd = Pipe2::config().timing;
+	const Edid::DetailedTiming qhd {241500, 2560, 160, 48, 32, 1440, 41, 3, 5, true, false, false};
+	int failures = 0;
+	for (const auto &mode : {qhd, uhd}) {
+		ModeSet::Target t {};
+		t.dp = true;
+		t.from = qhd;
+		t.to = mode;
+		t.dpMaxKHz = 650000;
+		t.dto = {0, mode.pixelClockKHz * 1000, 720000000};
+		t.vidM = ModeSet::dpVidM(mode.pixelClockKHz, 540000);
+		t.scalerOff = true;
+		t.surface = 0x12345000000ull;
+		t.pitchPx = uhd.hActive;
+		ModeSet::Step dml[Pipe2::kMaxModeSteps];
+		t.extra = dml;
+		t.nextra = Pipe2::modeSteps(mode, dml, Pipe2::kMaxModeSteps);
+		ModeSet::Plan forward {}, rollback {};
+		if (!t.nextra || !ModeSet::build(t, forward, nullptr))
+			return check(false, "surface: no generated forward plan for %ux%u", mode.hActive, mode.vActive);
+		ModeSet::Target undo = t;
+		undo.from = mode;
+		undo.to = qhd;
+		if (!ModeSet::build(undo, rollback, nullptr))
+			return check(false, "surface: no return plan");
+		PlanRegs regs;
+		regs.set(2, 0x0607, 1919);
+		regs.set(2, 0x060b, 0x123);
+		regs.set(2, 0x060a, 0x40000000);
+		regs.set(2, 0x05eb, 1920u | (1080u << 16));
+		regs.set(2, 0x0d19, 1);
+		const PlanRegs home = regs;
+		failures += check(ModeSet::capturePlane(rollback, PlanRegs::read, &regs), "surface: capture boot plane");
+		regs.run(forward);
+		failures += check(regs.get(2, 0x0607) == t.pitchPx - 1 && regs.get(2, 0x060a) == uint32_t(t.surface) &&
+		                  regs.get(2, 0x060b) == t.surface >> 32 && regs.get(2, 0x05eb) ==
+		                  (uint32_t(mode.hActive) | (uint32_t(mode.vActive) << 16)), "surface: pitch, address and viewport");
+		regs.run(rollback);
+		for (size_t i = rollback.planeBegin; i < rollback.planeEnd; ++i) {
+			const auto &field = rollback.steps[i];
+			const uint32_t mask = field.op == ModeSet::Op::Update ? field.mask : ~0u;
+			failures += check(((regs.get(field.seg, field.dword) ^ home.get(field.seg, field.dword)) & mask) == 0,
+			                  "surface: restore %s", field.what);
+		}
+		regs.set(2, 0x0607, ~0u);
+		failures += check(!ModeSet::capturePlane(rollback, PlanRegs::read, &regs), "surface: unreadable pitch");
+		t.pitchPx = mode.hActive - 1;
+		failures += check(!ModeSet::build(t, forward, nullptr), "surface: reject undersized pitch");
+		t.pitchPx = uhd.hActive;
+		t.surface++;
+		failures += check(!ModeSet::build(t, forward, nullptr), "surface: reject misaligned address");
+	}
+	if (!failures)
+		printf("surface: generated QHD and UHD plane switches and stretched-console restoration passed\n");
+	return failures;
 }
 
 static int testModeSet() {
@@ -1257,6 +1329,21 @@ static int testModeSet() {
 		hdmi2.to = t720;
 		failures += check(ModeSet::build(hdmi2, plan2, &why) && (sc = scdcStep(plan2, &at)) && sc->value == 0,
 		                  "modeset: back to 720p on an SCDC sink does not clear TMDS_CONFIG");
+	}
+
+	// The surface's pitch, written with the plane's size when the target has one (the boot pipe: the console's).
+	{
+		PlanRegs before;
+		before.run(plan);
+		ModeSet::Target pitched = t;
+		pitched.pitchPx = 1920;
+		static ModeSet::Plan plan3;
+		PlanRegs rp;
+		const bool built = ModeSet::build(pitched, plan3, &why);
+		rp.run(plan3);
+		failures += check(built && (rp.get(2, 0x0607) & 0xffff) == 1919 && !before.has(2, 0x0607),
+		                  "modeset: surface pitch 0x%x with a 1920-pixel target, written without one %d",
+		                  rp.get(2, 0x0607), before.has(2, 0x0607));
 	}
 
 	// Refusals: interlaced targets, more than 340 MHz without SCDC, more than
@@ -1499,6 +1586,18 @@ struct TrainRig {
 static int testDpTrain() {
 	int failures = 0;
 	const DpTrain::Link hbr2x4 { 4, DpTrain::kHbr2 };
+	{
+		// AW2724DM: the base block says HBR2; the extended receiver advertises HBR3 x4.
+		const uint8_t base[16] {0x12, 0x14, 0xc4, 0x81, 0, 0, 1, 0xc0, 2, 2, 0, 0, 0, 0, 0x81, 0};
+		const uint8_t ext[16] {0x14, 0x1e, 0xc4, 0x81, 0, 0, 1, 0xc0, 2, 2, 0, 0, 0, 0, 0x81, 0};
+		DpTrain::Sink sink {};
+		failures += check(DpTrain::parseCaps(base, sizeof(base), sink) && sink.rev == 0x12 &&
+		                  sink.maxRate == DpTrain::kHbr2 && sink.maxLanes == 4, "dptrain: AW2724DM base block");
+		failures += check(DpTrain::parseCaps(ext, sizeof(ext), sink) && sink.rev == 0x14 &&
+		                  sink.maxRate == DpTrain::kHbr3 && sink.maxLanes == 4 && sink.tps4,
+		                  "dptrain: AW2724DM extended block");
+	}
+
 	size_t events = 0, regWrites = 0;
 	for (const TrainRun &run : kTrainRuns) {
 		TrainRig rig(run.kind, run.swing, run.pre);
@@ -1620,6 +1719,29 @@ static int testDpTrain() {
 		                  DpTrain::bringUp(rig.io(), sink, DpTrain::Link { 3, DpTrain::kHbr }) == DpTrain::Result::BadLink &&
 		                  !DpTrain::parseCaps(zeros, 16, bad) && !DpTrain::parseCaps(rig.dpcd, 3, bad),
 		                  "dptrain: a link beyond the sink, or no sink, was accepted");
+	}
+	// A DP 1.4 sink's DSC decoder (DPCD 0x060..0x06F), decoded as Linux's dc_dsc_parse_dsc_dpcd does: a typical 4K monitor's
+	// (DSC 1.1, 12 KiB rate buffer, 1/2/4 slices, 11-bit line buffer, RGB at 8 and 10 bpc, 340 MPixels/s, slices up to
+	// 5120 wide, 1/16 bpp steps), the DP 2.1a throughput delta, a sink without DSC and the values Linux refuses.
+	{
+		const uint8_t dsc[16] = { 0x01, 0x11, 0x00, 0x0b, 0x0b, 0x02, 0x01, 0x00, 0x00, 0x01, 0x06, 0x11, 0x10, 0x00, 0x00, 0x00 };
+		DpTrain::DscCaps c {};
+		failures += check(DpTrain::parseDscCaps(dsc, c) && c.version == 0x11 && c.rcBufferBytes == 12288 && c.sliceCaps1 == 0x0b &&
+		                  c.lineBufferBits == 11 && c.blockPrediction && c.colorFormats == 1 && c.colorDepths == 6 &&
+		                  c.throughputMode0 == 340 && c.throughputMode1 == 340 && c.maxSliceWidth == 5120 && c.bppIncrementDiv == 16,
+		                  "dsc caps: a typical DP 1.4 DSC sink decoded wrong");
+		uint8_t d2[16];
+		memcpy(d2, dsc, 16);
+		d2[0x2] = 0x03 | (5 << 3);   // 64 KiB blocks, a mode 0 delta of 5 x 2 MPixels/s
+		d2[0xb] = 0xf8;              // mode 0: 700, mode 1: 170
+		d2[0xf] = 0x04;              // whole bits per pixel
+		failures += check(DpTrain::parseDscCaps(d2, c) && c.rcBufferBytes == 12u * 65536 && c.throughputMode0 == 710 &&
+		                  c.throughputMode1 == 170 && c.bppIncrementDiv == 1, "dsc caps: block size, throughput delta or step wrong");
+		uint8_t none[16] {}, badDepth[16], badInc[16];
+		memcpy(badDepth, dsc, 16), badDepth[0x5] = 9;
+		memcpy(badInc, dsc, 16), badInc[0xf] = 5;
+		failures += check(!DpTrain::parseDscCaps(none, c) && !DpTrain::parseDscCaps(badDepth, c) && !DpTrain::parseDscCaps(badInc, c),
+		                  "dsc caps: no decoder, a line buffer depth of 9 or a bpp increment of 5 was accepted");
 	}
 	// The link for a stream: the smallest that carries it, lanes before rate.
 	// The firmware trains this card's 4K monitor at four HBR2 lanes for
@@ -2604,6 +2726,85 @@ static int testN48N() {
 	                  host.finishedSequence == N48N_FENCE_SLOTS + 4 && !c.buffer(fenceBo),
 	                  "n48n: a buffer freed before the work on the queue had finished");
 
+	// The video queue: refused while the backend has none; then a graphics job and a video job behind it, the video one
+	// finished first: a wait for it is still busy until the graphics one is, as submissions retire in order.
+	{
+		Cs gfx = good, vcn = good;
+		gfx.h.flags = vcn.h.flags = 0, gfx.h.fence_handle = vcn.h.fence_handle = 0, gfx.h.fence_offset = vcn.h.fence_offset = 0;
+		vcn.ib[0].flags = 0, vcn.ib[0].ip_type = N48N_HW_IP_VCN_ENC;
+		const bool refused = submit(vcn) == N48N::kUnsupported;
+		host.videoOn = true;
+		n48n_info vi {};
+		size_t viSize = sizeof(vi);
+		uint32_t viN = 0;
+		const bool reported = c.call(N48N_SEL_QUERYINFO, nullptr, 0, nullptr, 0, nullptr, &viN, &vi, &viSize) == N48N::kSuccess &&
+		                      (vi.flags & N48N_INFO_VCN) && vi.reserved[3] == 0x0910c01a && vi.reserved[4] == 5u << 16;
+		host.finishAt = ~0ull;
+		const bool both = submit(gfx) == N48N::kSuccess && host.lastQueue == N48N::kQueueGfx &&
+		                  submit(vcn) == N48N::kSuccess && host.lastQueue == N48N::kQueueVcn;
+		const uint64_t gfxSeq = out[0] - 1, vcnSeq = out[0], waitVcn[3] = { vcnSeq, 0, 0 };
+		host.vcnFinished = static_cast<uint32_t>(vcnSeq);
+		const bool held = call(N48N_SEL_WAITSEQ, waitVcn, 3, nullptr, 0, 3, nullptr, 0) == N48N::kSuccess && out[0] == 1 &&
+		                  out[1] == gfxSeq - 1;
+		host.finishedSequence = static_cast<uint32_t>(gfxSeq);
+		const bool through = call(N48N_SEL_WAITSEQ, waitVcn, 3, nullptr, 0, 3, nullptr, 0) == N48N::kSuccess && out[0] == 0 &&
+		                     out[1] == vcnSeq;
+		host.finishAt = 0;
+		failures += check(refused && reported && both && held && through,
+		                  "n48n: the video queue (refused %d, reported %d, both %d, held %d, through %d)", refused, reported, both,
+		                  held, through);
+	}
+
+	// The JPEG queue: refused while the backend has none; then a command buffer read through the CPU and copied (a pitch write
+	// and a no-op), and the ones refused: what amdgpu_jpeg_dec_parse_cs refuses (a register outside the decoder, a write with a
+	// condition, the atomic range, a reserved bit), the decoder's address-space, IB, fence, ring-status and memory-interface
+	// registers, two command buffers, an odd length, a range that leaves the mapping.
+	{
+		uint32_t *ib = reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(host.bytesOf(c.buffer(1)->memory)) + 0x100);
+		auto put = [&](std::initializer_list<uint32_t> w) { std::copy(w.begin(), w.end(), ib); };
+		Cs jpeg = good;
+		jpeg.h.flags = 0, jpeg.h.fence_handle = 0, jpeg.h.fence_offset = 0;
+		jpeg.ib[0] = { 0, 0, code + 0x100, 16, N48N_HW_IP_VCN_JPEG, 0, 0 };
+		put({ 0x4043, 0xdeadbeef, 0x60000000, 0, 0x33004003, 0x2, 0x60000000, 0 });
+		host.jpegOn = false;
+		const bool refused = submit(jpeg) == N48N::kUnsupported;
+		host.jpegOn = true;
+		n48n_info ji {};
+		size_t jiSize = sizeof(ji);
+		uint32_t jiN = 0;
+		const bool reported = c.call(N48N_SEL_QUERYINFO, nullptr, 0, nullptr, 0, nullptr, &jiN, &ji, &jiSize) == N48N::kSuccess &&
+		                      (ji.flags & N48N_INFO_JPEG);
+		jpeg.ib[0].ib_bytes = 32;
+		bool copied = submit(jpeg) == N48N::kSuccess && host.lastQueue == N48N::kQueueJpeg && host.lastIbs[0].dwords == 256 &&
+		              host.lastWords[1] == 0xdeadbeef && host.lastWords[254] == 0x60000000;
+		// The copy that runs (jpegLengthenWaits): the wait timer at its longest, the one wait repeated to fill 256 dwords.
+		put({ 0x408e, 0x01400200, 0x4043, 0xdeadbeef, 0x33004003, 0x2, 0x60000000, 0 });
+		copied &= submit(jpeg) == N48N::kSuccess && host.lastIbs[0].dwords == 256 && host.lastWords[1] == 0x00ffffff &&
+		          host.lastWords[3] == 0xdeadbeef && host.lastWords[254] == 0x60000000;
+		for (uint32_t k = 0; k < 125; k++)
+			copied &= host.lastWords[4 + 2 * k] == 0x33004003 && host.lastWords[5 + 2 * k] == 0x2;
+		bool checks = true;
+		for (uint32_t bad : { 0x1bfffu, 0x01004043u, 0x00004120u, 0x00044043u, 0x30004043u, 0x00003fffu, 0x000041c3u, 0x000040a6u, 0x000040a4u,
+		                      0x000040abu, 0x000040b6u, 0x00004089u, 0x0000410eu,
+		                      0x0000404du, 0x0000404eu, 0x0000404fu, 0x000040b8u }) {
+			put({ 0x4043, 1, bad, 0 });
+			jpeg.ib[0].ib_bytes = 16;
+			checks &= submit(jpeg) == N48N::kBadArgument;
+		}
+		put({ 0x4043, 1, 0x60000000, 0 });
+		Cs two = jpeg;
+		two.h.num_ibs = 2, two.ib[1] = jpeg.ib[0];
+		Cs odd = jpeg, beyond = jpeg, flagged = jpeg;
+		odd.ib[0].ib_bytes = 12;
+		beyond.ib[0].va_start = code + 0xff8;   // (into the next mapping: one mapping only)
+		flagged.ib[0].flags = N48N_IB_FLAG_PREAMBLE;
+		checks &= submit(two) == N48N::kBadArgument && submit(odd) == N48N::kBadArgument && submit(beyond) == N48N::kBadArgument &&
+		          submit(flagged) == N48N::kBadArgument && submit(jpeg) == N48N::kSuccess;
+		host.jpegOn = false;
+		failures += check(refused && reported && copied && checks, "n48n: the JPEG queue (refused %d, reported %d, copied %d, checks %d)",
+		                  refused, reported, copied, checks);
+	}
+
 	// The display. Handle 3 is 168 MiB of VRAM past the BAR: room for three pictures of 2560x1440.
 	const uint64_t picture = 2560ull * 1440 * 4, zero1[1] = { 0 }, one1[1] = { 1 };
 	n48n_scan_query sq {};
@@ -2677,17 +2878,22 @@ static int testN48N() {
 	                  call(N48N_SEL_SCAN_ACQUIRE, zero1, 1, nullptr, 0, 2, nullptr, 0) == N48N::kSuccess && show(3, 0) == N48N::kSuccess &&
 	                  present(0) == N48N::kSuccess && host.displayTaken, "n48n: release, and the display taken again for the close");
 
-	// Work that never finishes: ten seconds without progress and it is lost, for good.
+	// Work that never finishes: ten seconds without progress and it is lost, for good; the backend is told which queue
+	// (a JPEG job here: until 2026-11-29 every loss was reported as the graphics queue's).
 	Cs plainCs = good;
 	plainCs.h.flags = plainCs.h.fence_handle = plainCs.h.fence_offset = 0;
+	plainCs.ib[0] = { 0, 0, code + 0x100, 16, N48N_HW_IP_VCN_JPEG, 0, 0 };
+	host.jpegOn = host.jpegHold = true;
 	host.finishAt = ~0ull;
 	const uint64_t two[3] = { N48N_SEQ_LAST, ~0ull, 0 };
 	uint32_t waits = 0, r = submit(plainCs);
 	const uint64_t lostFrom = host.clockNs;
 	while (r == N48N::kSuccess && waits++ < 10)
 		r = call(N48N_SEL_WAITSEQ, two, 3, nullptr, 0, 3, nullptr, 0);
-	failures += check(r == N48N::kTimeout && waits == 5 && host.clockNs - lostFrom == N48N::kLostAfterNs && host.lostCalls == 1,
-	                  "n48n: lost work noticed after %llu ms, in wait %u", (unsigned long long)((host.clockNs - lostFrom) / 1000000), waits);
+	failures += check(r == N48N::kTimeout && waits == 5 && host.clockNs - lostFrom == N48N::kLostAfterNs && host.lostCalls == 1 &&
+	                  host.lostQueue == N48N::kQueueJpeg,
+	                  "n48n: lost work noticed after %llu ms, in wait %u, on queue %u", (unsigned long long)((host.clockNs - lostFrom) / 1000000),
+	                  waits, host.lostQueue);
 	const uint64_t free1b[1] = { 1 };
 	failures += check(submit(plainCs) == N48N::kAborted && call(N48N_SEL_WAITSEQ, two, 3, nullptr, 0, 3, nullptr, 0) == N48N::kAborted &&
 	                  call(N48N_SEL_QUERYINFO, nullptr, 0, nullptr, 0, 0, &info, sizeof(info)) == N48N::kSuccess &&
@@ -2779,6 +2985,39 @@ static int testPipe2() {
 	}
 	failures += testPipe2Move(3, 4);
 	failures += testPipe2Move(4, 3);
+
+	// An RGB table above 720 MHz (the DSC 4K144 one) keeps Linux's two pixels a cycle in the DIG FIFO: only a 4:2:0
+	// table's pipe is set to the encoding it runs (card, 2026-11-26: forced to one, the FIFO overflowed).
+	{
+		Pipe2::useDsc(1);
+		Pipe2::Target t {};
+		t.alone = true;
+		t.encoderObjId = encoderObjOf(Pipe2::config());
+		t.surface = 0x8002100000ull;
+		t.depth = Pipe2::Depth::Plane;
+		t.linkRate = DpTrain::kHbr3;
+		t.part = Pipe2::Part::Light;
+		static Pipe2::Plan dsc;
+		const char *why = "";
+		uint32_t ppc = ~0u;
+		const bool built = Pipe2::build(t, dsc, &why);
+		for (size_t i = 0; built && i < dsc.count; i++)
+			if (dsc.steps[i].dword == 0x209b && (dsc.steps[i].mask & 0x300))
+				ppc = dsc.steps[i].value & 0x300;
+		failures += check(built && ppc == 0x100, "pipe2: the DSC 4K144 plan's DIG FIFO pixels a cycle 0x%x (%s)", ppc, why);
+		// The way out of the stream (relightBootPipe): the 10 bpc table's sleep part builds at its own timing and
+		// turns the DSC engine off (DSC_TOP0_DSC_TOP_CONTROL), so the 3840x2160 table can light the pipe after it.
+		Pipe2::useDsc(4);
+		t.part = Pipe2::Part::Sleep;
+		t.now = Pipe2::dscTiming();
+		bool off = false;
+		const bool down = Pipe2::build(t, dsc, &why);
+		for (size_t i = 0; down && i < dsc.count; i++)
+			off = off || (dsc.steps[i].seg == 2 && dsc.steps[i].dword == 0x3000 && (dsc.steps[i].mask & 1) &&
+			              !(dsc.steps[i].value & 1));
+		failures += check(down && off && Edid::sameTiming(Pipe2::config().timing, Pipe2::dscTiming()),
+		                  "pipe2: the DSC table's sleep part turns DSC off (%s)", why);
+	}
 	Pipe2::use(first);
 	return failures;
 }
@@ -2790,6 +3029,12 @@ struct FakeBackend {
 	int32_t  switchRet = Ndrv::kSuccess;
 	int      powerCalls = 0;
 	bool     powerOn = true;
+	int      refreshCalls = 0;
+	uint32_t refreshExt = 0;
+	Modes::Mode lastRefresh {};
+	int      hdrCalls = 0;
+	bool     hdrOn = false;
+	Modes::Mode lastSwitch {};
 
 	static bool surfaceFor(void *ctx, const Modes::Mode &m, bool, Ndrv::Surface &out) {
 		auto *b = static_cast<FakeBackend *>(ctx);
@@ -2798,9 +3043,10 @@ struct FakeBackend {
 		out = { b->base, b->pitch, m.t.hActive, m.t.vActive };
 		return true;
 	}
-	static int32_t switchTo(void *ctx, const Modes::Mode &, bool) {
+	static int32_t switchTo(void *ctx, const Modes::Mode &m, bool) {
 		auto *b = static_cast<FakeBackend *>(ctx);
 		b->switches++;
+		b->lastSwitch = m;
 		return b->switchRet;
 	}
 	static void setPower(void *ctx, bool on) {
@@ -2808,10 +3054,297 @@ struct FakeBackend {
 		b->powerCalls++;
 		b->powerOn = on;
 	}
+	static int32_t setRefresh(void *ctx, const Modes::Mode &m, uint32_t ext) {
+		auto *b = static_cast<FakeBackend *>(ctx);
+		b->refreshCalls++;
+		b->refreshExt = ext;
+		b->lastRefresh = m;
+		return Ndrv::kSuccess;
+	}
+	static int32_t setHdr(void *ctx, bool on) {
+		auto *b = static_cast<FakeBackend *>(ctx);
+		b->hdrCalls++;
+		b->hdrOn = on;
+		return Ndrv::kSuccess;
+	}
 	Ndrv::Backend backend() {
-		return { this, surfaceFor, switchTo, setPower };
+		Ndrv::Backend be { this, surfaceFor, switchTo, setPower };
+		be.setRefresh = setRefresh;
+		be.setHdr = setHdr;
+		return be;
 	}
 };
+
+// "Looks like" frames: sizes, the base they scale to, where they are listed, and that a switch to one is told apart from a real mode.
+static int testScaledModes() {
+	int failures = 0;
+	const auto mode = [](uint32_t id, uint16_t w, uint16_t h, uint32_t milliHz) {
+		Modes::Mode m {};
+		m.id = id;
+		m.t.hActive = w;
+		m.t.hBlank = 160;
+		m.t.vActive = h;
+		m.t.vBlank = 62;
+		m.t.pixelClockKHz = static_cast<uint32_t>(static_cast<uint64_t>(w + 160u) * (h + 62u) * milliHz / 1000000);
+		m.refreshMilliHz = milliHz;
+		m.source = Modes::SourceDtd;
+		return m;
+	};
+	const Modes::Mode table[] = { mode(1, 3840, 2160, 30000), mode(2, 3840, 2160, 60000), mode(3, 1920, 1080, 60000) };
+	const Modes::Mode small[] = { mode(1, 2560, 1440, 60000), mode(2, 1920, 1080, 60000) };
+	const Modes::Mode *base = Modes::scaleBase(table, 3);
+	failures += check(base == &table[1], "scaled: the base is not 3840x2160 nearest 60 Hz");
+	failures += check(!Modes::scaleBase(small, 2), "scaled: a head below 3840 wide has a base");
+	Modes::Mode s[Modes::MaxScaled];
+	const size_t n = Modes::buildScaled(table, 3, s, Modes::MaxScaled);
+	static constexpr uint16_t kSizes[][2] = { {4096, 2304}, {4608, 2592}, {5120, 2880}, {6016, 3384}, {6400, 3600}, {6720, 3780} };
+	failures += check(n == 6, "scaled: %zu frames", n);
+	for (size_t i = 0; i < n && i < 6; i++) {
+		failures += check(s[i].t.hActive == kSizes[i][0] && s[i].t.vActive == kSizes[i][1] && s[i].source == Modes::SourceScaled &&
+		                  !s[i].native && s[i].id == Modes::ScaledIdBase + i, "scaled: frame %zu is %ux%u", i, s[i].t.hActive, s[i].t.vActive);
+		const uint32_t hz = Modes::refresh1616(s[i].t) >> 16;
+		failures += check(hz >= 59 && hz <= 60, "scaled: frame %zu refreshes at %u Hz", i, hz);
+	}
+
+	{   // with `fast`: the sizes again on the base size's top-refresh mode, IDs going on
+		const Modes::Mode two[] = { mode(1, 3840, 2160, 60000), mode(2, 3840, 2160, 144000), mode(3, 1920, 1080, 60000) };
+		Modes::Mode f[Modes::MaxScaledAll];
+		const size_t fn = Modes::buildScaled(two, 3, f, Modes::MaxScaledAll, true);
+		const bool sets = fn == 2 * Modes::MaxScaled && f[0].refreshMilliHz == 60000 && f[Modes::MaxScaled].refreshMilliHz == 144000 &&
+		                  f[Modes::MaxScaled + 2].t.hActive == 5120 && f[fn - 1].id == Modes::ScaledIdBase + fn - 1 &&
+		                  (Modes::refresh1616(f[fn - 1].t) >> 16) >= 143;
+		failures += check(sets && Modes::buildScaled(two, 3, f, Modes::MaxScaledAll) == Modes::MaxScaled,
+		                  "scaled: with the 144 Hz base: %zu frames, the last %u Hz", fn, Modes::refresh1616(f[fn - 1].t) >> 16);
+	}
+
+	FakeBackend fb;
+	fb.w = 6720, fb.h = 3780, fb.pitch = 6720 * 4;
+	Ndrv::Translator tr;
+	tr.init(table, 3, 2, nullptr, 0, fb.backend());
+	tr.setScaled(s, n);
+	int32_t ret = 0;
+	Ndrv::VDResolutionInfoRec res {};
+	res.csPreviousDisplayModeID = Ndrv::kDisplayModeIDFindFirst;
+	size_t walked = 0;
+	uint32_t lastW = 0;
+	while (tr.status(Ndrv::cscGetNextResolution, &res, ret) && ret == Ndrv::kSuccess && res.csDisplayModeID > 0 && walked < 12) {
+		lastW = res.csHorizontalPixels;
+		walked++;
+		res.csPreviousDisplayModeID = res.csDisplayModeID;
+	}
+	failures += check(walked == 9 && lastW == 6720, "scaled: %zu modes listed, the last %u wide", walked, lastW);
+	failures += check(tr.modeCount() == 3, "scaled: they count as the head's own modes");
+	uint32_t w = 0, h = 0;
+	failures += check(!tr.scaledFrame(w, h), "scaled: the boot mode reads as scaled");
+	Ndrv::VDSwitchInfoRec sw {};
+	sw.csData = tr.idFor(s[2]);
+	sw.csMode = Ndrv::kDepthMode1;
+	failures += check(tr.control(Ndrv::cscSwitchMode, &sw, ret) && ret == Ndrv::kSuccess && fb.switches == 1, "scaled: the switch to 5120x2880");
+	failures += check(tr.scaledFrame(w, h) && w == 5120 && h == 2880, "scaled: the frame is %ux%u", w, h);
+	sw = {};
+	sw.csData = tr.idFor(table[2]);
+	sw.csMode = Ndrv::kDepthMode1;
+	failures += check(tr.control(Ndrv::cscSwitchMode, &sw, ret) && ret == Ndrv::kSuccess && !tr.scaledFrame(w, h), "scaled: back to a real mode");
+	{   // HDR (docs/hdr-plan.md): a twin below the base runs as a frame of its size on the base mode; the base's own twin as itself
+		Ndrv::Translator ht;
+		ht.init(table, 3, 2, nullptr, 0, fb.backend());
+		ht.hdr = true;
+		Ndrv::VDSwitchInfoRec hs {};
+		hs.csMode = Ndrv::kDepthMode1;
+		hs.csData = ht.idFor(table[2]);
+		const bool real = ht.control(Ndrv::cscSwitchMode, &hs, ret) && ret == Ndrv::kSuccess &&
+		                  fb.lastSwitch.source != Modes::SourceScaled && !ht.scaledFrame(w, h);
+		const int before = fb.switches;
+		hs.csData = ht.idFor(table[2]) | Ndrv::Translator::kHdrIdBit;
+		const bool twin = ht.control(Ndrv::cscSwitchMode, &hs, ret) && ret == Ndrv::kSuccess && fb.switches == before + 1 &&
+		                  fb.lastSwitch.source == Modes::SourceScaled && fb.lastSwitch.t.hActive == 1920 &&
+		                  ht.scaledFrame(w, h) && w == 1920 && h == 1080;
+		Ndrv::VDDetailedTimingRec dt {};
+		dt.csDisplayModeID = hs.csData;
+		const bool listed = ht.status(Ndrv::cscGetDetailedTiming, &dt, ret) && ret == Ndrv::kSuccess &&
+		                    dt.csHorizontalActive == 1920 && dt.csPixelClock == table[2].t.pixelClockKHz * 1000ull;
+		hs.csData = ht.idFor(table[1]) | Ndrv::Translator::kHdrIdBit;
+		const bool native = ht.control(Ndrv::cscSwitchMode, &hs, ret) && ret == Ndrv::kSuccess &&
+		                    fb.lastSwitch.source != Modes::SourceScaled && fb.lastSwitch.t.hActive == 3840 && !ht.scaledFrame(w, h);
+		failures += check(real && twin && listed && native, "scaled: HDR twins: real %d, twin %d, listed %d, native %d", real, twin,
+		                  listed, native);
+		// a "looks like" frame's HDR twin: listed, described as HDR10, switched to as the frame
+		ht.setScaled(s, n);
+		const int32_t looks = ht.idFor(s[2]) | Ndrv::Translator::kHdrIdBit;
+		Ndrv::VDResolutionInfoRec lr {};
+		lr.csPreviousDisplayModeID = Ndrv::kDisplayModeIDFindFirst;
+		bool seen = false;
+		for (int k = 0; k < 40 && ht.status(Ndrv::cscGetNextResolution, &lr, ret) && ret == Ndrv::kSuccess && lr.csDisplayModeID > 0; k++) {
+			seen = seen || lr.csDisplayModeID == looks;
+			lr.csPreviousDisplayModeID = lr.csDisplayModeID;
+		}
+		Ndrv::VDDetailedTimingRec lt {};
+		lt.csDisplayModeID = looks;
+		const bool described = ht.status(Ndrv::cscGetDetailedTiming, &lt, ret) && ret == Ndrv::kSuccess && lt.csHorizontalActive == 5120 &&
+		                       lt.csDynamicRange == Ndrv::kRangeDynamicHDR10;
+		hs.csData = looks;
+		const bool ran = ht.control(Ndrv::cscSwitchMode, &hs, ret) && ret == Ndrv::kSuccess && ht.scaledFrame(w, h) && w == 5120 &&
+		                 h == 2880 && fb.hdrOn;
+		failures += check(seen && described && ran, "scaled: a looks-like frame's HDR twin: listed %d, described %d, runs %d", seen,
+		                  described, ran);
+	}
+	{   // HDR twins below the base run on the base of their refresh, and the refresh is set on the timing that runs (the base's)
+		const Modes::Mode vt[] = { mode(1, 3840, 2160, 60000), mode(2, 3840, 2160, 144000), mode(3, 2560, 1440, 144000),
+		                           mode(4, 2560, 1440, 60000) };
+		FakeBackend vb;
+		vb.w = 3840, vb.h = 2160, vb.pitch = 3840 * 4;
+		Ndrv::Translator vr;
+		vr.init(vt, 4, 1, nullptr, 0, vb.backend());
+		vr.hdr = true;
+		vr.adaptiveSync = true;
+		Ndrv::VDDetailedTimingRec slot {};
+		slot.csTimingSize = sizeof(slot);
+		slot.csDisplayModeID = 0x40000000;   // the first slot (Translator::kSlotIdBase)
+		slot.csDisplayModeState = 0;         // kDMSModeReady
+		slot.csDisplayModeAlias = 0x80001000;
+		slot.csPixelClock = vt[2].t.pixelClockKHz * 1000ull;
+		slot.csHorizontalActive = 2560, slot.csHorizontalBlanking = 160;
+		slot.csVerticalActive = 1440, slot.csVerticalBlanking = 62;
+		slot.csReserved2 = (1440 + 62) * 2;   // down to 48 Hz
+		const bool installed = vr.control(Ndrv::cscSetDetailedTiming, &slot, ret) && ret == Ndrv::kSuccess;
+		Ndrv::VDSwitchInfoRec vs {};
+		vs.csMode = Ndrv::kDepthMode1;
+		vs.csData = static_cast<int32_t>(0x80001000);
+		const bool variable = vr.control(Ndrv::cscSwitchMode, &vs, ret) && ret == Ndrv::kSuccess && vb.refreshExt == slot.csReserved2 &&
+		                      vb.lastRefresh.t.vActive == 1440;
+		vs.csData = vr.idFor(vt[2]) | Ndrv::Translator::kHdrIdBit;
+		const uint32_t vRun = 2160 + 62;
+		const bool twin = vr.control(Ndrv::cscSwitchMode, &vs, ret) && ret == Ndrv::kSuccess && vb.lastSwitch.refreshMilliHz == 144000 &&
+		                  vb.lastRefresh.t.vActive == 2160 && vb.lastRefresh.refreshMilliHz == 144000 && vb.refreshExt == 0;
+		const uint32_t carried = vb.refreshExt;
+		vs.csData = vr.idFor(vt[2]);   // HDR off: the fixed mode, still fixed
+		const bool fixed = vr.control(Ndrv::cscSwitchMode, &vs, ret) && ret == Ndrv::kSuccess && vb.refreshExt == 0;
+		vs.csData = vr.idFor(vt[2]) | Ndrv::Translator::kHdrIdBit;   // and from the fixed mode the twin stays fixed
+		const int calls = vb.refreshCalls;
+		const bool twinFixed = vr.control(Ndrv::cscSwitchMode, &vs, ret) && ret == Ndrv::kSuccess && vb.refreshCalls == calls;
+		vs.csData = vr.idFor(vt[3]) | Ndrv::Translator::kHdrIdBit;   // the 60 Hz twin on the 60 Hz base
+		const bool sixty = vr.control(Ndrv::cscSwitchMode, &vs, ret) && ret == Ndrv::kSuccess && vb.lastSwitch.refreshMilliHz == 60000;
+		failures += check(installed && variable && twin && fixed && twinFixed && sixty,
+		                  "hdr base: installed %d, variable %d, twin on the 4K144 base and fixed %d (ext %u, %u lines), back to the mode %d, twin from fixed %d, 60 Hz base %d",
+		                  installed, variable, twin, carried, vRun, fixed, twinFixed, sixty);
+	}
+	{   // driver-made variable modes (rdna4-vrrmodes=1): a copy of the top-refresh mode with the extension to the EDID's lowest
+		// refresh (the Lenovo fixture: 48-144 Hz), with HDR its twin too; switching runs it variable, the plain mode fixed
+		uint8_t ed[128];
+		const bool edOk = hexToBytes(kLenovoEdidHex, ed, sizeof(ed));
+		const Modes::Mode lt[] = { mode(1, 1920, 1080, 144000), mode(2, 1920, 1080, 60000) };
+		FakeBackend lb;
+		Ndrv::Translator lr;
+		lr.init(lt, 2, 1, ed, sizeof(ed), lb.backend());
+		lr.adaptiveSync = true;
+		lr.vrrModes = true;
+		const int32_t vid = lr.idFor(lt[0]) | Ndrv::Translator::kVrrIdBit;
+		Ndrv::VDResolutionInfoRec rr {};
+		rr.csPreviousDisplayModeID = Ndrv::kDisplayModeIDFindFirst;
+		size_t listed = 0;
+		bool sawVrr = false;
+		while (lr.status(Ndrv::cscGetNextResolution, &rr, ret) && ret == Ndrv::kSuccess && rr.csDisplayModeID > 0 && listed < 10) {
+			sawVrr = sawVrr || rr.csDisplayModeID == vid;
+			listed++;
+			rr.csPreviousDisplayModeID = rr.csDisplayModeID;
+		}
+		Ndrv::VDDetailedTimingRec dt {};
+		dt.csDisplayModeID = vid;
+		const uint32_t vTot = 1080 + 62, want = vTot * 3 - vTot;   // 144 -> 48 Hz: three times the lines
+		const bool timing = lr.status(Ndrv::cscGetDetailedTiming, &dt, ret) && ret == Ndrv::kSuccess && dt.csReserved2 + 2 >= want &&
+		                    dt.csReserved2 <= want + 2;
+		Ndrv::VDSwitchInfoRec ls {};
+		ls.csMode = Ndrv::kDepthMode1;
+		ls.csData = vid;
+		const bool on = lr.control(Ndrv::cscSwitchMode, &ls, ret) && ret == Ndrv::kSuccess && lb.refreshExt == dt.csReserved2;
+		ls.csData = lr.idFor(lt[0]);
+		const bool off = lr.control(Ndrv::cscSwitchMode, &ls, ret) && ret == Ndrv::kSuccess && lb.refreshExt == 0;
+		lr.hdr = true;
+		ls.csData = vid | Ndrv::Translator::kHdrIdBit;
+		const bool hdrVrr = lr.control(Ndrv::cscSwitchMode, &ls, ret) && ret == Ndrv::kSuccess && lb.refreshExt == dt.csReserved2 &&
+		                    lb.hdrOn;
+		failures += check(edOk && listed == 3 && sawVrr && timing && on && off && hdrVrr,
+		                  "vrrmodes: listed %zu (copy %d), extension %u (want %u), on %d, off %d, HDR twin variable %d", listed, sawVrr,
+		                  dt.csReserved2, want, on, off, hdrVrr);
+	}
+	tr.init(table, 3, 2, nullptr, 0, fb.backend());
+	sw = {};
+	sw.csData = Ndrv::kBootModeId + static_cast<int32_t>(s[2].id);
+	sw.csMode = Ndrv::kDepthMode1;
+	failures += check(tr.control(Ndrv::cscSwitchMode, &sw, ret) && ret == Ndrv::kBadArgument, "scaled: init left the frames offered");
+	return failures;
+}
+
+// Audio (docs/audio-plan.md): the endpoint's sink description encoded from a monitor's EDID (Audio::sinkFromEdid,
+// Audio::sinkValue) as Linux writes it. The Samsung's must give DIG0's table values (made with its audio); the Lenovo's
+// what Linux wrote for it (pipegen audio, PIPEGEN_AUDIO="ae30 65fe 097f07 01 LEN G25-10", on DIG1).
+static int testAudio() {
+	int failures = 0;
+	uint8_t lenovo[256] {}, samsung[256] {};
+	if (!hexToBytes(kLenovoEdidHex, lenovo, 128))
+		return check(false, "audio: Lenovo fixture");
+	const auto cta = [](uint8_t *b, const uint8_t (&sad)[3]) {
+		const uint8_t blocks[] = { 0x23, sad[0], sad[1], sad[2], 0x83, 0x01, 0x00, 0x00 };   // audio, speaker allocation
+		b[0] = 0x02, b[1] = 0x03, b[2] = 4 + sizeof(blocks);
+		memcpy(b + 4, blocks, sizeof(blocks));
+	};
+	cta(lenovo + 128, { 0x09, 0x7f, 0x07 });
+	memcpy(samsung, lenovo, 128);
+	const uint8_t ids[4] = { 0x4c, 0x2d, 0x6f, 0xe0 };
+	memcpy(samsung + 8, ids, 4);
+	for (size_t d = 54; d + 18 <= 126; d += 18)
+		if (samsung[d + 3] == 0xfc)
+			memcpy(samsung + d + 5, "Odyssey G70D\n", 13);
+	cta(samsung + 128, { 0x09, 0x07, 0x07 });
+
+	for (int d = 0; d < 4; d++) {   // DCCG_AUDIO_DTO1_MODULE (DMU segment 1, 0xaf): DPREFCLK, never 0 (a stopped DTO: no sound)
+		uint32_t module = 0;
+		for (size_t i = 0; i < Audio::kDigCount[d]; i++)
+			if (Audio::kDigSteps[d][i].seg == 1 && Audio::kDigSteps[d][i].reg == 0xaf)
+				module = Audio::kDigSteps[d][i].value;
+		failures += check(module == 7200000, "audio: DIG%d DP audio DTO module %u (720 MHz DPREFCLK)", d, module);
+	}
+
+	Audio::Sink s {};
+	failures += check(Audio::sinkFromEdid(samsung, sizeof(samsung), s) && s.sadCount == 1 && !strcmp(s.name, "Odyssey G70D") &&
+	                  s.manufacturer == 0x2d4c && s.speakers == 1, "audio: Samsung sink %s, %u SADs", s.name, s.sadCount);
+	uint32_t index = 0, checked = 0, wrong = 0;
+	for (size_t i = 0; i < Audio::kDigCount[0]; i++) {
+		const Audio::Step &st = Audio::kDigSteps[0][i];
+		uint32_t v = 0;
+		if (st.seg == 2 && st.reg == Audio::kEndpointIndex[0])
+			index = st.value;
+		else if (st.seg == 2 && st.reg == Audio::kEndpointIndex[0] + 1 && Audio::sinkValue(index, s, v)) {
+			checked++;
+			if ((v & st.mask) != st.value) {
+				wrong++;
+				fprintf(stderr, "  audio: Samsung 0x%02x: 0x%08x, Linux 0x%08x\n", index, v & st.mask, st.value);
+			}
+		}
+	}
+	failures += check(checked == 21 && !wrong, "audio: Samsung, %u sink registers, %u not Linux's", checked, wrong);
+
+	static const struct { uint32_t index, mask, value; } kLenovo[] = {
+		{ 0x25, 0x0307007f, 0x00020001 }, { 0x27, 0x00000040, 0x00000000 }, { 0x28, 0xffffffff, 0x7f077f01 },
+		{ 0x29, 0xffffffff, 0 }, { 0x2a, 0xffffffff, 0 }, { 0x2b, 0xffffffff, 0 }, { 0x2c, 0xffffffff, 0 },
+		{ 0x2d, 0xffffffff, 0 }, { 0x2e, 0xffffffff, 0 }, { 0x2f, 0xffffffff, 0 }, { 0x31, 0xffffffff, 0 },
+		{ 0x32, 0xffffffff, 0 }, { 0x33, 0xffffffff, 0 }, { 0x35, 0xffffffff, 0 }, { 0x3a, 0xffffffff, 0x65feae30 },
+		{ 0x3b, 0xffffffff, 0x0000000b }, { 0x3e, 0xffffffff, 0x204e454c }, { 0x3f, 0xffffffff, 0x2d353247 },
+		{ 0x40, 0xffffffff, 0x00003031 }, { 0x41, 0xffffffff, 0 }, { 0x42, 0xffffffff, 0 },
+	};
+	failures += check(Audio::sinkFromEdid(lenovo, sizeof(lenovo), s) && !strcmp(s.name, "LEN G25-10"), "audio: Lenovo sink %s", s.name);
+	wrong = 0;
+	for (const auto &e : kLenovo) {
+		uint32_t v = 0;
+		if (!Audio::sinkValue(e.index, s, v) || (v & e.mask) != e.value) {
+			wrong++;
+			fprintf(stderr, "  audio: Lenovo 0x%02x: 0x%08x, Linux 0x%08x\n", e.index, v & e.mask, e.value);
+		}
+	}
+	failures += check(!wrong, "audio: Lenovo, %u of 21 sink registers not Linux's", wrong);
+	failures += check(Audio::kEndpointIndex[1] == 0x038c && Audio::kDigCount[1] && Audio::kInitCount, "audio: tables");
+	return failures;
+}
 
 static int testNdrv() {
 	int failures = 0;
@@ -2891,6 +3424,75 @@ static int testNdrv() {
 	res.csPreviousDisplayModeID = 99;
 	failures += check(tr.status(Ndrv::cscGetNextResolution, &res, ret) && ret == Ndrv::kBadArgument,
 	                  "ndrv: unknown previous mode not refused");
+
+	// HDR (docs/hdr-plan.md): every table mode once more as an HDR10 twin, after the modes; the twins' timings say
+	// 10 bpc, BT.2020, HDR10, the modes' 8 bpc, sRGB, SDR; a twin switches like its mode and is never the default.
+	{
+		Ndrv::Translator ht;
+		ht.init(table, n, bootId, lenovo, sizeof(lenovo), fb.backend());
+		ht.hdr = true;
+		Ndrv::VDResolutionInfoRec hr {};
+		hr.csPreviousDisplayModeID = Ndrv::kDisplayModeIDFindFirst;
+		size_t seen = 0;
+		bool twinsOk = true;
+		while (ht.status(Ndrv::cscGetNextResolution, &hr, ret) && ret == Ndrv::kSuccess && hr.csDisplayModeID > 0 &&
+		       seen <= 2 * n) {
+			const bool twin = seen >= n;
+			const Modes::Mode &m = table[twin ? seen - n : seen];
+			Ndrv::VDDetailedTimingRec dt {};
+			dt.csDisplayModeID = hr.csDisplayModeID;
+			twinsOk &= hr.csDisplayModeID == (twin ? ht.idFor(m) | Ndrv::Translator::kHdrIdBit : ht.idFor(m)) &&
+			           hr.csHorizontalPixels == m.t.hActive &&
+			           ht.status(Ndrv::cscGetDetailedTiming, &dt, ret) && ret == Ndrv::kSuccess &&
+			           dt.csHorizontalActive == m.t.hActive && dt.csPixelEncoding == 0x01 &&
+			           dt.csBitsPerColorComponent == (twin ? 0x04 : 0x02) &&
+			           dt.csColorimetry == (twin ? 0x100 : 0x02) && dt.csDynamicRange == (twin ? 0x02 : 0x01);
+			hr.csPreviousDisplayModeID = hr.csDisplayModeID;
+			seen++;
+		}
+		failures += check(seen == 2 * n && twinsOk && hr.csDisplayModeID == Ndrv::kDisplayModeIDNoMore,
+		                  "ndrv: HDR walk %zu/%zu entries, twins %d, end 0x%x", seen, 2 * n, twinsOk, hr.csDisplayModeID);
+		const int32_t bootTwin = Ndrv::kBootModeId | Ndrv::Translator::kHdrIdBit;
+		Ndrv::VDTimingInfoRec ti {};
+		ti.csTimingMode = bootTwin;
+		Ndrv::VDSwitchInfoRec sw {};
+		sw.csData = bootTwin;
+		sw.csMode = Ndrv::kDepthMode1;
+		const int hdrBefore = fb.hdrCalls;
+		failures += check(ht.status(Ndrv::cscGetModeTiming, &ti, ret) && ret == Ndrv::kSuccess &&
+		                  !(ti.csTimingFlags & Ndrv::kDisplayModeDefaultFlag) &&
+		                  ht.control(Ndrv::cscSwitchMode, &sw, ret) && ret == Ndrv::kSuccess &&
+		                  ht.currentModeId() == bootTwin && fb.hdrOn && fb.hdrCalls == hdrBefore + 1,
+		                  "ndrv: HDR twin of the boot mode: flags 0x%x, switch 0x%x, hdr %d", ti.csTimingFlags, ret, fb.hdrOn);
+		sw.csData = Ndrv::kBootModeId;
+		failures += check(ht.control(Ndrv::cscSwitchMode, &sw, ret) && ret == Ndrv::kSuccess && !fb.hdrOn &&
+		                  fb.hdrCalls == hdrBefore + 2, "ndrv: back from the HDR twin: hdr %d", fb.hdrOn);
+		uint32_t sdp[9];
+		Hdr::staticMetadataSdp(sdp);
+		failures += check(sdp[0] == 0x4c1d8700 && sdp[1] == 0x00021a01 && !sdp[2] && !sdp[8],
+		                  "hdr: static metadata SDP 0x%08x 0x%08x", sdp[0], sdp[1]);
+		Hdr::vscBt2020Sdp(sdp);   // Linux's rev 5 header; DB16 0x06 (RGB, BT.2020 RGB), DB17 0x01 (8 bpc, full range)
+		failures += check(sdp[0] == 0x13050700 && sdp[5] == 0x00000106 && !sdp[1] && !sdp[4] && !sdp[6],
+		                  "hdr: VSC SDP 0x%08x 0x%08x", sdp[0], sdp[5]);
+		// Edid::takesPq: a CTA block with an HDR Static Metadata block whose EOTFs include PQ (the Samsung's bytes).
+		uint8_t pq[256] {};
+		memcpy(pq, lenovo, 128);
+		const uint8_t cta[] = { 0x02, 0x03, 0x0a, 0x00, 0xe5, 0x06, 0x05, 0x01, 0x60, 0x5b };
+		memcpy(pq + 128, cta, sizeof(cta));
+		auto fixSum = [&pq] {
+			uint8_t sum = 0;
+			for (size_t i = 128; i < 255; i++)
+				sum = static_cast<uint8_t>(sum + pq[i]);
+			pq[255] = static_cast<uint8_t>(0x100 - sum);
+		};
+		fixSum();
+		const bool withPq = Edid::takesPq(pq, sizeof(pq));
+		const bool sdrOnly = Edid::takesPq(lenovo, sizeof(lenovo));
+		pq[134] = 0x01;   // traditional SDR only
+		fixSum();
+		failures += check(withPq && !sdrOnly && !Edid::takesPq(pq, sizeof(pq)), "edid: takesPq %d, Lenovo %d", withPq,
+		                  sdrOnly);
+	}
 
 	// Pick a non-boot mode for the per-mode checks.
 	const Modes::Mode *other = nullptr;
@@ -3002,6 +3604,47 @@ static int testNdrv() {
 	                  memcmp(ddcRec.ddcBlockData, plain, 128) == 0,
 	                  "ndrv: complete EDID not served unchanged");
 
+	// The boot ID refers to the console even when the firmware stretches it onto QHD.
+	Edid::DetailedTiming wire {241500, 2560, 160, 48, 32, 1440, 41, 3, 5, true, false, false}, hd {};
+	Edid::vicTiming(16, hd);
+	Modes::Mode stretched[] = {
+		{1, wire, wire.refreshMilliHz(), true, Modes::SourceDtd},
+		{2, hd, hd.refreshMilliHz(), false, Modes::SourceVic}
+	};
+	failures += check(Modes::stretchedConsole(stretched, 2, 1920, 1080, wire) == 1 &&
+	                  Modes::stretchedConsole(stretched, 1, 1920, 1080, wire) == -1 &&
+	                  Modes::stretchedConsole(stretched, 2, 2560, 1440, wire) == -1,
+	                  "ndrv: 1080p boot surface and QHD wire mode have distinct IDs");
+	stretched[1].refreshMilliHz = 120000;
+	failures += check(Modes::stretchedConsole(stretched, 2, 1920, 1080, wire) == -1,
+	                  "ndrv: a 120 Hz mode cannot describe the 60 Hz console");
+
+	// A DP monitor with its DisplayID timing past the CTA extension.
+	uint8_t extended[512] {};
+	memcpy(extended, plain, 128);
+	extended[126] = 3;
+	extended[128] = 0x02;
+	extended[256] = extended[384] = 0x70;
+	extended[385] = 0x20;
+	for (size_t offset = 0; offset < sizeof(extended); offset += 128)
+		fixChecksum(extended + offset);
+	tr2.init(table, n, bootId, extended, sizeof(extended), fb.backend());
+	for (unsigned block = 1; block <= 4; ++block) {
+		ddcRec.ddcBlockNumber = block;
+		failures += check(tr2.status(Ndrv::cscGetDDCBlock, &ddcRec, ret) && ret == Ndrv::kSuccess &&
+		                  !memcmp(ddcRec.ddcBlockData, extended + (block - 1) * 128, 128),
+		                  "ndrv: full DP EDID block %u", block);
+	}
+	extended[258] ^= 1;
+	tr2.init(table, n, bootId, extended, sizeof(extended), fb.backend());
+	ddcRec.ddcBlockNumber = 1;
+	failures += check(tr2.status(Ndrv::cscGetDDCBlock, &ddcRec, ret) && ret == Ndrv::kSuccess &&
+	                  ddcRec.ddcBlockData[126] == 1 && Edid::blockChecksumOk(ddcRec.ddcBlockData),
+	                  "ndrv: truncated DP EDID reports the valid prefix");
+	ddcRec.ddcBlockNumber = 3;
+	failures += check(tr2.status(Ndrv::cscGetDDCBlock, &ddcRec, ret) && ret == Ndrv::kBadArgument,
+	                  "ndrv: invalid extension excluded");
+
 	// Mode switch: a refused switch keeps the current mode.
 	fb.switchRet = Ndrv::kUnsupported;
 	sw = Ndrv::VDSwitchInfoRec {};
@@ -3084,6 +3727,24 @@ static int testNdrv() {
 	                  Ndrv::spareSurface(kBar, k1080, kBar, 16 * kMiB, 1280, 720, spare) &&
 	                  spare.physBase == kBar + 9 * kMiB,
 	                  "ndrv: spare surface in a 16 MiB range");
+	// Alienware, 1080p GOP and a separate 3840-pitch primary plane: the third offline head
+	// starts at +110 MiB. A 1080p placeholder fits, but a future 4K mapping would cross compute.
+	{
+		const uint64_t limit = 128 * kMiB, primary = 148116 * 1024ull - 104 * kMiB;
+		const uint64_t floor = primary + 2 * 34 * kMiB;
+		failures += check(Ndrv::displayReservation(primary, 104 * kMiB, limit) == limit &&
+		                  Ndrv::displayReservation(primary, 104 * kMiB, 256 * kMiB) == primary + 104 * kMiB &&
+		                  !Ndrv::displayReservation(limit + 1, 104 * kMiB, limit),
+		                  "ndrv: a large primary plane preserves the compute base and rejects an oversized plane");
+		const bool fits = Ndrv::spareSurface(kBar, floor, kBar, limit, 1920, 1080, spare);
+		const uint64_t start = spare.physBase - kBar;
+		failures += check(fits && start == 110 * kMiB &&
+		                  Ndrv::headMappingLength(start, limit, k1080, k4k) == limit - start &&
+		                  !Ndrv::headMappingLength(start, limit, k4k, k4k) &&
+		                  !Ndrv::headMappingLength(limit + 1, limit, k1080, k4k) &&
+		                  !Ndrv::spareSurface(kBar, floor, kBar, limit, 3840, 2160, spare),
+		                  "ndrv: offline head and its hot-plug modes stay below the 128 MiB compute window");
+	}
 	// The last byte counts (the surface plus the 128 bytes getApertureRange adds).
 	failures += check(Ndrv::spareSurface(kBar, k1080, kBar, 9 * kMiB + k720 + 128, 1280, 720, spare) &&
 	                  !Ndrv::spareSurface(kBar, k1080, kBar, 9 * kMiB + k720 + 127, 1280, 720, spare),
@@ -3093,6 +3754,87 @@ static int testNdrv() {
 	                  !Ndrv::spareSurface(kBar + 250 * kMiB, k1080, kBar, 256 * kMiB, 1280, 720, spare) &&
 	                  !Ndrv::spareSurface(kBar, k1080, kBar, 256 * kMiB, 0, 720, spare),
 	                  "ndrv: spare surface refuses a console outside the range");
+
+	// Programmable timings (rdna4-vrr=1): the slots IONDRVFramebuffer installs EDID timings in, matched to the table.
+	{
+		Ndrv::Translator pt;
+		FakeBackend pb;
+		pt.adaptiveSync = true;
+		pt.init(table, n, bootId, lenovo, sizeof(lenovo), pb.backend());
+		Ndrv::VDResolutionInfoRec pr {};
+		pr.csPreviousDisplayModeID = Ndrv::kDisplayModeIDFindFirstProgrammable;
+		int32_t first = 0;
+		size_t slots = 0;
+		while (pt.status(Ndrv::cscGetNextResolution, &pr, ret) &&
+		       ret == Ndrv::kSuccess && pr.csDisplayModeID > 0 && slots < 20) {
+			first = first ? first : pr.csDisplayModeID;
+			slots++;
+			pr.csPreviousDisplayModeID = pr.csDisplayModeID;
+		}
+		failures += check(slots == 8 && pr.csDisplayModeID == Ndrv::kDisplayModeIDNoMore, "ndrv: %zu programmable slots", slots);
+		Ndrv::VDDetailedTimingRec look {};
+		look.csDisplayModeID = first;
+		failures += check(pt.status(Ndrv::cscGetDetailedTiming, &look, ret) && ret == Ndrv::kSuccess &&
+		                  look.csDisplayModeState == Ndrv::kDMSModeFree, "ndrv: a new slot is not free");
+		// The other mode's timing under an arbitrary ID, with a variable-refresh extension, as CoreDisplay installs it.
+		Ndrv::VDDetailedTimingRec set {};
+		set.csDisplayModeID = otherId;
+		failures += check(tr.status(Ndrv::cscGetDetailedTiming, &set, ret) && ret == Ndrv::kSuccess, "ndrv: other's timing");
+		const uint32_t kAlias = 0x80001003;
+		set.csTimingSize = sizeof(set);
+		set.csDisplayModeID = first;
+		set.csDisplayModeAlias = kAlias;
+		set.csDisplayModeState = Ndrv::kDMSModeReady;
+		set.csReserved2 = 1000;
+		failures += check(pt.control(Ndrv::cscSetDetailedTiming, &set, ret) && ret == Ndrv::kSuccess, "ndrv: a table timing refused");
+		look = {};
+		look.csDisplayModeID = static_cast<int32_t>(kAlias);
+		failures += check(pt.status(Ndrv::cscGetDetailedTiming, &look, ret) && ret == Ndrv::kSuccess &&
+		                  look.csReserved2 == 1000 && look.csHorizontalActive == other->t.hActive &&
+		                  look.csDisplayModeState == Ndrv::kDMSModeReady, "ndrv: the installed timing reads back wrong");
+		Ndrv::VDSwitchInfoRec psw {};
+		psw.csData = static_cast<int32_t>(kAlias);
+		psw.csMode = Ndrv::kDepthMode1;
+		failures += check(pt.control(Ndrv::cscSwitchMode, &psw, ret) && ret == Ndrv::kSuccess && pb.switches == 1 &&
+		                  pt.currentModeId() == static_cast<int32_t>(kAlias) && pb.refreshCalls == 1 && pb.refreshExt == 1000,
+		                  "ndrv: switch to the installed timing (variable refresh %d calls, %u lines)", pb.refreshCalls, pb.refreshExt);
+		psw.csData = pt.idFor(*other);
+		failures += check(pt.control(Ndrv::cscSwitchMode, &psw, ret) && ret == Ndrv::kSuccess && pb.switches == 1 &&
+		                  pb.refreshCalls == 2 && pb.refreshExt == 0, "ndrv: the same mode by its table ID switched again or stayed variable");
+		failures += check(pt.control(Ndrv::cscSwitchMode, &psw, ret) && ret == Ndrv::kSuccess && pb.refreshCalls == 2,
+		                  "ndrv: a fixed mode asked for fixed refresh again");
+		Ndrv::VDDetailedTimingRec odd = set;
+		odd.csVerticalBlanking += 7;
+		odd.csDisplayModeID = first + 1;
+		failures += check(pt.control(Ndrv::cscSetDetailedTiming, &odd, ret) && ret == Ndrv::kBadArgument,
+		                  "ndrv: a timing outside the table taken");
+		Ndrv::VDDetailedTimingRec freeIt {};
+		freeIt.csDisplayModeID = first;
+		freeIt.csDisplayModeState = Ndrv::kDMSModeFree;
+		psw.csData = static_cast<int32_t>(kAlias);
+		failures += check(pt.control(Ndrv::cscSetDetailedTiming, &freeIt, ret) && ret == Ndrv::kSuccess &&
+		                  pt.control(Ndrv::cscSwitchMode, &psw, ret) && ret == Ndrv::kBadArgument,
+		                  "ndrv: a freed slot still switches");
+		failures += check(!tr.control(Ndrv::cscSetDetailedTiming, &set, ret), "ndrv: slots without rdna4-vrr");
+	}
+
+	// Variable refresh as Linux programs it (src/drr_linux.inc), pipe 1 between 1125 and 3374 lines.
+	{
+		ModeSet::Step st[8];
+		const size_t on = Drr::build(1, Drr::Phase::On, 1125, 3374, st, 8);
+		failures += check(on == 4 && st[0].dword == 0x1bb1 && st[0].value == 3373 && st[0].op == ModeSet::Op::Write &&
+		                  st[1].dword == 0x1bb0 && st[1].value == 1124 && st[2].dword == 0x1bb3 && st[2].op == ModeSet::Op::Update &&
+		                  st[2].value == 0x00020003, "drr: pipe 1 on (%zu steps)", on);
+		failures += check(Drr::build(1, Drr::Phase::Off, 0, 0, st, 8) == 3 && st[0].value == 0, "drr: pipe 1 off");
+		failures += check(Drr::build(1, Drr::Phase::Trigger, 0, 0, st, 8) == 1 && st[0].dword == 0x1bbc && st[0].value == 1,
+		                  "drr: pipe 1 trigger");
+		failures += check(!Drr::trigger(1, st[0]), "drr: a fixed pipe triggered");
+		Drr::setActive(1, true);
+		failures += check(Drr::trigger(1, st[0]) && st[0].dword == 0x1bbc && !Drr::trigger(0, st[0]), "drr: the variable pipe's trigger");
+		Drr::setActive(1, false);
+		failures += check(!Drr::build(4, Drr::Phase::On, 1125, 3374, st, 8) && !Drr::build(1, Drr::Phase::On, 1125, 3374, st, 2) &&
+		                  !Drr::build(1, Drr::Phase::On, 0, 3374, st, 8), "drr: a bad pipe, room or range built");
+	}
 
 	printf("\nndrv: %zu modes (boot = 100 = %ux%u, other e.g. %d = %ux%u), EDID/DPMS %s\n", n,
 	       table[bootIdx].t.hActive, table[bootIdx].t.vActive, otherId, other->t.hActive,
@@ -3191,9 +3933,9 @@ struct FakePsp {
 static int testPsp() {
 	int failures = 0;
 	std::vector<uint8_t> sosFile, smuFile;
-	if (!readFile("firmware/amdgpu/psp_14_0_3_sos.bin", sosFile) ||
-	    !readFile("firmware/amdgpu/smu_14_0_3.bin", smuFile)) {
-		printf("\npsp: firmware/amdgpu/ blobs absent, skipped\n");
+	if (!readFile("lib/linux-firmware/amdgpu/psp_14_0_3_sos.bin", sosFile) ||
+	    !readFile("lib/linux-firmware/amdgpu/smu_14_0_3.bin", smuFile)) {
+		printf("\npsp: lib/linux-firmware/amdgpu/ blobs absent, skipped\n");
 		return 0;
 	}
 
@@ -3296,10 +4038,10 @@ static int testPsp() {
 static int testGfxImages() {
 	int failures = 0;
 	static const char *const names[] = {
-		"firmware/amdgpu/sdma_7_0_1.bin", "firmware/amdgpu/gc_12_0_1_pfp.bin",
-		"firmware/amdgpu/gc_12_0_1_me.bin", "firmware/amdgpu/gc_12_0_1_mec.bin",
-		"firmware/amdgpu/gc_12_0_1_uni_mes.bin", "firmware/amdgpu/gc_12_0_1_imu.bin",
-		"firmware/amdgpu/gc_12_0_1_rlc.bin",
+		"lib/linux-firmware/amdgpu/sdma_7_0_1.bin", "lib/linux-firmware/amdgpu/gc_12_0_1_pfp.bin",
+		"lib/linux-firmware/amdgpu/gc_12_0_1_me.bin", "lib/linux-firmware/amdgpu/gc_12_0_1_mec.bin",
+		"lib/linux-firmware/amdgpu/gc_12_0_1_uni_mes.bin", "lib/linux-firmware/amdgpu/gc_12_0_1_imu.bin",
+		"lib/linux-firmware/amdgpu/gc_12_0_1_rlc.bin",
 	};
 	std::vector<uint8_t> files[7];
 	for (int i = 0; i < 7; i++)
@@ -3391,18 +4133,18 @@ static int testNavi44Firmware() {
 	}
 
 	static const char *const names[] = {
-		"firmware/amdgpu/sdma_7_0_0.bin", "firmware/amdgpu/gc_12_0_0_pfp.bin",
-		"firmware/amdgpu/gc_12_0_0_me.bin", "firmware/amdgpu/gc_12_0_0_mec.bin",
-		"firmware/amdgpu/gc_12_0_0_uni_mes.bin", "firmware/amdgpu/gc_12_0_0_imu.bin",
-		"firmware/amdgpu/gc_12_0_0_rlc.bin",
+		"lib/linux-firmware/amdgpu/sdma_7_0_0.bin", "lib/linux-firmware/amdgpu/gc_12_0_0_pfp.bin",
+		"lib/linux-firmware/amdgpu/gc_12_0_0_me.bin", "lib/linux-firmware/amdgpu/gc_12_0_0_mec.bin",
+		"lib/linux-firmware/amdgpu/gc_12_0_0_uni_mes.bin", "lib/linux-firmware/amdgpu/gc_12_0_0_imu.bin",
+		"lib/linux-firmware/amdgpu/gc_12_0_0_rlc.bin",
 	};
 	std::vector<uint8_t> sosFile, smuFile, files[7];
-	bool present = readFile("firmware/amdgpu/psp_14_0_2_sos.bin", sosFile) &&
-	               readFile("firmware/amdgpu/smu_14_0_2.bin", smuFile);
+	bool present = readFile("lib/linux-firmware/amdgpu/psp_14_0_2_sos.bin", sosFile) &&
+	               readFile("lib/linux-firmware/amdgpu/smu_14_0_2.bin", smuFile);
 	for (int i = 0; i < 7 && present; i++)
 		present = readFile(names[i], files[i]);
 	if (!present) {
-		printf("\nnavi44: firmware/amdgpu/ blobs of the Navi 44 set absent, the firmware checks skipped\n");
+		printf("\nnavi44: lib/linux-firmware/amdgpu/ blobs of the Navi 44 set absent, the firmware checks skipped\n");
 		return failures;
 	}
 
@@ -3481,6 +4223,10 @@ static int testSdmaPackets() {
 	                  "sdma: COPY_LINEAR %08x %08x", p[0], p[1]);
 	failures += check(Sdma::trap(p) == Sdma::kTrapDwords && p[0] == 0x00000006 && p[1] == 0,
 	                  "sdma: TRAP %08x %08x", p[0], p[1]);
+	// rdna4-presentasync: a present's copy waits for the frame's gfx fence (POLL_REGMEM 8, FUNC >= at bit 28, MEM_POLL bit 31)
+	failures += check(Sdma::pollMemAtLeast(p, a + 0x43, 9) == Sdma::kPollDwords && p[0] == 0xd0000008 && p[1] == 0x09002040 &&
+	                  p[2] == 0x80 && p[3] == 9 && p[4] == 0xffffffff && p[5] == 0x0fff0004,
+	                  "sdma: POLL_REGMEM %08x %08x %08x %08x %08x %08x", p[0], p[1], p[2], p[3], p[4], p[5]);
 	// A command buffer run in another address space (SDMA_OP_INDIRECT 4, the VMID at bit 16, the buffer 32-byte
 	// aligned), and the padding that makes the packet end on an 8-dword boundary of the ring.
 	bool padded = true;
@@ -3770,6 +4516,25 @@ static int testCodeObject() {
 	                  "lds: RSRC2.LDS_SIZE encoding");
 	printf("\ncodeobj: clang's vadd and bench code objects: kernels, descriptors, LDS and image "
 	       "located %s\n", failures ? "FAILED" : "ok");
+	return failures;
+}
+
+static int testHostRefusals() {
+	HostRefusals a {}, b {};
+	uint64_t repeats;
+	int failures = check(a.clientBytes.record(0, repeats) && !repeats, "host refusals: first is immediate");
+	for (unsigned i = 1; i < 240; ++i)
+		failures += check(!a.clientBytes.record(i * 1000000000ull / 240, repeats), "host refusals: suppressed retry %u", i);
+	failures += check(a.totalBytes.record(999999999, repeats) && !repeats, "host refusals: independent total quota");
+	failures += check(b.clientBytes.record(999999999, repeats) && !repeats, "host refusals: independent client");
+	failures += check(a.clientBytes.record(1000000000, repeats) && repeats == 240, "host refusals: all repeats at the boundary");
+	failures += check(!a.clientBytes.record(1000000000, repeats), "host refusals: no second line at the boundary");
+	failures += check(!a.totalBytes.record(1000000000, repeats), "host refusals: total quota retains its own deadline");
+	failures += check(a.clientBytes.record(4000000000ull, repeats) && repeats == 2, "host refusals: pending count survives idle time");
+	failures += check(a.totalBytes.record(4000000000ull, repeats) && repeats == 2, "host refusals: counts stay separate");
+	failures += check(b.clientBytes.record(4000000000ull, repeats) && repeats == 1, "host refusals: one repeat after idle");
+	a = HostRefusals {};
+	failures += check(a.clientBytes.record(4000000000ull, repeats) && !repeats, "host refusals: fresh client in a reused slot");
 	return failures;
 }
 
@@ -5002,6 +5767,42 @@ static int testSparseTree() {
 	uint64_t phys = 0;
 	f += check(!e.translate(V, phys), "tree: before any mapping every VA faults");
 
+	// Client close with many small allocations sharing PT pages. Compare the
+	// GPU-visible image of incremental publication with batched publication.
+	{
+		static TreeEnv serial, batch;
+		serial.open(PtPages::kMaxPages);
+		batch.open(PtPages::kMaxPages);
+		constexpr unsigned count = 562;
+		const uint64_t stride = 0x10000, keep = V + count * stride;
+		bool mapped = true;
+		for (TreeEnv *env : { &serial, &batch }) {
+			for (unsigned i = 0; i <= count; ++i)
+				mapped &= treeMap(*env, V + i * stride, MC + i * stride, 0x1000);
+			env->syncCalls = 0;
+		}
+		bool copied = true;
+		for (unsigned i = 0; i < count; ++i) {
+			const uint64_t va = V + i * stride;
+			GpuVmTable::treeUnmap(serial.tree(), va, va + 0x1000);
+			copied &= serial.sync();
+			GpuVmTable::treeUnmap(batch.tree(), va, va + 0x1000);
+		}
+		f += check(mapped && copied && batch.translate(V, phys),
+		           "close batch: old GPU image remains visible until the final publication");
+		batch.failSyncCall = 2;
+		f += check(!batch.sync() && batch.vram != serial.vram, "close batch: partial DMA failure is detected");
+		batch.failSyncCall = 0;
+		bool equal = batch.sync() && batch.vram == serial.vram && batch.translate(keep, phys);
+		for (unsigned i = 0; i < count; ++i)
+			equal &= !batch.translate(V + i * stride, phys);
+		f += check(equal, "close batch: retry publishes every unmap and preserves a neighbouring mapping");
+		f += check(serial.syncCalls == count && batch.syncCalls == 19,
+		           "close batch: 562 incremental page copies versus 18 batched copies plus one failed attempt");
+		serial.close();
+		batch.close();
+	}
+
 	// A failed page-table transfer must remain dirty and be retried.
 	{
 		static TreeEnv retry;
@@ -5597,7 +6398,9 @@ int main(int argc, char **argv) {
 	failures += testPipeDiscovery();
 	failures += testDmubPayloads();
 	failures += testNdrv();
+	failures += testScaledModes();
 	failures += testModeSet();
+	failures += testLargerDpSurface();
 	failures += testDpRetime();
 	failures += testPipe2();
 	failures += testDpTrain();
@@ -5612,6 +6415,8 @@ int main(int argc, char **argv) {
 	failures += testSmuMetricsOffsets();
 	failures += testPm4Packets();
 	failures += testCodeObject();
+	failures += testHostRefusals();
+	failures += testAudio();
 	failures += testGpuHeap();
 	failures += testFlipArithmetic();
 	failures += testGcInfo();

@@ -89,12 +89,15 @@ constexpr Clock kClocks[] = {
 /*
  * The hard minimums the display asks the firmware for once it runs. DISPCLK,
  * DPPCLK and DCFCLK: above what Linux's DML asks for one 3840x2160@60 pipe
- * (621, 598 and 228 MHz); they are required for 4K. UCLK at its top level:
+ * (621, 598 and 228 MHz); they are required for 4K. UCLK: held at its top
+ * level only while an extra display runs a 4K-class mode beside the boot one,
+ * or the boot display a mode above 4K60's clock (memoryClockFollowDisplays):
  * the firmware idles memory at 97 MHz, and two 4K planes underflowed there
- * (card, 2026-11-04); the display does not take part in memory clock
- * switches, so like Linux in that case it holds the memory clock. FCLK is
- * the firmware's. Each has an option to set it instead (0 for DISPCLK:
- * leave the clocks alone, and no 4K).
+ * (card, 2026-11-04); the display does not take part in memory clock switches. A 4K boot display with a 1080p one beside it ran
+ * clean with memory free (58-2500 MHz, idle 47 -> 21 W, watched through load
+ * changes and display sleep, 2026-11-25). FCLK is the firmware's. Each has an
+ * option to set it instead (0 for DISPCLK: leave the clocks alone, and no 4K;
+ * rdna4-uclk=<MHz>: that minimum always).
  */
 constexpr uint32_t kTopLevel = ~0u;
 
@@ -110,7 +113,7 @@ constexpr HardMin kRaised[] = {   /* DISPCLK first: dispclkTargetKHz */
 	{ kPpclkDispclk, "DISPCLK", "rdna4-dispclk", 650, true },
 	{ kPpclkDppclk, "DPPCLK", "rdna4-dispclk", 650, true },
 	{ kPpclkDcfclk, "DCFCLK", "rdna4-dcfclk", 600, true },
-	{ kPpclkUclk, "UCLK", "rdna4-uclk", kTopLevel, false },
+	{ kPpclkUclk, "UCLK", "rdna4-uclk", 0, false },   /* (memoryClockFollowDisplays) */
 	{ kPpclkFclk, "FCLK", "rdna4-fclk", 0, false },
 };
 
@@ -363,6 +366,39 @@ uint32_t RDNA4Device::dispclkTargetKHz()
 	return mhz * 1000;
 }
 
+/*
+ * DISPCLK and DPPCLK for a mode of this pixel clock: what DML asks for one pipe comes to about 4 % above it (1384.6 MHz
+ * at 1332.75, 3840x2160@144 over DSC); rounded up to 100 MHz, never under dispclkTargetKHz. Raised when a mode needs
+ * more than is held, never lowered: the lit pipes' DPP clocks are fractions of DPPCLK (their DTOs), so a higher one
+ * only runs them faster. False if the firmware did not meet it or it is above kDispclkCeilingKHz.
+ * ponytail: held until reboot after a fast mode; lowering needs every lit pipe's DTO set again, as Linux does.
+ */
+uint32_t RDNA4Device::dispclkForKHz(uint32_t pixelKHz)
+{
+	const uint32_t target = dispclkTargetKHz();
+	const uint32_t need = (pixelKHz + pixelKHz / 25 + 99999) / 100000 * 100000;
+
+	return target && need > target ? need : target;
+}
+
+bool RDNA4Device::raiseDispclkFor(uint32_t pixelKHz)
+{
+	const uint32_t target = dispclkTargetKHz(), need = dispclkForKHz(pixelKHz);
+
+	// (rdna4-dispclk=0: the firmware's clocks, as before; a mode the target covers: what raiseDisplayClocks holds)
+	if (!target || need <= target || need <= dispclkHeldKHz)
+		return true;
+	if (need > kDispclkCeilingKHz)
+		return false;
+	if (!smu || !smuSetHardMin(kPpclkDispclk, "DISPCLK (for the mode)", need / 1000) ||
+	    !smuSetHardMin(kPpclkDppclk, "DPPCLK (for the mode)", need / 1000))
+		return false;
+
+	dispclkHeldKHz = need;
+	logDispclkDivider();
+	return true;
+}
+
 /* Whether every clock a 3840x2160 pipe needs is held high enough. */
 bool RDNA4Device::raiseDisplayClocks()
 {
@@ -384,6 +420,8 @@ bool RDNA4Device::raiseDisplayClocks()
 	}
 
 	logDispclkDivider();
+	if (met)   // (also after a wake: the firmware's minimums are the target's again, a fast mode raises them anew)
+		dispclkHeldKHz = dispclkTargetKHz();
 
 	return met;
 }
@@ -414,4 +452,46 @@ void RDNA4Device::smuStarted()
 
 	logDisplayClocks();
 	uhdClocks = raiseDisplayClocks();
+	uclkKnown = false;   // a firmware started again (after a power loss) has forgotten the hard minimum
+	memoryClockFollowDisplays();
+}
+
+/*
+ * UCLK's hard minimum: the top DPM level while an extra display is lit (asleep
+ * or not) in a 4K-class mode (its 3840x2160 table, or 500 MHz of pixel clock
+ * and more) or the boot display runs above 600 MHz, the lowest otherwise, so
+ * the firmware scales memory. Not with rdna4-uclk set: raiseDisplayClocks asked for that.
+ * ponytail: lit only (not on/off), and no lock against a pipe lit while
+ * smuStarted reads the flags; the next lighting or take-down asks again.
+ */
+constexpr uint32_t kBootUclkFreeKHz = 600000;   // the boot pipe's fastest pixel clock with memory free
+
+void RDNA4Device::memoryClockFollowDisplays()
+{
+	uint32_t asked = 0;
+
+	if (!smu || Trial::option("rdna4-uclk", asked))
+		return;
+
+	bool hold = false;
+
+	for (const ExtraPipe &p : extra)
+		hold = hold || (p.lit && (p.uhd || p.target.now.pixelClockKHz >= 500000));
+	// The boot display alone above 4K60's 533 MHz: at 4K144 (DSC, 1333 MHz) the plane underflowed with memory free
+	// and ran clean held, as Linux holds it (card, 2026-11-26).
+	// ponytail: a pixel clock line, not DML's p-state check; refine with that if modes between 600 and 1333 MHz underflow.
+	hold = hold || (liveTimingValid && liveTiming.pixelClockKHz > kBootUclkFreeKHz);
+
+	if (uclkHeld == hold && uclkKnown)
+		return;
+
+	uint32_t lowest = 0;   // (DPM level 0's frequency)
+
+	if (!hold && !smuSend(*smu, smu->getDpmFreq, kPpclkUclk << 16, &lowest))
+		return;
+
+	const uint32_t mhz = hold ? topDpmLevel(kPpclkUclk) : lowest & 0xffff;
+
+	if (mhz && smuSetHardMin(kPpclkUclk, hold ? "UCLK (held for the displays)" : "UCLK (free)", mhz))
+		uclkHeld = hold, uclkKnown = true;
 }
