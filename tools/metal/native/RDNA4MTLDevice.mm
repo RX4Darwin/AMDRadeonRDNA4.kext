@@ -730,6 +730,7 @@ static BOOL isTargetFormat(MTLPixelFormat f)
 - (void)present:(BOOL)on;             // the kext presents the surface's frames from the VRAM copy (or from its memory again)
 @property (readonly) uint32_t surfaceID;
 @property (readonly) BOOL drawn;       // (work queue) bytes drawn in VRAM are not written back yet
+@property (readonly) BOOL displayFrame;   // one of CoreDisplay's frames (named "CoreDisplay Scanout")
 - (void)cpuTouched;                   // the CPU may have written the surface: filled again before the next use
 @end
 static RDNA4Held *heldFor(IOSurfaceRef surface, BOOL make, RDNA4MTLDevice *device, RDNA4MTLBuffer *host);
@@ -3402,6 +3403,7 @@ static void deviceIdle(RDNA4MTLDevice *device)
 	uint32_t _seed;
 	std::atomic<bool> _valid;
 	BOOL _presented;   // the kext presents the surface's frames from _vram (rdna4_present_source)
+	BOOL _displayFrame;
 }
 
 - (instancetype)initWithDevice:(RDNA4MTLDevice *)device surface:(IOSurfaceRef)surface host:(RDNA4MTLBuffer *)host
@@ -3414,6 +3416,9 @@ static void deviceIdle(RDNA4MTLDevice *device)
 		return nil;
 	}
 	_device = device, _host = host, _surface = surface;
+	NSString *name = (__bridge_transfer NSString *)IOSurfaceCopyValue(surface, kIOSurfaceName);
+	_displayFrame = [name isEqualToString:@"CoreDisplay Scanout"];
+
 	return self;
 }
 
@@ -3422,6 +3427,8 @@ static void deviceIdle(RDNA4MTLDevice *device)
 	[self present:NO];
 	rdna4_free(_device.gpu, &_vram);
 }
+
+- (BOOL)displayFrame { return _displayFrame; }
 
 - (uint64_t)gpu { return _vram.gpu; }
 - (uint32_t)surfaceID { return IOSurfaceGetID(_surface); }
@@ -3606,6 +3613,9 @@ static RDNA4Held *heldFor(IOSurfaceRef surface, BOOL make, RDNA4MTLDevice *devic
 // The held surfaces another process may read as soon as a command buffer ends: those no display shows from VRAM
 // (debug.rdna4_pvscanoutsids). Those WindowServer samples itself count too: a screenshot reads the menu bar's, the Dock's and the
 // windows' surfaces, and left out as a frame's intermediates they came out empty or black (Tahoe, 2026-12-02).
+// A display's frame not shown (yet) is left out as well: WindowServer draws some of CoreDisplay's frames every refresh without presenting
+// them, and their write-backs, 33 MB at 2.8 ms on the card each frame, made Mixxx's waveforms miss a third of the refreshes. Screenshots and
+// recordings do not read them (2026-12-03); what was drawn is still written back once WindowServer is idle.
 // Only WindowServer's surfaces are shown from VRAM: an app does not ask the kext (two sysctls a command buffer, a quarter of Mixxx's
 // work queue, 2026-12-01).
 static NSArray<RDNA4Held *> *heldReadElsewhere(void)
@@ -3620,7 +3630,7 @@ static NSArray<RDNA4Held *> *heldReadElsewhere(void)
 		len = 0;   // (none shown, or an older kext: none known shown)
 	NSMutableArray<RDNA4Held *> *out = [NSMutableArray array];
 	for (RDNA4Held *h in all) {
-		BOOL skip = NO;
+		BOOL skip = h.displayFrame;
 		for (size_t i = 0; !skip && i < len / 4; i++)
 			skip = shown[i] == h.surfaceID;
 		if (!skip)
