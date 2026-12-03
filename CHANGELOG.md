@@ -5,6 +5,15 @@ otherwise). The newest version is on top. How versions and branches work is in `
 
 ## After 0.4.0 (on `next`, no number yet)
 
+- **Hardware video on by default** (`rdna4-vcn`, `rdna4-gva`; `=0` turns either off): VideoToolbox decodes H.264, HEVC, VP9 and AV1
+  and encodes H.264 and HEVC on the card, as described below.
+- **Games and apps draw into VRAM**: an app's window frames (CAMetalLayer drawables) are drawn in VRAM and WindowServer composites them
+  from there, and textures a game's compute shaders write (with their mip levels) live in VRAM. vkQuake's timedemo at 5120x2880
+  went from 18 to 47 fps, in a 1920x1080 window from 29 to 71 fps; WindowServer's share of the card fell from a third to 7 %.
+  `rdna4-appheld=0` keeps apps' frames in host memory as before.
+- A Metal app's compute work no longer holds the driver's lock while the card runs it: WindowServer's presents went on beside
+  vkQuake's kernels (494 -> 17 ms of waiting in 6 s).
+
 - **Each app's graphics work on a hardware queue of its own, scheduled by the card's MES firmware**, on by default
   (`rdna4-mes`, `docs/mes-plan.md`): the kext starts MES (the PSP loads it), its scheduler takes the clients' gfx queues, and
   WindowServer's queue is kept to one command buffer (`rdna4-mesdepth=1`), so an app's frame waits behind at most one of

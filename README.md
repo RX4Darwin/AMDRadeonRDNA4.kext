@@ -125,7 +125,7 @@ macOS's OpenGL 4.1 runs on Metal (`AppleMetalOpenGLRenderer`), and so on the car
   through the manifest in the driver bundle (below); `userspace/vulkan/radv-app.sh` makes a copy of an app built
   against MoltenVK that runs on RADV (vkQuake at 3840x2160, about 84 frames a second).
 
-### Video (opt-in: `rdna4-vcn=1 rdna4-gva=1`)
+### Video
 
 The card's video engine (VCN 5.0) and JPEG decoder, through RADV's Vulkan Video:
 
@@ -135,7 +135,8 @@ The card's video engine (VCN 5.0) and JPEG decoder, through RADV's Vulkan Video:
   exports and apps that ask for hardware encoding use the card.
 - `ffmpeg -hwaccel vulkan` decodes and encodes on the card through RADV.
 
-Off by default until it has run on more machines. `docs/vcn-plan.md` and `docs/jpeg-plan.md` have the details.
+On by default; `rdna4-vcn=0` leaves the video engine off, `rdna4-gva=0` keeps macOS's own video in software. `docs/vcn-plan.md` and
+`docs/jpeg-plan.md` have the details.
 
 ### Upscaling and game settings
 
@@ -193,8 +194,7 @@ units (WMMA) at 53 TFLOPS in FP16. See *Compute runtime* below.
 - HDR on a second display or over HDMI (it runs on a DisplayPort boot display whose EDID takes HDR10, with the HDR
   metadata (PQ) and BT.2020, at 10 bits a component); the mastering data is left to the monitor.
 - Audio over HDMI (DisplayPort audio runs on each DisplayPort display, heard on the rig's Samsung).
-- Hardware video is opt-in (`rdna4-vcn=1 rdna4-gva=1`). Not yet: HEVC long-term references, AV1 film grain, frame size
-  changes within a stream.
+- Hardware video: not yet HEVC long-term references, AV1 film grain, frame size changes within a stream.
 - Preempting an app's graphics work: MES runs the apps' queues in turn, but without a register shadow it cannot interrupt a
   frame that is already running. A draw that hangs on an app's queue still needs a reboot, as it did on the graphics ring.
 - A card that is not the boot display: the driver finds its memory from the display the firmware lit, so with another
@@ -377,7 +377,8 @@ default).
 | `rdna4-accelgl=0` | OpenGL in software on the driver's own accelerator (default 1: Apple's GL-on-Metal renderer on the driver's Metal device; `sysctl debug.rdna4_accelgl` switches it for apps started afterwards). |
 | `rdna4-webkitgpu=0` | Leave Safari's sandboxed GPU process to the system policy (default on: it is allowed to load the driver bundle, so WebGL runs on the card). |
 | `rdna4-mes=0` | Every app's graphics work on the one graphics ring, not on MES queues of their own (default 6; `rdna4-mesdepth=<n>`: how many of WindowServer's command buffers its queue holds, default 1, 0 = no limit). |
-| `rdna4-vcn=1`, `rdna4-gva=1` | Hardware video: the video engine and JPEG decoder for Vulkan Video; and macOS's own video (VideoToolbox) on it. |
+| `rdna4-appheld=0` | Apps' window frames (CAMetalLayer drawables) drawn in host memory, not in VRAM (WindowServer then reads them over the bus). |
+| `rdna4-vcn=0`, `rdna4-gva=0` | No hardware video (the video engine and JPEG decoder for Vulkan Video, default on); macOS's own video (VideoToolbox) in software (default: on the card). |
 | `rdna4-presentasync=1` | The presents' copies and scaling on the card's second DMA engine and a compute queue, off the graphics ring (`sysctl debug.rdna4_presentasync` switches it live). |
 | `rdna4-gfxcap=<MHz>` | The highest graphics clock (`0`: the card's own; also a lasting setting, see *Power*). |
 | `rdna4-compute=<0-7>` | The compute bring-up stage (default 7, with the runtime; 3: the power-management firmware and the display clocks only; `0` off). |

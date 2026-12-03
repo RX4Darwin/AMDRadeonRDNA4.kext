@@ -7528,7 +7528,28 @@ static void padSlot(uint32_t *page, uint32_t n)
 	return [super newBinaryArchiveWithDescriptor:descriptor error:error];
 }
 
-- (NSString *)name { return @"AMD Radeon RDNA4 (native Metal, spike)"; }
+// The card's name as the kext publishes it on the GPU (`model`: "AMD Radeon RX 9070 XT"); apps and games show it. ("AMD" stays in it: Apple's
+// GL renderer looks for it, below.)
+- (NSString *)name
+{
+	static NSString *name;
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{
+		CFTypeRef model = _service ? IORegistryEntrySearchCFProperty(_service, kIOServicePlane, CFSTR("model"), kCFAllocatorDefault,
+		                                                             kIORegistryIterateRecursively | kIORegistryIterateParents) : NULL;
+		if (model && CFGetTypeID(model) == CFDataGetTypeID())
+			name = [[NSString alloc] initWithBytes:CFDataGetBytePtr((CFDataRef)model) length:strnlen((const char *)CFDataGetBytePtr((CFDataRef)model),
+			                                                                                           (size_t)CFDataGetLength((CFDataRef)model))
+			                              encoding:NSUTF8StringEncoding];
+		else if (model && CFGetTypeID(model) == CFStringGetTypeID())
+			name = [(__bridge NSString *)model copy];
+		if (model)
+			CFRelease(model);
+		if (![name hasPrefix:@"AMD"])
+			name = @"AMD Radeon RDNA4";
+	});
+	return name;
+}
 // Apple's GL-on-Metal renderer takes AMD's limits only for a device of AMD's own driver's class (GLDDeviceRec::initWithDisplayMask: the name
 // has "AMD" and the class name is BronzeMtlDevice; else NVIDIA's). Among them: the encoder sets GL's provoking vertex itself
 // (setProvokingVertexMode:). Without, GL kept its last-vertex convention by rewriting every triangle draw's indices with a fixIndexBuffer
