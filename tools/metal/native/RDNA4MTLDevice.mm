@@ -744,6 +744,7 @@ static BOOL isTargetFormat(MTLPixelFormat f)
 - (void)present:(BOOL)on;             // the kext presents the surface's frames from the VRAM copy (or from its memory again)
 @property (readonly) uint32_t surfaceID;
 @property (readonly) BOOL drawn;       // (work queue) bytes drawn in VRAM are not written back yet
+@property (readonly) BOOL displayFrame;   // one of CoreDisplay's frames (named "CoreDisplay Scanout")
 @property (readonly) BOOL presented;   // the kext presents it from VRAM (WindowServer's), or WindowServer reads it there (an app's)
 - (void)cpuTouched;                   // the CPU may have written the surface: filled again before the next use
 @end
@@ -3442,6 +3443,7 @@ static void deviceIdle(RDNA4MTLDevice *device)
 	std::atomic<bool> _valid;
 	BOOL _presented;   // the kext presents the surface's frames from _vram (rdna4_present_source; an app's: shares them, rdna4_share_source)
 	uint32_t _presentedSeed;
+	BOOL _displayFrame;
 }
 
 - (instancetype)initWithDevice:(RDNA4MTLDevice *)device surface:(IOSurfaceRef)surface host:(RDNA4MTLBuffer *)host
@@ -3454,6 +3456,9 @@ static void deviceIdle(RDNA4MTLDevice *device)
 		return nil;
 	}
 	_device = device, _host = host, _surface = surface;
+	NSString *name = (__bridge_transfer NSString *)IOSurfaceCopyValue(surface, kIOSurfaceName);
+	_displayFrame = [name isEqualToString:@"CoreDisplay Scanout"];
+
 	return self;
 }
 
@@ -3462,6 +3467,8 @@ static void deviceIdle(RDNA4MTLDevice *device)
 	[self present:NO];
 	rdna4_free(_device.gpu, &_vram);
 }
+
+- (BOOL)displayFrame { return _displayFrame; }
 
 - (uint64_t)gpu { return _vram.gpu; }
 - (uint32_t)surfaceID { return IOSurfaceGetID(_surface); }
@@ -3757,6 +3764,9 @@ static RDNA4Held *heldFor(IOSurfaceRef surface, BOOL make, RDNA4MTLDevice *devic
 // The held surfaces another process may read as soon as a command buffer ends: those no display shows from VRAM
 // (debug.rdna4_pvscanoutsids). Those WindowServer samples itself count too: a screenshot reads the menu bar's, the Dock's and the
 // windows' surfaces, and left out as a frame's intermediates they came out empty or black (Tahoe, 2026-12-02).
+// A display's frame not shown (yet) is left out as well: WindowServer draws some of CoreDisplay's frames every refresh without presenting
+// them, and their write-backs, 33 MB at 2.8 ms on the card each frame, made Mixxx's waveforms miss a third of the refreshes. Screenshots and
+// recordings do not read them (2026-12-03); what was drawn is still written back once WindowServer is idle.
 // Only WindowServer's surfaces are shown from VRAM: an app does not ask the kext (two sysctls a command buffer, a quarter of Mixxx's
 // work queue, 2026-12-01).
 static NSArray<RDNA4Held *> *heldReadElsewhere(void)
@@ -3771,7 +3781,7 @@ static NSArray<RDNA4Held *> *heldReadElsewhere(void)
 		len = 0;   // (none shown, or an older kext: none known shown)
 	NSMutableArray<RDNA4Held *> *out = [NSMutableArray array];
 	for (RDNA4Held *h in all) {
-		BOOL skip = NO;
+		BOOL skip = h.displayFrame;
 		for (size_t i = 0; !skip && i < len / 4; i++)
 			skip = shown[i] == h.surfaceID;
 		if (!skip)
@@ -6208,14 +6218,35 @@ static std::atomic<int64_t> gUnscheduled;   // command buffers committed and not
 // that now (IOAccelDisplayPipeTransactionEnd, as IOPresentment imports it). rdna4-earlypresent=0 in the boot arguments turns it off.
 static std::mutex gScheduledLock;
 static std::condition_variable gAllScheduled;
+static std::atomic<int64_t> gUndone;   // command buffers committed and not yet done, in the process
 static bool rebindImport(const struct mach_header_64 *image, const char *name, void *to, void **real);
 static kern_return_t (*gRealTransactionEnd)(void *, void *, void *, void *, void *, void *);
+
+// Whether MES runs, and with it WindowServer's draws on a queue of their own (debug.rdna4_mes reads 1): asked until it does, as MES starts
+// after WindowServer.
+static BOOL mesQueues(void)
+{
+	static std::atomic<bool> up;
+	int mes = 0;
+	size_t n = sizeof mes;
+
+	if (!up && !sysctlbyname("debug.rdna4_mes", &mes, &n, NULL, 0) && mes)
+		up = true;
+
+	return up;
+}
+
+// On an MES queue, the frame's draws on the ring are not enough: the kext's copy runs on ring 0, beside them, and showed the frame
+// before (a key typed in kitty came, went and came again; the Apple menu closed at once, 2026-12-04). The present waits until they are done.
 static kern_return_t presentTransactionEnd(void *a, void *b, void *c, void *d, void *e, void *f)
 {
+	const BOOL done = mesQueues();
+
 	{
 		std::unique_lock<std::mutex> hold(gScheduledLock);
 
-		gAllScheduled.wait_for(hold, std::chrono::milliseconds(250), [] { return gUnscheduled.load() <= 0; });
+		gAllScheduled.wait_for(hold, std::chrono::milliseconds(250),
+		                       [done] { return gUnscheduled.load() <= 0 && (!done || gUndone.load() <= 0); });
 	}
 
 	return gRealTransactionEnd(a, b, c, d, e, f);
@@ -6351,6 +6382,7 @@ static int64_t earlyBacklog(void)
 	_status = MTLCommandBufferStatusCommitted;
 	dispatch_group_enter(_scheduledGroup);
 	gUnscheduled++;
+	gUndone++;
 	dispatch_group_enter(_done);
 	[_queue committed:self];
 	if (_drawables.count)
@@ -6534,6 +6566,13 @@ static int64_t earlyBacklog(void)
 				eventSignal(s[0], [s[1] unsignedLongLongValue]);
 			[self->_signals removeAllObjects];
 			self->_status = self->_error ? MTLCommandBufferStatusError : MTLCommandBufferStatusCompleted;
+
+			if (--gUndone <= 0) {
+				std::lock_guard<std::mutex> hold(gScheduledLock);
+
+				gAllScheduled.notify_all();
+			}
+
 			statAdd(kStatBuffers, 1);
 			statReport();
 			// the handlers on the queue's handler queue, in order (one that waits for the app's main thread must not stop the GPU work behind
