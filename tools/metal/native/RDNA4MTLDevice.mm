@@ -3027,7 +3027,8 @@ enum { kRgfxMagic = 0x58464752u, kHead = 8, kTxrd = 0x44525854u, kTxwr = 0x52575
 @property (readonly) BOOL sprite;               // a fragment input is the point's coordinate
 @property (readonly) BOOL exportsNothing;       // the fragment code has no export instruction (drawn as a shader without a colour)
 @property (readonly) BOOL alphaToCoverage;      // alphaToCoverageEnabled: fragments of alpha below 0.5 discarded (RDNA4_MTLC_TABLE_ALPHA_TO_COVERAGE)
-@property (readonly) uint64_t code;             // GPU address: VS at +0, PS at +RDNA4_TRI_PS_OFFSET
+@property (readonly) uint64_t code;             // GPU address of the VS
+@property (readonly) uint64_t psCode;           // of the PS (after the VS's code and padding)
 @property (readonly) MTLPixelFormat format;     // colour attachment 0's
 - (const uint32_t *)blendOf:(NSUInteger)attachment;   // its blend state as the PV host reads it (pvdraw.hpp readBlendStates): [2] on,
                                                     // [3-5] colour's source, destination factor, operation, [6-8] alpha's, [9] write mask
@@ -3163,6 +3164,9 @@ typedef struct { uint64_t src, dst, bytes; uint32_t pattern; } RDNA4Copy;   // G
 // HDR (linear, above white) through AMD's reversible tonemap
 - (NSError *)upscale:(RDNA4MTLTexture *)src width:(uint32_t)sw height:(uint32_t)sh into:(RDNA4MTLTexture *)dst hdr:(BOOL)hdr;
 - (uint64_t)spareBuffer;             // what an unbound buffer slot points at: the zeroed spare buffer
+// Render pipelines' code, in pieces of shared code slabs (placeCode: the GPU address, 0 when out of memory; releaseCode: the piece back)
+- (uint64_t)placeCode:(const void *)code bytes:(uint32_t)bytes error:(kern_return_t *)error;
+- (void)releaseCode:(uint64_t)gpu bytes:(uint32_t)bytes;
 - (BOOL)drawnInFlight:(RDNA4MTLTexture *)t;   // a draw not yet waited for draws into it, a view of it or the texture it views
 - (void)trackDrawWrite:(RDNA4MTLTexture *)t;      // (work queue) a draw wrote this texture: later consumers need the same barrier as for colour
 // On the card, before the next draw: a wait for the draws in flight, then the copies (none: the wait alone)
@@ -3543,7 +3547,8 @@ static void heldIdle(RDNA4MTLDevice *device)
 	NSData *_blob[2];
 	const uint32_t *_words[2];   // their bytes (vs, ps): NSData's -bytes retains and autoreleases the data, a draw on two threads
 	uint32_t _cntl[16];
-	rdna4_buffer_t _codeBuffer;
+	uint64_t _code;               // in the device's code slabs (placeCode:): VS at +0, PS at +_psAt
+	uint32_t _psAt, _codeBytes;
 	uint32_t _blends[8][10], _attributeRecords[16][4];
 	BOOL _broken;   // a shader did not translate: its draws are left out
 	MTLPixelFormat _formats[8];
@@ -3758,37 +3763,40 @@ static BOOL integerFormat(MTLPixelFormat f)
 			return rdna4Error([NSString stringWithFormat:@"fragment input %u is not written by %@", k, fn[0].name], 0);
 		_cntl[k] = slot | (in[1] & 1) << 10;
 	}
-	// The code: VS at +0, PS at +RDNA4_TRI_PS_OFFSET, s_code_end around them (the SQ's prefetch); the VS's attribute ring literals patched
-	// (nggcol.s: ring VA low, VA high | swizzle | stride 16 bytes a value, ring bytes), as the PV host's ringLiteral.
-	NSMutableData *image = [NSMutableData dataWithLength:RDNA4_TRI_CODE_BYTES];
+	// The code: VS at +0, PS at the next 256 bytes after the VS's padding, each followed by RDNA4_TRI_SHADER_PAD s_code_end (the SQ's
+	// prefetch); the VS's attribute ring literals patched (nggcol.s: ring VA low, VA high | swizzle | stride 16 bytes a value, ring bytes),
+	// as the PV host's ringLiteral.
+	_psAt = (vs[2] + 4 * RDNA4_TRI_SHADER_PAD + 255) & ~255u;
+	_codeBytes = (_psAt + ps[2] + 4 * RDNA4_TRI_SHADER_PAD + 255) & ~255u;
+	NSMutableData *image = [NSMutableData dataWithLength:_codeBytes];
 	uint32_t *code = (uint32_t *)image.mutableBytes;
-	for (uint32_t i = 0; i < RDNA4_TRI_CODE_BYTES / 4; i++)
+	for (uint32_t i = 0; i < _codeBytes / 4; i++)
 		code[i] = 0xbf9f0000u;
 	memcpy(code, vs + kHead, vs[2]);
-	memcpy((uint8_t *)code + RDNA4_TRI_PS_OFFSET, ps + kHead, ps[2]);
+	memcpy((uint8_t *)code + _psAt, ps + kHead, ps[2]);
 	const uint64_t rings = _device.gfxRings;
-	for (uint32_t i = 0; _outs && i < RDNA4_TRI_PS_OFFSET / 4; i++)
+	for (uint32_t i = 0; _outs && i < _psAt / 4; i++)
 		code[i] = code[i] == 0xc01a0001u ? (uint32_t)rings
 		        : code[i] == 0xc01a0002u ? (uint32_t)((rings >> 32) & 0xffff) | 0xc0000000u | 16u * _outs << 16
 		        : code[i] == 0xc01a0003u ? (uint32_t)RDNA4_TRICOL(kColAttrRingBytes)
 		                                 : code[i];
-	kern_return_t kr = rdna4_alloc(_device.gpu, RDNA4_TRI_CODE_BYTES, &_codeBuffer);
-	if (!kr)
-		kr = rdna4_write(_device.gpu, &_codeBuffer, 0, code, RDNA4_TRI_CODE_BYTES);
+	kern_return_t kr = KERN_SUCCESS;
+	_code = [_device placeCode:code bytes:_codeBytes error:&kr];
 	return kr ? rdna4Error(@"the shaders' code buffer", kr) : nil;
 }
 
 - (void)dealloc
 {
-	if (_codeBuffer.handle)
-		rdna4_free(_device.gpu, &_codeBuffer);
+	if (_code)
+		[_device releaseCode:_code bytes:_codeBytes];
 }
 
 - (BOOL)broken { return _broken; }
 - (const uint32_t *)vs { return _words[0]; }
 - (const uint32_t *)ps { return _words[1]; }
 - (const uint32_t *)inputCntl { return _cntl; }
-- (uint64_t)code { return _codeBuffer.gpu; }
+- (uint64_t)code { return _code; }
+- (uint64_t)psCode { return _code + _psAt; }
 - (id<MTLDevice>)device { return _device; }
 - (NSString *)label { return nil; }
 
@@ -4874,7 +4882,7 @@ struct DrawStep { RDNA4Draw d; DrawReads reads; };
 		if (pipeline && !pipeline.described) {   // what each pipeline's first draw binds: a hang's draw named (drainGfx), this says what it read
 			pipeline.described = YES;
 			NSMutableString *what = [NSMutableString stringWithFormat:@"pipeline %@: code vs 0x%llx fs 0x%llx, vs 0x%08x ps 0x%08x, vs rsrc %08x %08x, ps rsrc %08x %08x ena %08x addr %08x, blend",
-			                                                          pipeline.names, pipeline.code, pipeline.code + RDNA4_TRI_PS_OFFSET, pipeline.vs[7], pipeline.ps[7], pipeline.vs[3], pipeline.vs[4],
+			                                                          pipeline.names, pipeline.code, pipeline.psCode, pipeline.vs[7], pipeline.ps[7], pipeline.vs[3], pipeline.vs[4],
 			                                                          pipeline.ps[3], pipeline.ps[4], pipeline.ps[5], pipeline.ps[6]];
 			for (int k = 2; k < 10; k++)
 				[what appendFormat:@" %u", [pipeline blendOf:d.attachment][k]];
@@ -6542,6 +6550,12 @@ RDNA4_ANSWER_MISSING
 @end
 
 @implementation RDNA4MTLDevice {
+	// placeCode: a buffer and 640 KiB of the client's 4 GiB GPU VA a pipeline (VS at +0, PS at +128 KiB) refused a game's 340th
+	// pipeline on (resource shortage, 2026-12-04); its pipelines' code is a few KiB. Pieces of 4 MiB slabs, freed pieces reused by size.
+	std::vector<rdna4_buffer_t> _codeSlabs;
+	uint64_t _codeAt, _codeEnd;                  // the last slab's unused end
+	std::multimap<uint32_t, uint64_t> _codeFree;  // freed pieces: bytes, GPU address
+	os_unfair_lock _codeLock;
 	id<MTLBuffer> _handles;           // (handle:words:count:) the slots, the spare T# in each free one: an explicit-LOD sample reads past its
 	NSMutableIndexSet *_freeHandles;  // handle's slot (RDNA4_MTLC_LEVEL_FIRST), and an all-zero T# can stall the texture unit
 	uint64_t _spareHandle;            // (spareHandle)
@@ -6681,6 +6695,8 @@ static void abortStack(int sig)
 	for (int i = 0; i < 4; i++)
 		if (gfx[i]->handle)
 			rdna4_free(&_gpu, gfx[i]);
+	for (rdna4_buffer_t &slab : _codeSlabs)
+		rdna4_free(&_gpu, &slab);
 	slabForget(&_gpu);
 	if (_open)
 		rdna4_close(&_gpu);
@@ -6688,6 +6704,59 @@ static void abortStack(int sig)
 }
 
 - (rdna4_t *)gpu { return _open ? &_gpu : NULL; }
+
+static const uint32_t kCodeSlab = 4u << 20, kCodeGrain = 256;   // the hardware's code alignment (SPI_SHADER_PGM_LO: 256-byte units)
+
+- (uint64_t)placeCode:(const void *)code bytes:(uint32_t)bytes error:(kern_return_t *)error
+{
+	const uint32_t size = (bytes + kCodeGrain - 1) & ~(kCodeGrain - 1);
+	kern_return_t kr = !_open ? KERN_FAILURE : !size || size > kCodeSlab ? KERN_INVALID_ARGUMENT : KERN_SUCCESS;
+	uint64_t at = 0;
+	rdna4_buffer_t slab = {};
+	os_unfair_lock_lock(&_codeLock);
+	auto piece = kr ? _codeFree.end() : _codeFree.lower_bound(size);
+	if (piece != _codeFree.end()) {   // the smallest freed piece it fits in; the rest of that piece stays free
+		at = piece->second;
+		if (piece->first > size)
+			_codeFree.emplace(piece->first - size, at + size);
+		_codeFree.erase(piece);
+	} else if (!kr) {
+		if (_codeAt + size > _codeEnd) {
+			if (_codeEnd > _codeAt)
+				_codeFree.emplace((uint32_t)(_codeEnd - _codeAt), _codeAt);
+			kr = rdna4_alloc(&_gpu, kCodeSlab, &slab);
+			if (!kr) {
+				_codeSlabs.push_back(slab);
+				_codeAt = slab.gpu, _codeEnd = slab.gpu + kCodeSlab;
+				RLOG(@"RDNA4MTL: code slab %zu at 0x%llx", _codeSlabs.size(), slab.gpu);
+			} else
+				_codeAt = _codeEnd = 0;
+		}
+		if (!kr)
+			at = _codeAt, _codeAt += size;
+	}
+	for (const rdna4_buffer_t &s : _codeSlabs)
+		if (at >= s.gpu && at < s.gpu + kCodeSlab)
+			slab = s;
+	os_unfair_lock_unlock(&_codeLock);
+	if (!kr)   // (the piece is this pipeline's alone: written outside the lock)
+		kr = rdna4_write(&_gpu, &slab, at - slab.gpu, code, bytes);
+	if (kr && at) {
+		[self releaseCode:at bytes:bytes];
+		at = 0;
+	}
+	if (error)
+		*error = kr;
+	return at;
+}
+
+- (void)releaseCode:(uint64_t)gpu bytes:(uint32_t)bytes
+{
+	// (draws in flight hold their pipelines (_slotPipe); every draw's stream invalidates the instruction cache (gfx12_draw.h ACQUIRE_MEM GLI_INV))
+	os_unfair_lock_lock(&_codeLock);
+	_codeFree.emplace((bytes + kCodeGrain - 1) & ~(kCodeGrain - 1), gpu);
+	os_unfair_lock_unlock(&_codeLock);
+}
 
 - (BOOL)gfx
 {
@@ -7434,8 +7503,8 @@ static void padSlot(uint32_t *page, uint32_t n)
 	if (sx >= sx2 || sy >= sy2)
 		return nil;   // nothing inside the scissor rectangle
 	const uint64_t rings = self.gfxRings;
-	const rdna4_tri_va where = { p.code, t.gpuBase, rings, miscGpu };
-	const rdna4_tricol_va whereCol = { p.code, t.gpuBase, rings, miscGpu };
+	const rdna4_tri_va where = { p.code, t.gpuBase, rings, miscGpu, p.psCode };
+	const rdna4_tricol_va whereCol = { p.code, t.gpuBase, rings, miscGpu, p.psCode };
 	const uint32_t n = outs ? rdna4_tricol_record(ib, &whereCol) : rdna4_tri_record(ib, &where);
 	if (!n)
 		return rdna4Error(@"the stream builder refused the draw's addresses", 0);
