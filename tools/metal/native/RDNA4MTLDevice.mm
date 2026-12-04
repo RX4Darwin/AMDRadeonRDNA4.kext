@@ -5250,8 +5250,9 @@ static void cardRowCopy(RDNA4MTLCommandBuffer *cb, uint64_t src, NSUInteger srcP
 	[cb recordDraw:^NSError * {
 		if (!rows || !rowBytes)
 			return nil;
-		if ((src | dst | srcPitch | dstPitch | rowBytes) & 3)
-			return rdna4Error(@"a texture copy on the card of rows not 4-byte aligned", 0);
+		// (any alignment: the CP's DMA copies bytes, its unaligned workarounds end at Carrizo (radeonsi si_cp_dma_copy_buffer). Refused when
+		// not a multiple of 4, a 1-byte texture's odd region (Skia's coverage masks through Dawn) failed the command buffer, Dawn lost its
+		// device and Chromium's GPU process was restarted three times and then turned off: an Electron app's icons missing, 2026-12-04)
 		if (NSError *why = [from.held sync] ?: [to.held sync])
 			return why;
 		if (to.held) {
