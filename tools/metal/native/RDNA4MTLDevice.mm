@@ -6704,6 +6704,7 @@ RDNA4_ANSWER_MISSING
 - (id)elementArrayType { return nil; }
 - (id)elementTextureReferenceType { return nil; }
 - (id)elementPointerType { return nil; }
+RDNA4_ANSWER_MISSING
 @end
 @interface RDNA4StructMember : NSObject
 @property (copy) NSString *name;
@@ -6718,6 +6719,7 @@ RDNA4_ANSWER_MISSING
 - (id)textureReferenceType { return nil; }
 - (id)pointerType { return nil; }
 - (NSUInteger)argumentIndex { return 0; }
+RDNA4_ANSWER_MISSING
 @end
 
 // MTLDataType of an AIR type name ("float4", "packed_float3", "float4x4", "uint2", ...); none known: MTLDataTypeNone
@@ -6810,6 +6812,7 @@ static MTLDataType dataTypeNamed(NSString *name)
 	return nil;
 }
 - (MTLDataType)dataType { return MTLDataTypeStruct; }
+RDNA4_ANSWER_MISSING
 @end
 
 @interface RDNA4Argument : NSObject
@@ -6832,6 +6835,7 @@ static MTLDataType dataTypeNamed(NSString *name)
 - (BOOL)isArgument { return NO; }
 - (BOOL)argument { return NO; }
 - (NSString *)description { return [NSString stringWithFormat:@"%@ type %lu index %lu%s", _name, (unsigned long)_type, (unsigned long)_index, _isActive ? "" : " (inactive)"]; }
+RDNA4_ANSWER_MISSING
 @end
 
 // The arguments of one stage (the translator's ARGR lines), and for the vertex stage "vertexBuffer.N" for each buffer the vertex descriptor
@@ -6903,13 +6907,18 @@ static NSArray *reflectedArguments(NSString *text, MTLVertexDescriptor *vertices
 @interface RDNA4RenderReflection : NSObject
 @property (strong) NSArray *vertexArguments, *fragmentArguments;
 @end
+// (and Metal's private calls on a reflection answered: nil, or zero logged once. Apple's GL renderer asks its clear pipeline's for
+// performanceStatistics, and the unanswered call aborted a launcher's GPU process (Chromium on that renderer) three times in a row,
+// after which Chromium turned its GPU off and the window stayed one colour, 2026-12-04)
 @implementation RDNA4RenderReflection
+- (id)performanceStatistics { return nil; }
 - (NSArray *)tileArguments { return @[]; }
 - (NSArray *)vertexBindings { return _vertexArguments; }
 - (NSArray *)fragmentBindings { return _fragmentArguments; }
 - (NSArray *)tileBindings { return @[]; }
 - (NSArray *)objectBindings { return @[]; }
 - (NSArray *)meshBindings { return @[]; }
+RDNA4_ANSWER_MISSING
 @end
 
 @implementation RDNA4MTLDevice {
