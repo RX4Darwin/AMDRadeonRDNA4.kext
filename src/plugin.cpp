@@ -1271,29 +1271,41 @@ void startHead2Hotplug(Head2 *h, IOService *fb, void (*proc)(OSObject *, void *)
 // vertical blank starts, read from its scan position: no interrupt of the card's is needed. rdna4-headvbl=0 turns it off, =1 on Tahoe too.
 bool gHeadVbl;   // the routes for it are all there, and our accelerator serves WindowServer
 
-void headVblTick(OSObject *owner, IOTimerEventSource *timer) {
-	Head2 *h = headFor(owner);
-
-	if (!h || !h->dev)
-		return;
-
-	const Modes::Mode *mode = h->ndrv.runningMode();
+// When a timer on pipe `otg` that scans `mode` is to fire next: false if it woke early (the blank is still to come and it is
+// set again for it), true at the blank, with `nextUs` the time to the next one.
+bool vblDue(const RDNA4Device &dev, uint8_t otg, const Modes::Mode *mode, IOTimerEventSource *timer, uint64_t &nextUs) {
 	const uint64_t periodUs = mode && mode->refreshMilliHz ? 1000000000ull / mode->refreshMilliHz : 16667;
 	uint32_t line = 0, lines = 0, blankStart = 0;
-	uint64_t nextUs = periodUs;
 
-	if (h->connected && h->slot < RDNA4Device::kMaxExtra && h->dev->scanPosition(h->dev->extra[h->slot].pipe, line, lines, blankStart)) {
+	nextUs = periodUs;
+
+	if (dev.scanPosition(otg, line, lines, blankStart)) {
 		const uint64_t toBlankUs = static_cast<uint64_t>((blankStart + lines - line) % lines) * periodUs / lines;
 
 		// woken early (the blank is still to come): again when it does; else this is the blank
 		if (toBlankUs && toBlankUs < periodUs / 8) {
 			timer->setTimeoutUS(static_cast<UInt32>(toBlankUs));
 
-			return;
+			return false;
 		}
 
 		nextUs = toBlankUs ? toBlankUs : periodUs;
 	}
+
+	return true;
+}
+
+void headVblTick(OSObject *owner, IOTimerEventSource *timer) {
+	Head2 *h = headFor(owner);
+
+	if (!h || !h->dev)
+		return;
+
+	uint64_t nextUs = 16667;
+
+	if (h->connected && h->slot < RDNA4Device::kMaxExtra &&
+	    !vblDue(*h->dev, h->dev->extra[h->slot].pipe, h->ndrv.runningMode(), timer, nextUs))
+		return;
 
 	for (const Head2::VblHandler &v : h->vbl) {
 		if (v.proc && v.on && h->connected)
@@ -1301,6 +1313,66 @@ void headVblTick(OSObject *owner, IOTimerEventSource *timer) {
 	}
 
 	timer->setTimeoutUS(static_cast<UInt32>(nextUs));
+}
+
+// The boot display's the same way: its IOBootNDRV has no interrupt service either. Without it the display links paced the boot
+// display at 60 Hz whatever its mode (an LG ULTRAGEAR at 3440x1440@100: 60 frames a second, 2026-12-04).
+struct BootVbl {
+	FbState            *state { nullptr };
+	Head2::VblHandler   vbl[4] {};
+	IOTimerEventSource *timer { nullptr };
+} bootVbl;
+
+void bootVblTick(OSObject *, IOTimerEventSource *timer) {
+	FbState *s = bootVbl.state;
+
+	if (!s)
+		return;
+
+	uint64_t nextUs = 16667;
+
+	if (!vblDue(s->dev, s->dev.bootOtg(), s->ndrv.runningMode(), timer, nextUs))
+		return;
+
+	for (const Head2::VblHandler &v : bootVbl.vbl) {
+		if (v.proc && v.on)
+			v.proc(v.target, v.ref);
+	}
+
+	timer->setTimeoutUS(static_cast<UInt32>(nextUs));
+}
+
+Head2::VblHandler *startBootVbl(FbState *state, IOService *fb, void (*proc)(OSObject *, void *), OSObject *target, void *ref) {
+	IOWorkLoop *loop = fb->getWorkLoop();
+	Head2::VblHandler *slot = nullptr;
+
+	for (Head2::VblHandler &v : bootVbl.vbl) {
+		if (!v.proc && !slot)
+			slot = &v;
+	}
+
+	if (!slot)
+		return nullptr;
+
+	if (!bootVbl.timer) {
+		bootVbl.timer = loop ? IOTimerEventSource::timerEventSource(fb, bootVblTick) : nullptr;
+
+		if (!bootVbl.timer || loop->addEventSource(bootVbl.timer) != kIOReturnSuccess) {
+			FBLOG("vbl: no timer on the boot display's work loop: no VBL interrupt");
+			OSSafeReleaseNULL(bootVbl.timer);
+
+			return nullptr;
+		}
+
+		bootVbl.state = state;
+		bootVbl.timer->setTimeoutUS(16667);
+	}
+
+	*slot = { proc, target, ref, true };
+	FBLOG("vbl: the boot display's vertical blank (OTG%u) is a VBL interrupt of its framebuffer (handler %ld)", state->dev.bootOtg(),
+	      static_cast<long>(slot - bootVbl.vbl));
+
+	return slot;
 }
 
 Head2::VblHandler *startHeadVbl(Head2 *h, IOService *fb, void (*proc)(OSObject *, void *), OSObject *target, void *ref) {
@@ -1335,6 +1407,11 @@ Head2::VblHandler *startHeadVbl(Head2 *h, IOService *fb, void (*proc)(OSObject *
 }
 
 Head2::VblHandler *headVblHandler(void *interruptRef) {
+	for (Head2::VblHandler &v : bootVbl.vbl) {
+		if (&v == interruptRef)
+			return &v;
+	}
+
 	for (size_t i = 0; i < headCount; i++) {
 		for (Head2::VblHandler &v : heads[i]->vbl) {
 			if (&v == interruptRef)
@@ -1380,6 +1457,13 @@ IOReturn wrapRegisterForInterruptType(void *fb, IOSelect type, void (*proc)(OSOb
 	if (type == kIOFBVBLInterruptType && ret != kIOReturnSuccess && gHeadVbl && proc) {
 		Head2 *h = headFor(fb);
 		Head2::VblHandler *slot = h && h->dev ? startHeadVbl(h, service, proc, target, ref) : nullptr;
+
+		if (!h) {
+			FbEntry *e = fbEntry(fb);
+
+			if (e && e->ours && e->state && e->state == bootState)
+				slot = startBootVbl(e->state, service, proc, target, ref);
+		}
 
 		if (slot) {
 			if (interruptRef)
