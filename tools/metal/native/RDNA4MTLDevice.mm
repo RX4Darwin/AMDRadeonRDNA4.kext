@@ -6443,6 +6443,7 @@ RDNA4_ANSWER_MISSING
 	uint64_t _drawTimePrev;      // the GPU timestamp of the last timed draw seen ended
 	BOOL _drawTimeGap;           // a dispatch or barrier slot since it
 	rdna4_program_t _resolve[2], _mipPlanes, _copyPlane;
+	rdna4_buffer_t _gfxScratch;     // the draws' scratch ring (gfxScratch), made at the first draw whose shaders use scratch
 	rdna4_program_t _fsr[2];   // easu, rcas (upscale:into:)
 	rdna4_buffer_t _fsrMid;    // EASU's output, RCAS's input: the largest drawable upscaled so far
 }
@@ -6539,6 +6540,8 @@ static void abortStack(int sig)
 	for (int i = 0; i < 4; i++)
 		if (gfx[i]->handle)
 			rdna4_free(&_gpu, gfx[i]);
+	if (_gfxScratch.handle)
+		rdna4_free(&_gpu, &_gfxScratch);
 	slabForget(&_gpu);
 	if (_open)
 		rdna4_close(&_gpu);
@@ -6546,6 +6549,26 @@ static void abortStack(int sig)
 }
 
 - (rdna4_t *)gpu { return _open ? &_gpu : NULL; }
+
+// (work queue) The draws' scratch ring, as radeonsi's for gfx11+: SPI_TMPRING_SIZE's WAVES per shader engine (32 a CU, 64 CUs, over 4
+// engines) and WAVESIZE in 256-byte units, the ring sized for 8 engines; *tmpring its value, 0 when there is none. A fragment shader that
+// spills or keeps a local array in scratch had no ring at all: WindowServer's video wallpaper shader (TimgXcn_IybrN3Oc3mtc4nlnlnlXq,
+// SCRATCH_EN) took 6 to 18 ms a 4K draw, three quarters of its card time, and the frames of the apps on top came late (2026-12-04).
+// RDNA4_GFXSCRATCH=0 leaves it out.
+- (uint64_t)gfxScratch:(uint32_t *)tmpring
+{
+	enum : uint64_t { kWaveBytes = (16u << 10) | 256u, kWavesPerEngine = 512, kEngines = 8 };   // (an odd count of 256s spreads the channels)
+	static const BOOL on = !getenv("RDNA4_GFXSCRATCH") || atoi(getenv("RDNA4_GFXSCRATCH"));   // RDNA4_GFXSCRATCH=0: none
+
+	*tmpring = 0;
+	if (!on)
+		return 0;
+	if (!_gfxScratch.handle && rdna4_alloc(&_gpu, kWaveBytes * kWavesPerEngine * kEngines, &_gfxScratch))
+		_gfxScratch = rdna4_buffer_t {};
+	*tmpring = _gfxScratch.handle ? (uint32_t)(kWavesPerEngine | (kWaveBytes >> 8) << 12) : 0;
+
+	return _gfxScratch.handle ? _gfxScratch.gpu : 0;
+}
 
 - (BOOL)gfx
 {
@@ -7462,6 +7485,18 @@ static void padSlot(uint32_t *page, uint32_t n)
 	}
 	if (overlap && (total + 16 > RDNA4_TRIRUN_PAGE / 4 || !overlapStream(ib, total, _overlapRun)))   // (the run's end barrier fits behind it)
 		return rdna4Error([NSString stringWithFormat:@"a draw's stream of %u dwords cannot overlap", total], 0);
+	// a shader with scratch (SCRATCH_EN in either stage's RSRC2): the ring set first (SPI_TMPRING_SIZE, SPI_GFX_SCRATCH_BASE_LO, _HI)
+	uint32_t tmpring = 0;
+	const uint64_t scratch = ((vs[4] | ps[4]) & 1) && total + 5 + 16 <= RDNA4_TRIRUN_PAGE / 4 ? [self gfxScratch:&tmpring] : 0;
+
+	if (scratch) {
+		const uint32_t ring[5] = { 0xc0036900u, 0x1ba, tmpring, (uint32_t)(scratch >> 8), (uint32_t)(scratch >> 40) };
+
+		memmove(ib + 5, ib, total * 4);
+		memcpy(ib, ring, sizeof ring);
+		total += 5;
+	}
+
 	const BOOL timed = drawTimeOn() && total + 8 + 16 <= RDNA4_TRIRUN_PAGE / 4;
 	misc[2] = 0;
 	if (timed && !_batchCount && total + 8 + 6 + 16 <= RDNA4_TRIRUN_PAGE / 4) {   // a batch's first: the clock as the CP starts it, at +16
