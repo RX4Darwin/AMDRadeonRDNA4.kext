@@ -59,7 +59,10 @@ if [ "${1:-}" = helper ]; then
 	lld=$(sed -n 's/^LLVM_EXTERNAL_LLD_SOURCE_DIR:[A-Z]*=//p' "$LLVM_X86/CMakeCache.txt")
 	libs="amdgpu bitreader irreader passes option lto dtlto debuginfodwarf object"
 	# shellcheck disable=SC2046   # llvm-config's flags are meant to split
-	clang++ -arch x86_64 -mmacosx-version-min=11.0 -std=c++17 -Os $("$cfg" --cxxflags | sed 's/-arch [^ ]*//g') \
+	# -UNDEBUG: LLVM's own checks in its headers (an argument past a call's last, a cast of the wrong kind) stay on in the translator, so
+	# a translator bug is a refused function (it aborts, the driver leaves the draws out) and not a function translated from garbage. They
+	# are inline: the libraries built without them are not affected (LLVM_ENABLE_ABI_BREAKING_CHECKS is fixed when LLVM is built).
+	clang++ -arch x86_64 -mmacosx-version-min=11.0 -std=c++17 -Os $("$cfg" --cxxflags | sed 's/-arch [^ ]*//g') -UNDEBUG \
 		-Itools/metal/m3 -I"$lld/include" -I"$LLVM_X86/tools/lld/include" tools/metal/m3/air2amdgpu.cpp \
 		-L"$LLVM_X86/lib" -llldELF -llldCommon $("$cfg" --link-static --libs $libs) \
 		$("$cfg" --link-static --system-libs $libs) -framework IOKit -o "$B/x86_64/air2amdgpu"
