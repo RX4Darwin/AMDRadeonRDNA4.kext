@@ -2870,13 +2870,15 @@ enum { kMaxBufferIndex = 31, kTableBuffers = 31 };   // a stage's table holds bu
 // The RGFX header (air2amdgpu.cpp): {"RGFX", stage, code bytes, RSRC1, RSRC2, SPI_PS_INPUT_ENA, SPI_PS_INPUT_ADDR, attributes}, the code,
 // then per value between the stages {u32 name hash, u32 flags: bit 0 flat, bit 1 the point's coordinate}, then {"TXRD", u32 bit n: texture n
 // is used} (older translations have none: all used), and {"POSM", u32 attribute, u32 buffer} for a vertex shader whose position is that buffer's
-// float4x4 times that attribute.
-enum { kRgfxMagic = 0x58464752u, kHead = 8, kTxrd = 0x44525854u, kTxwr = 0x52575854u, kPosm = 0x4d534f50u };
+// float4x4 times that attribute, and last {"SCRT", u32 its bytes of scratch a lane} for a shader that uses scratch (older translations
+// have none: drawn as if it fits the ring).
+enum { kRgfxMagic = 0x58464752u, kHead = 8, kTxrd = 0x44525854u, kTxwr = 0x52575854u, kPosm = 0x4d534f50u, kScrt = 0x54524353u };
 
 @interface RDNA4MTLRenderPipeline : NSObject <MTLRenderPipelineState>
 - (instancetype)initWithDevice:(RDNA4MTLDevice *)device descriptor:(MTLRenderPipelineDescriptor *)descriptor error:(NSError **)error;
 @property (readonly) const uint32_t *vs, *ps;   // the RGFX blobs
 @property (readonly) BOOL broken;                // a shader did not translate: draws with it are left out
+@property (readonly) uint32_t scratchBytes;      // the most scratch a lane of either stage uses (its blob's SCRT record), 0: none or not said
 @property (readonly) const uint32_t *fragmentWrites;   // TXWR slot masks in the retained fragment blob, NULL when absent
 - (uint32_t)texturesOf:(int)stage;               // bit n: the stage's shader uses texture n (its blob's TXRD record)
 // its vertex shader's position is the float4x4 in vertex buffer `buffer` times attribute `attribute` (its blob's POSM record)
@@ -3409,6 +3411,7 @@ static void heldIdle(RDNA4MTLDevice *device)
 	BOOL _broken;   // a shader did not translate: its draws are left out
 	MTLPixelFormat _formats[8];
 	uint32_t _textures[2], _posm[2];   // _posm: 0 or 1 + the attribute, the buffer
+	uint32_t _scratchBytes;
 }
 
 - (uint32_t)texturesOf:(int)stage { return _textures[stage & 1]; }
@@ -3594,6 +3597,11 @@ static BOOL integerFormat(MTLPixelFormat f)
 			_fragmentWrites = rec + 3;
 		if (!k && txrd && (const uint8_t *)(rec + 5) <= end && rec[2] == kPosm && rec[3] < 16 && rec[4] < kTableBuffers)
 			_posm[0] = rec[3] + 1, _posm[1] = rec[4];
+
+		const uint32_t *scrt = (const uint32_t *)end - 2;   // (the last record)
+
+		if (txrd && scrt >= rec + 2 && scrt[0] == kScrt)
+			_scratchBytes = MAX(_scratchBytes, scrt[1]);
 	}
 	// A fragment function whose colour LLVM left out entirely (Core Animation's TkfhBvcmA2Xh_IsrcM1 is s_endpgm alone) has no export, while its
 	// header says it has a colour: drawn with a colour format the hardware waits for an export forever (WindowServer's gfx ring hung,
@@ -3646,6 +3654,7 @@ static BOOL integerFormat(MTLPixelFormat f)
 }
 
 - (BOOL)broken { return _broken; }
+- (uint32_t)scratchBytes { return _scratchBytes; }
 - (const uint32_t *)vs { return _words[0]; }
 - (const uint32_t *)ps { return _words[1]; }
 - (const uint32_t *)inputCntl { return _cntl; }
@@ -6443,6 +6452,7 @@ RDNA4_ANSWER_MISSING
 	uint64_t _drawTimePrev;      // the GPU timestamp of the last timed draw seen ended
 	BOOL _drawTimeGap;           // a dispatch or barrier slot since it
 	rdna4_program_t _resolve[2], _mipPlanes, _copyPlane;
+	rdna4_buffer_t _gfxScratch;     // the draws' scratch ring (gfxScratch), made at the first draw whose shaders use scratch
 	rdna4_program_t _fsr[2];   // easu, rcas (upscale:into:)
 	rdna4_buffer_t _fsrMid;    // EASU's output, RCAS's input: the largest drawable upscaled so far
 }
@@ -6539,6 +6549,8 @@ static void abortStack(int sig)
 	for (int i = 0; i < 4; i++)
 		if (gfx[i]->handle)
 			rdna4_free(&_gpu, gfx[i]);
+	if (_gfxScratch.handle)
+		rdna4_free(&_gpu, &_gfxScratch);
 	slabForget(&_gpu);
 	if (_open)
 		rdna4_close(&_gpu);
@@ -6546,6 +6558,30 @@ static void abortStack(int sig)
 }
 
 - (rdna4_t *)gpu { return _open ? &_gpu : NULL; }
+
+// A wave's slot in the draws' scratch ring: 64 lanes of 256 bytes (an odd count of 256s spreads the channels)
+static const uint32_t kGfxScratchWaveBytes = (16u << 10) | 256u;
+
+// (work queue) The draws' scratch ring, as radeonsi's for gfx11+: SPI_TMPRING_SIZE's WAVES per shader engine (32 a CU, 64 CUs, over 4
+// engines) and WAVESIZE in 256-byte units, the ring sized for 8 engines; *tmpring its value, 0 when there is none. A fragment shader that
+// spills or keeps a local array in scratch had no ring at all: WindowServer's video wallpaper shader (TimgXcn_IybrN3Oc3mtc4nlnlnlXq,
+// SCRATCH_EN) took 6 to 18 ms a 4K draw, three quarters of its card time, and the frames of the apps on top came late (2026-12-04).
+// One size for every draw (a draw whose shaders need more a wave is refused, draw:pipeline:target:): 68 MB of VRAM in each process that draws
+// with scratch, made at its first such draw. RDNA4_GFXSCRATCH=0 leaves it out.
+- (uint64_t)gfxScratch:(uint32_t *)tmpring
+{
+	enum : uint64_t { kWaveBytes = kGfxScratchWaveBytes, kWavesPerEngine = 512, kEngines = 8 };
+	static const BOOL on = !getenv("RDNA4_GFXSCRATCH") || atoi(getenv("RDNA4_GFXSCRATCH"));   // RDNA4_GFXSCRATCH=0: none
+
+	*tmpring = 0;
+	if (!on)
+		return 0;
+	if (!_gfxScratch.handle && rdna4_alloc(&_gpu, kWaveBytes * kWavesPerEngine * kEngines, &_gfxScratch))
+		_gfxScratch = rdna4_buffer_t {};
+	*tmpring = _gfxScratch.handle ? (uint32_t)(kWavesPerEngine | (kWaveBytes >> 8) << 12) : 0;
+
+	return _gfxScratch.handle ? _gfxScratch.gpu : 0;
+}
 
 - (BOOL)gfx
 {
@@ -7462,6 +7498,25 @@ static void padSlot(uint32_t *page, uint32_t n)
 	}
 	if (overlap && (total + 16 > RDNA4_TRIRUN_PAGE / 4 || !overlapStream(ib, total, _overlapRun)))   // (the run's end barrier fits behind it)
 		return rdna4Error([NSString stringWithFormat:@"a draw's stream of %u dwords cannot overlap", total], 0);
+	// a shader with scratch (SCRATCH_EN in either stage's RSRC2): the ring set first (SPI_TMPRING_SIZE, SPI_GFX_SCRATCH_BASE_LO, _HI).
+	// One whose lanes need more than the ring's slot holds for a wave of 64 is refused: it would write into the next wave's.
+	const BOOL scratchUsed = (vs[4] | ps[4]) & 1;
+
+	if (scratchUsed && 64ull * p.scratchBytes > kGfxScratchWaveBytes)
+		return rdna4Error([NSString stringWithFormat:@"%@: %u bytes of scratch a lane, more than the ring's %u", p.names, p.scratchBytes,
+		                                             kGfxScratchWaveBytes / 64], 0);
+
+	uint32_t tmpring = 0;
+	const uint64_t scratch = scratchUsed && total + 5 + 16 <= RDNA4_TRIRUN_PAGE / 4 ? [self gfxScratch:&tmpring] : 0;
+
+	if (scratch) {
+		const uint32_t ring[5] = { 0xc0036900u, 0x1ba, tmpring, (uint32_t)(scratch >> 8), (uint32_t)(scratch >> 40) };
+
+		memmove(ib + 5, ib, total * 4);
+		memcpy(ib, ring, sizeof ring);
+		total += 5;
+	}
+
 	const BOOL timed = drawTimeOn() && total + 8 + 16 <= RDNA4_TRIRUN_PAGE / 4;
 	misc[2] = 0;
 	if (timed && !_batchCount && total + 8 + 6 + 16 <= RDNA4_TRIRUN_PAGE / 4) {   // a batch's first: the clock as the CP starts it, at +16
