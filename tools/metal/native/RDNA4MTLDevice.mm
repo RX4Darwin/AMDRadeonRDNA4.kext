@@ -6050,7 +6050,13 @@ static int64_t earlyBacklog(void)
 		// surfaces: iTerm2 presents its drawable when waitUntilScheduled returns (presentsWithTransaction), and WindowServer composed the
 		// surface as the frame before left it: the end of the text vanished now and then and came back (2026-11-21).
 		const BOOL shadowsDrawn = self->_drawnShadows.count > 0 && !shadowsOnCard;
-		if (!shadowsDrawn)
+		// So is one of an app's that wrote an IOSurface (a window's, read by WindowServer as soon as Core Animation hears it is scheduled):
+		// once its draws are done. On the ring was not enough: MES runs WindowServer's queue beside an app's (each client on one of two
+		// shared queues), so WindowServer could compose the window before the app's draws had run, and nothing redrew it until it changed
+		// again: windows showed their icons only, or two selections, until clicked (2026-12-04). RDNA4_SURFACEDONE=0: on the ring, as before.
+		static const BOOL surfaceDone = !getenv("RDNA4_SURFACEDONE") || atoi(getenv("RDNA4_SURFACEDONE")) != 0;
+		const BOOL scheduleWhenDone = shadowsDrawn || (surfaceDone && self->_writesSurface && !heldOn());
+		if (!scheduleWhenDone)
 			scheduledNow();
 		// The rest once its draws are done. A GL app's next command buffer need not wait for that: the ring keeps them in order with its
 		// barriers, and OpenMW's render thread spent half its time in waitUntilScheduled behind each one's wait for the card (2026-11-24).
@@ -6070,7 +6076,7 @@ static int64_t earlyBacklog(void)
 			// their memory now, not at the idle write-back (screenshots came out all transparent, 2026-11-22)
 			if (!self->_error && heldBack)
 				self->_error = heldWriteBackAll(device, NO);
-			if (shadowsDrawn)
+			if (scheduleWhenDone)
 				scheduledNow();
 			const uint64_t done = nowUs();
 			self->_doneUs = done;
