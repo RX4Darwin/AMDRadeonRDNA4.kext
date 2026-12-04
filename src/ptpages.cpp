@@ -109,7 +109,7 @@ void Directory::init() {
 }
 
 static uint32_t dirHash(uint64_t key) {
-	return static_cast<uint32_t>((key * 0x9e3779b97f4a7c15ull) >> 52) & (Directory::kCapacity - 1);
+	return static_cast<uint32_t>((key * 0x9e3779b97f4a7c15ull) >> 40) & (Directory::kCapacity - 1);   // (kCapacity: at most 2^24)
 }
 
 int Directory::find(uint64_t key) const {
