@@ -519,6 +519,11 @@ static std::string linkRayQueries(Module &m) {
 // the entry's first user SGPR holding the stage's table address (its low half; the high half after it).
 static bool gLevelTables = true;
 static unsigned gTableArg = 0;
+// The host fills textures 16-30's level T#s too (RDNA4_MTLC_LEVEL_SLOT): said by the native driver with the argument "levels-high" after the
+// output file. Without it (an older driver, the kext's serve mode) a shader that reads textures 16-30 samples explicit LODs at level 0: a
+// host that does not fill them leaves zeros there, and an all-zero T# can stall the texture unit (a translator installed under a running
+// WindowServer of the driver before hung the gfx ring, 2026-12-04).
+static bool gHighLevels = false;
 
 static std::string legalize(Function &k) {
 	LLVMContext &ctx = k.getContext();
@@ -2415,7 +2420,7 @@ static std::string translateShader(Module &m, Function *air, const MDNode *md, b
 	bool localArrays = false;
 	// Levels through the host's level table for textures 0-30; a shader that reads textures through handles (31-127, or an array across
 	// the ranges) has no level T#s for them: it samples every explicit LOD at its texture's level 0, as kernels do (before, refused).
-	gLevelTables = !(texturesRead & RDNA4_MTLC_TXRD_HANDLES);
+	gLevelTables = !(texturesRead & RDNA4_MTLC_TXRD_HANDLES) && (gHighLevels || !(texturesRead >> 16));
 	gTableArg = kTable;
 	if (std::string why = compile(m, f, air, true, object, &localArrays); !why.empty())
 		return why;
@@ -2972,7 +2977,8 @@ int main(int argc, char **argv) {
 	cl::ParseCommandLineOptions(2, llvmArgs);
 	if (argc == 2 && StringRef(argv[1]) == "--serve")
 		return serve();
-	if (argc != 4)
+	gHighLevels = argc == 5 && StringRef(argv[4]) == "levels-high";
+	if (argc != 4 && !gHighLevels)
 		return fail("usage: air2amdgpu <kernel.air|.metallib> <kernel name> <out.hsaco>  |  air2amdgpu --serve");
 	auto input = MemoryBuffer::getFile(argv[1]);
 	if (!input)

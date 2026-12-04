@@ -84,6 +84,7 @@
 #include <condition_variable>
 #include <chrono>
 #include <sys/sysctl.h>
+#include <sys/stat.h>
 #include <vector>
 
 // NSLog's %@ arguments are <private> in the unified log (WindowServer's messages were unreadable): the text, formatted, as public
@@ -2685,17 +2686,114 @@ static BOOL appendLinkEntry(NSMutableData *box, NSString *name, NSData *data)
 // sent with it in one container that the translator links before translating
 static NSError *translateFunctionNow(id<MTLFunction> function, NSArray<id<MTLFunction>> *linked, NSData *stage, NSData **blob, uint32_t *buffers);
 
+// The translator: $RDNA4_AIR2AMDGPU, else the bundle's own (Contents/Helpers: the translator these functions need, ray queries say), else
+// the paravirtual GPU's helper
+static NSString *translatorTool(void)
+{
+	static NSString *const helper = [[NSBundle bundleForClass:[RDNA4MTLFunction class]].bundlePath stringByAppendingPathComponent:@"Contents/Helpers/air2amdgpu"];
+	NSString *own = [NSFileManager.defaultManager isExecutableFileAtPath:helper] ? helper : nil;
+	return NSProcessInfo.processInfo.environment[@"RDNA4_AIR2AMDGPU"] ?: own ?: @"/usr/local/libexec/rdna4-air2amdgpu";
+}
+
+// Translations kept on disk across launches (a game translated its few thousand shaders again at every start, about 0.1 s each,
+// 2026-12-04): in the user's caches folder (an app's container for a sandboxed one), a file a function, named by the SHA-256 of the
+// translator's identity (its path, size, change time and inode: a new translator translates afresh), the function's name and its AIR.
+// A file: {'R4SC', u32 version, u32 buffers, u32 blob bytes, blob, the blob's SHA-256}; one that does not check out is translated again.
+// Written to a file of its own and renamed into place, so processes translating the same function at once do not mix. RDNA4_SHADER_CACHE=0:
+// off. ponytail: not trimmed (a game's: tens of MB); functions with linked functions are not kept.
+enum { kShaderCacheMagic = 0x43533452u /* 'R4SC' */, kShaderCacheVersion = 2 };   // (2: translated with "levels-high")
+static NSString *shaderCacheDir(void)
+{
+	static NSString *dir;
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{
+		const char *off = getenv("RDNA4_SHADER_CACHE");
+		NSString *caches = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject;
+		if ((off && !strcmp(off, "0")) || !caches)
+			return;
+		NSString *d = [caches stringByAppendingPathComponent:@"RDNA4MTLShaders"];
+		if ([NSFileManager.defaultManager createDirectoryAtPath:d withIntermediateDirectories:YES attributes:nil error:nil])
+			dir = d;
+		RLOG(@"RDNA4MTL: shader cache %@", dir ?: @"off");
+	});
+	return dir;
+}
+
+static NSString *shaderCacheFile(NSString *name, NSData *air)
+{
+	NSString *dir = air ? shaderCacheDir() : nil;
+	if (!dir)
+		return nil;
+	NSString *tool = translatorTool();
+	struct stat st = {};
+	if (stat(tool.fileSystemRepresentation, &st))
+		return nil;
+	CC_SHA256_CTX c;
+	CC_SHA256_Init(&c);
+	const uint64_t id[6] = { kShaderCacheVersion, (uint64_t)st.st_size, (uint64_t)st.st_mtimespec.tv_sec, (uint64_t)st.st_mtimespec.tv_nsec,
+		                     (uint64_t)st.st_ino, (uint64_t)name.length };
+	CC_SHA256_Update(&c, id, sizeof id);
+	CC_SHA256_Update(&c, tool.fileSystemRepresentation, (CC_LONG)strlen(tool.fileSystemRepresentation));
+	CC_SHA256_Update(&c, name.UTF8String, (CC_LONG)strlen(name.UTF8String));
+	CC_SHA256_Update(&c, air.bytes, (CC_LONG)air.length);
+	uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+	CC_SHA256_Final(digest, &c);
+	char hex[2 * CC_SHA256_DIGEST_LENGTH + 1];
+	for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++)
+		snprintf(hex + 2 * i, 3, "%02x", digest[i]);
+	return [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"%s.r4s", hex]];
+}
+
+static std::atomic<uint64_t> gShaderCacheHits, gShaderCacheMisses;
+
+static BOOL shaderCacheRead(NSString *file, NSData **blob, uint32_t *buffers)
+{
+	NSData *d = file ? [NSData dataWithContentsOfFile:file] : nil;
+	uint32_t head[4];
+	if (d.length < sizeof head + CC_SHA256_DIGEST_LENGTH)
+		return NO;
+	memcpy(head, d.bytes, sizeof head);
+	if (head[0] != kShaderCacheMagic || head[1] != kShaderCacheVersion || !head[3] || d.length != sizeof head + head[3] + CC_SHA256_DIGEST_LENGTH)
+		return NO;
+	const uint8_t *code = (const uint8_t *)d.bytes + sizeof head;
+	uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+	CC_SHA256(code, head[3], digest);
+	if (memcmp(digest, code + head[3], sizeof digest))
+		return NO;
+	*blob = [d subdataWithRange:NSMakeRange(sizeof head, head[3])];
+	*buffers = head[2];
+	return YES;
+}
+
+static void shaderCacheWrite(NSString *file, NSData *blob, uint32_t buffers)
+{
+	if (!file || !blob.length || blob.length > UINT32_MAX)
+		return;
+	const uint32_t head[4] = { kShaderCacheMagic, kShaderCacheVersion, buffers, (uint32_t)blob.length };
+	NSMutableData *d = [NSMutableData dataWithBytes:head length:sizeof head];
+	[d appendData:blob];
+	uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+	CC_SHA256(blob.bytes, (CC_LONG)blob.length, digest);
+	[d appendBytes:digest length:sizeof digest];
+	static std::atomic<unsigned> written;
+	NSString *temp = [file stringByAppendingFormat:@".%d-%u", getpid(), written++];
+	if ([d writeToFile:temp atomically:NO] && rename(temp.fileSystemRepresentation, file.fileSystemRepresentation))
+		unlink(temp.fileSystemRepresentation);
+}
+
 // A function's translation, once a process for the same AIR: VideoToolbox makes its transfer pipeline anew for each frame (System Settings'
-// Displays pane started the translator 14 times a second, 2026-11-21). ponytail: kept for the process's life, unbounded; by the library's
-// path or the bitcode's SHA-256 and the name (linked functions: not kept).
+// Displays pane started the translator 14 times a second, 2026-11-21); and across processes through the shader cache above. ponytail: kept
+// for the process's life, unbounded; by the library's path or the bitcode's SHA-256 and the name (linked functions: not kept).
 static NSError *translateFunction(id<MTLFunction> function, NSArray<id<MTLFunction>> *linked, NSData *stage, NSData **blob, uint32_t *buffers)
 {
 	static NSMutableDictionary<NSString *, NSArray *> *done;
 	NSString *key = nil;
+	const BOOL ours = [(id)function isKindOfClass:[RDNA4MTLFunction class]];
+	NSData *air = linked.count || ours ? nil : functionAir(function, stage);   // (our library's: its file, read below if needed)
 	if (!linked.count) {
-		if ([(id)function isKindOfClass:[RDNA4MTLFunction class]]) {
+		if (ours) {
 			key = [NSString stringWithFormat:@"%@\n%@", ((RDNA4MTLFunction *)function).library.path, function.name];
-		} else if (NSData *air = functionAir(function, stage)) {
+		} else if (air) {
 			uint8_t digest[CC_SHA256_DIGEST_LENGTH];
 			CC_SHA256(air.bytes, (CC_LONG)air.length, digest);
 			key = [NSString stringWithFormat:@"%@\n%@", [[NSData dataWithBytes:digest length:sizeof digest] base64EncodedStringWithOptions:0],
@@ -2709,7 +2807,19 @@ static NSError *translateFunction(id<MTLFunction> function, NSArray<id<MTLFuncti
 			return nil;
 		}
 	}
-	NSError *why = translateFunctionNow(function, linked, stage, blob, buffers);
+	NSString *file = shaderCacheFile(function.name, ours && !linked.count ? functionAir(function, stage) : air);
+	NSError *why = nil;
+	if (shaderCacheRead(file, blob, buffers)) {
+		const uint64_t hits = ++gShaderCacheHits;
+		if (!(hits & (hits - 1)))   // (1, 2, 4, 8, ...)
+			RLOG(@"RDNA4MTL: shader cache: %llu functions from the cache, %llu translated", hits, gShaderCacheMisses.load());
+	} else {
+		why = translateFunctionNow(function, linked, stage, blob, buffers);
+		if (!why && *blob) {
+			shaderCacheWrite(file, *blob, *buffers);
+			++gShaderCacheMisses;
+		}
+	}
 	if (!why && key && *blob)
 		@synchronized([RDNA4MTLFunction class]) {
 			done = done ?: [NSMutableDictionary dictionary];
@@ -2720,10 +2830,7 @@ static NSError *translateFunction(id<MTLFunction> function, NSArray<id<MTLFuncti
 
 static NSError *translateFunctionNow(id<MTLFunction> function, NSArray<id<MTLFunction>> *linked, NSData *stage, NSData **blob, uint32_t *buffers)
 {
-	// the bundle's own (Contents/Helpers: the translator these functions need, ray queries say), else the paravirtual GPU's helper
-	static NSString *const helper = [[NSBundle bundleForClass:[RDNA4MTLFunction class]].bundlePath stringByAppendingPathComponent:@"Contents/Helpers/air2amdgpu"];
-	NSString *own = [NSFileManager.defaultManager isExecutableFileAtPath:helper] ? helper : nil;
-	NSString *tool = NSProcessInfo.processInfo.environment[@"RDNA4_AIR2AMDGPU"] ?: own ?: @"/usr/local/libexec/rdna4-air2amdgpu";
+	NSString *tool = translatorTool();
 	// (a short stand-in for long names in file names: Core Image's stitched kernels' run to hundreds of characters, past a file name's 255)
 	NSString *stem = function.name.length < 100 ? function.name : [NSString stringWithFormat:@"h%lx", (unsigned long)function.name.hash];
 	// numbered: threads translating the same function at once removed each other's files (VideoToolbox's transfer kernel in System
@@ -2784,7 +2891,9 @@ static NSError *translateFunctionNow(id<MTLFunction> function, NSArray<id<MTLFun
 	int fds[2];
 	pid_t pid = 0;
 	posix_spawn_file_actions_t actions;
-	const char *argv[] = { tool.fileSystemRepresentation, input.fileSystemRepresentation, function.name.UTF8String, out.fileSystemRepresentation, NULL };
+	// "levels-high": this driver fills textures 16-30's level T#s (RDNA4_MTLC_LEVEL_SLOT), the translator may read them
+	const char *argv[] = { tool.fileSystemRepresentation, input.fileSystemRepresentation, function.name.UTF8String, out.fileSystemRepresentation,
+		                   "levels-high", NULL };
 	bool started = !pipe(fds);
 	if (started) {
 		posix_spawn_file_actions_init(&actions);
