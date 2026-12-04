@@ -2701,7 +2701,7 @@ static NSString *translatorTool(void)
 // A file: {'R4SC', u32 version, u32 buffers, u32 blob bytes, blob, the blob's SHA-256}; one that does not check out is translated again.
 // Written to a file of its own and renamed into place, so processes translating the same function at once do not mix. RDNA4_SHADER_CACHE=0:
 // off. ponytail: not trimmed (a game's: tens of MB); functions with linked functions are not kept.
-enum { kShaderCacheMagic = 0x43533452u /* 'R4SC' */, kShaderCacheVersion = 2 };   // (2: translated with "levels-high")
+enum { kShaderCacheMagic = 0x43533452u /* 'R4SC' */, kShaderCacheVersion = 3 };   // (2: translated with "levels-high"; 3: with the ARGR record)
 static NSString *shaderCacheDir(void)
 {
 	static NSString *dir;
@@ -3010,7 +3010,7 @@ enum { kMaxBufferIndex = 31, kTableBuffers = 31 };   // a stage's table holds bu
 // then per value between the stages {u32 name hash, u32 flags: bit 0 flat, bit 1 the point's coordinate}, then {"TXRD", u32 bit n: texture n
 // is used} (older translations have none: all used), and {"POSM", u32 attribute, u32 buffer} for a vertex shader whose position is that buffer's
 // float4x4 times that attribute.
-enum { kRgfxMagic = 0x58464752u, kHead = 8, kTxrd = 0x44525854u, kTxwr = 0x52575854u, kPosm = 0x4d534f50u };
+enum { kRgfxMagic = 0x58464752u, kHead = 8, kTxrd = 0x44525854u, kTxwr = 0x52575854u, kPosm = 0x4d534f50u, kArgr = 0x52475241u };
 
 @interface RDNA4MTLRenderPipeline : NSObject <MTLRenderPipelineState>
 - (instancetype)initWithDevice:(RDNA4MTLDevice *)device descriptor:(MTLRenderPipelineDescriptor *)descriptor error:(NSError **)error;
@@ -3021,6 +3021,7 @@ enum { kRgfxMagic = 0x58464752u, kHead = 8, kTxrd = 0x44525854u, kTxwr = 0x52575
 // its vertex shader's position is the float4x4 in vertex buffer `buffer` times attribute `attribute` (its blob's POSM record)
 - (BOOL)positionFrom:(uint32_t *)attribute matrix:(uint32_t *)buffer;
 @property (readonly) NSString *names;            // "vertex / fragment" (the trace)
+- (NSString *)argumentsOf:(int)stage;            // its arguments as the translator lists them (its ARGR record), nil: none
 @property BOOL described;                         // its first draw was logged
 @property (readonly) uint32_t outs, ins;        // values the vertex function writes, the fragment function reads
 @property (readonly) const uint32_t *inputCntl; // SPI_PS_INPUT_CNTL_0 .. ins - 1
@@ -3553,9 +3554,11 @@ static void heldIdle(RDNA4MTLDevice *device)
 	BOOL _broken;   // a shader did not translate: its draws are left out
 	MTLPixelFormat _formats[8];
 	uint32_t _textures[2], _posm[2];   // _posm: 0 or 1 + the attribute, the buffer
+	NSString *_arguments[2];           // (argumentsOf:)
 }
 
 - (uint32_t)texturesOf:(int)stage { return _textures[stage & 1]; }
+- (NSString *)argumentsOf:(int)stage { return _arguments[stage & 1]; }
 - (BOOL)positionFrom:(uint32_t *)attribute matrix:(uint32_t *)buffer
 {
 	*attribute = _posm[0] - 1, *buffer = _posm[1];
@@ -3734,10 +3737,17 @@ static BOOL integerFormat(MTLPixelFormat f)
 		const uint8_t *end = (const uint8_t *)h + _blob[k].length;
 		const BOOL txrd = (const uint8_t *)(rec + 2) <= end && rec[0] == kTxrd;
 		_textures[k] = txrd ? rec[1] : 0xffff;
+		// the records after TXRD, in the translator's order: {"TXWR", the writable textures} (a fragment function's), {"POSM", attribute,
+		// buffer} (a vertex function's), {"ARGR", bytes, text}
+		const uint32_t *next = txrd ? rec + 2 : nullptr;
 		if (k && txrd && (size_t)(end - (const uint8_t *)rec) >= (3 + kMaxTextures / 32) * sizeof(*rec) && rec[2] == kTxwr)
-			_fragmentWrites = rec + 3;
-		if (!k && txrd && (const uint8_t *)(rec + 5) <= end && rec[2] == kPosm && rec[3] < 16 && rec[4] < kTableBuffers)
-			_posm[0] = rec[3] + 1, _posm[1] = rec[4];
+			_fragmentWrites = rec + 3, next = rec + 3 + kMaxTextures / 32;
+		const BOOL posm = next && (const uint8_t *)(next + 3) <= end && next[0] == kPosm;
+		if (!k && posm && next[1] < 16 && next[2] < kTableBuffers)
+			_posm[0] = next[1] + 1, _posm[1] = next[2];
+		const uint32_t *argr = next ? next + (posm ? 3 : 0) : nullptr;   // {"ARGR", bytes, text}
+		if (argr && (const uint8_t *)(argr + 2) <= end && argr[0] == kArgr && (const uint8_t *)(argr + 2) + argr[1] <= end)
+			_arguments[k] = [[NSString alloc] initWithBytes:argr + 2 length:strnlen((const char *)(argr + 2), argr[1]) encoding:NSUTF8StringEncoding];
 	}
 	// A fragment function whose colour LLVM left out entirely (Core Animation's TkfhBvcmA2Xh_IsrcM1 is s_endpgm alone) has no export, while its
 	// header says it has a colour: drawn with a colour format the hardware waits for an export forever (WindowServer's gfx ring hung,
@@ -6549,6 +6559,234 @@ static void glSurfacesInstall(void)
 RDNA4_ANSWER_MISSING
 @end
 
+
+// ---- reflection of a render pipeline's arguments (newRenderPipelineStateWithDescriptor:options:reflection:error:)
+// A game binds what its pipelines' reflection lists, by name, and nothing without it: none of its buffers, textures or vertex
+// streams were bound, every draw black (2026-12-04). Made from the translator's ARGR record (the AIR's argument metadata); the classes answer
+// what MTLArgument, MTLStructType, MTLStructMember and MTLArrayType answer (and MTLBinding's).
+@interface RDNA4StructType : NSObject
+@property (readonly) NSArray *members;
+- (instancetype)initWithText:(NSString *)text at:(NSUInteger *)at;
+@end
+@interface RDNA4ArrayType : NSObject
+@property MTLDataType elementType;
+@property NSUInteger arrayLength, stride, argumentIndexStride;
+@property (strong) RDNA4StructType *elementStructType_;
+@end
+@implementation RDNA4ArrayType
+- (MTLDataType)dataType { return MTLDataTypeArray; }
+- (id)elementStructType { return _elementStructType_; }
+- (id)elementArrayType { return nil; }
+- (id)elementTextureReferenceType { return nil; }
+- (id)elementPointerType { return nil; }
+@end
+@interface RDNA4StructMember : NSObject
+@property (copy) NSString *name;
+@property NSUInteger offset;
+@property MTLDataType dataType;
+@property (strong) RDNA4StructType *structType_;
+@property (strong) RDNA4ArrayType *arrayType_;
+@end
+@implementation RDNA4StructMember
+- (id)structType { return _structType_; }
+- (id)arrayType { return _arrayType_; }
+- (id)textureReferenceType { return nil; }
+- (id)pointerType { return nil; }
+- (NSUInteger)argumentIndex { return 0; }
+@end
+
+// MTLDataType of an AIR type name ("float4", "packed_float3", "float4x4", "uint2", ...); none known: MTLDataTypeNone
+static MTLDataType dataTypeNamed(NSString *name)
+{
+	NSString *n = [name hasPrefix:@"packed_"] ? [name substringFromIndex:7] : name;
+	static NSDictionary<NSString *, NSNumber *> *types;
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{
+		NSMutableDictionary *t = [NSMutableDictionary dictionary];
+		const struct { const char *base; MTLDataType scalar; } kinds[] = { { "float", MTLDataTypeFloat }, { "half", MTLDataTypeHalf },
+			{ "int", MTLDataTypeInt }, { "uint", MTLDataTypeUInt }, { "short", MTLDataTypeShort }, { "ushort", MTLDataTypeUShort },
+			{ "char", MTLDataTypeChar }, { "uchar", MTLDataTypeUChar }, { "bool", MTLDataTypeBool } };
+		for (const auto &k : kinds) {
+			t[@(k.base)] = @(k.scalar);
+			for (int n = 2; n <= 4; n++)
+				t[[NSString stringWithFormat:@"%s%d", k.base, n]] = @(k.scalar + n - 1);
+		}
+		for (int c = 2; c <= 4; c++)
+			for (int r = 2; r <= 4; r++) {
+				t[[NSString stringWithFormat:@"float%dx%d", c, r]] = @(MTLDataTypeFloat2x2 + (c - 2) * 3 + (r - 2));
+				t[[NSString stringWithFormat:@"half%dx%d", c, r]] = @(MTLDataTypeHalf2x2 + (c - 2) * 3 + (r - 2));
+			}
+		types = t;
+	});
+	return (MTLDataType)(types[n] ?: @(MTLDataTypeNone)).unsignedIntegerValue;
+}
+
+@implementation RDNA4StructType
+// text at *at: "{offset,size,count,type,name[,{nested}]|...}"
+- (instancetype)initWithText:(NSString *)text at:(NSUInteger *)at
+{
+	if (!(self = [super init]))
+		return nil;
+	NSMutableArray *members = [NSMutableArray array];
+	NSUInteger i = *at;
+	if (i < text.length && [text characterAtIndex:i] == '{')
+		i++;
+	while (i < text.length && [text characterAtIndex:i] != '}') {
+		NSMutableArray<NSString *> *fields = [NSMutableArray array];
+		NSMutableString *field = [NSMutableString string];
+		RDNA4StructType *nested = nil;
+		while (i < text.length) {
+			const unichar c = [text characterAtIndex:i];
+			if (c == '{') {
+				nested = [[RDNA4StructType alloc] initWithText:text at:&i];
+				continue;
+			}
+			if (c == ',' || c == '|' || c == '}') {
+				if (field.length)
+					[fields addObject:[field copy]];
+				[field setString:@""];
+				if (c != ',')
+					break;
+				i++;
+				continue;
+			}
+			[field appendFormat:@"%C", c];
+			i++;
+		}
+		if (i < text.length && [text characterAtIndex:i] == '|')
+			i++;
+		if (fields.count < 5)
+			continue;
+		RDNA4StructMember *m = [RDNA4StructMember new];
+		m.offset = (NSUInteger)fields[0].integerValue;
+		m.name = fields[4];
+		const NSUInteger size = (NSUInteger)fields[1].integerValue, count = (NSUInteger)fields[2].integerValue;
+		const MTLDataType element = nested ? MTLDataTypeStruct : dataTypeNamed(fields[3]);
+		if (count) {
+			RDNA4ArrayType *a = [RDNA4ArrayType new];
+			a.elementType = element, a.arrayLength = count, a.stride = size;
+			a.elementStructType_ = nested;
+			m.dataType = MTLDataTypeArray, m.arrayType_ = a;
+		} else
+			m.dataType = element, m.structType_ = nested;
+		[members addObject:m];
+	}
+	if (i < text.length)
+		i++;   // '}'
+	*at = i;
+	_members = members;
+	return self;
+}
+- (id)memberByName:(NSString *)name
+{
+	for (RDNA4StructMember *m in _members)
+		if ([m.name isEqualToString:name])
+			return m;
+	return nil;
+}
+- (MTLDataType)dataType { return MTLDataTypeStruct; }
+@end
+
+@interface RDNA4Argument : NSObject
+@property (copy) NSString *name;
+@property MTLArgumentType type;
+@property MTLArgumentAccess access;
+@property NSUInteger index, bufferAlignment, bufferDataSize, arrayLength;
+@property BOOL isActive, isDepthTexture;
+@property MTLDataType bufferDataType, textureDataType;
+@property MTLTextureType textureType;
+@property (strong) RDNA4StructType *bufferStructType_;
+@end
+@implementation RDNA4Argument
+- (id)bufferStructType { return _bufferStructType_; }
+- (id)bufferPointerType { return nil; }
+- (NSUInteger)threadgroupMemoryAlignment { return 0; }
+- (NSUInteger)threadgroupMemoryDataSize { return 0; }
+- (BOOL)isUsed { return _isActive; }   // (MTLBinding)
+- (BOOL)used { return _isActive; }
+- (BOOL)isArgument { return NO; }
+- (BOOL)argument { return NO; }
+- (NSString *)description { return [NSString stringWithFormat:@"%@ type %lu index %lu%s", _name, (unsigned long)_type, (unsigned long)_index, _isActive ? "" : " (inactive)"]; }
+@end
+
+// The arguments of one stage (the translator's ARGR lines), and for the vertex stage "vertexBuffer.N" for each buffer the vertex descriptor
+// fetches attributes from, as Metal names them (a game binds its vertex streams by those)
+static NSArray *reflectedArguments(NSString *text, MTLVertexDescriptor *vertices)
+{
+	NSMutableArray *args = [NSMutableArray array];
+	for (NSString *line in [text componentsSeparatedByString:@"\n"]) {
+		NSArray<NSString *> *f = [line componentsSeparatedByString:@"\t"];
+		if (f.count < 4)
+			continue;
+		RDNA4Argument *a = [RDNA4Argument new];
+		a.isActive = f[1].integerValue != 0;
+		a.index = (NSUInteger)f[2].integerValue;
+		a.arrayLength = 1;
+		if ([f[0] isEqualToString:@"B"] && f.count >= 8) {
+			a.type = MTLArgumentTypeBuffer;
+			a.bufferDataSize = (NSUInteger)f[3].integerValue;
+			a.bufferAlignment = (NSUInteger)MAX(f[4].integerValue, 1);
+			a.name = f[5];
+			NSUInteger at = 0;
+			a.bufferStructType_ = f[7].length ? [[RDNA4StructType alloc] initWithText:f[7] at:&at] : nil;
+			a.bufferDataType = a.bufferStructType_ ? MTLDataTypeStruct : dataTypeNamed(f[6]);
+			a.access = MTLArgumentAccessReadOnly;
+		} else if ([f[0] isEqualToString:@"T"] && f.count >= 6) {
+			a.type = MTLArgumentTypeTexture;
+			NSString *t = f[3];
+			const NSRange lt = [t rangeOfString:@"<"];
+			NSString *kind = lt.location == NSNotFound ? t : [t substringToIndex:lt.location];
+			NSString *element = lt.location == NSNotFound ? @"float" : [[t substringFromIndex:lt.location + 1] componentsSeparatedByString:@","].firstObject;
+			static NSDictionary<NSString *, NSNumber *> *kinds;
+			static dispatch_once_t once;
+			dispatch_once(&once, ^{
+				kinds = @{ @"texture1d" : @(MTLTextureType1D), @"texture1d_array" : @(MTLTextureType1DArray), @"texture2d" : @(MTLTextureType2D),
+					       @"texture2d_array" : @(MTLTextureType2DArray), @"texture2d_ms" : @(MTLTextureType2DMultisample),
+					       @"texturecube" : @(MTLTextureTypeCube), @"texturecube_array" : @(MTLTextureTypeCubeArray), @"texture3d" : @(MTLTextureType3D),
+					       @"texture2d_ms_array" : @(MTLTextureType2DMultisampleArray), @"texture_buffer" : @(MTLTextureTypeTextureBuffer),
+					       @"depth2d" : @(MTLTextureType2D), @"depth2d_array" : @(MTLTextureType2DArray), @"depthcube" : @(MTLTextureTypeCube),
+					       @"depthcube_array" : @(MTLTextureTypeCubeArray), @"depth2d_ms" : @(MTLTextureType2DMultisample),
+					       @"depth2d_ms_array" : @(MTLTextureType2DMultisampleArray) };
+			});
+			a.textureType = (MTLTextureType)(kinds[kind] ?: @(MTLTextureType2D)).unsignedIntegerValue;
+			a.isDepthTexture = [kind hasPrefix:@"depth"];
+			a.textureDataType = dataTypeNamed([element stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet]);
+			a.access = [f[4] isEqualToString:@"write"] ? MTLArgumentAccessWriteOnly : [f[4] isEqualToString:@"read_write"] ? MTLArgumentAccessReadWrite
+			                                                                                                     : MTLArgumentAccessReadOnly;
+			a.name = f[5];
+		} else if ([f[0] isEqualToString:@"S"]) {
+			a.type = MTLArgumentTypeSampler;
+			a.name = f[3];
+		} else
+			continue;
+		[args addObject:a];
+	}
+	NSMutableIndexSet *streams = [NSMutableIndexSet indexSet];
+	for (NSUInteger i = 0; vertices && i < 31; i++)
+		if (vertices.attributes[i].format != MTLVertexFormatInvalid)
+			[streams addIndex:vertices.attributes[i].bufferIndex];
+	[streams enumerateIndexesUsingBlock:^(NSUInteger b, BOOL *) {
+		RDNA4Argument *a = [RDNA4Argument new];
+		a.name = [NSString stringWithFormat:@"vertexBuffer.%lu", (unsigned long)b];
+		a.type = MTLArgumentTypeBuffer, a.index = b, a.isActive = YES, a.arrayLength = 1, a.bufferAlignment = 4;
+		a.bufferDataSize = vertices.layouts[b].stride, a.bufferDataType = MTLDataTypeStruct, a.access = MTLArgumentAccessReadOnly;
+		[args addObject:a];
+	}];
+	return args;
+}
+
+@interface RDNA4RenderReflection : NSObject
+@property (strong) NSArray *vertexArguments, *fragmentArguments;
+@end
+@implementation RDNA4RenderReflection
+- (NSArray *)tileArguments { return @[]; }
+- (NSArray *)vertexBindings { return _vertexArguments; }
+- (NSArray *)fragmentBindings { return _fragmentArguments; }
+- (NSArray *)tileBindings { return @[]; }
+- (NSArray *)objectBindings { return @[]; }
+- (NSArray *)meshBindings { return @[]; }
+@end
+
 @implementation RDNA4MTLDevice {
 	// placeCode: a buffer and 640 KiB of the client's 4 GiB GPU VA a pipeline (VS at +0, PS at +128 KiB) refused a game's 340th
 	// pipeline on (resource shortage, 2026-12-04); its pipelines' code is a few KiB. Pieces of 4 MiB slabs, freed pieces reused by size.
@@ -8223,6 +8461,17 @@ static dispatch_queue_t pipelineQueue(void) { return dispatch_get_global_queue(Q
 			r = ((id (*)(id, SEL, id, id, id, id, unsigned long long, unsigned long long))objc_msgSend)([c alloc], init,
 				v ? (id)dispatch_data_create(v.bytes, v.length, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT) : nil,
 				f ? (id)dispatch_data_create(f.bytes, f.length, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT) : nil, vd, self, options, 0ull);
+		// others: from the translator's ARGR records (reflectedArguments)
+		if (!r && [(id)state isKindOfClass:[RDNA4MTLRenderPipeline class]]) {
+			RDNA4MTLRenderPipeline *p = (RDNA4MTLRenderPipeline *)state;
+			if ([p argumentsOf:0] || [p argumentsOf:1]) {
+				RDNA4RenderReflection *own = [RDNA4RenderReflection new];
+				own.vertexArguments = reflectedArguments([p argumentsOf:0], descriptor.vertexDescriptor);
+				own.fragmentArguments = reflectedArguments([p argumentsOf:1], nil);
+				r = own;
+				RTRACE(10, @"pipeline %@: reflection vertex %@, fragment %@", p.names, own.vertexArguments, own.fragmentArguments);
+			}
+		}
 		*reflection = r;
 		if ((v || f) && !r)
 			RLOG(@"RDNA4MTL: pipeline %@ / %@: no reflection from its GL programs' data", descriptor.vertexFunction.name, descriptor.fragmentFunction.name);
