@@ -73,6 +73,7 @@
 #include <algorithm>
 #include <map>
 #include <spawn.h>
+#include <mach/mach.h>   // (posix_spawnattr_setexceptionports_np)
 #include <sys/wait.h>
 #include <crt_externs.h>
 #include <execinfo.h>
@@ -2767,7 +2768,14 @@ static NSError *translateFunctionNow(id<MTLFunction> function, NSArray<id<MTLFun
 		posix_spawn_file_actions_adddup2(&actions, fds[1], 1);
 		posix_spawn_file_actions_adddup2(&actions, fds[1], 2);
 		posix_spawn_file_actions_addclose(&actions, fds[0]);
-		started = !posix_spawn(&pid, argv[0], &actions, NULL, (char *const *)argv, *_NSGetEnviron());
+		// Without the app's exception ports: a translator that crashes is a function that did not translate, not the app's crash. A
+		// child inherits its parent's task exception ports, and a game's crash handler (Crashpad) took each translator abort
+		// for the game's own and the game quit seconds later (2026-12-04).
+		posix_spawnattr_t attr;
+		posix_spawnattr_init(&attr);
+		posix_spawnattr_setexceptionports_np(&attr, EXC_MASK_ALL, MACH_PORT_NULL, EXCEPTION_DEFAULT, THREAD_STATE_NONE);
+		started = !posix_spawn(&pid, argv[0], &actions, &attr, (char *const *)argv, *_NSGetEnviron());
+		posix_spawnattr_destroy(&attr);
 		posix_spawn_file_actions_destroy(&actions);
 		close(fds[1]);
 		if (!started)
