@@ -1026,7 +1026,7 @@ static BOOL vramTargets(void)
 	for (NSUInteger y = 0; !_isDepth && y < _height; y += MAX(_height / 37, (NSUInteger)1))
 		for (NSUInteger x = 0; x < _width; x += MAX(_width / 41, (NSUInteger)1)) {
 			uint32_t w;
-			memcpy(&w, self.bytes + y * _rowBytes + x * self.bpp, MIN(self.bpp, 4u));
+			memcpy(&w, (const uint8_t *)_memory.contents + _offset + y * _rowBytes + x * self.bpp, MIN(self.bpp, 4u));   // (not -bytes: a held drawable's CPU touch)
 			v |= w;
 		}
 	return v;
@@ -5196,8 +5196,11 @@ static NSError *colourOnly(id<MTLTexture> t)
 // A copy of `rows` rows of `rowBytes` from `src` (rows `srcPitch` apart) to `dst` (`dstPitch` apart) on the card, behind the draws before it:
 // one copy where both sides' rows are contiguous, else one a row, 128 to a barrier (a 4 KiB IB page). For textures the CPU cannot reach
 // (private render targets in the card's memory, _vramTarget): their blits were refused (colourOnly).
+// A texture side (from, to: nil for a buffer) held in VRAM (RDNA4Held, an app's drawable) is copied from and into its VRAM copy (its
+// gpuBase), made current first and, written, its rows counted as drawn, as a draw's target: a game blits its frame into the
+// drawable, and the held copy, never made current, was never shared with WindowServer (its window black, 2026-12-04).
 static void cardRowCopy(RDNA4MTLCommandBuffer *cb, uint64_t src, NSUInteger srcPitch, uint64_t dst, NSUInteger dstPitch, NSUInteger rowBytes,
-                        NSUInteger rows)
+                        NSUInteger rows, RDNA4MTLTexture *from = nil, RDNA4MTLTexture *to = nil, MTLOrigin toOrigin = {})
 {
 	RDNA4MTLDevice *device = (RDNA4MTLDevice *)cb.device;
 	[cb recordDraw:^NSError * {
@@ -5205,7 +5208,14 @@ static void cardRowCopy(RDNA4MTLCommandBuffer *cb, uint64_t src, NSUInteger srcP
 			return nil;
 		if ((src | dst | srcPitch | dstPitch | rowBytes) & 3)
 			return rdna4Error(@"a texture copy on the card of rows not 4-byte aligned", 0);
-		wrote(dst, dst + (rows - 1) * dstPitch + rowBytes);
+		if (NSError *why = [from.held sync] ?: [to.held sync])
+			return why;
+		if (to.held) {
+			const uint32_t y0 = (uint32_t)toOrigin.y, x1 = (uint32_t)(toOrigin.x + rowBytes / to.bpp);
+			[to heldRows:y0 to:y0 + (uint32_t)rows width:x1];
+			wrote(to.identity + y0 * to.rowBytes + toOrigin.x * to.bpp, to.identity + (y0 + rows - 1) * to.rowBytes + x1 * to.bpp);
+		} else
+			wrote(dst, dst + (rows - 1) * dstPitch + rowBytes);
 		if (rows == 1 || (srcPitch == rowBytes && dstPitch == rowBytes)) {
 			const RDNA4Copy all = { src, dst, (uint64_t)rows * rowBytes, 0 };
 			return [device gpuBarrier:&all count:1 fresh:YES];
@@ -5278,7 +5288,7 @@ static RDNA4MTLTexture *cardOnly(id<MTLTexture> t)
 	[_commandBuffer writesTo:to];
 	if (RDNA4MTLTexture *t = size.depth <= 1 ? cardOnly([cardOnly(to) level:level slice:slice]) : nil) {
 		cardRowCopy(_commandBuffer, from.gpuAddress + offset, bpr, t.gpuBase + origin.y * t.rowBytes + origin.x * t.bpp, t.rowBytes,
-		            size.width * t.bpp, size.height);
+		            size.width * t.bpp, size.height, nil, t, origin);
 		return;
 	}
 	// A depth texture's depth from a buffer (Depth32Float values; of a Depth32Float_Stencil8 one, its depth): a fill of the image on the card
@@ -5350,7 +5360,7 @@ static RDNA4MTLTexture *cardOnly(id<MTLTexture> t)
 {
 	if (RDNA4MTLTexture *t = size.depth <= 1 ? cardOnly([cardOnly(from) level:level slice:slice]) : nil) {
 		cardRowCopy(_commandBuffer, t.gpuBase + origin.y * t.rowBytes + origin.x * t.bpp, t.rowBytes, to.gpuAddress + offset, bpr,
-		            size.width * t.bpp, size.height);
+		            size.width * t.bpp, size.height, t);
 		return;
 	}
 	[_commandBuffer record:^NSError * {
@@ -5387,7 +5397,7 @@ static RDNA4MTLTexture *cardOnly(id<MTLTexture> t)
 		if (f && t && f.bpp == t.bpp && f.samples == 1 && t.samples == 1 && !f.isDepth && !t.isDepth && f.gpuBase && t.gpuBase && !f.shadowed &&
 		    !t.shadowed) {
 			cardRowCopy(_commandBuffer, f.gpuBase + fromOrigin.y * f.rowBytes + fromOrigin.x * f.bpp, f.rowBytes,
-			            t.gpuBase + toOrigin.y * t.rowBytes + toOrigin.x * t.bpp, t.rowBytes, size.width * t.bpp, size.height);
+			            t.gpuBase + toOrigin.y * t.rowBytes + toOrigin.x * t.bpp, t.rowBytes, size.width * t.bpp, size.height, f, t, toOrigin);
 			[_commandBuffer drewInto:t];
 			return;
 		}
