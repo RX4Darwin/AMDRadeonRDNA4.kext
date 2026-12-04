@@ -37,6 +37,7 @@ typedef struct rdna4_tricol_va {
 	uint64_t target;
 	uint64_t rings;   /* attribute, position, primitive rings, back to back */
 	uint64_t fence;
+	uint64_t ps;      /* 0: code + RDNA4_TRICOL_PS_OFFSET; else the PS's own address (256-byte aligned, after the VS) */
 } rdna4_tricol_va;
 
 static inline uint64_t rdna4_tricol_ring_bytes(void) { return RDNA4_TRICOL(kColRingBytes); }
@@ -76,14 +77,14 @@ static inline void rdna4_tricol_place_shaders(void *code, uint64_t attrRingVa) {
 static inline uint32_t rdna4_tricol_record(uint32_t *ib, const rdna4_tricol_va *v) {
 	const uint32_t n = rdna4_tricol_ib_dwords();
 	uint64_t va[7];
-	if ((v->code & 0xff) || (v->target & 0xff) || (v->rings & (RDNA4_TRICOL_RING_ALIGN - 1)) || (v->fence & 3) ||
+	if ((v->code & 0xff) || (v->ps & 0xff) || (v->ps >> 48) || (v->target & 0xff) || (v->rings & (RDNA4_TRICOL_RING_ALIGN - 1)) || (v->fence & 3) ||
 	    ((v->code | v->target | v->rings | v->fence) >> 48))
 		return 0;
-	if (((v->code + RDNA4_TRICOL_CODE_BYTES) >> 48) || ((v->target + RDNA4_TRICOL_TARGET_BYTES) >> 48) ||
+	if (((v->ps ? v->ps + 4 * RDNA4_TRICOL_SHADER_PAD : v->code + RDNA4_TRICOL_CODE_BYTES) >> 48) || ((v->target + RDNA4_TRICOL_TARGET_BYTES) >> 48) ||
 	    ((v->rings + RDNA4_TRICOL(kColRingBytes)) >> 48) || ((v->fence + 4) >> 48))
 		return 0;
 	va[RDNA4_TRICOL(kColVs)] = v->code;
-	va[RDNA4_TRICOL(kColPs)] = v->code + RDNA4_TRICOL_PS_OFFSET;
+	va[RDNA4_TRICOL(kColPs)] = v->ps ? v->ps : v->code + RDNA4_TRICOL_PS_OFFSET;
 	va[RDNA4_TRICOL(kColCb)] = v->target;
 	va[RDNA4_TRICOL(kColAttrRing)] = v->rings;
 	va[RDNA4_TRICOL(kColPosRing)] = v->rings + RDNA4_TRICOL(kColAttrRingBytes);
