@@ -4200,10 +4200,29 @@ IOReturn RDNA4Device::applyMode(const Modes::Mode &m) {
 		reqTiming = bootTiming;
 		reqTimingValid = bootTimingValid;
 	}
+	// Before the plane first takes Linux's values: the ones it has from the GOP, for a switch back to the boot timing.
+	// Without them a boot display the GOP lit in a mode Linux's table lacks (3440x1440 on an LG ULTRAGEAR, 2026-12-04)
+	// never got its boot mode back once macOS had switched it to a smaller one.
+	if (back.used && !bootReqCount && bootTimingValid && reqTimingValid && Edid::sameTiming(reqTiming, bootTiming)) {
+		size_t count = 0;
+		const Edid::DetailedTiming *table = Pipe2::knownModes(count);
+		const size_t n = table && count ? Pipe2::modeSteps(table[0], bootReqSteps, Pipe2::kMaxModeSteps) : 0;
+		bool readable = n > 0;
+		for (size_t i = 0; readable && i < n; i++) {
+			const uint32_t v = regReadDmu(bootReqSteps[i].seg, bootReqSteps[i].dword);
+			readable = v != ~0u;
+			bootReqSteps[i].value = v & bootReqSteps[i].mask;
+		}
+		bootReqCount = readable ? n : 0;
+		FBLOG("modes: the boot plane's request timing (%ux%u at %u kHz, the GOP's): %lu registers %s", bootTiming.hActive,
+		      bootTiming.vActive, bootTiming.pixelClockKHz, static_cast<unsigned long>(n),
+		      readable ? "kept for a switch back" : "not readable");
+	}
+	const bool toBoot = !known && bootReqCount && bootTimingValid && Edid::sameTiming(m.t, bootTiming);
 	const auto lineFaster = [](const Edid::DetailedTiming &a, const Edid::DetailedTiming &b) {   // a's lines in less time
 		return static_cast<uint64_t>(a.hActive) * b.pixelClockKHz < static_cast<uint64_t>(b.hActive) * a.pixelClockKHz;
 	};
-	if (dp && !known && (!reqTimingValid || lineFaster(m.t, reqTiming))) {
+	if (dp && !known && !toBoot && (!reqTimingValid || lineFaster(m.t, reqTiming))) {
 		FBLOG("modes: switch to id %u refused: no request timing from Linux for %ux%u at %u kHz, and the plane's (of "
 		      "%ux%u at %u kHz) does not deliver its lines fast enough", m.id, m.t.hActive, m.t.vActive,
 		      m.t.pixelClockKHz, reqTiming.hActive, reqTiming.vActive, reqTiming.pixelClockKHz);
@@ -4216,6 +4235,10 @@ IOReturn RDNA4Device::applyMode(const Modes::Mode &m) {
 		t.nextra = 0;
 		if (back.used && Pipe2::modeKnown(to)) {
 			t.nextra = Pipe2::modeSteps(to, modeRegs, Pipe2::kMaxModeSteps);
+			clampDet(modeRegs, t.nextra, secondPipeDet(to));
+		} else if (back.used && bootReqCount && bootTimingValid && Edid::sameTiming(to, bootTiming)) {
+			memcpy(modeRegs, bootReqSteps, bootReqCount * sizeof(modeRegs[0]));
+			t.nextra = bootReqCount;
 			clampDet(modeRegs, t.nextra, secondPipeDet(to));
 		}
 		if (!dp)
@@ -4237,7 +4260,7 @@ IOReturn RDNA4Device::applyMode(const Modes::Mode &m) {
 	      "%lu DMUB commands, request timing %s", m.id, m.t.hActive, m.t.vActive, m.refreshMilliHz / 1000,
 	      m.refreshMilliHz % 1000, m.t.pixelClockKHz, ModeSet::vstartupLines(m.t),
 	      static_cast<unsigned long>(modePlan.count), static_cast<unsigned long>(modePlan.ncmds),
-	      t.nextra ? "from Linux for this mode" : "kept");
+	      !t.nextra ? "kept" : toBoot ? "the GOP's, as it was at boot" : "from Linux for this mode");
 	if (dp)
 		FBLOG("modes: DisplayPort, link untouched: DTO %u + %u / %u -> %u + %u / %u, DP_VID_M 0x%x -> 0x%x",
 		      dtoNow.integer, dtoNow.phase, dtoNow.modulo, t.dto.integer, t.dto.phase, t.dto.modulo,
