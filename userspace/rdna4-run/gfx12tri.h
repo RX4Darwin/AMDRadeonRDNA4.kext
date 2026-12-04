@@ -41,6 +41,7 @@ typedef struct rdna4_tri_va {
 	uint64_t target;
 	uint64_t rings;   /* attribute, position, primitive rings, back to back */
 	uint64_t fence;
+	uint64_t ps;      /* 0: code + RDNA4_TRI_PS_OFFSET; else the PS's own address (256-byte aligned, after the VS) */
 } rdna4_tri_va;
 
 static inline uint64_t rdna4_tri_ring_bytes(void) { return RDNA4_TRI(kRingBytes); }
@@ -61,15 +62,15 @@ static inline void rdna4_tri_place_shaders(void *code) {
 static inline uint32_t rdna4_tri_record(uint32_t *ib, const rdna4_tri_va *v) {
 	const uint32_t n = rdna4_tri_ib_dwords();
 	uint64_t va[7];
-	if ((v->code & 0xff) || (v->target & 0xff) || (v->rings & (RDNA4_TRI_RING_ALIGN - 1)) || (v->fence & 3) ||
+	if ((v->code & 0xff) || (v->ps & 0xff) || (v->ps >> 48) || (v->target & 0xff) || (v->rings & (RDNA4_TRI_RING_ALIGN - 1)) || (v->fence & 3) ||
 	    ((v->code | v->target | v->rings | v->fence) >> 48))
 		return 0;
 	/* the ends too: every relocated address (the rings are addressed up to 2^48 in 64 KiB units) must stay below 2^48 */
-	if (((v->code + RDNA4_TRI_CODE_BYTES) >> 48) || ((v->target + RDNA4_TRI_TARGET_BYTES) >> 48) ||
+	if (((v->ps ? v->ps + 4 * RDNA4_TRI_SHADER_PAD : v->code + RDNA4_TRI_CODE_BYTES) >> 48) || ((v->target + RDNA4_TRI_TARGET_BYTES) >> 48) ||
 	    ((v->rings + RDNA4_TRI(kRingBytes)) >> 48) || ((v->fence + 4) >> 48))
 		return 0;
 	va[RDNA4_TRI(kVs)] = v->code;
-	va[RDNA4_TRI(kPs)] = v->code + RDNA4_TRI_PS_OFFSET;
+	va[RDNA4_TRI(kPs)] = v->ps ? v->ps : v->code + RDNA4_TRI_PS_OFFSET;
 	va[RDNA4_TRI(kCb)] = v->target;
 	va[RDNA4_TRI(kAttrRing)] = v->rings;
 	va[RDNA4_TRI(kPosRing)] = v->rings + RDNA4_TRI(kAttrRingBytes);
