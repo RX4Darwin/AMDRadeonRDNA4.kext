@@ -74,6 +74,7 @@
 #include <map>
 #include <spawn.h>
 #include <mach/mach.h>   // (posix_spawnattr_setexceptionports_np)
+#include "RDNA4BC.h"
 #include <sys/wait.h>
 #include <crt_externs.h>
 #include <execinfo.h>
@@ -666,10 +667,21 @@ static RDNA4Shared *sharedFor(IOSurfaceRef surface, RDNA4MTLDevice *device, uint
 // MTLTextureSwizzleChannels as RDNA4MTLTexture's _swizzle (pvdraw.hpp viewSel): red .. alpha a byte each
 static uint32_t packSwizzle(MTLTextureSwizzleChannels s) { return s.red | s.green << 8 | s.blue << 16 | (uint32_t)s.alpha << 24; }
 
-// BC1-BC3 (DXT1-5: Unity's textures, Daggerfall Unity's title and sky) kept as RGBA8 (sRGB for the sRGB ones: Metal's odd formats 131,
-// 133, 135) and decoded on the CPU as their blocks come in (replaceRegion, the buffer-to-texture blits through it). The bytes of a block,
-// 0: not one of them. ponytail: 4 bytes a texel in memory where the card could sample the blocks (IMG_FORMAT BC1-3) at 0.5-1.
-static uint32_t bcBlockBytes(MTLPixelFormat f) { return f == 130 || f == 131 ? 8 : f >= 132 && f <= 135 ? 16 : 0; }
+// BC1-BC3 (DXT1-5: Unity's textures, Daggerfall Unity's title and sky), BC4, BC5 and BC7 (a game's: BC7 and BC5, 2026-12-04) kept
+// as RGBA8 (sRGB for the sRGB ones: 131, 133, 135, 153) and decoded on the CPU as their blocks come in (replaceRegion, the
+// buffer-to-texture blits through it). The bytes of a block, 0: not one of them (the signed BC4 and BC5, BC6H: not yet). ponytail: 4 bytes
+// a texel in memory where the card could sample the blocks (IMG_FORMAT BC1-7) at 0.5-1.
+static uint32_t bcBlockBytes(MTLPixelFormat f)
+{
+	switch ((unsigned)f) {
+	case 130: case 131: case 140: return 8;
+	case 132: case 133: case 134: case 135: case 142: case 152: case 153: return 16;
+	default: return 0;
+	}
+}
+
+// The format a BC texture is kept in: RGBA8, sRGB for the sRGB ones.
+static uint32_t bcKeptFormat(MTLPixelFormat f) { return f == 131 || f == 133 || f == 135 || f == 153 ? 71u : 70u; }
 
 // A BC1 colour block's 4x4 texels as RGBA8 (`fourColour`: BC2's and BC3's, never the 3-colour mode with transparent black).
 static void bcColour(const uint8_t *b, bool fourColour, uint8_t out[16][4])
@@ -718,6 +730,16 @@ static void bcBlock(const uint8_t *b, uint32_t bytes, bool explicitAlpha, uint8_
 		bits |= (uint64_t)b[2 + k] << (8 * k);
 	for (int i = 0; i < 16; i++)
 		out[i][3] = a[bits >> (3 * i) & 7];
+}
+
+// One block of BC texture format `f` as 4x4 RGBA8 texels, row by row.
+static void bcDecode(MTLPixelFormat f, const uint8_t *b, uint8_t out[16][4])
+{
+	switch ((unsigned)f) {
+	case 140: case 142: rdna4Bc45Block(b, f == 142, out); return;
+	case 152: case 153: rdna4Bc7Block(b, out); return;
+	default: bcBlock(b, bcBlockBytes(f), f == 132 || f == 133, out); return;
+	}
 }
 
 @interface RDNA4MTLTexture : NSObject <MTLTexture>
@@ -1301,7 +1323,7 @@ static char gCopyKey;
 	}
 	// a BC format as its texture keeps it, RGBA8 (sRGB for the sRGB ones): Apple's GL-on-Metal renderer views every texture it binds,
 	// and with none for BC it sampled zeros ("formats are not castable"): OpenMW's world black (2026-11-22)
-	_fm = textureFormat(bcBlockBytes(format) ? (format & 1 ? 71u : 70u) : (uint32_t)format);
+	_fm = textureFormat(bcBlockBytes(format) ? bcKeptFormat(format) : (uint32_t)format);
 	// Of an array or a cube: as one (its slices from 0), or a 2D image of one of its slices (a render pass's attachment slice, a face).
 	const NSUInteger s = slices.location;
 	const BOOL layered = t->_slices && (type == MTLTextureTypeCube || type == MTLTextureTypeCubeArray || type == MTLTextureType2DArray);
@@ -1516,7 +1538,7 @@ static char gCopyKey;
 {
 	if (!(self = [super init]))
 		return nil;
-	_fm = textureFormat(bcBlockBytes(d.pixelFormat) ? (d.pixelFormat & 1 ? 71u : 70u) : (uint32_t)d.pixelFormat);   // (BC: as RGBA8)
+	_fm = textureFormat(bcBlockBytes(d.pixelFormat) ? bcKeptFormat(d.pixelFormat) : (uint32_t)d.pixelFormat);   // (BC: as RGBA8)
 	// rows: a 1D texture's one, a 1D array's one a layer (CoreDisplay's combined gamma LUT: R32Float, 8192 wide), their T#s typed so
 	const BOOL oneD = (d.textureType == MTLTextureType1D || (d.textureType == MTLTextureType1DArray && d.arrayLength >= 1 && d.arrayLength <= 2048)) &&
 	                  d.height == 1;
@@ -1579,7 +1601,7 @@ static char gCopyKey;
 		const NSUInteger align = _fm->bpp * _samples < 4 ? 255 : 127;
 		if (rdna4_alloc(device.gpu, (uint64_t)((d.width + align) & ~align) * ((d.height + align) & ~align) * _fm->bpp * _samples, &_vram))
 			return nil;
-	} else if (twoD && d.storageMode == MTLStorageModePrivate && device.gpu && vramTargets() &&
+	} else if (twoD && d.storageMode == MTLStorageModePrivate && device.gpu && vramTargets() && !bcBlockBytes(d.pixelFormat) &&
 	           (d.mipmapLevelCount == 1 ? (d.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) != 0
 	                                    : (d.usage & MTLTextureUsageShaderWrite) && !(d.usage & MTLTextureUsageRenderTarget) && !msaa) &&
 	           !rdna4_alloc(device.gpu, bytes, &_vram)) {
@@ -1876,7 +1898,7 @@ static char gCopyKey;
 		for (NSUInteger by = 0; by < (r.size.height + 3) / 4; by++)
 			for (NSUInteger bx = 0; bx < (r.size.width + 3) / 4; bx++) {
 				uint8_t texels[16][4];
-				bcBlock((const uint8_t *)bytes + by * bpr + bx * bc, bc, _format == 132 || _format == 133, texels);
+				bcDecode(_format, (const uint8_t *)bytes + by * bpr + bx * bc, texels);
 				for (NSUInteger i = 0; i < 16; i++) {
 					const NSUInteger x = r.origin.x + bx * 4 + i % 4, y = r.origin.y + by * 4 + i / 4;
 					if (x < lw && y < lh)
@@ -5132,7 +5154,10 @@ static RDNA4MTLTexture *cardOnly(id<MTLTexture> t)
 	}
 	[_commandBuffer record:^NSError * {
 		NSError *why = colourOnly(to);
-		if (!why && offset + bpr * (size.height - 1) + ((RDNA4MTLTexture *)to).bpp * size.width > from.length)   // (Maps' glyphs: R8)
+		// (a BC texture's rows are rows of 4x4 blocks: a game's were refused as if they were RGBA8 rows, 2026-12-04)
+		const uint32_t bc = bcBlockBytes(to.pixelFormat);
+		const NSUInteger rows = bc ? (size.height + 3) / 4 : size.height, rowBytes = bc ? (size.width + 3) / 4 * bc : ((RDNA4MTLTexture *)to).bpp * size.width;
+		if (!why && rows && offset + bpr * (rows - 1) + rowBytes > from.length)   // (Maps' glyphs: R8)
 			why = rdna4Error(@"a buffer-to-texture copy past the buffer's end", 0);
 		if (why)
 			return why;
