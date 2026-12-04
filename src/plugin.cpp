@@ -2708,6 +2708,36 @@ void lateNdrvCheck(thread_call_param_t, thread_call_param_t) {
 	processKext(nullptr, *gPatcher, kextIONDRVSupport.loadIndex, ndrv->address, size);
 }
 
+#ifdef AMDRadeonRDNA4_PVGPU
+// IOSurface's functions (iosurface.hpp), from Lilu's load notice or, where Lilu never gave one, from the kernel's kext list
+// (ensureSurfaceFunctions). Without them no transaction's surface is known and our display pipes show nothing: a black desktop with
+// only the cursor (R9700 on Sequoia 15.8.1, 2026-12-04: the notice came in some boots and not in others).
+bool surfaceSolved = false;
+void processSurface(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
+	if (__atomic_load_n(&surfaceSolved, __ATOMIC_SEQ_CST))
+		return;
+	// In the order of iosurface.hpp's IOSurfaceFunctions.
+	static const char *const names[kSurfaceFunctions] = {
+		"__ZN13IOSurfaceRoot13lookupSurfaceEjP4task", "__ZNK9IOSurface19getMemoryDescriptorEv", "__ZNK9IOSurface14getBytesPerRowEv",
+		"__ZNK9IOSurface8getWidthEv", "__ZNK9IOSurface9getHeightEv", "__ZNK9IOSurface14getPixelFormatEv", "__ZNK9IOSurface13getBaseOffsetEv",
+		"__ZNK9IOSurface12getSurfaceIDEv", "__ZNK9IOSurface13getPlaneCountEv", "__ZNK9IOSurface14getPlaneOffsetEj",
+		"__ZNK9IOSurface19getPlaneBytesPerRowEj", "__ZNK9IOSurface13getPlaneWidthEj", "__ZNK9IOSurface14getPlaneHeightEj",
+		"__ZNK9IOSurface11getLockSeedEv", "__ZNK9IOSurface13getUnlockSeedEv"};
+	mach_vm_address_t fn[kSurfaceFunctions];
+	unsigned found = 0;
+	for (unsigned k = 0; k < kSurfaceFunctions; k++)
+		found += (fn[k] = patcher.solveSymbol(index, names[k], address, size)) != 0;
+	patcher.clearError();
+	if (found == kSurfaceFunctions) {
+		setSurfaceFunctions(fn);
+		__atomic_store_n(&surfaceSolved, true, __ATOMIC_SEQ_CST);
+	}
+	FBLOG("pvgpu: IOSurface: %u of %u functions found%s", found, kSurfaceFunctions,
+	      found == kSurfaceFunctions ? "" : ": no IOSurface textures");
+}
+
+#endif
+
 void pluginStart() {
 	// Keep the isolation switch genuinely inert: even the log ring and its
 	// sysctls must not be initialised when testing whether this plugin is
@@ -2753,24 +2783,8 @@ void pluginStart() {
 #ifdef AMDRadeonRDNA4_PVGPU
 	// whether this boot has the fake GPU is only known once NVRAM is (rdna4-trial): the functions are resolved in any case
 	lilu.onKextLoadForce(&kextIOSurface, 1, [](void *, KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
-		if (index != kextIOSurface.loadIndex)
-			return;
-		// In the order of iosurface.hpp's IOSurfaceFunctions.
-		static const char *const names[kSurfaceFunctions] = {
-			"__ZN13IOSurfaceRoot13lookupSurfaceEjP4task", "__ZNK9IOSurface19getMemoryDescriptorEv", "__ZNK9IOSurface14getBytesPerRowEv",
-			"__ZNK9IOSurface8getWidthEv", "__ZNK9IOSurface9getHeightEv", "__ZNK9IOSurface14getPixelFormatEv", "__ZNK9IOSurface13getBaseOffsetEv",
-			"__ZNK9IOSurface12getSurfaceIDEv", "__ZNK9IOSurface13getPlaneCountEv", "__ZNK9IOSurface14getPlaneOffsetEj",
-			"__ZNK9IOSurface19getPlaneBytesPerRowEj", "__ZNK9IOSurface13getPlaneWidthEj", "__ZNK9IOSurface14getPlaneHeightEj",
-			"__ZNK9IOSurface11getLockSeedEv", "__ZNK9IOSurface13getUnlockSeedEv"};
-		mach_vm_address_t fn[kSurfaceFunctions];
-		unsigned found = 0;
-		for (unsigned k = 0; k < kSurfaceFunctions; k++)
-			found += (fn[k] = patcher.solveSymbol(index, names[k], address, size)) != 0;
-		patcher.clearError();
-		if (found == kSurfaceFunctions)
-			setSurfaceFunctions(fn);
-		FBLOG("pvgpu: IOSurface: %u of %u functions found%s", found, kSurfaceFunctions,
-		      found == kSurfaceFunctions ? "" : ": no IOSurface textures");
+		if (index == kextIOSurface.loadIndex)
+			processSurface(patcher, index, address, size);
 	}, nullptr);
 	PvHooks::start();
 	PvScanout::start();
@@ -2827,6 +2841,33 @@ void pluginStart() {
 const char *bootargDebug[] { "-rdna4dbg" };
 
 } // namespace
+
+#ifdef AMDRadeonRDNA4_PVGPU
+// Called where a surface is needed (our display pipes' transactions): IOSurface is loaded by then (IOAcceleratorFamily2 depends on it).
+void ensureSurfaceFunctions() {
+	static uint32_t tries;
+	if (__atomic_load_n(&surfaceSolved, __ATOMIC_SEQ_CST) || !gPatcher || tries >= 3)
+		return;
+	tries++;
+	if (kextIOSurface.loadIndex == KernelPatcher::KextInfo::Unloaded) {
+		FBLOG("pvgpu: IOSurface: Lilu has no index for it: no IOSurface functions");
+		return;
+	}
+	auto **kmods = reinterpret_cast<kmod_info_t **>(gPatcher->solveSymbol(KernelPatcher::KernelID, "_kmod"));
+	gPatcher->clearError();
+	kmod_info_t *k = kmods ? *kmods : nullptr;
+	while (k && strncmp(k->name, kextIOSurface.id, KMOD_MAX_NAME))
+		k = k->next;
+	if (!k) {
+		FBLOG("pvgpu: IOSurface: not in the kext list");
+		return;
+	}
+	FBLOG("pvgpu: IOSurface: Lilu has not reported its load; solving it from the kext list");
+	const size_t size = gPatcher->updateRunningInfo(kextIOSurface.loadIndex, k->address, k->size);   // (as lateNdrvCheck)
+	gPatcher->clearError();
+	processSurface(*gPatcher, kextIOSurface.loadIndex, k->address, size);
+}
+#endif
 
 // rdna4accel.cpp, as WindowServer is let go: framebuffer `fb` is bare and hidden from it, so WindowServer never tells its controller
 // it is up ('wsup'); without this the controller's state kept bit 0x8 and every system sleep waited 90 s for it (gIOGNotifyTO:

@@ -396,6 +396,9 @@ mach_vm_address_t gWritePerformanceStats, gStatisticsLastSlot;
 mach_vm_address_t gPlaneIOSurface;   // IOAccelDisplayPipeTransaction2::getPlaneIOSurface(unsigned, unsigned) const (not virtual)
 IOGraphicsAccelerator2 *ourAccelerator();
 const uint8_t *gPipes[8];   // (diagnostic, debug.rdna4_accelpipes) our display pipes by framebuffer index (init)
+// (diagnostic, debug.rdna4_accelpipes) per framebuffer index: transactions performed, with a plane 0 surface, shown; the last surface, its port
+struct PipePresentStats { uint32_t performed, withSurface, shown, lastSid; int32_t port; };
+PipePresentStats gPipePresent[8];
 
 class RDNA4DisplayPipe : public IOAccelDisplayPipe {
 	OSDeclareDefaultStructors(RDNA4DisplayPipe)
@@ -466,6 +469,8 @@ public:
 			return kIOReturnSuccess;   // nothing reaches a head that is off (and during a system sleep the card is going away)
 		const uintptr_t r = super::performTransaction(t);
 #ifdef AMDRadeonRDNA4_PVGPU
+		if (!gSurfaceFns.surfaceId)
+			ensureSurfaceFunctions();
 		using PlaneSurface = const void *(*)(const IOAccelDisplayPipeTransaction2 *, unsigned int, unsigned int);
 		const void *surface = t && gPlaneIOSurface ? reinterpret_cast<PlaneSurface>(gPlaneIOSurface)(t, 0, 0) : nullptr;
 		const uint32_t sid = surfaceIdOf(surface);
@@ -484,6 +489,23 @@ public:
 			         shown ? "shown" : "NOT shown");
 		}
 		presented += shown;
+		{
+			const uint32_t index = *reinterpret_cast<const uint32_t *>(reinterpret_cast<const uint8_t *>(this) + 0x284);
+			if (index < 8) {
+				PipePresentStats &st = gPipePresent[index];
+				if (sid && !st.withSurface)
+					rdna4Log("AMDRadeonRDNA4: accel: pipe %p (framebuffer %u): first transaction with a surface: IOSurface %u onto port %d: %s\n",
+					         this, index, sid, port, shown ? "shown" : "NOT shown");
+				if (sid && !shown && st.withSurface == st.shown)
+					rdna4Log("AMDRadeonRDNA4: accel: pipe %p (framebuffer %u): IOSurface %u onto port %d NOT shown after %u shown\n", this,
+					         index, sid, port, st.shown);
+				st.performed++;
+				st.withSurface += sid != 0;
+				st.shown += shown;
+				st.lastSid = sid ? sid : st.lastSid;
+				st.port = port;
+			}
+		}
 		if (shown)
 			return kIOReturnSuccess;   // (the family's own performTransaction is kIOReturnUnsupported: every transaction failed)
 #endif
@@ -1499,7 +1521,7 @@ void accelAtBoot(void *, wait_result_t)
 // the framebuffer interrupt it registered (+0xd8, displayModeDidChange), VBL interrupt on (+0x2a0), enableVBLInterrupt count (+0x2a8)
 int accelPipesSysctl SYSCTL_HANDLER_ARGS
 {
-	char text[1536];   // (8 lines of at most ~170 characters)
+	char text[2048];   // (8 pipes of two lines, at most ~240 characters)
 	size_t at = 0;
 	text[0] = 0;
 	for (uint32_t i = 0; i < 8 && at < sizeof(text); i++)
@@ -1510,6 +1532,10 @@ int accelPipesSysctl SYSCTL_HANDLER_ARGS
 			                                   u32(0x288), b[0x298], b[0x280], b[0x282], b[0x299], static_cast<int32_t>(u32(0x238)),
 			                                   static_cast<int32_t>(u32(0x23c)), *reinterpret_cast<void *const *>(b + 0x248),
 			                                   *reinterpret_cast<void *const *>(b + 0xd8), u32(0x2a0), u32(0x2a8)));
+			const PipePresentStats &st = gPipePresent[i];
+			if (at < sizeof(text))
+				at += static_cast<size_t>(snprintf(text + at, sizeof(text) - at, "  performed %u with surface %u shown %u last IOSurface %u port %d\n",
+				                                   st.performed, st.withSurface, st.shown, st.lastSid, st.port));
 		}
 	return SYSCTL_OUT(req, text, strlen(text) + 1);
 }
