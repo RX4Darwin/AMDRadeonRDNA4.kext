@@ -420,68 +420,140 @@ bool poolPurge(rdna4_t *gpu)
 // that draws without swapping: Mixxx behind the lock screen), and holds three or four buffers a draw until then, most of them 4096-byte
 // index buffers: the 8192nd allocation was refused and the renderer aborted, 8 s after the screen was locked (2026-11-29). Slabs are
 // kept for the process's life; a piece is handed out zeroed, as new memory is.
-struct SlabPiece { rdna4_t *gpu; uint64_t at; void *cpu; };
-constexpr uint64_t kSlabBytes = 1ull << 20, kSlabMax = 16384;
-std::mutex gSlabLock;
-std::map<uint64_t, std::vector<SlabPiece>> gSlabFree;   // by the pieces' size
-
-bool slabTake(rdna4_t *gpu, uint64_t bytes, rdna4_buffer_t *buf, void **cpu, bool zero = true)
+// And buffers of up to kSlabMidMax out of 4 MiB slabs, their sizes rounded up to a quarter of a power of two (at most a quarter more,
+// pieces page aligned as a texture's rows need): a game keeps about 7000 textures, a buffer each, most of them 16 KiB to 1 MiB,
+// and its 8193rd allocation was refused in the game's first minutes (the game crashed, 2026-12-04).
+// A slab whose pieces have all come back is freed while another of its size has room (one is kept, for the renderers that take and give
+// back one buffer a draw): the game's loading made and dropped about 2 GiB of pieces, which, kept, took the client's GPU VA (2026-12-04).
+constexpr uint64_t kSlabBytes = 1ull << 20, kSlabMax = 16384, kSlabMidBytes = 4ull << 20, kSlabMidMax = 1ull << 20;
+uint64_t slabMidClass(uint64_t bytes)   // bytes: past kSlabMax, a multiple of 4 KiB
 {
-	SlabPiece piece {};
-	{
-		std::lock_guard<std::mutex> hold(gSlabLock);
-		std::vector<SlabPiece> &free = gSlabFree[bytes];
+	uint64_t p = kSlabMax;
+	while (p * 2 <= bytes)
+		p *= 2;
+	const uint64_t step = p / 4;   // (4 KiB at least)
+	return (bytes + step - 1) / step * step;
+}
+struct Slab {
+	rdna4_t *gpu;
+	rdna4_buffer_t buf;
+	uint8_t *cpu;
+	uint64_t piece;
+	std::vector<uint32_t> free;   // pieces not handed out
+	uint32_t count;
+};
+std::mutex gSlabLock;
+std::map<uintptr_t, Slab *> gSlabAt;                  // by the slab's CPU address (a piece's slab: the last at or below it)
+std::map<uint64_t, std::vector<Slab *>> gSlabSized;   // by the pieces' size
+std::atomic<uint64_t> gSlabBytes { 0 }, gSlabLive { 0 };
 
-		for (size_t i = free.size(); i-- > 0 && !piece.cpu;) {
-			if (free[i].gpu == gpu) {
-				piece = free[i];
-				free[i] = free.back();
-				free.pop_back();
-			}
-		}
-	}
+// The slab of piece `cpu`, or none (under gSlabLock).
+Slab *slabOf(const void *cpu)
+{
+	auto it = gSlabAt.upper_bound((uintptr_t)cpu);
+	if (it == gSlabAt.begin())
+		return nullptr;
+	Slab *s = (--it)->second;
+	return (const uint8_t *)cpu < s->cpu + s->buf.bytes ? s : nullptr;
+}
 
-	if (!piece.cpu) {
+// Drop slab `s` from the tables (under gSlabLock); the caller frees its buffer.
+void slabUnlist(Slab *s)
+{
+	gSlabAt.erase((uintptr_t)s->cpu);
+	std::vector<Slab *> &sized = gSlabSized[s->piece];
+	sized.erase(std::remove(sized.begin(), sized.end(), s), sized.end());
+	gSlabBytes -= s->buf.bytes;
+}
+
+bool slabTake(rdna4_t *gpu, uint64_t bytes, rdna4_buffer_t *buf, void **cpu, bool zero = true, uint64_t slabBytes = kSlabBytes)
+{
+	std::unique_lock<std::mutex> hold(gSlabLock);
+	Slab *from = nullptr;
+	for (Slab *s : gSlabSized[bytes])   // the fullest with room: the emptier ones may drain and be freed
+		if (s->gpu == gpu && !s->free.empty() && (!from || s->free.size() < from->free.size()))
+			from = s;
+	if (!from) {
+		hold.unlock();
 		rdna4_buffer_t slab;
 		void *base = nullptr;
-
-		if (rdna4_alloc_host(gpu, kSlabBytes, &slab, &base))
+		if (rdna4_alloc_host(gpu, slabBytes, &slab, &base))
 			return false;
-
-		std::lock_guard<std::mutex> hold(gSlabLock);
-		std::vector<SlabPiece> &free = gSlabFree[bytes];
-
-		for (uint64_t at = bytes; at + bytes <= kSlabBytes; at += bytes)
-			free.push_back({ gpu, slab.gpu + at, static_cast<uint8_t *>(base) + at });
-
-		piece = { gpu, slab.gpu, base };
+		from = new Slab { gpu, slab, static_cast<uint8_t *>(base), bytes, {}, static_cast<uint32_t>(slabBytes / bytes) };
+		for (uint32_t i = from->count; i-- > 0;)
+			from->free.push_back(i);
+		hold.lock();
+		gSlabAt[(uintptr_t)from->cpu] = from;
+		gSlabSized[bytes].push_back(from);
+		gSlabBytes += slabBytes;
 	}
-
-	*buf = { 0, piece.at, bytes };
-	*cpu = piece.cpu;
+	const uint32_t i = from->free.back();
+	from->free.pop_back();
+	gSlabLive += bytes;
+	*buf = { 0, from->buf.gpu + i * bytes, bytes };
+	*cpu = from->cpu + i * bytes;
+	hold.unlock();
 	if (zero)
 		memset(*cpu, 0, bytes);
-
 	return true;
 }
 
-// A device going away: its pieces must not be handed to another device made at its address (the client's close frees the slabs).
+// A device going away: its slabs are forgotten (the client's close frees them) so none is handed to another device made at its address.
 void slabForget(rdna4_t *gpu)
 {
 	std::lock_guard<std::mutex> hold(gSlabLock);
-
-	for (auto &sized : gSlabFree) {
-		std::vector<SlabPiece> &free = sized.second;
-
-		free.erase(std::remove_if(free.begin(), free.end(), [gpu](const SlabPiece &p) { return p.gpu == gpu; }), free.end());
+	std::vector<Slab *> gone;
+	for (auto &e : gSlabAt)
+		if (e.second->gpu == gpu)
+			gone.push_back(e.second);
+	for (Slab *s : gone) {
+		gSlabLive -= (s->count - s->free.size()) * s->piece;
+		slabUnlist(s);
+		delete s;
 	}
 }
 
 void slabPut(rdna4_t *gpu, rdna4_buffer_t buf, void *cpu)
 {
-	std::lock_guard<std::mutex> hold(gSlabLock);
+	Slab *drop = nullptr;
+	{
+		std::lock_guard<std::mutex> hold(gSlabLock);
+		Slab *s = slabOf(cpu);
+		if (!s || s->gpu != gpu)
+			return;
+		s->free.push_back(static_cast<uint32_t>(((uint8_t *)cpu - s->cpu) / s->piece));
+		gSlabLive -= s->piece;
+		if (s->free.size() == s->count)
+			for (Slab *other : gSlabSized[s->piece])
+				if (other != s && other->gpu == gpu && !other->free.empty()) {
+					slabUnlist(s);
+					drop = s;
+					break;
+				}
+	}
+	if (drop) {
+		rdna4_free(gpu, &drop->buf);
+		delete drop;
+	}
+}
 
-	gSlabFree[buf.bytes].push_back({ gpu, buf.gpu, cpu });
+// Every empty slab of `gpu` freed (an allocation refused): true if any was.
+bool slabPurge(rdna4_t *gpu)
+{
+	std::vector<Slab *> empty;
+	{
+		std::lock_guard<std::mutex> hold(gSlabLock);
+		for (auto &e : gSlabAt)
+			if (e.second->gpu == gpu && e.second->free.size() == e.second->count)
+				empty.push_back(e.second);
+		for (Slab *s : empty)
+			slabUnlist(s);
+	}
+	for (Slab *s : empty) {
+		rdna4_free(gpu, &s->buf);
+		delete s;
+	}
+	return !empty.empty();
 }
 
 // `zero`: handed out zeroed, as new memory is; not for memory the caller writes all of before the card reads it (staging chunks)
@@ -489,12 +561,17 @@ kern_return_t allocHostBuffer(rdna4_t *gpu, uint64_t bytes, rdna4_buffer_t *buf,
 {
 	if (bytes <= kSlabMax && slabTake(gpu, bytes, buf, cpu, zero))
 		return KERN_SUCCESS;
+	if (bytes <= kSlabMidMax && slabTake(gpu, slabMidClass(bytes), buf, cpu, zero, kSlabMidBytes))
+		return KERN_SUCCESS;
 
 	if (poolTake(gpu, bytes, buf, cpu, zero))
 		return KERN_SUCCESS;
 	kern_return_t kr = rdna4_alloc_host(gpu, bytes, buf, cpu);
-	if (kr == kIOReturnNoResources && poolPurge(gpu))
-		kr = rdna4_alloc_host(gpu, bytes, buf, cpu);
+	if (kr == kIOReturnNoResources || kr == kIOReturnNoMemory) {   // (the client's bytes or slots; its VA)
+		const bool pooled = poolPurge(gpu), slabbed = slabPurge(gpu);
+		if (pooled || slabbed)
+			kr = rdna4_alloc_host(gpu, bytes, buf, cpu);
+	}
 	return kr;
 }
 }   // namespace
@@ -564,9 +641,9 @@ static void deviceIdle(RDNA4MTLDevice *device);   // (below: the device's work q
 	const kern_return_t kr = allocHostBuffer(device.gpu, bytes, &_buf, &_cpu, zeroed);
 	if (kr) {
 		rdna4Error([NSString stringWithFormat:@"a buffer of %lu bytes", (unsigned long)length], kr);
-		if (kr == kIOReturnNoResources)
-			RLOG(@"RDNA4MTL pressure: %llu bytes in %llu live large mipmapped textures, %llu host bytes including cache",
-			     gLargeMipBytes.load(), gLargeMipCount.load(), hostWorkingSetBytes());
+		if (kr == kIOReturnNoResources || kr == kIOReturnNoMemory)
+			RLOG(@"RDNA4MTL pressure: %llu bytes in %llu live large mipmapped textures, %llu host bytes including cache, slabs %llu bytes "
+			     "(%llu handed out)", gLargeMipBytes.load(), gLargeMipCount.load(), hostWorkingSetBytes(), gSlabBytes.load(), gSlabLive.load());
 		return nil;
 	}
 	gHostLive += bytes, gHostCount += 1;
