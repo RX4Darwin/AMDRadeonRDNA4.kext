@@ -29,5 +29,7 @@ static_assert(sizeof(IOSurfaceFunctions) == kSurfaceFunctions * sizeof(void *), 
 void setSurfaceFunctions(const mach_vm_address_t fn[kSurfaceFunctions]);
 // An IOSurface's ID (IOSurface::getSurfaceID), 0 when not known.
 uint32_t surfaceIdOf(const void *surface);
+// Solves IOSurface's functions from the kernel's kext list if Lilu never reported its load (plugin.cpp; PVGPU builds)
+void ensureSurfaceFunctions();
 
 #endif /* RDNA4IOSurface_hpp */
