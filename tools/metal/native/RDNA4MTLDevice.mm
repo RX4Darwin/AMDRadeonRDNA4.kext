@@ -5188,7 +5188,9 @@ static NSError *colourOnly(id<MTLTexture> t)
 {
 	// (the CPU's: not one in the card's memory only, a multisampled one)
 	return [(id)t isKindOfClass:[RDNA4MTLTexture class]] && !((RDNA4MTLTexture *)t).isDepth && (((RDNA4MTLTexture *)t).memory || [(RDNA4MTLTexture *)t mipInVram:0]) ? nil
-	       : rdna4Error(@"a blit of a texture that is not a colour texture of this device in the CPU's memory", 0);
+	       : rdna4Error([NSString stringWithFormat:@"a blit of a texture that is not a colour texture of this device in the CPU's memory (%@ fmt %lu "
+	                                                 @"%lux%lu, %@)", NSStringFromClass([(id)t class]), (unsigned long)t.pixelFormat, (unsigned long)t.width,
+	                                                 (unsigned long)t.height, [(id)t isKindOfClass:[RDNA4MTLTexture class]] ? ((RDNA4MTLTexture *)t).origin : @"?"], 0);
 }
 
 // A copy of `rows` rows of `rowBytes` from `src` (rows `srcPitch` apart) to `dst` (`dstPitch` apart) on the card, behind the draws before it:
@@ -5279,8 +5281,44 @@ static RDNA4MTLTexture *cardOnly(id<MTLTexture> t)
 		            size.width * t.bpp, size.height);
 		return;
 	}
+	// A depth texture's depth from a buffer (Depth32Float values; of a Depth32Float_Stencil8 one, its depth): a fill of the image on the card
+	// when it is all of the image and every value is the same, as the depth block's 64KB_2D tiles need no layout then. A game
+	// sets 1x1 depth textures and cubes so: refused, the command buffer failed there and its 5349 uploads after it were left out (its
+	// interface drawn from empty textures, 2026-12-04). ponytail: other depth uploads left out (logged).
+	if ([(id)to isKindOfClass:[RDNA4MTLTexture class]] && ((RDNA4MTLTexture *)to).isDepth) {
+		RDNA4MTLTexture *z = [(RDNA4MTLTexture *)to depthLevel:level slice:slice];
+		RDNA4MTLDevice *device = (RDNA4MTLDevice *)_commandBuffer.device;
+		const MTLPixelFormat f = to.pixelFormat;
+		[_commandBuffer hold:z];
+		[_commandBuffer recordDraw:^NSError * {
+			const uint8_t *c = (const uint8_t *)from.contents;
+			const BOOL whole = !origin.x && !origin.y && size.width == z.width && size.height == z.height && size.depth <= 1;
+			const BOOL known = f == MTLPixelFormatDepth32Float || f == MTLPixelFormatDepth32Float_Stencil8;
+			if (!c || !known || !whole || !z.depthBytes || !size.width || !size.height || offset + bpr * (size.height - 1) + 4 * size.width > from.length) {
+				RTRACE(8, @"a buffer-to-depth copy (format %lu, %lux%lu at %lu,%lu of %lux%lu): left out", (unsigned long)f, (unsigned long)size.width,
+				       (unsigned long)size.height, (unsigned long)origin.x, (unsigned long)origin.y, (unsigned long)z.width, (unsigned long)z.height);
+				return nil;
+			}
+			uint32_t value;
+			memcpy(&value, c + offset, 4);
+			for (NSUInteger y = 0; y < size.height; y++)
+				for (NSUInteger x = 0; x < size.width; x++)
+					if (memcmp(&value, c + offset + y * bpr + 4 * x, 4)) {
+						RTRACE(8, @"a buffer-to-depth copy of %lux%lu different values: left out", (unsigned long)size.width, (unsigned long)size.height);
+						return nil;
+					}
+			const RDNA4Copy fill = { 0, z.gpuBase, z.depthBytes, value };
+			return [device gpuBarrier:&fill count:1];
+		}];
+		return;
+	}
 	[_commandBuffer record:^NSError * {
 		NSError *why = colourOnly(to);
+		// One that cannot be done is left out, not the command buffer's work after it (a game's uploads, above)
+		if (why) {
+			RTRACE(8, @"a buffer-to-texture copy left out: %@", why.localizedDescription);
+			return nil;
+		}
 		// (a BC texture's rows are rows of 4x4 blocks: a game's were refused as if they were RGBA8 rows, 2026-12-04)
 		const uint32_t bc = bcBlockBytes(to.pixelFormat);
 		const NSUInteger rows = bc ? (size.height + 3) / 4 : size.height, rowBytes = bc ? (size.width + 3) / 4 * bc : ((RDNA4MTLTexture *)to).bpp * size.width;
