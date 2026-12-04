@@ -8,6 +8,30 @@ otherwise). The newest version is on top. How versions and branches work is in `
 - **Metal** writes back IOSurfaces modified through fragment texture arguments. On an RX 9070 XT running Tahoe 26.7.3,
   Finder’s Clear Dark icon regained its right-hand face fill in the Dock after switching the icon style to Solid and back.
 
+**Metal: a large game ported to macOS with an older Metal toolchain now loads and draws in full** (scene, interface, minimap),
+on a **Radeon AI PRO R9700** (Navi 48) passed through to macOS Sequoia 15.8.1 in a Proxmox VE 9.2 VM, at 3440x1440.
+
+- **Render pipeline reflection**: `newRenderPipelineStateWithDescriptor:options:reflection:error:` answers for translated
+  pipelines, from an argument record the translator now writes (buffers with their struct layouts, textures, samplers, and
+  Metal's `vertexBuffer.N` streams). Apps that bind by the names reflection lists drew nothing without it.
+- **Older AIR** (macOS 10.11's): texture calls that return the texel alone, the optional minimum LOD, cube arrays, 3D integer
+  reads, the samplerless read, and `[[base_vertex]]`. Of a sample of 510 such shaders, 98 translated before and all 510 now.
+  The translator is built with LLVM's header checks, so a call it misreads is refused instead of undefined behaviour.
+- **BC4, BC5 and BC7 textures**, decoded on the CPU as BC1-3 are, and blits from buffers into BC textures (their rows are rows
+  of 4x4 blocks). BC7 matches an Apple M2 Pro's decode bit for bit; BC4 and BC5 within 2.
+- **Explicit LODs of textures 16-30** through the level table, as for textures 0-15.
+- **A disk cache of translated shaders** in the user's caches folder (`RDNA4_SHADER_CACHE=0` turns it off): an app with a few
+  thousand shaders no longer translates them again at every start (about 0.1 s each).
+- **Depth textures filled from buffers** (a whole Depth32Float image of one value, a fill on the card); a buffer-to-texture
+  copy the driver cannot do is left out and traced instead of failing the command buffer and every upload after it.
+- **Blits into an app's drawable reach the window**: a drawable held in VRAM is made current first and its rows counted as drawn.
+- **Fewer buffers and less GPU VA for big apps**: pipelines' code in shared 4 MiB slabs (one 640 KiB buffer each before);
+  buffers of 16 KiB to 1 MiB in slabs too, taking none of the client's 8192 buffer slots; empty slabs freed. A client may now map
+  8 GiB of GPU VA (4096 page-table pages) and 6 GiB of host memory (10 GiB in all), and the host map refusals that returned
+  no memory without a word are logged.
+- **A translator crash is no longer the app's crash**: the translator is spawned without the app's exception ports, so an app's
+  crash handler does not take its abort for the app's own.
+
 ## 0.5.0 (2026-12-03)
 
 **In short** (all on the RX 9070 XT, macOS Tahoe 26.6.2; the sections below and the commits have the details)
