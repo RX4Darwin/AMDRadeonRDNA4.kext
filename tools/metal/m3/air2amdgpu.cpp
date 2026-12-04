@@ -126,6 +126,79 @@ static int64_t mdInt(const MDNode *n, unsigned i) {
 	return c ? c->getSExtValue() : -1;
 }
 
+// A buffer's struct as the AIR describes it (air.struct_type_info: offset, size, array count, type name, member name per member, a nested
+// struct's own node before its member): "{member|member}", a member "offset,size,count,type,name[,{nested}]" (argumentText)
+static std::string structText(const MDNode *n, int depth = 0) {
+	std::string s = "{";
+	for (unsigned k = 0; n && depth < 8 && k < n->getNumOperands();) {
+		const MDNode *nested = nullptr;
+		if (mdString(n, k) == "air.struct_type_info") {
+			nested = k + 1 < n->getNumOperands() ? dyn_cast<MDNode>(n->getOperand(k + 1)) : nullptr;
+			k += 2;
+		}
+		if (k + 5 > n->getNumOperands() || mdInt(n, k) < 0 || mdString(n, k + 4).empty())
+			break;
+		if (s.size() > 1)
+			s += "|";
+		s += std::to_string(mdInt(n, k)) + "," + std::to_string(mdInt(n, k + 1)) + "," + std::to_string(mdInt(n, k + 2)) + "," +
+		     mdString(n, k + 3) + "," + mdString(n, k + 4);
+		if (nested)
+			s += "," + structText(nested, depth + 1);
+		k += 5;
+	}
+	return s + "}";
+}
+
+// The function's buffers, textures and samplers as Metal's reflection lists them (the native device's MTLRenderPipelineReflection: a game
+// binds what its pipelines' reflection lists, and nothing without it: every draw black, 2026-12-04). A line each, tab-separated:
+//   B active location size align name type struct      T active location type access name      S active location name
+static std::string argumentText(const MDNode *inputs) {
+	std::string out;
+	for (const MDOperand &op : inputs->operands()) {
+		const auto *a = dyn_cast<MDNode>(op);
+		if (!a)
+			continue;
+		const std::string kind = mdString(a, 1);
+		if (kind != "air.buffer" && kind != "air.texture" && kind != "air.sampler")
+			continue;
+		bool unused = false;
+		int64_t location = -1, size = 0, align = 0;
+		std::string name, type, access = "sample";
+		const MDNode *members = nullptr;
+		for (unsigned k = 2; k < a->getNumOperands(); k++) {
+			const std::string key = mdString(a, k);
+			unused |= key == "air.arg_unused";
+			if (key == "air.location_index")
+				location = mdInt(a, k + 1);
+			else if (key == "air.arg_type_size")
+				size = mdInt(a, k + 1);
+			else if (key == "air.buffer_size" && !size)
+				size = mdInt(a, k + 1);
+			else if (key == "air.arg_type_align_size")
+				align = mdInt(a, k + 1);
+			else if (key == "air.arg_name")
+				name = mdString(a, k + 1);
+			else if (key == "air.arg_type_name")
+				type = mdString(a, k + 1);
+			else if (key == "air.struct_type_info")
+				members = k + 1 < a->getNumOperands() ? dyn_cast<MDNode>(a->getOperand(k + 1)) : nullptr;
+			else if (key == "air.read" || key == "air.write" || key == "air.read_write" || key == "air.sample")
+				access = key.substr(4);
+		}
+		if (location < 0 || name.empty())
+			continue;
+		const std::string active = unused ? "0" : "1";
+		if (kind == "air.buffer")
+			out += "B\t" + active + "\t" + std::to_string(location) + "\t" + std::to_string(size) + "\t" + std::to_string(align) + "\t" + name + "\t" +
+			       type + "\t" + (members ? structText(members) : "") + "\n";
+		else if (kind == "air.texture")
+			out += "T\t" + active + "\t" + std::to_string(location) + "\t" + type + "\t" + access + "\t" + name + "\n";
+		else
+			out += "S\t" + active + "\t" + std::to_string(location) + "\t" + name + "\n";
+	}
+	return out;
+}
+
 // One of the position arguments as the AIR function wants it (uint or ushort, scalar or up to three), from three i32 components.
 static Value *asType(IRBuilder<> &b, Type *t, Value *const xyz[3]) {
 	auto *v = dyn_cast<FixedVectorType>(t);
@@ -2489,6 +2562,12 @@ static std::string translateShader(Module &m, Function *air, const MDNode *md, b
 	out.hsaco.append(reinterpret_cast<const char *>(reads), sizeof(reads));
 	if (posm[0])
 		out.hsaco.append(reinterpret_cast<const char *>(posm), sizeof(posm));
+	// then {"ARGR", u32 bytes, argumentText padded to 4 bytes}: the arguments for the native device's reflection (older drivers stop at POSM)
+	std::string args = argumentText(inputs);
+	args.resize((args.size() + 3) & ~size_t(3), '\0');
+	const uint32_t argr[2] = {0x52475241 /* "ARGR" */, static_cast<uint32_t>(args.size())};
+	out.hsaco.append(reinterpret_cast<const char *>(argr), sizeof(argr));
+	out.hsaco += args;
 	out.buffers = 0;
 	out.written = written;
 	out.texturesWritten = 0;
