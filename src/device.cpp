@@ -20,6 +20,7 @@
 #include "compute.hpp"
 #include "hdr.hpp"
 #include "audio.hpp"
+#include "mmio_guard.hpp"
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOMessage.h>
@@ -335,8 +336,20 @@ bool RDNA4Device::mapRegisters() {
 		return false;
 	}
 
-	rmmio = reinterpret_cast<volatile uint32_t *>(rmmioMap->getVirtualAddress());
-	rmmioSize = rmmioMap->getLength();
+	// Do not publish a register aperture until the mapping is demonstrably
+	// usable. A failed/empty mapping must leave all register access disabled.
+	const mach_vm_address_t address = rmmioMap->getVirtualAddress();
+	const IOByteCount length = rmmioMap->getLength();
+	if (!address || !RDNA4::validRegisterAperture(length)) {
+		FBLOG("mmio: rejecting invalid BAR5 mapping (address 0x%llx, length %llu)",
+		      static_cast<uint64_t>(address), static_cast<uint64_t>(length));
+		rmmioMap->release();
+		rmmioMap = nullptr;
+		return false;
+	}
+
+	rmmio = reinterpret_cast<volatile uint32_t *>(address);
+	rmmioSize = static_cast<size_t>(length);
 	FBLOG("mmio: BAR5 mapped, %zu KiB", rmmioSize / 1024);
 	return true;
 }
@@ -351,9 +364,11 @@ void RDNA4Device::unmapRegisters() {
 }
 
 uint32_t RDNA4Device::regRead32(uint32_t byteOffset) const {
-	if (!rmmio || byteOffset + 4 > rmmioSize)
+	// Subtract only after checking the aperture size: byteOffset + 4 can
+	// wrap at UINT32_MAX and accidentally pass an out-of-range access.
+	if (!rmmio || !RDNA4::validRegisterRead32(rmmioSize, byteOffset))
 		return 0xFFFFFFFF;
-	return rmmio[byteOffset / 4];
+	return rmmio[byteOffset / sizeof(uint32_t)];
 }
 
 uint32_t RDNA4Device::regReadDmu(uint8_t baseIdx, uint32_t dwordOffset) const {
@@ -1652,7 +1667,7 @@ void RDNA4Device::dumpPSP() {
 	auto psp = [&](uint32_t dword) -> uint32_t {
 		uint32_t off;
 		if (!ipDiscovery.regByteOffset(IpDiscovery::HwMp0, 0, 0, dword, off) ||
-		    off + 4 > rmmioSize)
+		    !RDNA4::validRegisterRead32(rmmioSize, off))
 			return 0xFFFFFFFF;
 		return rmmio[off / 4];
 	};
@@ -1686,7 +1701,7 @@ void RDNA4Device::dumpIH() {
 	auto ihRead = [&](uint32_t dword) -> uint32_t {
 		uint32_t off;
 		if (!ipDiscovery.regByteOffset(IpDiscovery::HwOsssys, 0, 0, dword, off) ||
-		    off + 4 > rmmioSize)
+		    !RDNA4::validRegisterRead32(rmmioSize, off))
 			return 0xFFFFFFFF;
 		return rmmio[off / 4];
 	};
@@ -1741,7 +1756,9 @@ void RDNA4Device::smuPing() {
 		return;
 	}
 	FBLOG("smu: mailbox msg@0x%x param@0x%x resp@0x%x", regMsg, regParam, regResp);
-	if (regMsg + 4 > rmmioSize || regParam + 4 > rmmioSize || regResp + 4 > rmmioSize) {
+	if (!RDNA4::validRegisterRead32(rmmioSize, regMsg) ||
+	    !RDNA4::validRegisterRead32(rmmioSize, regParam) ||
+	    !RDNA4::validRegisterRead32(rmmioSize, regResp)) {
 		FBLOG("smu: mailbox outside BAR5 aperture");
 		return;
 	}
@@ -2201,7 +2218,7 @@ bool RDNA4Device::regWriteDmu(uint8_t baseIdx, uint32_t dwordOffset, uint32_t va
 	if (!ipDiscovery.isValid() ||
 	    !ipDiscovery.regByteOffset(IpDiscovery::HwDmu, 0, baseIdx, dwordOffset, byteOffset))
 		return false;
-	if (!rmmio || byteOffset + 4 > rmmioSize)
+	if (!rmmio || !RDNA4::validRegisterRead32(rmmioSize, byteOffset))
 		return false;
 	rmmio[byteOffset / 4] = value;
 	return true;
@@ -2304,11 +2321,11 @@ void RDNA4Device::coldProbe() {
 	}
 	auto ip = [&](IpDiscovery::HwId hw, uint32_t seg, uint32_t dword) -> uint32_t {
 		uint32_t off;
-		if (!ipDiscovery.regByteOffset(hw, 0, seg, dword, off) || off + 4 > rmmioSize)
+		if (!ipDiscovery.regByteOffset(hw, 0, seg, dword, off) || !RDNA4::validRegisterRead32(rmmioSize, off))
 			return 0xFFFFFFFF;
 		return rmmio[off / 4];
 	};
-	auto mm = [&](uint32_t dword) { return dword * 4 + 4 <= rmmioSize ? rmmio[dword] : 0xFFFFFFFFu; };
+	auto mm = [&](uint32_t dword) { return RDNA4::validRegisterDword32(rmmioSize, dword) ? rmmio[dword] : 0xFFFFFFFFu; };
 	// MP0 C2PMSG_n at dword 0x40 + n (segment 0): 33 VMBX, 35 bootloader, 64 ring, 81 sOS
 	FBLOG("cold: psp C2PMSG_33 0x%08x (asic_init waits for bit 31), _35 0x%08x (bootloader, bit 31), _64 0x%08x, "
 	      "_81 0x%08x (sOS)", ip(IpDiscovery::HwMp0, 0, 0x61), ip(IpDiscovery::HwMp0, 0, 0x63),
@@ -2325,7 +2342,10 @@ void RDNA4Device::logPciState(const char *when) {
 	if (rmmio && ipDiscovery.isValid()) {
 		uint32_t off = 0;
 		auto ip = [&](uint16_t hw, uint8_t seg, uint32_t dword) {
-			return ipDiscovery.regByteOffset(hw, 0, seg, dword, off) && off + 4 <= rmmioSize ? rmmio[off / 4] : 0xdeadbeefu;
+			if (!ipDiscovery.regByteOffset(hw, 0, seg, dword, off) ||
+			    !rmmio || !RDNA4::validRegisterRead32(rmmioSize, off))
+				return 0xdeadbeefu;
+			return rmmio[off / sizeof(uint32_t)];
 		};
 		FBLOG("cold: %s: mmio: VRAM size 0x%08x, C2PMSG_35 0x%08x (bootloader), C2PMSG_81 0x%08x (sOS)", when,
 		      ip(IpDiscovery::HwNbif, 2, 0x00c3), ip(IpDiscovery::HwMp0, 0, 0x63), ip(IpDiscovery::HwMp0, 0, 0x91));
@@ -2441,11 +2461,15 @@ IOReturn RDNA4Device::sleepWakeMessage(void *target, void *, UInt32 type, IOServ
 // REG 0x53 |= 0x200. The GOP runs it at boot; after a mode-1 reset (coldReset) and after a power loss (a system sleep) nothing
 // else does, as amdgpu_device_resume runs amdgpu_device_asic_init for a card that needs posting.
 bool RDNA4Device::asicInit(const char *when) {
-	if (!rmmio || !ipDiscovery.isValid())
+	if (!rmmio || !ipDiscovery.isValid() ||
+	    !RDNA4::validRegisterDword32(rmmioSize, 0x0006) ||
+	    !RDNA4::validRegisterDword32(rmmioSize, 0x0050) ||
+	    !RDNA4::validRegisterDword32(rmmioSize, 0x0053) ||
+	    !RDNA4::validRegisterDword32(rmmioSize, 0x0de3))
 		return false;
 	uint32_t c2p33 = 0, c2p35 = 0;
 	if (!ipDiscovery.regByteOffset(IpDiscovery::HwMp0, 0, 0, 0x61, c2p33) || !ipDiscovery.regByteOffset(IpDiscovery::HwMp0, 0, 0, 0x63, c2p35) ||
-	    c2p33 + 4 > rmmioSize || c2p35 + 4 > rmmioSize)
+	    !RDNA4::validRegisterRead32(rmmioSize, c2p33) || !RDNA4::validRegisterRead32(rmmioSize, c2p35))
 		return false;
 	c2p33 /= 4, c2p35 /= 4;
 	auto waitFor = [&](uint32_t dword, uint32_t mask, uint32_t want, uint32_t ms) {
@@ -2483,15 +2507,16 @@ bool RDNA4Device::coldReset() {
 		return false;
 	auto ipOff = [&](uint16_t hw, uint8_t seg, uint32_t dword) {
 		uint32_t off = 0;
-		return ipDiscovery.regByteOffset(hw, 0, seg, dword, off) && off + 4 <= rmmioSize ? off / 4 : 0u;
+		return ipDiscovery.regByteOffset(hw, 0, seg, dword, off) && RDNA4::validRegisterRead32(rmmioSize, off) ? off / 4 : 0u;
 	};
 	const uint32_t c2p33 = ipOff(IpDiscovery::HwMp0, 0, 0x61), c2p35 = ipOff(IpDiscovery::HwMp0, 0, 0x63),
 	               c2p81 = ipOff(IpDiscovery::HwMp0, 0, 0x91);
 	const uint32_t dbgParam = ipOff(IpDiscovery::HwMp1, 1, 0x75), dbgResp = ipOff(IpDiscovery::HwMp1, 1, 0x76),
 	               dbgMsg = ipOff(IpDiscovery::HwMp1, 1, 0x8b);
 	uint32_t memsizeOff = 0;
-	if (!c2p33 || !c2p35 || !dbgParam || !dbgMsg || !dbgResp ||
-	    !ipDiscovery.regByteOffset(IpDiscovery::HwNbif, 0, 2, 0x00c3, memsizeOff)) {
+	if (!c2p33 || !c2p35 || !c2p81 || !dbgParam || !dbgMsg || !dbgResp ||
+	    !ipDiscovery.regByteOffset(IpDiscovery::HwNbif, 0, 2, 0x00c3, memsizeOff) ||
+	    !RDNA4::validRegisterRead32(rmmioSize, memsizeOff)) {
 		FBLOG("cold: reset not done: a register is not in the discovery table");
 		return false;
 	}
@@ -2719,12 +2744,39 @@ bool RDNA4Device::init(IOPCIDevice *pci, IOService *ownerService) {
 	owner->setProperty("GPU,Variant", model);
 
 	if (isAmd) {
-		// Enable memory space so the aperture is reachable; never bus
-		// mastering — nothing here issues DMA.
-		pciDevice->setMemoryEnable(true);
+		// Optional read-only PCI snapshot around the one configuration-space
+		// change made during normal attach. This helps distinguish a bad
+		// firmware/bridge hand-off from a failure caused by enabling MMIO.
+		uint32_t pciDiag = 0;
+		const bool tracePci = PE_parse_boot_argn("rdna4-pcidiag", &pciDiag, sizeof(pciDiag)) && pciDiag != 0;
+		if (tracePci)
+			logPciState("before-memory-enable");
+
+		// Only change PCI command space when firmware left memory decoding
+		// disabled. Rewriting an already-enabled command register is needless
+		// during framebuffer takeover, and some firmware/bridge combinations
+		// are sensitive to redundant configuration transactions. Never enable
+		// bus mastering — nothing here issues DMA.
+		const uint16_t pciCommand = pciDevice->configRead16(kIOPCIConfigCommand);
+		if (pciCommand == 0xFFFF) {
+			FBLOG("init: PCI command register is unreadable; leaving the framebuffer to IOBootNDRV");
+			return false;
+		}
+		if ((pciCommand & 0x0002) == 0) {
+			pciDevice->setMemoryEnable(true);
+			FBLOG("init: enabled PCI memory decoding (command 0x%04x -> 0x%04x)",
+			      pciCommand, pciDevice->configRead16(kIOPCIConfigCommand));
+		} else {
+			FBLOG("init: PCI memory decoding already enabled (command 0x%04x); no config write",
+			      pciCommand);
+		}
+		if (tracePci)
+			logPciState("after-memory-enable");
 
 		// Registers first: the on-die discovery fallback needs MMIO.
 		bool haveMmio = mapRegisters();
+		if (tracePci)
+			logPciState(haveMmio ? "after-bar5-map" : "bar5-map-failed");
 
 		// Connector layout and firmware info for mode setting; the display
 		// itself does not depend on this.
@@ -3342,7 +3394,7 @@ bool RDNA4Device::consoleMcAddress(uint64_t &mc) {
 	uint32_t off = 0;
 	IODeviceMemory *bar0 = pciDevice ? pciDevice->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0) : nullptr;
 	if (!bar0 || !rmmio || !ipDiscovery.regByteOffset(IpDiscovery::HwMmhub, 0, 0, kMmFbLocationBase, off) ||
-	    off + 4 > rmmioSize)
+	    !RDNA4::validRegisterRead32(rmmioSize, off))
 		return false;
 	const uint64_t base = static_cast<uint64_t>(rmmio[off / 4] & 0xffffff) << 24;
 	const uint64_t bar = bar0->getPhysicalAddress();

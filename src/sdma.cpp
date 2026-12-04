@@ -53,6 +53,18 @@ uint32_t copyLinear(uint32_t *out, uint64_t src, uint64_t dst, uint32_t bytes) {
 	return kCopyDwords;
 }
 
+uint32_t pollMemAtLeast(uint32_t *out, uint64_t addr, uint32_t value) {
+	constexpr uint32_t kFuncAtLeast = 5u << 28, kMemPoll = 1u << 31;
+
+	out[0] = header(OpPollRegmem) | kFuncAtLeast | kMemPoll;
+	out[1] = static_cast<uint32_t>(addr) & ~3u;
+	out[2] = static_cast<uint32_t>(addr >> 32);
+	out[3] = value;                     // reference
+	out[4] = 0xffffffffu;               // mask
+	out[5] = (0xfffu << 16) | 4;        // retry count, poll interval
+	return kPollDwords;
+}
+
 uint32_t indirect(uint32_t *out, uint64_t buffer, uint32_t dwords, uint32_t vmid) {
 	out[0] = header(OpIndirect) | ((vmid & 0xf) << 16);
 	out[1] = static_cast<uint32_t>(buffer) & ~0x1fu;

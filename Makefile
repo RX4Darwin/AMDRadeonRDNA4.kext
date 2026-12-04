@@ -38,7 +38,7 @@ PRODUCT      = AMDRadeonRDNA4
 # The one place the version is written (CONTRIBUTING.md says when it changes). It goes into the bundle's Info.plist,
 # the kext's kmod_info and the name of the product directory. The commit a build was made from ("-dirty": with
 # uncommitted changes) goes into the kernel log and the registry (AMDRadeonRDNA4,Build) beside it.
-VERSION      = 0.5.0
+VERSION      = 0.6.0
 
 # RELEASE: -Os, what every card test up to 0.1.0 ran. DEBUG: -O0 and DEBUG defined (Lilu's DBGLOG lines).
 CONFIG       ?= RELEASE
@@ -352,10 +352,19 @@ $(HOST)/test-w12k-pm4: test/test-w12k-pm4.cpp src/pm4.cpp src/pm4.hpp
 	@mkdir -p $(HOST)
 	$(CXX) -std=c++17 -Wall -Wextra -Isrc test/test-w12k-pm4.cpp src/pm4.cpp -o $@
 
+$(HOST)/test-gputimeline: test/test-gputimeline.cpp src/gputimeline.cpp src/gputimeline.hpp
+	@mkdir -p $(HOST)
+	$(CXX) -std=c++17 -Wall -Wextra -Isrc test/test-gputimeline.cpp src/gputimeline.cpp -o $@
+
 check-isa:
 	bash test/check-isa.sh
 
-test: $(ATOMDUMP) $(PVSTREAM_TEST) $(PVDRAW_TEST) $(FSR1_TEST) $(DMUBLOAD_TEST) $(DSC_TEST) $(HOST)/test-gfx12tri $(HOST)/test-gfx12tricol $(HOST)/test-w12k-pm4
+MMIO_GUARD_TEST = $(HOST)/mmio-guard-test
+$(MMIO_GUARD_TEST): test/test-mmio-guard.cpp src/mmio_guard.hpp
+	@mkdir -p $(HOST)
+	$(CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -Isrc -o $@ test/test-mmio-guard.cpp
+
+test: $(ATOMDUMP) $(PVSTREAM_TEST) $(PVDRAW_TEST) $(FSR1_TEST) $(DMUBLOAD_TEST) $(DSC_TEST) $(HOST)/test-gfx12tri $(HOST)/test-gfx12tricol $(HOST)/test-w12k-pm4 $(HOST)/test-gputimeline $(MMIO_GUARD_TEST)
 	@if [ -f $(ROM) ]; then echo "$(ATOMDUMP) $(ROM)"; $(ATOMDUMP) $(ROM); else echo "$(ATOMDUMP)   (no $(ROM))"; $(ATOMDUMP); fi
 	$(PVSTREAM_TEST)
 	$(PVDRAW_TEST)
@@ -365,8 +374,15 @@ test: $(ATOMDUMP) $(PVSTREAM_TEST) $(PVDRAW_TEST) $(FSR1_TEST) $(DMUBLOAD_TEST) 
 	$(HOST)/test-gfx12tri
 	$(HOST)/test-gfx12tricol
 	$(HOST)/test-w12k-pm4
+	$(HOST)/test-gputimeline
+	python3 -I tools/rig/gpu-timeline.py --selftest
+	$(MMIO_GUARD_TEST)
 	sh test/test-efi.sh
 	bash test/check-isa.sh
+
+.PHONY: mmio-guard-check
+mmio-guard-check: $(MMIO_GUARD_TEST)
+	$(MMIO_GUARD_TEST)
 
 # --- cleaning ----------------------------------------------------------------
 # `clean` leaves what took a download and a long build: Mesa ($(RADV_DIR)) and the other trees fetched into Build/.

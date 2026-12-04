@@ -21,6 +21,7 @@
 #include <string>
 #include <execinfo.h>
 #include <mach/mach.h>
+#include <mach/mach_time.h>
 #include <os/log.h>
 
 static os_log_t va_log() {
@@ -579,11 +580,17 @@ uint64_t scheduleCommands(Driver *driver, uint64_t listAddress, uint64_t refcons
 			const BitstreamPool *pool = driver ? &driver->pools[0] : nullptr;
 			const uint64_t surfaceWord = data ? readWord(reinterpret_cast<uint64_t>(data)) : 0;
 			IOSurfaceRef out = isSurfaceObject(surfaceWord) ? reinterpret_cast<IOSurfaceRef>(surfaceWord) : nullptr;
+			const uint64_t start = mach_absolute_time();
 			jpeg::Image image;
 			const bool parsed = context->jpeg && pool && pool->count && jpeg::parse(static_cast<const uint8_t *>(pool->buffers[0]), pool->bytes, image);
+			const uint64_t parsedAt = mach_absolute_time();
 			const bool fits = parsed && out && IOSurfaceGetWidth(out) == image.width && IOSurfaceGetHeight(out) == image.height &&
 			                  IOSurfaceGetPixelFormat(out) == rdna4jpeg::pixelFormat(image.sampling);
 			const bool ok = fits && context->jpeg->decode(image, out);
+			mach_timebase_info_data_t tb;
+			mach_timebase_info(&tb);
+			auto ms = [&](uint64_t a, uint64_t b) { return double(b - a) * tb.numer / tb.denom / 1e6; };
+			const double parseMs = ms(start, parsedAt), commandMs = ms(start, mach_absolute_time());
 			static int logged;
 			if (!ok || logged++ < 4) {
 				const char *result = "decoded";
@@ -592,9 +599,9 @@ uint64_t scheduleCommands(Driver *driver, uint64_t listAddress, uint64_t refcons
 				else if (!ok)
 					result = "refused";
 				const OSType f = out ? IOSurfaceGetPixelFormat(out) : 0;
-				os_log_error(va_log(), "rdna4va: JPEG command: %ux%u into surface %u (%zux%zu '%c%c%c%c'): %{public}s", image.width,
-				             image.height, out ? IOSurfaceGetID(out) : 0, out ? IOSurfaceGetWidth(out) : 0, out ? IOSurfaceGetHeight(out) : 0,
-				             char(f >> 24), char(f >> 16), char(f >> 8), char(f), result);
+				os_log_error(va_log(), "rdna4va: JPEG command: %ux%u into surface %u (%zux%zu '%c%c%c%c'): %{public}s (parse %.2f ms, all %.2f ms)",
+				             image.width, image.height, out ? IOSurfaceGetID(out) : 0, out ? IOSurfaceGetWidth(out) : 0,
+				             out ? IOSurfaceGetHeight(out) : 0, char(f >> 24), char(f >> 16), char(f >> 8), char(f), result, parseMs, commandMs);
 			}
 			if (!ok)
 				return 1;

@@ -28,6 +28,15 @@ int main() {
 	EXPECT(((p[0] >> 8) & 0xff) == 0x49 && p[3] == 0x00005040u && p[4] == 1u && p[5] == 7u);
 	// a submission is 3 + 4 + 8 = 15 dwords
 	EXPECT(3 + 4 + 8 == 15);
+	// the timeline's stamps (debug.rdna4_gputimeline), as RADV writes timestamps (radv_write_timestamp): top of pipe = COPY_DATA from the
+	// GPU clock (src 9), to memory (dst 5), 64-bit count, write confirm
+	EXPECT(Pm4::copyDataTimestamp(p, 0x100008010ull) == 6);
+	EXPECT(p[0] == 0xc0044000u && p[1] == 0x00110509u && p[2] == 0 && p[3] == 0 && p[4] == 0x00008010u && p[5] == 1u);
+	// bottom of pipe = RELEASE_MEM of BOTTOM_OF_PIPE_TS (40), event index 5, DATA_SEL 3 (the GPU clock), no cache action, no interrupt
+	EXPECT(Pm4::releaseMemTimestamp(p, 0x100008018ull) == 8);
+	EXPECT(p[0] == 0xc0064900u && p[1] == 0x00000528u && p[2] == 0x60000000u && p[3] == 0x00008018u && p[4] == 1u && !p[5] && !p[6] && !p[7]);
+	// with the stamps a submission is 37 dwords (+ the pool's fence): 64 of them fit the 2816 dwords n48n leaves the clients
+	EXPECT(64 * (6 + 3 + 4 + 8 + 8 + 8) <= 128 * 22);
 	printf(failures ? "%d FAILURES\n" : "all W12k ring packet host tests passed\n", failures);
 	return failures != 0;
 }

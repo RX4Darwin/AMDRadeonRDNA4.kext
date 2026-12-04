@@ -53,6 +53,7 @@
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOUserClient.h>
+#include <sys/proc.h>
 
 using namespace GfxReg;
 
@@ -146,8 +147,10 @@ struct RDNA4Compute::N48nState {
 	uint32_t     vmid;           // its address space: the lowest of 8 to 15 no client of the runtime holds (vmidUsed)
 	uint64_t     copyTestPage;   // pool offset of the copy test's command page; 0 until the first test
 	uint64_t     fencePage;      // pool offset of the dword the graphics queue reports finished work in
-	uint32_t     ringDwords;     // what this client has on the graphics ring (part of n48nRingDwords) since its work last all finished
+	uint32_t     ringDwords;     // what this client has on the graphics ring (part of n48nRingDwords), its submissions not yet finished
 	uint32_t     ringSequence;   // the last sequence it put there
+	struct { uint32_t sequence, dwords; } ringUse[N48N_FENCE_SLOTS];   // those submissions, oldest at ringUseHead (N48N keeps at most
+	uint32_t     ringUseHead, ringUseCount;                           // N48N_FENCE_SLOTS a client in flight)
 	uint32_t     vcnSequence;    // the last sequence it put on the video queue (reported at fencePage + 8)
 	uint32_t     jpegSequence;   // the last sequence it put on the JPEG queue (reported at fencePage + 16)
 	bool         scanTaken;      // the client has the display's plane; scanSurface is what it showed before
@@ -311,35 +314,62 @@ struct N48nBackend {
 		const IOReturn ready = c.gfxClientReady();
 		if (ready != kIOReturnSuccess)   // no graphics ring this boot (rdna4-gfx=2), not up yet, or halted after lost work
 			return ready == kIOReturnNotResponding ? N48N::kAborted : static_cast<uint32_t>(ready);
-		// ponytail: room on the ring is only counted back when all of a client's work has finished; per
-		// submission if a client ever keeps the Vulkan share busy. The share is what the runtime's own
-		// clients leave (kMaxGfxOutstanding submissions of at most 22 dwords).
-		if (*c.poolDw(static_cast<uint32_t>(s.fencePage)) == s.ringSequence) {
-			c.n48nRingDwords -= s.ringDwords;
-			s.ringDwords = 0;
+		// Room on the ring counted back submission by submission, as each one's fence passes. The share is what the runtime's own
+		// clients leave (kMaxGfxOutstanding submissions of at most 22 dwords). Counted back only once all of a client's work had
+		// finished, a client that keeps frames in flight (openmw-rtx) never got it back: every ~10 frames its submit found the share
+		// used up and waited for all of its work, a frame of 32 ms in ten (2026-12-03).
+		const uint32_t reached = *c.poolDw(static_cast<uint32_t>(s.fencePage));
+		while (s.ringUseCount) {
+			const auto &use = s.ringUse[s.ringUseHead];
+			if (static_cast<int32_t>(reached - use.sequence) < 0)
+				break;
+			c.n48nRingDwords -= use.dwords;
+			s.ringDwords -= use.dwords;
+			s.ringUseHead = (s.ringUseHead + 1) % N48N_FENCE_SLOTS;
+			s.ringUseCount--;
 		}
-		const uint32_t need = 3 + 4 * count + 8;
-		if (c.n48nRingDwords + need > c.gfxRing.sizeDwords() - RDNA4Compute::kMaxGfxOutstanding * 22)
+		const uint32_t need = 3 + 4 * count + 8 + 6 + 8;   // (+ the timeline's two stamps, debug.rdna4_gputimeline)
+		if (s.ringUseCount == N48N_FENCE_SLOTS || c.n48nRingDwords + need > c.gfxRing.sizeDwords() - RDNA4Compute::kMaxGfxOutstanding * 22)
 			return N48N::kBusy;
 		c.grbmSelect(0, 0, 0, s.vmid);     // the address space's shader memory setup, as gfx_v12_0_init_compute_vmid has it
 		c.wr(IpDiscovery::HwGc, ShMemConfig, kShMemConfigDefault);
 		c.wr(IpDiscovery::HwGc, ShMemBases, kShMemBasesDefault);
 		c.grbmSelect(0, 0, 0, 0);
 		uint32_t pkt[8];
+		// The timeline (debug.rdna4_gputimeline): its GPU start and end, as gfxEmitNow stamps the runtime's clients'
+		uint32_t slot = 0, dwords = 0;
+		GpuTimeline::Record *rec = c.timelineOn ? c.timeline.beginSubmit(slot) : nullptr;
+		const uint64_t stamps = c.poolMc(RDNA4Compute::kGfxTimelineOffset + slot * GpuTimeline::kSlotBytes);
+		bool ok = !rec || c.gfxRing.emit(pkt, Pm4::copyDataTimestamp(pkt, stamps));
 		// Load enable alone and no shadow word: what Navi48-MacOS puts on its ring for this driver, and Linux's
 		// third dword (Linux adds load bits for a context switch, 0x81018003; the driver's own command buffers
 		// start with their own CONTEXT_CONTROL).
-		bool ok = c.gfxRing.emit(pkt, Pm4::contextControl(pkt, 0x80000000u, 0));
-		for (uint32_t i = 0; i < count; i++)
+		ok = ok && c.gfxRing.emit(pkt, Pm4::contextControl(pkt, 0x80000000u, 0));
+		for (uint32_t i = 0; i < count; i++) {
 			ok = ok && c.gfxRing.emit(pkt, Pm4::indirectBufferGfx(pkt, ibs[i].va, ibs[i].dwords, s.vmid));
+			dwords += ibs[i].dwords;
+		}
 		ok = ok && c.gfxRing.emit(pkt, Pm4::releaseMem(pkt, c.poolMc(static_cast<uint32_t>(s.fencePage)), sequence));
-		if (!ok)
+		ok = ok && (!rec || c.gfxRing.emit(pkt, Pm4::releaseMemTimestamp(pkt, stamps + 8)));
+		if (!ok) {
+			c.timeline.abandon(rec);
 			return N48N::kNoResources;
+		}
+		if (rec) {
+			rec->entered = rec->locked = rec->kicked = mach_absolute_time();
+			rec->pid = static_cast<uint32_t>(proc_selfpid());
+			proc_selfname(rec->name, sizeof(rec->name));
+			rec->fence = sequence;
+			rec->dwords = dwords;
+			rec->vmid = static_cast<uint8_t>(s.vmid);
+			rec->flags |= GpuTimeline::kN48n;
+		}
 		c.flushHdp();                      // what the CPU wrote through the BAR, command buffers included
 		c.gfxKick(c.gfxRing.wptr());
 		s.ringDwords += need;
 		c.n48nRingDwords += need;
 		s.ringSequence = sequence;
+		s.ringUse[(s.ringUseHead + s.ringUseCount++) % N48N_FENCE_SLOTS] = { sequence, need };
 		return N48N::kSuccess;
 	}
 	static uint32_t finished(void *context, uint32_t queue) {
@@ -742,6 +772,7 @@ void RDNA4Compute::n48nResume() {
 		if (!s)
 			continue;
 		s->ringDwords = 0;
+		s->ringUseCount = 0;
 		Vmid::Grant grant;           // only kept with rdna4-vmshared=2 (sleepSaveLocked)
 		bool ok = vmPool.pin(reinterpret_cast<uintptr_t>(s), reinterpret_cast<uintptr_t>(s), 0, grant) == Vmid::Result::Ok;
 		if (ok)

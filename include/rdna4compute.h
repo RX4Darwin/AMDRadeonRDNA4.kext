@@ -107,6 +107,16 @@ enum {
 	 * surface (the native Metal device keeps WindowServer's frames in VRAM). WindowServer only; kIOReturnUnsupported without the
 	 * paravirtual GPU. */
 	kRDNA4MethodPresentSource,
+	/* IOSurface ID, handle of a VRAM buffer of the caller's (0: none), handle of the caller's own import of the surface (ImportHost),
+	 * the surface's seed -> : the surface's pixels are in that buffer while its seed is that one (an app's drawable kept in VRAM), for
+	 * WindowServer to read there (MapSource). Refused unless the import is the surface's own memory; another client's source of the
+	 * surface stays. */
+	kRDNA4MethodShareSource,
+	/* IOSurface ID, its seed -> handle, GPU VA, bytes, token: another client's shared source of the surface (ShareSource) mapped into
+	 * the caller's GPU address space (freed with Free; the VRAM stays while mapped). WindowServer only. */
+	kRDNA4MethodMapSource,
+	/* IOSurface ID, its seed -> token: the surface's shared source now (MapSource's token while it is the same one; 0: none). */
+	kRDNA4MethodSourceToken,
 	kRDNA4MethodCount
 };
 

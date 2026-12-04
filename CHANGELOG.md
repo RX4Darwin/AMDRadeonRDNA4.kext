@@ -3,7 +3,57 @@
 What each version adds, and what of it has run on the card (RX 9070 XT, macOS Big Sur 11.6.6 unless a line says
 otherwise). The newest version is on top. How versions and branches work is in `CONTRIBUTING.md`.
 
-## After 0.4.0 (on `next`, no number yet)
+## After 0.5.0 (on `next`, no number yet)
+
+## 0.5.0 (2026-12-03)
+
+**In short** (all on the RX 9070 XT, macOS Tahoe 26.6.2; the sections below and the commits have the details)
+- **Hardware video, on by default**: VideoToolbox decodes H.264, HEVC (Main, Main 10, HEIC), VP9 and AV1 (8 and 10 bits, up to 4K)
+  and motion JPEG on the card, and encodes H.264 and HEVC through its own hardware encoders; QuickTime Player, Safari and AVFoundation
+  exports use it. Vulkan Video through RADV (`ffmpeg -hwaccel vulkan`). `rdna4-vcn=0` / `rdna4-gva=0` turn it off.
+- **Games much faster**: apps' window frames and the textures their compute shaders write are kept in VRAM, WindowServer composites
+  the frames from there, and Metal apps' kernels no longer hold the driver's lock: vkQuake 18 -> 47 fps at 5120x2880 and 29 -> 71 fps
+  in a window; OpenMW about 15 -> 65 fps; openmw-rtx's Vulkan presents no longer wait for the frame (Mesa 0013/0014).
+- **MES schedules the apps' graphics work**, each app on a hardware queue of its own (`rdna4-mes`, on by default).
+- **Displays**: HDR, variable refresh, DisplayPort audio and the HiDPI "looks like" sizes on by default; 3840x2160 at 144 Hz over DSC;
+  HDMI boot displays at their high refresh rates; HDR at 10 bits a component.
+- **Upscaling and game settings**: MetalFX's spatial and temporal upscalers as AMD FSR 1 and FSR 3.1; Super Resolution and Anti-Lag in
+  RDNA4Gadget; RDNA4Gadget also has fan control and update notices.
+- **Power**: the memory clock scales under the displays again; GFXOFF (powered down when idle) where MES is off.
+- **Sequoia 15.8.2** on the driver's own accelerator (Jan Claußen, PR 39), three 4K displays on an RX 9070.
+- **RX 9060 XT (Navi 44)**: its firmware in every build; users run the accelerated desktop on it.
+- Resizable BAR with OpenCore's `ResizeAppleGpuBars` at 10; settings that last (`rdna4-settings`); `tools/package/efi.sh` for the
+  OpenCore side of the install; the licences of what the driver carries.
+
+
+- **Hardware video on by default** (`rdna4-vcn`, `rdna4-gva`; `=0` turns either off): VideoToolbox decodes H.264, HEVC, VP9 and AV1
+  and encodes H.264 and HEVC on the card, as described below.
+- **Games and apps draw into VRAM**: an app's window frames (CAMetalLayer drawables) are drawn in VRAM and WindowServer composites them
+  from there, and textures a game's compute shaders write (with their mip levels) live in VRAM. vkQuake's timedemo at 5120x2880
+  went from 18 to 47 fps, in a 1920x1080 window from 29 to 71 fps; WindowServer's share of the card fell from a third to 7 %.
+  `rdna4-appheld=0` keeps apps' frames in host memory as before.
+- A Metal app's compute work no longer holds the driver's lock while the card runs it: WindowServer's presents went on beside
+  vkQuake's kernels (494 -> 17 ms of waiting in 6 s).
+
+- **Each app's graphics work on a hardware queue of its own, scheduled by the card's MES firmware**, on by default
+  (`rdna4-mes`, `docs/mes-plan.md`): the kext starts MES (the PSP loads it), its scheduler takes the clients' gfx queues, and
+  WindowServer's queue is kept to one command buffer (`rdna4-mesdepth=1`), so an app's frame waits behind at most one of
+  WindowServer's: kitty's submissions waited 0.28 ms instead of 0.54 ms while the desktop drew glass. MES is halted for a system
+  sleep and started again after it. `rdna4-mes=0` puts every app on the graphics ring as before. Not yet: preemption (no register
+  shadow), and a draw that hangs on an app's queue still needs a reboot. On the rig since 2026-12-02, by default since 2026-12-03.
+- **A GPU timeline** (`debug.rdna4_gputimeline=1`, `tools/rig/gpu-timeline.py`): when each graphics and Vulkan submission came
+  in, got the driver's lock, started and finished on the card, and whom it waited behind, also as a Perfetto trace.
+- **Vulkan windows present without waiting for the frame** (Mesa patches 0013 and 0014): RADV's presents into a Metal surface
+  run on a thread of their own, and a present no longer blocks the app until the frame's GPU work is done. openmw-rtx: 64 -> 99
+  fps offscreen at 1920x1080, 28 -> 33 fps in game at 4K.
+- **AV1 from the first lookup**: in a process that has not made a Metal device yet, VideoToolbox's first decoder lookup loads
+  the driver bundle while it runs and missed the driver's AV1 decoder (error -12906); the decoder now joins that lookup.
+- **Safer register access** (PR 38): every register read and write is checked against the mapped register
+  BAR without overflow, a BAR that maps badly is refused, PCI memory decoding is only turned on when the firmware left it off,
+  and `rdna4-off=1` now starts nothing at all, not even the driver's log. `rdna4-pcidiag=1` logs the card's PCI state around
+  the attach.
+- `tools/rig/inspect-opencore.py` (PR 37) prints an OpenCore config's boot-relevant settings without its
+  serial numbers, for bug reports (`docs/opencore-audit-report.md`).
 
 - Hardware H.264 encoding through VideoToolbox (`docs/vcn-plan.md` step 3): with `rdna4-gva=1` the kext publishes AMD's
   encode keys, and VideoToolbox's own H.264 hardware encoder ("Apple H.264 (HW)") runs through AppleGVA into the VA driver,
