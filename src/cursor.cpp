@@ -202,6 +202,7 @@ IOReturn RDNA4Device::setCursorImage(void *cursorImage) {
 
 	// Staging buffer is tightly packed (w*4); the VRAM slot has a fixed
 	// 128-pixel pitch. Clear the slot so stale pixels never show at edges.
+	memset(cursorImageKey, 0, sizeof(cursorImageKey));   // (the sprites written here: loadCursorStage knows none of them)
 	for (uint32_t i = 0; i < kCursorPixels * kCursorPixels; i++)
 		cursorVram[i] = 0;
 	for (uint32_t row = 0; row < h; row++)
@@ -337,6 +338,7 @@ void RDNA4Device::dmubCursorTest() {
 	}
 
 	// Opaque white 64x64 sprite in the (128-pixel-pitch) slot.
+	memset(cursorImageKey, 0, sizeof(cursorImageKey));   // (the sprites written here: loadCursorStage knows none of them)
 	for (uint32_t i = 0; i < 128 * 128; i++)
 		cursorVram[i] = 0;
 	for (uint32_t r = 0; r < 64; r++)
@@ -591,7 +593,7 @@ void RDNA4Device::latchNote(const char *fmt, ...) {
 
 // Program the cursor plane's attributes (everything except the position) the
 // way amdgpu's set_cursor_attributes does, enabled or not.
-void RDNA4Device::cursorProgramPlane(bool enable) {
+void RDNA4Device::cursorProgramPlane(bool enable, bool waitLatch) {
 	ensureUpdateLatch();
 	cursorMpcLock(true);   // dcn10_cursor_lock: the writes below latch together at the unlock
 	const uint32_t hubp = cursorHubpOff();
@@ -622,7 +624,7 @@ void RDNA4Device::cursorProgramPlane(bool enable) {
 	            (enable ? 1u : 0u));
 	cursorEnabledHw[cursorIndex()] = enable;
 	cursorMpcLock(false);
-	if (!cursorLockDepth)   // outermost bracket closed: does the update latch?
+	if (!cursorLockDepth && waitLatch)   // outermost bracket closed: does the update latch?
 		cursorWaitLatched(enable ? "attributes+enable" : "attributes", 40);
 }
 
@@ -1236,6 +1238,7 @@ const char *RDNA4Device::cursorCrcCheck(const char *label) {
 // be blank early on) or its calls. macOS's first cscSetHardwareCursor replaces it.
 void RDNA4Device::cursorSelfTest() {
 	volatile uint32_t *slot = cursorSlot();
+	memset(cursorImageKey, 0, sizeof(cursorImageKey));   // (the sprites written here: loadCursorStage knows none of them)
 	for (uint32_t i = 0; i < kCursorWidth * kCursorHeight; i++)
 		slot[i] = 0xffff00ffu;   // premultiplied ARGB: opaque magenta
 	const uint32_t hubp = hubpOff();
@@ -1428,6 +1431,7 @@ bool RDNA4Device::initHardwareCursor() {
 		return false;
 	}
 	memset(cursorStage, 0, kCursorBytes);
+	memset(cursorImageKey, 0, sizeof(cursorImageKey));   // (the sprites written here: loadCursorStage knows none of them)
 	for (uint32_t i = 0; i < kCursorSlotsBytes / 4; i++)
 		cursorVram[i] = 0;
 	ensureUpdateLatch();
@@ -1495,6 +1499,7 @@ bool RDNA4Device::initHardwareCursor() {
 void RDNA4Device::freeHardwareCursor() {
 	hwCursorReady = false;
 	hwCursorSet = false;
+	memset(cursorImageKey, 0, sizeof(cursorImageKey));   // (the sprites written here: loadCursorStage knows none of them)
 	hwCursorVisible = false;
 	cursorVram = nullptr;
 	if (cursorMap) {
@@ -1567,37 +1572,60 @@ IOReturn RDNA4Device::loadCursorStage(uint32_t w, uint32_t h, uint32_t hotX, uin
 	cursorHeight = h;
 	hwCursorHot[cursorIndex()][0] = static_cast<uint16_t>(hotX);
 	hwCursorHot[cursorIndex()][1] = static_cast<uint16_t>(hotY);
+	const uint32_t idx = cursorIndex();
 	volatile uint32_t *slot = cursorSlot();
 	// The image is tightly packed (cursorWidth per row) in the staging buffer;
-	// the VRAM slot has a fixed 64-pixel pitch and everything outside the image
+	// the VRAM slot has a fixed 128-pixel pitch and everything outside the image
 	// stays transparent.
 	uint32_t maxAlpha = 0, opaqueIdx = 0;
+	uint64_t key = 0xcbf29ce484222325ull;   // FNV-1a over the size, the hot spot and the pixels
+	auto mix = [&key](uint32_t v) { key = (key ^ v) * 0x100000001b3ull; };
+	mix(w), mix(h), mix(hotX), mix(hotY);
 	for (uint32_t i = 0; i < cursorWidth * cursorHeight; i++) {
 		cursorStage[i] = premultiplyArgb(cursorStage[i]);
+		mix(cursorStage[i]);
 		if ((cursorStage[i] >> 24) > maxAlpha) {
 			maxAlpha = cursorStage[i] >> 24;
 			opaqueIdx = i;
 		}
 	}
-	for (uint32_t i = 0; i < kCursorWidth * kCursorHeight; i++)
-		slot[i] = 0;
+	key |= 1;   // (never 0: unknown)
+	// The same image again: nothing to do. macOS hands a game's cursor to the framebuffer each time the game sets it, the same
+	// one several times a frame while it aims or attacks; each load cost WindowServer, which makes the call, a sprite write over
+	// the BAR, five log lines and the wait for the latch below (up to a frame): WindowServer skipped frames, and the game's frames
+	// waited for drawables behind it (40-110 ms, 27 of 30 such stalls with a cursor image set in them, 2026-12-04).
+	if (hwCursorSet && cursorImageKey[idx] == key)
+		return kIOReturnSuccess;
+	// what the image before covered and this one does not: cleared (all of it the first time)
+	const uint32_t oldW = cursorImageKey[idx] ? cursorImageArea[idx][0] : kCursorWidth;
+	const uint32_t oldH = cursorImageKey[idx] ? cursorImageArea[idx][1] : kCursorHeight;
+	for (uint32_t y = 0; y < oldH; y++)
+		for (uint32_t x = y < cursorHeight ? cursorWidth : 0; x < oldW; x++)
+			slot[y * kCursorPitch + x] = 0;
 	for (uint32_t y = 0; y < cursorHeight; y++)
 		for (uint32_t x = 0; x < cursorWidth; x++)
 			slot[y * kCursorPitch + x] = cursorStage[y * cursorWidth + x];
+	cursorImageKey[idx] = key;
+	cursorImageArea[idx][0] = static_cast<uint16_t>(cursorWidth);
+	cursorImageArea[idx][1] = static_cast<uint16_t>(cursorHeight);
+	const bool logged = cursorImageLoads++ < 20;
 	// Data path check: the most opaque pixel must read back from VRAM. A
 	// fully transparent conversion (max alpha 0) or a mismatch explains an
 	// invisible sprite without any register being wrong.
 	const uint32_t rbIdx = (opaqueIdx / cursorWidth) * kCursorPitch + (opaqueIdx % cursorWidth);
-	cursorNote("image %ux%u hot %u,%u: max alpha 0x%02x stage[%u]=0x%08x vram=0x%08x %s",
-	           cursorWidth, cursorHeight, hotX, hotY, maxAlpha, opaqueIdx,
-	           cursorStage[opaqueIdx], slot[rbIdx],
-	           cursorStage[opaqueIdx] == slot[rbIdx] ? "(match)" : "(MISMATCH)");
+	const bool match = cursorStage[opaqueIdx] == slot[rbIdx];
+	if (logged || !match)   // (the first images, and any that did not read back)
+		cursorNote("image %ux%u hot %u,%u: max alpha 0x%02x stage[%u]=0x%08x vram=0x%08x %s",
+		           cursorWidth, cursorHeight, hotX, hotY, maxAlpha, opaqueIdx,
+		           cursorStage[opaqueIdx], slot[rbIdx], match ? "(match)" : "(MISMATCH)");
 
 	// the pipe's own enable as it stands: hwCursorVisible is the last move's, whichever head that was (our accelerator's framebuffers
 	// give each head its images: one for the head without the pointer showed a stale sprite there)
-	cursorProgramPlane(cursorEnabledHw[cursorIndex()]);
+	// (the latch waited for and the registers dumped for the first images only: evidence for the card, not for every image)
+	cursorProgramPlane(cursorEnabledHw[idx], logged);
 	hwCursorSet = true;
-	cursorDumpState("set");
+	if (logged)
+		cursorDumpState("set");
 	return kIOReturnSuccess;
 }
 
