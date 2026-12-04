@@ -515,8 +515,10 @@ static std::string linkRayQueries(Module &m) {
 	return "";
 }
 
-// (translateShader) a draw's explicit LODs read the host's level table (RDNA4_MTLC_LEVEL_FIRST); off: level 0, as kernels' do
+// (translateShader) a draw's explicit LODs read the host's level table (RDNA4_MTLC_LEVEL_FIRST); off: level 0, as kernels' do. gTableArg:
+// the entry's first user SGPR holding the stage's table address (its low half; the high half after it).
 static bool gLevelTables = true;
+static unsigned gTableArg = 0;
 
 static std::string legalize(Function &k) {
 	LLVMContext &ctx = k.getContext();
@@ -647,11 +649,18 @@ static std::string legalize(Function &k) {
 		// Level `level` (0-7) of a draw's texture as an image of its own: its level 0 T#, else the host's level table entry past it
 		// (RDNA4_MTLC_LEVEL_FIRST; the shader marked rdna4-levels so the host writes it). Draws' shaders only: kernels' tables have none.
 		const bool drawStage = (k.getCallingConv() == CallingConv::AMDGPU_PS || k.getCallingConv() == CallingConv::AMDGPU_GS) && gLevelTables;
+		// Textures 16-30 (their T#s from RDNA4_MTLC_TABLE_TEXTURES_HIGH of the table): their levels at RDNA4_MTLC_LEVEL_FIRST_HIGH, a
+		// fragment shader's level 7 of them as level 6 (include/rdna4mtlc.h RDNA4_MTLC_LEVEL_SLOT). Which range: the T#'s place in the table.
 		auto levelDescriptor = [&](Value *texture, Value *level) {
 			k.addFnAttr("rdna4-levels");
-			Value *past = b.CreateAdd(b.CreateMul(level, b.getInt32(RDNA4_MTLC_LEVEL_STRIDE)), b.getInt32(RDNA4_MTLC_LEVEL_FIRST - RDNA4_MTLC_LEVEL_STRIDE));
+			Value *table = b.CreateOr(b.CreateZExt(k.getArg(gTableArg), b.getInt64Ty()), b.CreateShl(b.CreateZExt(k.getArg(gTableArg + 1), b.getInt64Ty()), 32));
+			Value *high = b.CreateICmpUGE(b.CreateSub(b.CreatePtrToInt(texture, b.getInt64Ty()), table), b.getInt64(RDNA4_MTLC_TABLE_TEXTURES_HIGH));
+			if (k.getCallingConv() == CallingConv::AMDGPU_PS)
+				level = b.CreateSelect(high, b.CreateBinaryIntrinsic(Intrinsic::umin, level, b.getInt32(RDNA4_MTLC_LEVELS - 2)), level);
+			Value *first = b.CreateSelect(high, b.getInt32(static_cast<uint32_t>(RDNA4_MTLC_LEVEL_FIRST_HIGH)), b.getInt32(RDNA4_MTLC_LEVEL_FIRST));
+			Value *past = b.CreateAdd(b.CreateMul(level, b.getInt32(RDNA4_MTLC_LEVEL_STRIDE)), b.CreateSub(first, b.getInt32(RDNA4_MTLC_LEVEL_STRIDE)));
 			Value *at = b.CreateSelect(b.CreateICmpEQ(level, b.getInt32(0)), b.getInt32(0), past);
-			return descriptor(b.CreateGEP(b.getInt8Ty(), texture, b.CreateZExt(at, b.getInt64Ty())), 8);
+			return descriptor(b.CreateGEP(b.getInt8Ty(), texture, b.CreateSExt(at, b.getInt64Ty())), 8);
 		};
 		// An explicit LOD sampled as levels floor(lod) and the next, each at its level 0, blended by the LOD's fraction (a linear mip filter).
 		// ponytail: always blended (a nearest mip filter too), the sampler's LOD clamps ignored.
@@ -2398,9 +2407,10 @@ static std::string translateShader(Module &m, Function *air, const MDNode *md, b
 
 	SmallVector<char, 0> object;
 	bool localArrays = false;
-	// Levels through the host's level table only for textures 0-15 (the table has no room for 16-30): a shader that reads those too
-	// samples every explicit LOD at its texture's level 0, as kernels do (a game's, 2026-12-04; before, it was refused).
-	gLevelTables = !(texturesRead >> 16);
+	// Levels through the host's level table for textures 0-30; a shader that reads textures through handles (31-127, or an array across
+	// the ranges) has no level T#s for them: it samples every explicit LOD at its texture's level 0, as kernels do (before, refused).
+	gLevelTables = !(texturesRead & RDNA4_MTLC_TXRD_HANDLES);
+	gTableArg = kTable;
 	if (std::string why = compile(m, f, air, true, object, &localArrays); !why.empty())
 		return why;
 	// The code and the registers LLVM chose (PAL metadata: amdpal.pipelines[0].registers, register number -> value).
@@ -2456,8 +2466,8 @@ static std::string translateShader(Module &m, Function *air, const MDNode *md, b
 		return "no code or no register values in the shader object";
 	if (localArrays && scratch)
 		return "the shader needs " + std::to_string(scratch) + " bytes of scratch memory (a local array not kept in registers)";
-	if (f->hasFnAttribute("rdna4-levels") && texturesRead >> 16)
-		return "explicit LODs with textures 16-30: their levels have no T#s yet";
+	if (f->hasFnAttribute("rdna4-levels") && (texturesRead & RDNA4_MTLC_TXRD_HANDLES))
+		return "explicit LODs with textures through handles: their levels have no T#s";
 	const uint32_t head[8] = {0x58464752 /* "RGFX" */, vertex ? 1u : 2u, static_cast<uint32_t>(code.size()), regs[0], regs[1], regs[2], regs[3],
 	                          static_cast<uint32_t>(vars.size()) | writes << 20 | (attachment > 0 ? static_cast<uint32_t>(attachment) << 28 : 0) |
 	                          (noColour ? 1u << 31 : 0) | (f->hasFnAttribute("rdna4-levels") ? 1u << 16 : 0) | (dualMember >= 0 || layerMember >= 0 ? 1u << 18 : 0) | (depthMember >= 0 ? 1u << 19 : 0) |
