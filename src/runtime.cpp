@@ -2640,11 +2640,15 @@ IOReturn RDNA4Compute::rtAllocHost(const void *owner, task_t task, uint64_t byte
 	const uint64_t rounded = (bytes + GpuVm::kPageBytes - 1) & ~(GpuVm::kPageBytes - 1);
 	IOBufferMemoryDescriptor *memory = IOBufferMemoryDescriptor::inTaskWithOptions(
 		kernel_task, kIODirectionInOut, rounded, GpuVm::kPageBytes);
-	if (!memory)
-		return kIOReturnNoMemory;
-	IOMemoryMap *map = memory->createMappingInTask(task, 0, kIOMapAnywhere);
+	IOMemoryMap *map = memory ? memory->createMappingInTask(task, 0, kIOMapAnywhere) : nullptr;
 	if (!map) {
-		memory->release();
+		uint64_t repeats;
+		RtClient *c = vmClientFor(owner);
+		if (c && reportHostRefusal(c->hostRefusals.memory, repeats))
+			RLOG("host memory refused: unix_us=%llu vmid=%u %llu bytes: %s, client %llu bytes repeats=%llu", hostFailureTimeUs(), c->vmid,
+			     rounded, memory ? "no mapping in the task" : "no wired memory", c->hostBytes, repeats);
+		if (memory)
+			memory->release();
 		return kIOReturnNoMemory;
 	}
 	return mapHostLocked(owner, memory, map, map->getAddress(), false, bytes, flags, handle, gpu, user);
@@ -2811,6 +2815,11 @@ IOReturn RDNA4Compute::mapHostLocked(const void *owner, IOMemoryDescriptor *memo
                 (flags & RDNA4_HOST_EXECUTABLE) != 0, (flags & RDNA4_HOST_READ_ONLY) != 0)) {
 		if (pageBuses)
 			IOFree(pageBuses, pageCount * sizeof(uint64_t));
+		uint64_t repeats;
+		if (reportHostRefusal(c->hostRefusals.gpuMapping, repeats))
+			RLOG("host GPU mapping failed: unix_us=%llu vmid=%u %llu bytes at VA 0x%llx: %s, %u/%u table pages, client %llu bytes repeats=%llu",
+			     hostFailureTimeUs(), c->vmid, rounded, b.va, b.va ? "page tables" : "no VA", c->sp ? c->sp->s.pages() : 0,
+			     c->sp ? c->sp->s.quota() : 0, c->hostBytes, repeats);
 		if (b.va) {
 			vmUnmap(*c, b.va, rounded);
 			vaGive(*c, b.va, rounded);
