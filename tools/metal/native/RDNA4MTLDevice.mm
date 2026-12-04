@@ -6186,14 +6186,35 @@ static std::atomic<int64_t> gUnscheduled;   // command buffers committed and not
 // that now (IOAccelDisplayPipeTransactionEnd, as IOPresentment imports it). rdna4-earlypresent=0 in the boot arguments turns it off.
 static std::mutex gScheduledLock;
 static std::condition_variable gAllScheduled;
+static std::atomic<int64_t> gUndone;   // command buffers committed and not yet done, in the process
 static bool rebindImport(const struct mach_header_64 *image, const char *name, void *to, void **real);
 static kern_return_t (*gRealTransactionEnd)(void *, void *, void *, void *, void *, void *);
+
+// Whether MES runs, and with it WindowServer's draws on a queue of their own (debug.rdna4_mes reads 1): asked until it does, as MES starts
+// after WindowServer.
+static BOOL mesQueues(void)
+{
+	static std::atomic<bool> up;
+	int mes = 0;
+	size_t n = sizeof mes;
+
+	if (!up && !sysctlbyname("debug.rdna4_mes", &mes, &n, NULL, 0) && mes)
+		up = true;
+
+	return up;
+}
+
+// On an MES queue, the frame's draws on the ring are not enough: the kext's copy runs on ring 0, beside them, and showed the frame
+// before (a key typed in kitty came, went and came again; the Apple menu closed at once, 2026-12-04). The present waits until they are done.
 static kern_return_t presentTransactionEnd(void *a, void *b, void *c, void *d, void *e, void *f)
 {
+	const BOOL done = mesQueues();
+
 	{
 		std::unique_lock<std::mutex> hold(gScheduledLock);
 
-		gAllScheduled.wait_for(hold, std::chrono::milliseconds(250), [] { return gUnscheduled.load() <= 0; });
+		gAllScheduled.wait_for(hold, std::chrono::milliseconds(250),
+		                       [done] { return gUnscheduled.load() <= 0 && (!done || gUndone.load() <= 0); });
 	}
 
 	return gRealTransactionEnd(a, b, c, d, e, f);
@@ -6329,6 +6350,7 @@ static int64_t earlyBacklog(void)
 	_status = MTLCommandBufferStatusCommitted;
 	dispatch_group_enter(_scheduledGroup);
 	gUnscheduled++;
+	gUndone++;
 	dispatch_group_enter(_done);
 	[_queue committed:self];
 	if (_drawables.count)
@@ -6506,6 +6528,13 @@ static int64_t earlyBacklog(void)
 				eventSignal(s[0], [s[1] unsignedLongLongValue]);
 			[self->_signals removeAllObjects];
 			self->_status = self->_error ? MTLCommandBufferStatusError : MTLCommandBufferStatusCompleted;
+
+			if (--gUndone <= 0) {
+				std::lock_guard<std::mutex> hold(gScheduledLock);
+
+				gAllScheduled.notify_all();
+			}
+
 			statAdd(kStatBuffers, 1);
 			statReport();
 			// the handlers on the queue's handler queue, in order (one that waits for the app's main thread must not stop the GPU work behind
