@@ -345,8 +345,9 @@ private:
 	uint64_t smuEnableFeatures(uint64_t allowed, uint32_t domain);
 	bool waitRlcAutoload(uint32_t ms, uint32_t &cpStat, uint32_t &boot);
 	static constexpr uint32_t kSmuTableOffset = 6u << 20;            // driver table, 64 KiB
-	bool readSensors(RDNA4Sensors &out);
-	bool readSensorsEx(RDNA4SensorsEx &out);
+	// (timeoutMs and busyMs as smuSend's: the statistics and the user client's reads pass short ones, kSensorSmuMs and kSensorBusyMs)
+	bool readSensors(RDNA4Sensors &out, uint32_t timeoutMs = 100, uint32_t busyMs = kSmuBusyMs);
+	bool readSensorsEx(RDNA4SensorsEx &out, uint32_t timeoutMs = 100, uint32_t busyMs = kSmuBusyMs);
 	void logOverdrive();   // fan control: the board's OverDrive limits and the SMU's OverDrive table, logged; custom fan settings applied again
 	// Fan control (docs/fan-control-plan.md): the SMU's OverDrive table as first read (odBoot) and as applied (odCur, with the OverDrive
 	// features odMask: 0 = the vBIOS's settings), the board's basic limits and zero-RPM stop temperature limits; applied again at each SMU
@@ -1506,9 +1507,14 @@ private:
 	// (1 = OK, 0 = no answer) and the argument register after it. As amdgpu's smu_cmn_send_smc_msg_with_param,
 	// a message the SMU has not answered yet is waited for (kSmuBusyMs) before the next one is written; while
 	// it stays unanswered nothing is sent and 0 is returned.
-	uint32_t smuSend(uint32_t msg, uint32_t param, uint32_t &ret, uint32_t timeoutMs);
+	// busyMs: how long to wait for an earlier message's late answer before this one (kSmuBusyMs, as amdgpu; less for optional reads)
+	uint32_t smuSend(uint32_t msg, uint32_t param, uint32_t &ret, uint32_t timeoutMs, uint32_t busyMs = kSmuBusyMs);
 	uint32_t smuPoll(uint32_t ms);
 	static constexpr uint32_t kSmuBusyMs = 2000;   // smu_cmn's timeout (adev->usec_timeout x 20)
+	// Sensor reads that hold rtLock (the accelerator's PerformanceStatistics, at most once a second, and the user client's) give up soon:
+	// with a metrics transfer the SMU never answered, each read waited 2 s for it under rtLock, every client's submits and fence waits
+	// behind it, and the whole desktop stood still for seconds at a time (a game launcher's system_profiler started them, 2026-12-04).
+	static constexpr uint32_t kSensorSmuMs = 50, kSensorBusyMs = 5;
 	static constexpr uint32_t kGfxOffLateMax = 3;   // late AllowGfxOff answers after which GFXOFF is left off (gfxOffLate)
 
 	static uint32_t pspRead(void *ctx, uint32_t dword);
