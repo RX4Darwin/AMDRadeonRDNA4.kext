@@ -1271,29 +1271,41 @@ void startHead2Hotplug(Head2 *h, IOService *fb, void (*proc)(OSObject *, void *)
 // vertical blank starts, read from its scan position: no interrupt of the card's is needed. rdna4-headvbl=0 turns it off, =1 on Tahoe too.
 bool gHeadVbl;   // the routes for it are all there, and our accelerator serves WindowServer
 
-void headVblTick(OSObject *owner, IOTimerEventSource *timer) {
-	Head2 *h = headFor(owner);
-
-	if (!h || !h->dev)
-		return;
-
-	const Modes::Mode *mode = h->ndrv.runningMode();
+// When a timer on pipe `otg` that scans `mode` is to fire next: false if it woke early (the blank is still to come and it is
+// set again for it), true at the blank, with `nextUs` the time to the next one.
+bool vblDue(const RDNA4Device &dev, uint8_t otg, const Modes::Mode *mode, IOTimerEventSource *timer, uint64_t &nextUs) {
 	const uint64_t periodUs = mode && mode->refreshMilliHz ? 1000000000ull / mode->refreshMilliHz : 16667;
 	uint32_t line = 0, lines = 0, blankStart = 0;
-	uint64_t nextUs = periodUs;
 
-	if (h->connected && h->slot < RDNA4Device::kMaxExtra && h->dev->scanPosition(h->dev->extra[h->slot].pipe, line, lines, blankStart)) {
+	nextUs = periodUs;
+
+	if (dev.scanPosition(otg, line, lines, blankStart)) {
 		const uint64_t toBlankUs = static_cast<uint64_t>((blankStart + lines - line) % lines) * periodUs / lines;
 
 		// woken early (the blank is still to come): again when it does; else this is the blank
 		if (toBlankUs && toBlankUs < periodUs / 8) {
 			timer->setTimeoutUS(static_cast<UInt32>(toBlankUs));
 
-			return;
+			return false;
 		}
 
 		nextUs = toBlankUs ? toBlankUs : periodUs;
 	}
+
+	return true;
+}
+
+void headVblTick(OSObject *owner, IOTimerEventSource *timer) {
+	Head2 *h = headFor(owner);
+
+	if (!h || !h->dev)
+		return;
+
+	uint64_t nextUs = 16667;
+
+	if (h->connected && h->slot < RDNA4Device::kMaxExtra &&
+	    !vblDue(*h->dev, h->dev->extra[h->slot].pipe, h->ndrv.runningMode(), timer, nextUs))
+		return;
 
 	for (const Head2::VblHandler &v : h->vbl) {
 		if (v.proc && v.on && h->connected)
@@ -1301,6 +1313,66 @@ void headVblTick(OSObject *owner, IOTimerEventSource *timer) {
 	}
 
 	timer->setTimeoutUS(static_cast<UInt32>(nextUs));
+}
+
+// The boot display's the same way: its IOBootNDRV has no interrupt service either. Without it the display links paced the boot
+// display at 60 Hz whatever its mode (an LG ULTRAGEAR at 3440x1440@100: 60 frames a second, 2026-12-04).
+struct BootVbl {
+	FbState            *state { nullptr };
+	Head2::VblHandler   vbl[4] {};
+	IOTimerEventSource *timer { nullptr };
+} bootVbl;
+
+void bootVblTick(OSObject *, IOTimerEventSource *timer) {
+	FbState *s = bootVbl.state;
+
+	if (!s)
+		return;
+
+	uint64_t nextUs = 16667;
+
+	if (!vblDue(s->dev, s->dev.bootOtg(), s->ndrv.runningMode(), timer, nextUs))
+		return;
+
+	for (const Head2::VblHandler &v : bootVbl.vbl) {
+		if (v.proc && v.on)
+			v.proc(v.target, v.ref);
+	}
+
+	timer->setTimeoutUS(static_cast<UInt32>(nextUs));
+}
+
+Head2::VblHandler *startBootVbl(FbState *state, IOService *fb, void (*proc)(OSObject *, void *), OSObject *target, void *ref) {
+	IOWorkLoop *loop = fb->getWorkLoop();
+	Head2::VblHandler *slot = nullptr;
+
+	for (Head2::VblHandler &v : bootVbl.vbl) {
+		if (!v.proc && !slot)
+			slot = &v;
+	}
+
+	if (!slot)
+		return nullptr;
+
+	if (!bootVbl.timer) {
+		bootVbl.timer = loop ? IOTimerEventSource::timerEventSource(fb, bootVblTick) : nullptr;
+
+		if (!bootVbl.timer || loop->addEventSource(bootVbl.timer) != kIOReturnSuccess) {
+			FBLOG("vbl: no timer on the boot display's work loop: no VBL interrupt");
+			OSSafeReleaseNULL(bootVbl.timer);
+
+			return nullptr;
+		}
+
+		bootVbl.state = state;
+		bootVbl.timer->setTimeoutUS(16667);
+	}
+
+	*slot = { proc, target, ref, true };
+	FBLOG("vbl: the boot display's vertical blank (OTG%u) is a VBL interrupt of its framebuffer (handler %ld)", state->dev.bootOtg(),
+	      static_cast<long>(slot - bootVbl.vbl));
+
+	return slot;
 }
 
 Head2::VblHandler *startHeadVbl(Head2 *h, IOService *fb, void (*proc)(OSObject *, void *), OSObject *target, void *ref) {
@@ -1335,6 +1407,11 @@ Head2::VblHandler *startHeadVbl(Head2 *h, IOService *fb, void (*proc)(OSObject *
 }
 
 Head2::VblHandler *headVblHandler(void *interruptRef) {
+	for (Head2::VblHandler &v : bootVbl.vbl) {
+		if (&v == interruptRef)
+			return &v;
+	}
+
 	for (size_t i = 0; i < headCount; i++) {
 		for (Head2::VblHandler &v : heads[i]->vbl) {
 			if (&v == interruptRef)
@@ -1380,6 +1457,13 @@ IOReturn wrapRegisterForInterruptType(void *fb, IOSelect type, void (*proc)(OSOb
 	if (type == kIOFBVBLInterruptType && ret != kIOReturnSuccess && gHeadVbl && proc) {
 		Head2 *h = headFor(fb);
 		Head2::VblHandler *slot = h && h->dev ? startHeadVbl(h, service, proc, target, ref) : nullptr;
+
+		if (!h) {
+			FbEntry *e = fbEntry(fb);
+
+			if (e && e->ours && e->state && e->state == bootState)
+				slot = startBootVbl(e->state, service, proc, target, ref);
+		}
 
 		if (slot) {
 			if (interruptRef)
@@ -2708,6 +2792,36 @@ void lateNdrvCheck(thread_call_param_t, thread_call_param_t) {
 	processKext(nullptr, *gPatcher, kextIONDRVSupport.loadIndex, ndrv->address, size);
 }
 
+#ifdef AMDRadeonRDNA4_PVGPU
+// IOSurface's functions (iosurface.hpp), from Lilu's load notice or, where Lilu never gave one, from the kernel's kext list
+// (ensureSurfaceFunctions). Without them no transaction's surface is known and our display pipes show nothing: a black desktop with
+// only the cursor (R9700 on Sequoia 15.8.1, 2026-12-04: the notice came in some boots and not in others).
+bool surfaceSolved = false;
+void processSurface(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
+	if (__atomic_load_n(&surfaceSolved, __ATOMIC_SEQ_CST))
+		return;
+	// In the order of iosurface.hpp's IOSurfaceFunctions.
+	static const char *const names[kSurfaceFunctions] = {
+		"__ZN13IOSurfaceRoot13lookupSurfaceEjP4task", "__ZNK9IOSurface19getMemoryDescriptorEv", "__ZNK9IOSurface14getBytesPerRowEv",
+		"__ZNK9IOSurface8getWidthEv", "__ZNK9IOSurface9getHeightEv", "__ZNK9IOSurface14getPixelFormatEv", "__ZNK9IOSurface13getBaseOffsetEv",
+		"__ZNK9IOSurface12getSurfaceIDEv", "__ZNK9IOSurface13getPlaneCountEv", "__ZNK9IOSurface14getPlaneOffsetEj",
+		"__ZNK9IOSurface19getPlaneBytesPerRowEj", "__ZNK9IOSurface13getPlaneWidthEj", "__ZNK9IOSurface14getPlaneHeightEj",
+		"__ZNK9IOSurface11getLockSeedEv", "__ZNK9IOSurface13getUnlockSeedEv"};
+	mach_vm_address_t fn[kSurfaceFunctions];
+	unsigned found = 0;
+	for (unsigned k = 0; k < kSurfaceFunctions; k++)
+		found += (fn[k] = patcher.solveSymbol(index, names[k], address, size)) != 0;
+	patcher.clearError();
+	if (found == kSurfaceFunctions) {
+		setSurfaceFunctions(fn);
+		__atomic_store_n(&surfaceSolved, true, __ATOMIC_SEQ_CST);
+	}
+	FBLOG("pvgpu: IOSurface: %u of %u functions found%s", found, kSurfaceFunctions,
+	      found == kSurfaceFunctions ? "" : ": no IOSurface textures");
+}
+
+#endif
+
 void pluginStart() {
 	// Keep the isolation switch genuinely inert: even the log ring and its
 	// sysctls must not be initialised when testing whether this plugin is
@@ -2753,24 +2867,8 @@ void pluginStart() {
 #ifdef AMDRadeonRDNA4_PVGPU
 	// whether this boot has the fake GPU is only known once NVRAM is (rdna4-trial): the functions are resolved in any case
 	lilu.onKextLoadForce(&kextIOSurface, 1, [](void *, KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
-		if (index != kextIOSurface.loadIndex)
-			return;
-		// In the order of iosurface.hpp's IOSurfaceFunctions.
-		static const char *const names[kSurfaceFunctions] = {
-			"__ZN13IOSurfaceRoot13lookupSurfaceEjP4task", "__ZNK9IOSurface19getMemoryDescriptorEv", "__ZNK9IOSurface14getBytesPerRowEv",
-			"__ZNK9IOSurface8getWidthEv", "__ZNK9IOSurface9getHeightEv", "__ZNK9IOSurface14getPixelFormatEv", "__ZNK9IOSurface13getBaseOffsetEv",
-			"__ZNK9IOSurface12getSurfaceIDEv", "__ZNK9IOSurface13getPlaneCountEv", "__ZNK9IOSurface14getPlaneOffsetEj",
-			"__ZNK9IOSurface19getPlaneBytesPerRowEj", "__ZNK9IOSurface13getPlaneWidthEj", "__ZNK9IOSurface14getPlaneHeightEj",
-			"__ZNK9IOSurface11getLockSeedEv", "__ZNK9IOSurface13getUnlockSeedEv"};
-		mach_vm_address_t fn[kSurfaceFunctions];
-		unsigned found = 0;
-		for (unsigned k = 0; k < kSurfaceFunctions; k++)
-			found += (fn[k] = patcher.solveSymbol(index, names[k], address, size)) != 0;
-		patcher.clearError();
-		if (found == kSurfaceFunctions)
-			setSurfaceFunctions(fn);
-		FBLOG("pvgpu: IOSurface: %u of %u functions found%s", found, kSurfaceFunctions,
-		      found == kSurfaceFunctions ? "" : ": no IOSurface textures");
+		if (index == kextIOSurface.loadIndex)
+			processSurface(patcher, index, address, size);
 	}, nullptr);
 	PvHooks::start();
 	PvScanout::start();
@@ -2827,6 +2925,33 @@ void pluginStart() {
 const char *bootargDebug[] { "-rdna4dbg" };
 
 } // namespace
+
+#ifdef AMDRadeonRDNA4_PVGPU
+// Called where a surface is needed (our display pipes' transactions): IOSurface is loaded by then (IOAcceleratorFamily2 depends on it).
+void ensureSurfaceFunctions() {
+	static uint32_t tries;
+	if (__atomic_load_n(&surfaceSolved, __ATOMIC_SEQ_CST) || !gPatcher || tries >= 3)
+		return;
+	tries++;
+	if (kextIOSurface.loadIndex == KernelPatcher::KextInfo::Unloaded) {
+		FBLOG("pvgpu: IOSurface: Lilu has no index for it: no IOSurface functions");
+		return;
+	}
+	auto **kmods = reinterpret_cast<kmod_info_t **>(gPatcher->solveSymbol(KernelPatcher::KernelID, "_kmod"));
+	gPatcher->clearError();
+	kmod_info_t *k = kmods ? *kmods : nullptr;
+	while (k && strncmp(k->name, kextIOSurface.id, KMOD_MAX_NAME))
+		k = k->next;
+	if (!k) {
+		FBLOG("pvgpu: IOSurface: not in the kext list");
+		return;
+	}
+	FBLOG("pvgpu: IOSurface: Lilu has not reported its load; solving it from the kext list");
+	const size_t size = gPatcher->updateRunningInfo(kextIOSurface.loadIndex, k->address, k->size);   // (as lateNdrvCheck)
+	gPatcher->clearError();
+	processSurface(*gPatcher, kextIOSurface.loadIndex, k->address, size);
+}
+#endif
 
 // rdna4accel.cpp, as WindowServer is let go: framebuffer `fb` is bare and hidden from it, so WindowServer never tells its controller
 // it is up ('wsup'); without this the controller's state kept bit 0x8 and every system sleep waited 90 s for it (gIOGNotifyTO:

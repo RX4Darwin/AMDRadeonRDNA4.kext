@@ -8,3 +8,7 @@
 1920 88 44 148  1080 4 5 36  297000 1 1 63   # 1920x1080@120.000
 2560 48 32 80  1440 3 5 95  604250 1 0 0   # 2560x1440@143.973
 1920 48 32 80  1080 3 5 69  346500 1 0 0   # 1920x1080@143.981
+# An LG ULTRAGEAR (product 0x774b, DisplayPort) as a boot display: its 3440x1440 modes, from its EDID's base block
+# and CTA extension (the GOP lights the 60 Hz one).
+3440 144 800 416  1440 3 10 39  429700 1 0 0   # 3440x1440@60.001
+3440 48 32 128  1440 3 10 37  543500 1 0 0   # 3440x1440@99.990

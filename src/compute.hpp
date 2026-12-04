@@ -343,6 +343,7 @@ private:
 	// releases the IMU that performs the autoload. `allowed` is the feature
 	// mask offered; returns the running mask (0 if unreadable).
 	uint64_t smuEnableFeatures(uint64_t allowed, uint32_t domain);
+	bool smuHoldGfxOffOff(const char *when);   // DisallowGfxOff until the SMU confirms it (true) or gives up (false)
 	bool waitRlcAutoload(uint32_t ms, uint32_t &cpStat, uint32_t &boot);
 	static constexpr uint32_t kSmuTableOffset = 6u << 20;            // driver table, 64 KiB
 	bool readSensors(RDNA4Sensors &out);
@@ -803,6 +804,7 @@ private:
 	bool queueSnapValid { false };
 	IOLock *gcLock { nullptr };
 	IOLock *smuLock { nullptr };                // serializes the SMU mailbox
+	bool     smuGfxOffHeldOff { false };        // the last smuHoldGfxOffOff got the SMU's OK for DisallowGfxOff
 	uint32_t smuPendingMsg { 0 };               // a message the SMU had not answered when smuSend gave up on it (0: none)
 	uint64_t smuPendingAt { 0 };                // when it was sent (mach_absolute_time)
 	IOLock *smuTableLock { nullptr };           // the SMU driver table: one transfer and the reads of it at a time
