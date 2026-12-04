@@ -415,6 +415,7 @@ private:
 	// as ATY,bin_image, or the PSP's on-die copy).
 	IpDiscovery ipDiscovery;
 	const SmuMailbox *smu { nullptr };   // the firmware mailbox that answers (clk.cpp), once it runs
+	uint32_t smuFirmware { 0 };   // its version, major << 16 | minor << 8 | patch (smuProbe)
 	uint8_t *onDieDisc { nullptr };
 	bool loadOnDieDiscovery();
 
@@ -494,6 +495,8 @@ private:
 	const SmuMailbox *smuFind();
 	bool smuHardMinMet(uint32_t clk);
 	bool smuSetHardMin(uint32_t clk, const char *name, uint32_t mhz);
+	bool idleDpm();   // the firmware takes memory minimums as active and idle UCLK/FCLK pairs (clk.cpp)
+	bool memoryMinimums(bool hold);   // those pairs, and whether UCLK may switch (idleDpm)
 	uint8_t dscVariant { 0 };   // the useDsc table pipe 0 was lit from while dscLit
 	bool dscModeFits(const Edid::DetailedTiming &t);   // the boot display can run t (the DSC table's) over DSC
 	bool relightBootPipe(bool dsc);   // pipe 0 lit again from Linux's DSC table or its 3840x2160 one (applyMode)
