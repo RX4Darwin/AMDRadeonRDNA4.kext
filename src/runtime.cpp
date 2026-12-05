@@ -2423,7 +2423,7 @@ IOReturn RDNA4Compute::rtSensors(const void *owner, RDNA4Sensors &out) {
 	const IOReturn state = ownerStateLocked(owner);
 	if (state != kIOReturnSuccess)
 		return state;
-	return readSensors(out) ? kIOReturnSuccess : kIOReturnNotResponding;
+	return readSensors(out, kSensorSmuMs, kSensorBusyMs) ? kIOReturnSuccess : kIOReturnNotResponding;
 }
 
 IOReturn RDNA4Compute::rtSensorsEx(const void *owner, RDNA4SensorsEx &out) {
@@ -2431,7 +2431,7 @@ IOReturn RDNA4Compute::rtSensorsEx(const void *owner, RDNA4SensorsEx &out) {
 	const IOReturn state = ownerStateLocked(owner);
 	if (state != kIOReturnSuccess)
 		return state;
-	return readSensorsEx(out) ? kIOReturnSuccess : kIOReturnNotResponding;
+	return readSensorsEx(out, kSensorSmuMs, kSensorBusyMs) ? kIOReturnSuccess : kIOReturnNotResponding;
 }
 
 bool RDNA4Compute::statisticsSample(RDNA4Sensors &s, RDNA4SensorsEx &ex, uint64_t &heapBytes, uint64_t &heapFree) {
@@ -2441,7 +2441,7 @@ bool RDNA4Compute::statisticsSample(RDNA4Sensors &s, RDNA4SensorsEx &ex, uint64_
 	const GpuHeap::Heap &h = dmaReady && devHeap.size() ? devHeap : heap;   // (where buffers come from, as rtInfo)
 	heapBytes = h.size();
 	heapFree = h.freeBytes();
-	return readSensors(s) && readSensorsEx(ex);
+	return readSensors(s, kSensorSmuMs, kSensorBusyMs) && readSensorsEx(ex, kSensorSmuMs, kSensorBusyMs);
 }
 
 IOReturn RDNA4Compute::rtSleepTest(const void *owner, uint32_t phase) {
