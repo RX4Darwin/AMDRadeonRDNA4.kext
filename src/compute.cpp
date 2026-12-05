@@ -2560,6 +2560,21 @@ bool RDNA4Compute::stageGfx() {
 		trail("s3: smuReady (display clocks, cold start)");
 		env.smuReady(env.cursorProbeCtx);
 	}
+	// FAIL SAFE: everything below reads or writes GC. If the SMU never confirmed DisallowGfxOff, GFXOFF may have powered GC
+	// down, and a GC access then hangs the PCIe bus (2026-12-04, passthrough VM: the host froze). Display-only from here.
+	// (rdna4-gfxoff=0 does not exempt this: it only stops the kext's own AllowGfxOff; the pptable's GFXOFF feature is on.)
+	// (only with the guard on: gfxOffGuard)
+	const bool guard = gfxOffGuard();
+	auto gfxOffUnsafe = [this, &publish, guard]() {
+		if (!guard || smuGfxOffHeldOff)
+			return false;
+		CLOG("gfx: DisallowGfxOff not confirmed: GC bring-up skipped (no GC register access), display-only path stays up");
+		env.owner->setProperty("Compute,GfxOffGuard", "DisallowGfxOff not confirmed: GC bring-up skipped");
+		publish();
+		return true;
+	};
+	if (gfxOffUnsafe())
+		return false;
 
 	// 4. gfx_v12_0_wait_for_rlc_autoload_complete: CP idle and the RLC
 	//    reports its bootload complete.
@@ -2574,13 +2589,19 @@ bool RDNA4Compute::stageGfx() {
 		trail("s3: SMU EnableAllSmuFeatures(GFX)");
 		uint32_t ret = 0;
 		CLOG("gfx: EnableAllSmuFeatures(PWR_GFX) -> 0x%02x",
-		     smuSend(kSmuMsgEnableAllFeatures, kSmuPwrDomainGfx, ret, 2000));
+		     smuSend(kSmuMsgEnableAllFeatures, kSmuPwrDomainGfx, ret, guard ? 10000 : 2000));
+		if (guard)
+			smuHoldGfxOffOff("after EnableAllSmuFeatures(PWR_GFX)");
+		if (gfxOffUnsafe())
+			return false;
 		complete = waitRlcAutoload(1000, cpStat, boot);
 	}
 	if (!complete) {
 		trail("s3: SMU features (full mask, fallback)");
 		running = smuEnableFeatures(~0ull, 0);
 		put("SmuFeatures", running);
+		if (gfxOffUnsafe())
+			return false;
 		complete = waitRlcAutoload(2000, cpStat, boot);
 	}
 	put("CP_STAT", cpStat);
@@ -2640,6 +2661,36 @@ bool RDNA4Compute::waitRlcAutoload(uint32_t ms, uint32_t &cpStat, uint32_t &boot
 	return false;
 }
 
+// The GFXOFF guard (smuHoldGfxOffOff's retries, EnableAllSmuFeatures waited for up to 10 s, and stageGfx stopping before
+// any GC access): under a hypervisor by default, where a passed-through R9700's SMU answered seconds late and a GC access
+// with GC powered down hung the host's bus; rdna4-gfxoffguard=1 turns it on on bare metal too, =0 off. Without it the
+// bring-up sends one DisallowGfxOff and goes on whatever the answer, as before.
+bool RDNA4Compute::gfxOffGuard() {
+	uint32_t on = 0;
+	if (PE_parse_boot_argn("rdna4-gfxoffguard", &on, sizeof(on)))
+		return on != 0;
+	return runsUnderHypervisor();
+}
+
+// DisallowGfxOff, sent until the SMU answers OK: up to 10 tries of 1 s each. smuSend already waits up to 2 s for a
+// message still in the SMU's hands before it sends (and refuses to send over it), so a slow answer to the previous
+// message costs time here, not the DisallowGfxOff. Returns whether GFXOFF is confirmed held off; the caller stops the
+// bring-up when it is not, rather than touch GC while the SMU may power it down.
+bool RDNA4Compute::smuHoldGfxOffOff(const char *when) {
+	uint32_t ret = 0, resp = 0;
+	for (uint32_t attempt = 1; attempt <= 10 && resp != kSmuRespOk; attempt++) {
+		resp = smuSend(kSmuMsgDisallowGfxOff, 0, ret, 1000);
+		if (resp != kSmuRespOk) {
+			CLOG("smu: DisallowGfxOff %s: attempt %u -> 0x%02x", when, attempt, resp);
+			IOSleep(100);
+		}
+	}
+	smuGfxOffHeldOff = resp == kSmuRespOk;
+	CLOG("smu: DisallowGfxOff %s: %s (0x%02x)", when,
+	     smuGfxOffHeldOff ? "confirmed" : "NOT confirmed: GFXOFF may power GC down", resp);
+	return smuGfxOffHeldOff;
+}
+
 // smu_smc_hw_setup's messages up to system_features_control (smu_v14_0_2):
 // driver table location, RunDcBtc, the allowed mask (refused with SCPM on:
 // the PMFW then runs the pptable's own feature set), EnableAllSmuFeatures.
@@ -2680,11 +2731,16 @@ uint64_t RDNA4Compute::smuEnableFeatures(uint64_t allowed, uint32_t domain) {
 	     mh == kSmuRespRejectedPrereq ? " (refused: SCPM, the pptable decides)" : "");
 
 	trail("s3: SMU EnableAllSmuFeatures");
-	resp = smuSend(kSmuMsgEnableAllFeatures, domain, ret, 2000);
+	// With the guard (gfxOffGuard) waited for up to 10 s: on an R9700 under passthrough (2026-12-04) it answered after
+	// 3264 ms, past the 2 s this waits otherwise, and smuSend then refused the DisallowGfxOff behind it ("0x29 not sent").
+	const bool guard = gfxOffGuard();
+	CLOG("smu: GFXOFF guard %s", guard ? "on (DisallowGfxOff confirmed before any GC access)" : "off");
+	resp = smuSend(kSmuMsgEnableAllFeatures, domain, ret, guard ? 10000 : 2000);
 	CLOG("smu: EnableAllSmuFeatures(%u) -> 0x%02x", domain, resp);
-	// GFXOFF stays disallowed (amdgpu's initial gfx_off_req_count is 1).
+	// GFXOFF stays disallowed (amdgpu's initial gfx_off_req_count is 1). With the guard that has to be confirmed: the
+	// pptable's feature set turns GFXOFF on, and the bring-up's GC accesses with GC powered down hung the bus (the host froze).
 	trail("s3: SMU DisallowGfxOff");
-	resp = smuSend(kSmuMsgDisallowGfxOff, 0, ret, 100);
+	resp = guard ? (smuHoldGfxOffOff("after EnableAllSmuFeatures") ? kSmuRespOk : 0) : smuSend(kSmuMsgDisallowGfxOff, 0, ret, 100);
 
 	trail("s3: SMU GetRunningFeatures");
 	const uint64_t now = running();

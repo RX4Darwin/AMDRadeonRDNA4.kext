@@ -59,6 +59,15 @@ constexpr SmuMailbox kMainMailbox = {
 	"main", 0x0082, 0x0092, 0x009a, 0x2, 0x1f, 0x27, 0x1b, 0,
 };
 
+/*
+ * DALSMC messages of DCN 4.01's memory clock control (dcn401/dalsmc.h): the
+ * active and idle UCLK/FCLK minimums (FCLK in 31:16, UCLK in 15:0), and
+ * whether UCLK may switch at all. Display mailbox only.
+ */
+constexpr uint32_t kDalActiveUclkFclk = 0x18;
+constexpr uint32_t kDalIdleUclkFclk = 0x19;
+constexpr uint32_t kDalSetUclkPstateAllow = 0x1a;
+
 /* GetDpmFreqByIndex with level 0xFF: the number of levels, bit 31 fine-grained. */
 constexpr uint8_t kDpmLevelCount = 0xff;
 constexpr uint32_t kDpmFineGrained = 1u << 31;
@@ -224,6 +233,7 @@ bool RDNA4Device::smuProbe(const SmuMailbox &mb)
 
 	KLOG("%s mailbox: SMU firmware %u.%u.%u", mb.name, version >> 16 & 0xff,
 	     version >> 8 & 0xff, version & 0xff);
+	smuFirmware = version & 0xffffff;
 
 	return true;
 }
@@ -459,12 +469,33 @@ void RDNA4Device::smuStarted()
 /*
  * UCLK's hard minimum: the top DPM level while an extra display is lit (asleep
  * or not) in a 4K-class mode (its 3840x2160 table, or 500 MHz of pixel clock
- * and more) or the boot display runs above 600 MHz, the lowest otherwise, so
+ * and more) or the boot display runs above 600 MHz, or a lit display's mode
+ * has a vertical blank too short for the switch (blankTooShort), the lowest otherwise, so
  * the firmware scales memory. Not with rdna4-uclk set: raiseDisplayClocks asked for that.
  * ponytail: lit only (not on/off), and no lock against a pipe lit while
  * smuStarted reads the flags; the next lighting or take-down asks again.
  */
 constexpr uint32_t kBootUclkFreeKHz = 600000;   // the boot pipe's fastest pixel clock with memory free
+
+/*
+ * A mode whose vertical blank is too short for a memory clock switch: the
+ * display's planes run dry while the firmware changes UCLK and the screen
+ * shows a band of the wrong pixels, a different line each time. As Linux's
+ * DML decides p-state support in the blank (DCN 4's DRAM clock change
+ * blackout of about 400 us), with a margin. An LG ULTRAGEAR's 3440x1440 at
+ * 99.990 Hz (543.5 MHz, a 50-line blank of 336 us) showed grey bands every
+ * minute or so with memory free and none held; its 60 Hz mode (581 us) and
+ * 4K60's (about 740 us) ran clean free (2026-12-04).
+ */
+constexpr uint32_t kUclkSwitchBlankUs = 450;
+
+static bool blankTooShort(const Edid::DetailedTiming &t)
+{
+	if (!t.pixelClockKHz || !t.vBlank)
+		return false;
+	const uint64_t blankUs = static_cast<uint64_t>(t.vBlank) * t.hTotal() * 1000 / t.pixelClockKHz;
+	return blankUs < kUclkSwitchBlankUs;
+}
 
 void RDNA4Device::memoryClockFollowDisplays()
 {
@@ -476,11 +507,11 @@ void RDNA4Device::memoryClockFollowDisplays()
 	bool hold = false;
 
 	for (const ExtraPipe &p : extra)
-		hold = hold || (p.lit && (p.uhd || p.target.now.pixelClockKHz >= 500000));
+		hold = hold || (p.lit && (p.uhd || p.target.now.pixelClockKHz >= 500000 || blankTooShort(p.target.now)));
 	// The boot display alone above 4K60's 533 MHz: at 4K144 (DSC, 1333 MHz) the plane underflowed with memory free
 	// and ran clean held, as Linux holds it (card, 2026-11-26).
 	// ponytail: a pixel clock line, not DML's p-state check; refine with that if modes between 600 and 1333 MHz underflow.
-	hold = hold || (liveTimingValid && liveTiming.pixelClockKHz > kBootUclkFreeKHz);
+	hold = hold || (liveTimingValid && (liveTiming.pixelClockKHz > kBootUclkFreeKHz || blankTooShort(liveTiming)));
 
 	if (uclkHeld == hold && uclkKnown)
 		return;
@@ -490,8 +521,96 @@ void RDNA4Device::memoryClockFollowDisplays()
 	if (!hold && !smuSend(*smu, smu->getDpmFreq, kPpclkUclk << 16, &lowest))
 		return;
 
+	if (idleDpm()) {
+		if (memoryMinimums(hold))
+			uclkHeld = hold, uclkKnown = true;
+		return;
+	}
+
 	const uint32_t mhz = hold ? topDpmLevel(kPpclkUclk) : lowest & 0xffff;
 
 	if (mhz && smuSetHardMin(kPpclkUclk, hold ? "UCLK (held for the displays)" : "UCLK (free)", mhz))
 		uclkHeld = hold, uclkKnown = true;
+}
+
+/*
+ * Whether the firmware has idle DPM for memory, as amdgpu's DCN 4.01 clock
+ * manager decides it (dcn401_is_ppclk_idle_dpm_enabled): GC 12.0.0 from SMU
+ * firmware 104.24.0, GC 12.0.1 from 102.19.0, through the display mailbox.
+ * Such firmware takes UCLK's and FCLK's minimums as active and idle pairs,
+ * and amdgpu sends it no SetHardMinByFreq for UCLK. rdna4-memidle=0: the
+ * SetHardMinByFreq hold instead (as before 2026-12-04).
+ */
+bool RDNA4Device::idleDpm()
+{
+	IpDiscovery::IpEntry gc;
+	uint32_t on = 1;
+
+	if ((Trial::option("rdna4-memidle", on) && !on) || smu != &kDalMailbox ||
+	    !ipDiscovery.findIp(IpDiscovery::HwGc, 0, gc) || gc.major != 12 ||
+	    gc.minor != 0)
+		return false;
+
+	if (gc.revision == 0)
+		return smuFirmware >= 0x681800;
+
+	return gc.revision == 1 && smuFirmware >= 0x661300;
+}
+
+/*
+ * Memory held or let go the way amdgpu's dcn401_update_clocks does it on
+ * idle-DPM firmware. Held (a mode whose blank is too short for a UCLK switch):
+ * UCLK and FCLK at their top levels, active and idle, then UCLK switching
+ * disallowed (SetUclkPstateAllow 0). Let go: switching allowed again first,
+ * then both minimums at level 0.
+ *
+ * Before this the kext held UCLK alone with SetHardMinByFreq, which amdgpu
+ * never sends this firmware for UCLK, and never told it the display cannot
+ * take a switch. On an R9700 at 3440x1440@100 (a 336 us blank), with UCLK
+ * held that way, a metrics transfer on the main mailbox was still unanswered
+ * after 12 to 30 minutes on every boot (none with memory free): what is left
+ * pending there blocks every later message, and stopping the VM in that state
+ * froze the host three times (2026-12-04). Held this way, the next boot's
+ * transfers were all answered within 2.5 s.
+ */
+bool RDNA4Device::memoryMinimums(bool hold)
+{
+	uint32_t uclk = 0, fclk = 0;
+
+	if (hold) {
+		uclk = topDpmLevel(kPpclkUclk);
+		fclk = topDpmLevel(kPpclkFclk);
+	} else if (smuSend(*smu, smu->getDpmFreq, kPpclkUclk << 16, &uclk) &&
+		   smuSend(*smu, smu->getDpmFreq, kPpclkFclk << 16, &fclk)) {
+		uclk &= 0xffff;
+		fclk &= 0xffff;
+	}
+
+	if (!uclk || !fclk) {
+		KLOG("memory: no UCLK or FCLK level from the firmware (%u, %u MHz)", uclk, fclk);
+		return false;
+	}
+
+	const uint32_t both = fclk << 16 | uclk;
+
+	if (!hold && !smuSend(*smu, kDalSetUclkPstateAllow, 1, nullptr)) {
+		KLOG("memory: UCLK switching not allowed again");
+		return false;
+	}
+
+	if (!smuSend(*smu, kDalActiveUclkFclk, both, nullptr) ||
+	    !smuSend(*smu, kDalIdleUclkFclk, both, nullptr)) {
+		KLOG("memory: minimums UCLK %u MHz, FCLK %u MHz refused", uclk, fclk);
+		return false;
+	}
+
+	if (hold && !smuSend(*smu, kDalSetUclkPstateAllow, 0, nullptr)) {
+		KLOG("memory: UCLK switching not disallowed");
+		return false;
+	}
+
+	KLOG("memory %s: UCLK %u MHz, FCLK %u MHz at least, active and idle; UCLK switching %s",
+	     hold ? "held for the displays" : "free", uclk, fclk, hold ? "disallowed" : "allowed");
+
+	return true;
 }
