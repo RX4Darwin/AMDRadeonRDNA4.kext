@@ -7,6 +7,14 @@ otherwise). The newest version is on top. How versions and branches work is in `
 
 - **Metal** writes back IOSurfaces modified through fragment texture arguments. On an RX 9070 XT running Tahoe 26.7.3,
   Finder’s Clear Dark icon regained its right-hand face fill in the Dock after switching the icon style to Solid and back.
+- **Texture-to-texture blits copy everything asked for.** The slice-and-level range form
+  (`copyFromTexture:sourceSlice:sourceLevel:toTexture:destinationSlice:destinationLevel:sliceCount:levelCount:`) was answered by the
+  catch-all and copied nothing; `copyFromTexture:toTexture:` copied level 0 of slice 0 only. Whole rows that are not a multiple of
+  4 bytes (R8, RG8, small mip levels) now copy into textures only the card reaches. Depth, multisampled, 3D and block-compressed
+  textures are as before, and the range form leaves out what it cannot copy instead of failing the command buffer.
+- **Texture views** answer `parentRelativeLevel` and `parentRelativeSlice` (every view claimed level 0 of slice 0).
+- Run on the card (RX 9070 XT, macOS Tahoe 26.6): `test/blit-view-probe.mm`, with the driver executable loaded by path, passes all 203
+  cases (139 fail without the change). The build has not been installed, so none of it has run under WindowServer.
 
 ## 0.5.0 (2026-12-03)
 
