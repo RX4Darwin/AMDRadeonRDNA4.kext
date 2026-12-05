@@ -3027,15 +3027,24 @@ void RDNA4Device::buildModeTable() {
 	currentModeId = defaultModeId = modeTable[bootIdx].id;
 	liveTiming = stretched ? bootTiming : modeTable[bootIdx].t;
 	liveTimingValid = bootTimingValid;
-	// 3840x2160@144 over DSC, past what the link carries uncompressed: offered when the sink lists it and the boot
-	// display can run it (dscModeFits); switched to by lighting pipe 0 again from Linux's table (applyMode).
-	if (modesetRequested && dscModeFits(Pipe2::dscTiming())) {
+	// High-refresh modes over DSC, past what the link carries uncompressed: offered for every EDID timing the sink's
+	// DSC decoder and DISPCLK ceiling support (dscConfigFor), and switched to by lighting pipe 0 with computed DSC and
+	// timing registers (relightBootPipe).
+	if (modesetRequested && pipe.valid() && pipe.signal == Pipe::Signal::DpSst && bootDpLinkKnown && bootDpSink.hasDsc) {
 		Modes::Mode listed[Modes::MaxModes];
-		const Edid::DetailedTiming &dsc = Pipe2::dscTiming();
-		const size_t n = Modes::build(edidAll, edidAllLen, Modes::Limits { 0, 0, dsc.pixelClockKHz }, listed, Modes::MaxModes);
-		if (Modes::match(listed, n, dsc) >= 0) {
-			Modes::ensure(modeTable, modeCount, Modes::MaxModes, dsc, Modes::SourceBoot);
-			FBLOG("modes: 3840x2160@144 offered over DSC (DISPCLK raised to %u kHz for it)", dispclkForKHz(dsc.pixelClockKHz));
+		const size_t n = Modes::build(edidAll, edidAllLen, Modes::Limits { 0, 0, kDispclkCeilingKHz }, listed, Modes::MaxModes);
+		for (size_t i = 0; i < n; i++) {
+			const Modes::Mode &m = listed[i];
+			if (m.t.pixelClockKHz <= lim.maxPixelClockKHz)
+				continue;
+			Dsc::Config cfg {};
+			Dsc::Pps pps {};
+			if (!dscConfigFor(m.t, cfg, pps))
+				continue;
+			Modes::ensure(modeTable, modeCount, Modes::MaxModes, m.t, Modes::SourceBoot);
+			FBLOG("modes: %ux%u@%u.%03u (%u kHz) offered over DSC (%u slices, %u.%04u bpp, DISPCLK %u kHz)",
+			      m.t.hActive, m.t.vActive, m.refreshMilliHz / 1000, m.refreshMilliHz % 1000, m.t.pixelClockKHz,
+			      cfg.slicesH, cfg.bpp16 / 16, (cfg.bpp16 % 16) * 625, dispclkForKHz(m.t.pixelClockKHz));
 		}
 	}
 	for (size_t i = 0; i < modeCount; i++) {
@@ -3802,13 +3811,24 @@ bool RDNA4Device::dscModeFits(const Edid::DetailedTiming &t) {
 	       fbWidth == t.hActive && fbHeight == t.vActive && fbRowBytes == t.hActive * 4u;
 }
 
+bool RDNA4Device::dscConfigFor(const Edid::DetailedTiming &t, Dsc::Config &cfg, Dsc::Pps &pps) {
+	if (!dscModeFits(t))
+		return false;
+	const uint32_t dispclk = dispclkForKHz(t.pixelClockKHz);
+	const Dsc::Timing dt { t.hActive, t.vActive, t.hTotal(), t.vTotal(), t.pixelClockKHz, 10 };
+	return Dsc::choose(bootDpSink.dsc, dt, Dsc::linkKbps(4, DpTrain::kHbr3, true), Dsc::Source { dispclk / 3, dispclk }, cfg) &&
+	       Dsc::pps(cfg, dt, pps);
+}
+
 // Pipe 0 taken down from the table it runs (the DSC one, or the 3840x2160 one at the mode it was switched to) and lit
-// again from the other, its link trained for it: the switch into and out of 3840x2160@144 over DSC. Each is Linux's
-// own sequence (tools/gen/pipegen). The memory clock is held before the DSC stream starts (memoryClockFollowDisplays).
-// False if a part was not built or did not run; the pipe may be dark then.
+// again from the other, its link trained for it: the switch into, between, and out of high-refresh DSC modes. Each is
+// Linux's own sequence (tools/gen/pipegen) with timing, DSC engine and PPS registers computed for `targetTiming`. The
+// memory clock is held before the DSC stream starts (memoryClockFollowDisplays). False if a part was not built or did
+// not run; the pipe may be dark then.
 // ponytail: not across a hot-plug of the boot display (its link comes back trained for the GOP's stream).
-bool RDNA4Device::relightBootPipe(bool dsc) {
+bool RDNA4Device::relightBootPipe(bool dsc, const Edid::DetailedTiming *targetTiming) {
 	constexpr uint8_t kVariant = 4;   // 10 bpc, as Linux runs it
+	const Edid::DetailedTiming &wantDsc = targetTiming ? *targetTiming : Pipe2::dscTiming();
 	// The plane keeps what it shows now: the console, or the native desktop's frame it was last flipped to.
 	AtomBios::DisplayPath path {};
 	const uint64_t surface = bootScanout();
@@ -3864,12 +3884,24 @@ bool RDNA4Device::relightBootPipe(bool dsc) {
 	                  runSteps(kMpccOff, sizeof(kMpccOff) / sizeof(kMpccOff[0]), nullptr, 0, "dsc: blender off", 0);
 	dscLit = false;
 	auto light = [&](bool withDsc) {
-		if (withDsc)
+		t.dsc = {};
+		if (withDsc) {
 			Pipe2::useDsc(kVariant);
-		else
+			Dsc::Config cfg {};
+			Dsc::Pps pps {};
+			if (!dscConfigFor(wantDsc, cfg, pps)) {
+				why = "no DSC configuration for timing";
+				return false;
+			}
+			t.now = wantDsc;
+			t.dsc = Pipe2::Target::DscStream { true, 10, cfg, pps };
+			liveTiming = reqTiming = wantDsc;
+		} else {
 			(void)Pipe2::use(1, false, 0, true);
+			t.now = {};
+			liveTiming = reqTiming = Pipe2::config().timing;
+		}
 		boot.link = withDsc ? DpTrain::Link { 4, DpTrain::kHbr3, true } : bootDpLink;
-		liveTiming = reqTiming = Pipe2::config().timing;
 		liveTimingValid = reqTimingValid = true;
 		memoryClockFollowDisplays();
 		// The table gives pipe 0 DET segments for it alone (14 for the DSC stream): next to a lit second pipe it gets
@@ -3888,7 +3920,6 @@ bool RDNA4Device::relightBootPipe(bool dsc) {
 			return false;
 		}
 		t.part = Pipe2::Part::Light;
-		t.now = {};
 		t.linkRate = boot.link.rate;
 		return Pipe2::build(t, *plan, &why) &&
 		       runSteps(plan->steps, plan->count, plan->cmds, plan->ncmds, "dsc: light", otgOff(), plan->aux);
@@ -3905,9 +3936,9 @@ bool RDNA4Device::relightBootPipe(bool dsc) {
 	useSlotTable();
 	const uint64_t periodNs = ok ? measureFramePeriodNs(otgOff()) : 0;
 	const uint32_t mHz = periodNs ? static_cast<uint32_t>(1000000000000ULL / periodNs) : 0;
-	FBLOG("dsc: pipe 0 %s %s%s%s; OTG0 measured %u.%03u Hz", ok ? "lit again from" : "FAILED to light from",
-	      dsc ? "the DSC table (3840x2160@144, 10 bpc, four HBR3 lanes)" : "the 3840x2160 table", *why ? ": " : "", why,
-	      mHz / 1000, mHz % 1000);
+	FBLOG("dsc: pipe 0 %s %ux%u (%u kHz, %s)%s%s; OTG0 measured %u.%03u Hz",
+	      ok ? "lit again at" : "FAILED to light at", liveTiming.hActive, liveTiming.vActive, liveTiming.pixelClockKHz,
+	      dsc ? "DSC 10 bpc, four HBR3 lanes" : "uncompressed", *why ? ": " : "", why, mHz / 1000, mHz % 1000);
 	return ok;
 }
 
@@ -4200,13 +4231,13 @@ IOReturn RDNA4Device::applyModeRaw(const Modes::Mode &m) {
 		      dispclkForKHz(m.t.pixelClockKHz), dispclkHeldKHz);
 		return kIOReturnUnsupported;
 	}
-	const bool toDsc = Edid::sameTiming(m.t, Pipe2::dscTiming());
+	const bool toDsc = m.t.pixelClockKHz > bootDpMaxKHz() && dscModeFits(m.t);
 	if (toDsc || dscLit) {
-		if (toDsc && dscLit)
+		if (toDsc && dscLit && Edid::sameTiming(m.t, liveTiming))
 			return kIOReturnSuccess;
 		const char *refused = toDsc && !dscModeFits(m.t) ? ": the boot display cannot run it now" :
 		                      bootReleased ? ": the boot pipe is released" : nullptr;
-		if (refused || !relightBootPipe(toDsc)) {
+		if (refused || !relightBootPipe(toDsc, toDsc ? &m.t : nullptr)) {
 			FBLOG("modes: switch to id %u %s the DSC stream FAILED%s", m.id, toDsc ? "into" : "out of",
 			      refused ? refused : "");
 			return kIOReturnIOError;

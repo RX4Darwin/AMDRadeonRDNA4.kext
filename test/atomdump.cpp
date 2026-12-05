@@ -3017,6 +3017,85 @@ static int testPipe2() {
 			              !(dsc.steps[i].value & 1));
 		failures += check(down && off && Edid::sameTiming(Pipe2::config().timing, Pipe2::dscTiming()),
 		                  "pipe2: the DSC table's sleep part turns DSC off (%s)", why);
+
+		// Dynamic DSC substitution: feeding Samsung's 10 bpc 4K144 timing and DPCD caps through Dsc::choose +
+		// Pipe2::build must reproduce pipe2_linux_p0_dp1_dsc144_10.inc's Light plan step-for-step, and TCL 32X3B's
+		// 4K120 (1066.56 MHz) and 4K144 (1333.33 MHz) timings must build cleanly with updated DTO/OTG/OPTC/PPS.
+		Pipe2::useDsc(4);
+		t.part = Pipe2::Part::Light;
+		t.now = {};
+		t.dsc = {};
+		static Pipe2::Plan refPlan, dynPlan;
+		const bool refOk = Pipe2::build(t, refPlan, &why);
+		static constexpr uint8_t kSamsungDsc[16] = {
+			0x01, 0x21, 0x00, 0x76, 0x2b, 0x01, 0x01, 0x00, 0x00, 0x0f, 0x0e, 0x01, 0x08, 0x00, 0x00, 0x00
+		};
+		DpTrain::DscCaps samCaps {};
+		Dsc::Config samCfg {};
+		Dsc::Pps samPps {};
+		const Edid::DetailedTiming &samT = Pipe2::dscTiming();
+		const Dsc::Timing samDt { samT.hActive, samT.vActive, samT.hTotal(), samT.vTotal(), samT.pixelClockKHz, 10 };
+		const bool samChosen = DpTrain::parseDscCaps(kSamsungDsc, samCaps) &&
+		                       Dsc::choose(samCaps, samDt, Dsc::linkKbps(4, DpTrain::kHbr3, true),
+		                                   Dsc::Source { 1400000 / 3, 1400000 }, samCfg) &&
+		                       Dsc::pps(samCfg, samDt, samPps);
+		t.now = samT;
+		t.dsc = Pipe2::Target::DscStream { true, 10, samCfg, samPps };
+		const bool dynOk = samChosen && Pipe2::build(t, dynPlan, &why);
+		size_t diffs = 0;
+		if (refOk && dynOk && refPlan.count == dynPlan.count) {
+			for (size_t i = 0; i < refPlan.count; i++) {
+				const auto &a = refPlan.steps[i], &b = dynPlan.steps[i];
+				if (a.op != b.op || a.seg != b.seg || a.dword != b.dword || a.mask != b.mask || a.value != b.value) {
+					if (!diffs)
+						fprintf(stderr, "pipe2: dynamic DSC diff at step %zu (%u:0x%04x %s): got 0x%08x, ref 0x%08x\n",
+						        i, a.seg, a.dword, a.what, b.value, a.value);
+					diffs++;
+				}
+			}
+		}
+		failures += check(refOk && dynOk && refPlan.count == dynPlan.count && diffs == 0,
+		                  "pipe2: dynamic DSC 4K144 matches Linux table (%zu diff(s), %s)", diffs, why);
+
+		// TCL 32X3B DPCD 0x060..0x06F: 4K@120 (1066.56 MHz) and 4K@144.05 (1333.33 MHz) over 4x HBR3 10 bpc DSC.
+		static constexpr uint8_t kTclDsc[16] = {
+			0x01, 0x21, 0x03, 0x7f, 0x3b, 0x07, 0x01, 0x00, 0x00, 0x1f, 0x0e, 0x11, 0x08, 0x00, 0x00, 0x04
+		};
+		DpTrain::DscCaps tclCaps {};
+		const bool tclParsed = DpTrain::parseDscCaps(kTclDsc, tclCaps);
+		const Edid::DetailedTiming tclModes[2] = {
+			{ 1066560, 3840, 160, 32, 64, 2160, 62, 8, 10, true, false, false },
+			{ 1333330, 3840, 160, 8, 32, 2160, 154, 8, 10, true, false, false },
+		};
+		for (const Edid::DetailedTiming &tm : tclModes) {
+			Dsc::Config cfg {};
+			Dsc::Pps pps {};
+			const Dsc::Timing dt { tm.hActive, tm.vActive, tm.hTotal(), tm.vTotal(), tm.pixelClockKHz, 10 };
+			const uint32_t dispclk = tm.pixelClockKHz > 1100000 ? 1400000 : 1200000;
+			const bool ok = tclParsed &&
+			                Dsc::choose(tclCaps, dt, Dsc::linkKbps(4, DpTrain::kHbr3, true),
+			                            Dsc::Source { dispclk / 3, dispclk }, cfg) &&
+			                Dsc::pps(cfg, dt, pps);
+			t.now = tm;
+			t.dsc = Pipe2::Target::DscStream { true, 10, cfg, pps };
+			const bool builtDyn = ok && Pipe2::build(t, dynPlan, &why);
+			uint32_t dtoPhase = 0, vtotal = 0, optcBpp = 0, vstartup = 0, vtg = 0;
+			for (size_t i = 0; builtDyn && i < dynPlan.count; i++) {
+				const auto &s = dynPlan.steps[i];
+				if (s.seg == 1 && s.dword == 0x0081) dtoPhase = s.value;
+				if (s.seg == 2 && s.dword == 0x1b2f) vtotal = s.value;
+				if (s.seg == 2 && s.dword == 0x1acd) optcBpp = s.value;
+				if (s.seg == 2 && s.dword == 0x1b85) vstartup = s.value;
+				if (s.seg == 2 && s.dword == 0x0530 && s.mask == 0x7fff7fffu) vtg = s.value;
+			}
+			const uint32_t wantPhase = static_cast<uint32_t>((static_cast<uint64_t>(tm.pixelClockKHz) * 1000ULL) % 720000000ULL);
+			const uint32_t wantFp2 = (tm.vBlank - 1u) - ((tm.vBlank - tm.vSyncOffset) + 1u);
+			failures += check(builtDyn && dtoPhase == wantPhase && vtotal == tm.vTotal() - 1u &&
+			                  optcBpp == pps.bytesPerPixel && vstartup == tm.vBlank - 1u && (vtg & 0x7fffu) == wantFp2,
+			                  "pipe2: dynamic DSC %ux%u %u kHz (dto 0x%x/0x%x, vt %u, bpp 0x%x, vs %u, fp2 %u/%u)",
+			                  tm.hActive, tm.vActive, tm.pixelClockKHz, dtoPhase, wantPhase, vtotal, optcBpp, vstartup,
+			                  vtg & 0x7fffu, wantFp2);
+		}
 	}
 	Pipe2::use(first);
 	return failures;

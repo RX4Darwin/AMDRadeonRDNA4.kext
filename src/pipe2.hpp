@@ -30,6 +30,7 @@
 #include <stdint.h>
 
 #include "dmub.hpp"
+#include "dsc.hpp"
 #include "edid.hpp"
 #include "modeset.hpp"
 
@@ -135,6 +136,15 @@ struct Target {
 	// rdna4-dcninit): the VM aperture is not copied from a lit HUBP but left as the hardware has it, as amdgpu leaves
 	// it on a discrete card (litHubp is then the plan's own pipe).
 	bool alone;
+	// Light of a DSC table (useDsc) for an arbitrary timing `now` (4K@120, 4K@144 of any monitor's EDID): the
+	// timing's OTG, DP DTO, DLG, OPTC DSC, DSC engine and VPG PPS registers are computed from `now` and `dsc`
+	// instead of using the table's fixed 1332.75 MHz values.
+	struct DscStream {
+		bool        enabled;
+		uint8_t     bpc;      // 8 or 10
+		Dsc::Config config;
+		Dsc::Pps    pps;
+	} dsc;
 };
 
 constexpr size_t kMaxSteps = 640;
