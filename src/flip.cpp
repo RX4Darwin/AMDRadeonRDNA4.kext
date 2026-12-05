@@ -42,6 +42,10 @@ constexpr uint32_t kHubpFlipPending = 1u << 8;
 constexpr uint32_t kHubpFlipType = 1u << 1;
 constexpr uint32_t kHubpStereoMode = 3u << 12;
 constexpr uint32_t kHubpStereoIn = 1u << 16;
+// regHUBPREQ0_DCSURF_SURFACE_CONFIG, BASE_IDX 2: ROTATION_ANGLE [9:8] (0, 1, 2, 3 = 0, 90, 180, 270 degrees the plane reads its
+// surface turned), H_MIRROR_EN [10].
+constexpr uint32_t kHubpSurfaceConfig = 0x05e5;
+constexpr uint32_t kRotationMask = 0x300;
 // regOTG0_OTG_STATUS_POSITION and regOTG0_OTG_MASTER_UPDATE_LOCK, BASE_IDX 2.
 constexpr uint32_t kOtgStatusPosition = 0x1b4a;
 constexpr uint32_t kOtgMasterUpdateLock = 0x1b89;
@@ -50,7 +54,37 @@ constexpr uint32_t kMpccTopSel = 0x0000;
 constexpr uint32_t kMpccOppId = 0x0002;
 constexpr uint32_t kMaxAddressBytes = 0xffffffffu;
 
+// A HUBP's rotation angle in degrees (0 or 180).
+uint32_t gRotation[Pipe::kMaxOtg];
+
+uint32_t angleBits(uint32_t degrees) {
+	return degrees == 90 ? 1u : degrees == 180 ? 2u : degrees == 270 ? 3u : 0u;
+}
+
 } // namespace
+
+bool setRotation(RDNA4Compute &compute, uint8_t hubp, uint32_t degrees) {
+	if (hubp >= Pipe::kMaxOtg)
+		return false;
+
+	const uint32_t base = static_cast<uint32_t>(hubp) * Pipe::Reg::kHubpStride;
+	const uint32_t image = compute.rd(IpDiscovery::HwDmu, GfxReg::Reg { 2, kHubpSurfaceConfig + base });
+
+	if (image == kBad)
+		return false;
+
+	const uint32_t want = (image & ~kRotationMask) | (angleBits(degrees) << 8);
+
+	if (want != image)
+		compute.wr(IpDiscovery::HwDmu, GfxReg::Reg { 2, kHubpSurfaceConfig + base }, want);
+
+	if (gRotation[hubp] != degrees) {
+		gRotation[hubp] = degrees;
+		FLOG("HUBP%u: scanout turned %u degrees (DCSURF_SURFACE_CONFIG 0x%08x -> 0x%08x)", hubp, degrees, image, want);
+	}
+
+	return true;
+}
 
 bool findPipe(RDNA4Compute &compute, Surface &out, bool log) {
 	auto dmuRead = [&](uint8_t segment, uint32_t dword) {
@@ -344,6 +378,22 @@ bool request(RDNA4Compute &compute, uint8_t hubp, uint64_t mc) {
 
 	if (control & (kHubpFlipType | kHubpStereoMode | kHubpStereoIn))   // at vblank, not at once
 		compute.wr(IpDiscovery::HwDmu, GfxReg::Reg { 2, kHubpFlipControl + base }, control & ~(kHubpFlipType | kHubpStereoMode | kHubpStereoIn));
+
+	// A turned scanout: the angle goes with every flip (the plane's own programming latches DCSURF_SURFACE_CONFIG back to the
+	// value it holds, so a write at mode-set time alone does not hold).
+	if (gRotation[hubp]) {
+		const uint32_t image = compute.rd(IpDiscovery::HwDmu, GfxReg::Reg { 2, kHubpSurfaceConfig + base });
+		const uint32_t bits = angleBits(gRotation[hubp]) << 8;
+
+		// unconditional: the plane's own programming latches the field back, and one write a flip costs nothing
+		if (image != kBad)
+			compute.wr(IpDiscovery::HwDmu, GfxReg::Reg { 2, kHubpSurfaceConfig + base }, (image & ~kRotationMask) | bits);
+		static uint32_t seen;   // (diagnostic) what the field held before the write, the first few flips
+		if (seen < 8 && image != kBad) {
+			seen++;
+			FLOG("HUBP%u: flip: DCSURF_SURFACE_CONFIG 0x%08x (angle %u) -> %u", hubp, image, (image >> 8) & 3, angleBits(gRotation[hubp]));
+		}
+	}
 
 	compute.wr(IpDiscovery::HwDmu, GfxReg::Reg { 2, kHubpAddressHi + base }, addressHi(mc));
 	compute.wr(IpDiscovery::HwDmu, GfxReg::Reg { 2, kHubpAddressLo + base }, addressLo(mc));

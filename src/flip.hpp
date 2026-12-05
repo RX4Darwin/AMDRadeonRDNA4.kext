@@ -72,6 +72,11 @@ bool request(RDNA4Compute &compute, uint8_t hubp, uint64_t mc);
 // once the request latched. False when they cannot be read.
 bool shown(RDNA4Compute &compute, uint8_t hubp, uint64_t &requested, uint64_t &inUse);
 
+// The scanout of HUBP `hubp` read turned by `degrees` (0 or 180 here; the surface's first pixel is handed to the HUBP, with no
+// address offset, as Linux DC programs a 180-degree plane). The angle is written with every flip: a write made once (at boot, at
+// a mode set) is latched away by the plane's own programming.
+bool setRotation(RDNA4Compute &compute, uint8_t hubp, uint32_t degrees);
+
 // Whether HUBP `hubp` ran out of data since the last call (DCHUBP_CNTL.HUBP_UNDERFLOW_STATUS, sticky; cleared here): its picture then
 // shows lines of garbage or of the frame before.
 bool underflowed(RDNA4Compute &compute, uint8_t hubp);

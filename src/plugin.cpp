@@ -3443,6 +3443,16 @@ bool PvScanout::fixedFrontBuffer(uint32_t port) {
 	return port == 0 && !pvBootHead && bootState && bootState->dev.dpVram;
 }
 
+// rdna4-rot180 as the device holds it: the display host pushes it into the runtime (pvgpu.cpp setUpFlips).
+bool PvScanout::panelRotation(uint32_t port, uint32_t &degrees)
+{
+	if (port != 0 || !bootState || !bootState->dev.panelRot180)
+		return false;
+
+	degrees = 180;
+	return true;
+}
+
 bool PvScanout::head(uint32_t port, Head &out)
 {
 	if (port == 0 && pvBootHead) {
