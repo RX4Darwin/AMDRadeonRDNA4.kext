@@ -5,6 +5,9 @@ otherwise). The newest version is on top. How versions and branches work is in `
 
 ## After 0.5.0 (on `next`, no number yet)
 
+- **Metal** writes back IOSurfaces modified through fragment texture arguments. On an RX 9070 XT running Tahoe 26.7.3,
+  Finder’s Clear Dark icon regained its right-hand face fill in the Dock after switching the icon style to Solid and back.
+
 ## 0.5.0 (2026-12-03)
 
 **In short** (all on the RX 9070 XT, macOS Tahoe 26.6.2; the sections below and the commits have the details)

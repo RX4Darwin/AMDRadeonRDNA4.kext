@@ -1740,6 +1740,7 @@ static std::string translateShader(Module &m, Function *air, const MDNode *md, b
 	std::vector<Var> vars;
 	uint32_t written = 0;   // bit n: buffer n is device memory the shader may write (the host maps it for writing)
 	bool writesTexture = false;
+	uint32_t fragmentWrites[RDNA4_MTLC_MAX_TEXTURES / 32] = {};
 	uint32_t texturesRead = 0;   // bit n: texture n is an argument the shader uses (the blob's "TXRD" record)
 	auto fnv = [](const std::string &name) {
 		uint32_t h = 2166136261u;
@@ -1839,8 +1840,13 @@ static std::string translateShader(Module &m, Function *air, const MDNode *md, b
 			                                                                             : static_cast<int>(RDNA4_MTLC_TEXTURES)) ||
 			    (!texture && location < 16 && location + count > 16))
 				return kind + " argument " + std::to_string(index) + ": only indices 0-" + (texture ? "127" : "15") + " so far";
+			bool writable = false;
 			for (unsigned k = 2; texture && k < a->getNumOperands(); k++)
-				writesTexture |= mdString(a, k) == "air.read_write" || mdString(a, k) == "air.write";
+				writable |= mdString(a, k) == "air.read_write" || mdString(a, k) == "air.write";
+			writesTexture |= writable;
+			if (!vertex && writable)
+				for (int n = location; n < location + count; n++)
+					fragmentWrites[n / 32] |= 1u << (n % 32);
 			from[index] = (handles ? 1000 : texture ? 200 : 300) + location;   // (1000: past the attributes' 500 + n)
 			for (int n = location; texture && n < location + count && n < static_cast<int>(RDNA4_MTLC_TEXTURES); n++)
 				texturesRead |= 1u << n;   // (the handles of 0-30 are their T#s' places in the table: those filled too)
@@ -2426,6 +2432,11 @@ static std::string translateShader(Module &m, Function *air, const MDNode *md, b
 	// earlier draw, Core Animation's own target, cost a copy of it a draw, 2026-11-20); the PV host reads up to the values only
 	const uint32_t reads[2] = {0x44525854 /* "TXRD" */, texturesRead};
 	out.hsaco.append(reinterpret_cast<const char *>(reads), sizeof(reads));
+	if (!vertex && writesTexture) {
+		const uint32_t tag = 0x52575854;   // "TXWR": writable fragment texture arguments, including arrays and handle slots
+		out.hsaco.append(reinterpret_cast<const char *>(&tag), sizeof(tag));
+		out.hsaco.append(reinterpret_cast<const char *>(fragmentWrites), sizeof(fragmentWrites));
+	}
 	if (posm[0])
 		out.hsaco.append(reinterpret_cast<const char *>(posm), sizeof(posm));
 	out.buffers = 0;
