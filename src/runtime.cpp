@@ -36,6 +36,7 @@
 #include <kern/clock.h>
 #include <libkern/c++/OSObject.h>
 #include <sys/proc.h>
+#include <sys/sysctl.h>
 
 #define RLOG(fmt, ...)  rdna4Log("AMDRadeonRDNA4: runtime: " fmt "\n", ## __VA_ARGS__)
 #define CLOG(...) RLOG(__VA_ARGS__)
@@ -2524,6 +2525,22 @@ uint64_t *RDNA4Compute::vaBitsOf(RtClient &c)
 	return bits;
 }
 
+// The host memory all clients may have wired: half the installed memory, at most kHostMaxTotal (16 GB: 8 GiB; 32 GB and more: 10 GiB).
+// Read once; a size the kernel does not give is taken as 16 GB.
+uint64_t RDNA4Compute::hostMaxTotal() {
+	static uint64_t total;
+	if (!total) {
+		uint64_t memory = 0;
+		size_t len = sizeof(memory);
+		if (sysctlbyname("hw.memsize", &memory, &len, nullptr, 0) || !memory)
+			memory = 16ull << 30;
+		total = memory / 2 < kHostMaxTotal ? memory / 2 : kHostMaxTotal;
+		RLOG("host memory: %llu MiB for all clients, %llu MiB for one (%llu MiB installed)", total >> 20,
+		     (kHostMaxClient < total ? kHostMaxClient : total) >> 20, memory >> 20);
+	}
+	return total;
+}
+
 // VA for a buffer of `bytes`, 64 KiB aligned; 0 if there is none.
 uint64_t RDNA4Compute::vaTake(RtClient &c, uint64_t bytes)
 {
@@ -2698,13 +2715,14 @@ IOReturn RDNA4Compute::hostChecks(const void *owner, uint64_t bytes, uint64_t fl
 	const uint64_t rounded = (bytes + GpuVm::kPageBytes - 1) & ~(GpuVm::kPageBytes - 1);
 	if (rounded < bytes || rounded > kHostMaxBuffer)
 		return kIOReturnNoResources;
-	const bool clientFull = counted && rounded > kHostMaxClient - c->hostBytes;
-	const bool totalFull = counted && rounded > kHostMaxTotal - hostBytesTotal;
+	const uint64_t maxClient = hostMaxClient(), maxTotal = hostMaxTotal();
+	const bool clientFull = counted && rounded > maxClient - c->hostBytes;
+	const bool totalFull = counted && rounded > maxTotal - hostBytesTotal;
 	if (clientFull || totalFull) {
 		auto reportQuota = [&](HostRefusals::Window &window, const char *resource) {
 			if (reportHostRefusal(window, repeats))
 				RLOG("host allocation quota: unix_us=%llu vmid=%u request %llu bytes, client %llu/%llu, total %llu/%llu resource=%s repeats=%llu",
-				     hostFailureTimeUs(), c->vmid, rounded, c->hostBytes, kHostMaxClient, hostBytesTotal, kHostMaxTotal, resource, repeats);
+				     hostFailureTimeUs(), c->vmid, rounded, c->hostBytes, maxClient, hostBytesTotal, maxTotal, resource, repeats);
 		};
 		if (clientFull)
 			reportQuota(c->hostRefusals.clientBytes, "client-bytes");

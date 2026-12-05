@@ -27,8 +27,8 @@ on a **Radeon AI PRO R9700** (Navi 48) passed through to macOS Sequoia 15.8.1 in
 - **Blits into an app's drawable reach the window**: a drawable held in VRAM is made current first and its rows counted as drawn.
 - **Fewer buffers and less GPU VA for big apps**: pipelines' code in shared 4 MiB slabs (one 640 KiB buffer each before);
   buffers of 16 KiB to 1 MiB in slabs too, taking none of the client's 8192 buffer slots; empty slabs freed. A client may now map
-  8 GiB of GPU VA (4096 page-table pages) and 6 GiB of host memory (10 GiB in all), and the host map refusals that returned
-  no memory without a word are logged.
+  8 GiB of GPU VA (4096 page-table pages) and 6 GiB of host memory (all clients together half the Mac's memory, at most
+  10 GiB), and the host map refusals that returned no memory without a word are logged.
 - **A translator crash is no longer the app's crash**: the translator is spawned without the app's exception ports, so an app's
   crash handler does not take its abort for the app's own.
 
