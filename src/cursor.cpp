@@ -596,33 +596,39 @@ void RDNA4Device::latchNote(const char *fmt, ...) {
 void RDNA4Device::cursorProgramPlane(bool enable, bool waitLatch) {
 	ensureUpdateLatch();
 	cursorMpcLock(true);   // dcn10_cursor_lock: the writes below latch together at the unlock
-	const uint32_t hubp = cursorHubpOff();
-	const uint32_t dpp = cursorDppOff();
-	regWriteDmu(2, kCursorAddressHigh + hubp, static_cast<uint32_t>(cursorSlotMc() >> 32) & 0xffff);
-	regWriteDmu(2, kCursorAddress + hubp, static_cast<uint32_t>(cursorSlotMc()));
-	// hubp32_cursor_set_attributes: SIZE is the buffer, not the image inside it.
-	regWriteDmu(2, kCursorSize + hubp, kCursorHeight | (kCursorWidth << 16));
-	// The hardware hot spot stays 0: IOFramebuffer hands cscDrawHardwareCursor the
-	// hot-spot-adjusted top-left corner (the parked cursor.cpp said so as well), and
-	// the hot spot register subtracts a second time (hubp401_cursor_set_position).
-	// drawHardwareCursor uses it only to represent a corner above/left of the screen.
-	regWriteDmu(2, kCursorHotSpot + hubp, 0);
-	regWriteDmu(2, kCursorSettings + hubp, 3u << 8); // CURSOR0_CHUNK_HDL_ADJUST=3, DST_Y_OFFSET=0
-	if (cursorPipeFixesOn) {   // W38: REG_UPDATE(DCHUBP_MALL_CONFIG, USE_MALL_FOR_CURSOR, cursor_size > 16384) (dcn32_hubp.c:133,165)
-		const uint32_t mall = regReadDmu(2, kMallConfig + hubp);
-		if (mall != 0xffffffffu && (mall & 4u))
-			regWriteDmu(2, kMallConfig + hubp, mall & ~4u);   // off: the kext does not set the MALL up (amdgpu: on above 16384 bytes)
-	}
-	cursorCtlBase = kCursorReqModePrefetch | (kCursorModePremultipliedArgb << kCursorModeShift) |
-	                (kCursorPitch128 << kCursorPitchShift) | (kCursorLinesPer4 << kCursorLinesPerChunkShift);
-	regWriteDmu(2, kCursorControl + hubp, cursorCtlBase | (enable ? 1u : 0u));
-	regWriteDmu(2, kCursorCmScaleGY + dpp, kCursorFp16One);
-	regWriteDmu(2, kCursorCmScaleRB + dpp, kCursorFp16One);
-	regWriteDmu(2, kCursorCmMatrix + dpp, 0);
-	regWriteDmu(2, kCursorCmControl + dpp,
-	            kCursorCmWorkingBits | (kCursorModePremultipliedArgb << kCursorCmModeShift) |
-	            (enable ? 1u : 0u));
+	auto programOne = [&](uint32_t hubp, uint32_t dpp, bool en) {
+		regWriteDmu(2, kCursorAddressHigh + hubp, static_cast<uint32_t>(cursorSlotMc() >> 32) & 0xffff);
+		regWriteDmu(2, kCursorAddress + hubp, static_cast<uint32_t>(cursorSlotMc()));
+		// hubp32_cursor_set_attributes: SIZE is the buffer, not the image inside it.
+		regWriteDmu(2, kCursorSize + hubp, kCursorHeight | (kCursorWidth << 16));
+		// The hardware hot spot stays 0: IOFramebuffer hands cscDrawHardwareCursor the
+		// hot-spot-adjusted top-left corner (the parked cursor.cpp said so as well), and
+		// the hot spot register subtracts a second time (hubp401_cursor_set_position).
+		// drawHardwareCursor uses it only to represent a corner above/left of the screen.
+		regWriteDmu(2, kCursorHotSpot + hubp, 0);
+		regWriteDmu(2, kCursorSettings + hubp, 3u << 8); // CURSOR0_CHUNK_HDL_ADJUST=3, DST_Y_OFFSET=0
+		if (cursorPipeFixesOn) {   // W38: REG_UPDATE(DCHUBP_MALL_CONFIG, USE_MALL_FOR_CURSOR, cursor_size > 16384) (dcn32_hubp.c:133,165)
+			const uint32_t mall = regReadDmu(2, kMallConfig + hubp);
+			if (mall != 0xffffffffu && (mall & 4u))
+				regWriteDmu(2, kMallConfig + hubp, mall & ~4u);   // off: the kext does not set the MALL up (amdgpu: on above 16384 bytes)
+		}
+		cursorCtlBase = kCursorReqModePrefetch | (kCursorModePremultipliedArgb << kCursorModeShift) |
+		                (kCursorPitch128 << kCursorPitchShift) | (kCursorLinesPer4 << kCursorLinesPerChunkShift);
+		regWriteDmu(2, kCursorControl + hubp, cursorCtlBase | (en ? 1u : 0u));
+		regWriteDmu(2, kCursorCmScaleGY + dpp, kCursorFp16One);
+		regWriteDmu(2, kCursorCmScaleRB + dpp, kCursorFp16One);
+		regWriteDmu(2, kCursorCmMatrix + dpp, 0);
+		regWriteDmu(2, kCursorCmControl + dpp,
+		            kCursorCmWorkingBits | (kCursorModePremultipliedArgb << kCursorCmModeShift) |
+		            (en ? 1u : 0u));
+	};
+	programOne(cursorHubpOff(), cursorDppOff(), enable);
 	cursorEnabledHw[cursorIndex()] = enable;
+	if (odm2Lit && cursorIndex() == 0) {
+		programOne(Pipe::Reg::kHubpStride, 0x16bu, enable && cursorEnabledHw[1]);
+		if (!enable)
+			cursorEnabledHw[1] = false;
+	}
 	cursorMpcLock(false);
 	if (!cursorLockDepth && waitLatch)   // outermost bracket closed: does the update latch?
 		cursorWaitLatched(enable ? "attributes+enable" : "attributes", 40);
@@ -1333,12 +1339,19 @@ void RDNA4Device::cursorDumpState(const char *why) {
 void RDNA4Device::cursorMpcLock(bool lock) {
 	if (!cursorUseLock)
 		return;
-	const uint32_t reg = kMpcLockBase + kMpcLockStride * cursorOpp() + kMpcCurLock;
+	const uint32_t opp = cursorOpp();
+	const uint32_t reg = kMpcLockBase + kMpcLockStride * opp + kMpcCurLock;
+	const bool dual = odm2Lit && opp == 0;
 	if (lock) {
-		if (cursorLockDepth++ == 0)
+		if (cursorLockDepth++ == 0) {
 			regWriteDmu(3, reg, 1);
+			if (dual)
+				regWriteDmu(3, reg + kMpcLockStride, 1);
+		}
 	} else if (cursorLockDepth > 0 && --cursorLockDepth == 0) {
 		regWriteDmu(3, reg, 0);
+		if (dual)
+			regWriteDmu(3, reg + kMpcLockStride, 0);
 		if (cursorGopHeld) {   // the lock the GOP left held ends here, after the first programming
 			cursorGopHeld = false;
 			cursorNote("released the GOP-held CUR_VUPDATE_LOCK_SET at the end of the first bracket "
@@ -1676,27 +1689,36 @@ IOReturn RDNA4Device::drawHardwareCursor(int32_t x, int32_t y, uint32_t visible)
 	// x,y is the image's top-left corner. Where it lies above or left of the
 	// screen, position pins at 0 and the hot spot register carries the excess
 	// (hubp401_cursor_set_position: the plane starts at position - hot spot).
-	const uint32_t px = x > 0 ? static_cast<uint32_t>(x) & 0x7fff : 0;
-	const uint32_t py = y > 0 ? static_cast<uint32_t>(y) & 0x7fff : 0;
-	const uint32_t hx = x < 0 ? static_cast<uint32_t>(-x < 255 ? -x : 255) : 0;
-	const uint32_t hy = y < 0 ? static_cast<uint32_t>(-y < 255 ? -y : 255) : 0;
-	regWriteDmu(2, kCursorPosition + hubp, py | (px << 15));
-	regWriteDmu(2, kCursorHotSpot + hubp, hy | (hx << 16));
-	// CURSOR_DST_X_OFFSET is the fetch deadline in refclk time: x scaled from
-	// pixel clock to refclk (hubp401_cursor_set_position).
-	regWriteDmu(2, kCursorDstOffset + hubp, cursorDstXOffset(px));
+	auto writePos = [&](uint32_t hOff, uint32_t dOff, uint32_t idx, int32_t lx, int32_t ly, bool vis, bool &didChange) {
+		const uint32_t px = lx > 0 ? static_cast<uint32_t>(lx) & 0x7fff : 0;
+		const uint32_t py = ly > 0 ? static_cast<uint32_t>(ly) & 0x7fff : 0;
+		const uint32_t hx = lx < 0 ? static_cast<uint32_t>(-lx < 255 ? -lx : 255) : 0;
+		const uint32_t hy = ly < 0 ? static_cast<uint32_t>(-ly < 255 ? -ly : 255) : 0;
+		regWriteDmu(2, kCursorPosition + hOff, py | (px << 15));
+		regWriteDmu(2, kCursorHotSpot + hOff, hy | (hx << 16));
+		// CURSOR_DST_X_OFFSET is the fetch deadline in refclk time: x scaled from
+		// pixel clock to refclk (hubp401_cursor_set_position).
+		regWriteDmu(2, kCursorDstOffset + hOff, cursorDstXOffset(px));
+		if (vis != cursorEnabledHw[idx]) {
+			regWriteDmu(2, kCursorControl + hOff, cursorCtlBase | (vis ? 1u : 0u));
+			regWriteDmu(2, kCursorCmControl + dOff,
+			            kCursorCmWorkingBits | (kCursorModePremultipliedArgb << kCursorCmModeShift) |
+			            (vis ? 1u : 0u));
+			cursorEnabledHw[idx] = vis;
+			didChange = true;
+		}
+	};
 
-	// Like amdgpu, touch the enables only when the visibility changes:
-	// rewriting the double-buffered control registers on every move re-arms
-	// CUR0_UPDATE_PENDING each time (hubp401: if cur_enable != cur_en).
 	bool changed = false;
-	if (hwCursorVisible != cursorEnabledHw[cursorIndex()]) {
-		regWriteDmu(2, kCursorControl + hubp, cursorCtlBase | (hwCursorVisible ? 1u : 0u));
-		regWriteDmu(2, kCursorCmControl + dpp,
-		            kCursorCmWorkingBits | (kCursorModePremultipliedArgb << kCursorCmModeShift) |
-		            (hwCursorVisible ? 1u : 0u));
-		cursorEnabledHw[cursorIndex()] = hwCursorVisible;
-		changed = true;
+	if (odm2Lit && cursorIndex() == 0) {
+		const int32_t split = static_cast<int32_t>(liveTiming.hActive / 2);
+		const int32_t cw = static_cast<int32_t>(cursorWidth ? cursorWidth : kCursorWidth);
+		const bool vis0 = hwCursorVisible && x < split && x + cw > 0;
+		const bool vis1 = hwCursorVisible && x + cw > split && x < split * 2;
+		writePos(hubp, dpp, 0, x, y, vis0, changed);
+		writePos(Pipe::Reg::kHubpStride, 0x16bu, 1, x - split, y, vis1, changed);
+	} else {
+		writePos(hubp, dpp, cursorIndex(), x, y, hwCursorVisible, changed);
 	}
 	cursorMpcLock(false);   // program_cursor_position: unlock; the update latches at the next VUPDATE
 	// Variable refresh: the move ends the stretched blank, so the pointer is not held to the slowest rate on a still

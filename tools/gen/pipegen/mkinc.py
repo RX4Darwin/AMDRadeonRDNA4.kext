@@ -64,6 +64,17 @@ if dsc:
     OWN += [f'DSC_TOP{pipe}_', f'DSCCIF{pipe}_', f'DSCC{pipe}_', f'DSCRM{pipe}_', f'DSCCLK{pipe}_DTO_PARAM',
             f'DOMAIN{16 + pipe}_PG_']
     SHARED['DSCCLK_DTO_CTRL'] = 1 << pipe                      # DSCCLKn_EN
+if os.environ.get('PIPEGEN_ODM2'):
+    p1 = pipe + 1
+    OWN += [f'{b}{p1}_' for b in ('HUBP', 'HUBPREQ', 'HUBPRET', 'CNVC_CFG', 'CM_CUR', 'DSCL',
+                                  'CM', 'DPP_TOP', 'MPCC', 'MPCC_OGAM', 'MPCC_MCM', 'MPC_OUT', 'OPP_PIPE', 'FMT', 'DPG')]
+    OWN += [f'CURSOR0_{p1}_', f'DOMAIN{p1}_PG_', f'DPPCLK{p1}_DTO_PARAM', f'DCHUBBUB_DET{p1}_CTRL']
+    SHARED['DPPCLK_CTRL'] |= 1 << (3 * p1)
+    SHARED['MPC_OUT_CSC_COEF_FORMAT'] |= 1 << p1
+    if dsc:
+        OWN += [f'DSC_TOP{p1}_', f'DSCCIF{p1}_', f'DSCC{p1}_', f'DSCRM{p1}_', f'DSCCLK{p1}_DTO_PARAM',
+                f'DOMAIN{16 + p1}_PG_']
+        SHARED['DSCCLK_DTO_CTRL'] |= 1 << p1
 SOURCE_OUI = bytes([0x00, 0x00, 0x1a])
 # Two things in a DisplayPort trace are not the same on every link or in every mode, and the plan works them
 # out when it runs (src/pipe2.cpp): the first DP_VID_M, 0x8000 x pixel clock / the link's symbol clock, before
@@ -212,18 +223,21 @@ for p in lines[1:]:
                 # an update that sets bits outside the allowed ones (a full write only clears them)
                 sys.exit(f'refused: {what} sets {value & ~allowed:08x} outside {allowed:08x}')
             mask &= allowed; value &= allowed; k = 'U'
-    if name == f'HUBPREQ{pipe}_DCSURF_PRIMARY_SURFACE_ADDRESS_HIGH':
+    odm_pipes = (pipe, pipe + 1) if os.environ.get('PIPEGEN_ODM2') else (pipe,)
+    matched_hi = next((pp for pp in odm_pipes if name == f'HUBPREQ{pp}_DCSURF_PRIMARY_SURFACE_ADDRESS_HIGH'), None)
+    matched_lo = next((pp for pp in odm_pipes if name == f'HUBPREQ{pp}_DCSURF_PRIMARY_SURFACE_ADDRESS'), None)
+    if matched_hi is not None:
         assert k == 'W' and value == PLACEHOLDER_HI
         for vm in ('DCN_VM_SYSTEM_APERTURE_LOW_ADDR', 'DCN_VM_SYSTEM_APERTURE_HIGH_ADDR', 'DCN_VM_MX_L1_TLB_CNTL'):
             # arg: the stride of the HUBPREQ blocks; for pipe 0, which has no lit pipe beside it to copy from,
             # the kext writes what the firmware's pipe 0 held (Pipe2::Target::vm)
-            s, d = addr(f'HUBPREQ{pipe}_{vm}')
+            s, d = addr(f'HUBPREQ{matched_hi}_{vm}')
             s0, d0 = addr(f'HUBPREQ0_{vm}')
             s1, d1 = addr(f'HUBPREQ1_{vm}')
-            assert s == s0 == s1 and d - d0 == pipe * (d1 - d0)
-            emit('C', s, d, 0, 0, d1 - d0, f'as the lit pipe has it: HUBPREQ{pipe}_{vm}')
+            assert s == s0 == s1 and d - d0 == matched_hi * (d1 - d0)
+            emit('C', s, d, 0, 0, d1 - d0, f'as the lit pipe has it: HUBPREQ{matched_hi}_{vm}')
         emit('H', seg, dword, what=what)
-    elif name == f'HUBPREQ{pipe}_DCSURF_PRIMARY_SURFACE_ADDRESS':
+    elif matched_lo is not None:
         assert k == 'W' and value == PLACEHOLDER_LO
         emit('L', seg, dword, what=what)
     elif part == 'stream' and k == 'W' and name.startswith(f'DPG{pipe}_DPG_COLOUR_'):
@@ -241,7 +255,8 @@ if not dp:
 first = next(i for i, o in enumerate(out) if o[0] != 'R')
 out[first:first] = requires_late
 kinds = collections.Counter(o[0] for o in out)
-assert kinds['H'] == 1 and kinds['L'] == 1 and kinds['K'] == 3, kinds
+want_hl = 2 if os.environ.get('PIPEGEN_ODM2') else 1
+assert kinds['H'] == want_hl and kinds['L'] == want_hl and kinds['K'] == 3, kinds
 if dp:      # lit and woken by training the link, put to sleep by the transmitter going off; no VBIOS-style setup
     assert kinds['t'] == 2 and kinds['O'] == 1 and not any(kinds[k] for k in 'PXEAS6'), kinds
     assert kinds['m'] == 2 and kinds['M'] >= 8 and kinds['M'] % 4 == 0, kinds

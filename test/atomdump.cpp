@@ -3040,7 +3040,7 @@ static int testPipe2() {
 		                                   Dsc::Source { 1400000 / 3, 1400000 }, samCfg) &&
 		                       Dsc::pps(samCfg, samDt, samPps);
 		t.now = samT;
-		t.dsc = Pipe2::Target::DscStream { true, 10, samCfg, samPps };
+		t.dsc = Pipe2::Target::DscStream { true, false, 10, samCfg, samPps };
 		const bool dynOk = samChosen && Pipe2::build(t, dynPlan, &why);
 		size_t diffs = 0;
 		if (refOk && dynOk && refPlan.count == dynPlan.count) {
@@ -3077,7 +3077,7 @@ static int testPipe2() {
 			                            Dsc::Source { dispclk / 3, dispclk }, cfg) &&
 			                Dsc::pps(cfg, dt, pps);
 			t.now = tm;
-			t.dsc = Pipe2::Target::DscStream { true, 10, cfg, pps };
+			t.dsc = Pipe2::Target::DscStream { true, false, 10, cfg, pps };
 			const bool builtDyn = ok && Pipe2::build(t, dynPlan, &why);
 			uint32_t dtoPhase = 0, vtotal = 0, optcBpp = 0, vstartup = 0, vtg = 0;
 			for (size_t i = 0; builtDyn && i < dynPlan.count; i++) {
@@ -3096,6 +3096,40 @@ static int testPipe2() {
 			                  tm.hActive, tm.vActive, tm.pixelClockKHz, dtoPhase, wantPhase, vtotal, optcBpp, vstartup,
 			                  vtg & 0x7fffu, wantFp2);
 		}
+
+		// TCL 32X3B 4K@239.870 (2418.37 MHz) ODM 2:1 + Dual DSC (8 slices, 9.0 bpp, 10 bpc):
+		// dynamic substitution must reproduce pipe2_linux_p01_dp1_dsc240_10.inc's Light plan step-for-step.
+		Pipe2::useDsc(5);
+		t.part = Pipe2::Part::Light;
+		t.now = {};
+		t.dsc = {};
+		const bool ref240Ok = Pipe2::build(t, refPlan, &why);
+		const Edid::DetailedTiming tcl240 { 2418370, 3840, 414, 176, 88, 2160, 210, 127, 8, true, false, false };
+		Dsc::Config cfg240 {};
+		Dsc::Pps pps240 {};
+		const Dsc::Timing dt240 { tcl240.hActive, tcl240.vActive, tcl240.hTotal(), tcl240.vTotal(), tcl240.pixelClockKHz, 10 };
+		const bool chosen240 = tclParsed &&
+		                       Dsc::choose(tclCaps, dt240, Dsc::linkKbps(4, DpTrain::kHbr3, true),
+		                                   Dsc::Source { 1300000 / 3, 1300000 }, cfg240) &&
+		                       Dsc::pps(cfg240, dt240, pps240);
+		t.now = tcl240;
+		t.dsc = Pipe2::Target::DscStream { true, true, 10, cfg240, pps240 };
+		const bool dyn240Ok = chosen240 && Pipe2::build(t, dynPlan, &why);
+		size_t diffs240 = 0;
+		if (ref240Ok && dyn240Ok && refPlan.count == dynPlan.count) {
+			for (size_t i = 0; i < refPlan.count; i++) {
+				const auto &a = refPlan.steps[i], &b = dynPlan.steps[i];
+				if (a.op != b.op || a.seg != b.seg || a.dword != b.dword || a.mask != b.mask || a.value != b.value) {
+					if (diffs240 < 5)
+						fprintf(stderr, "pipe2: dynamic ODM2 DSC240 diff at step %zu (%u:0x%04x %s): got 0x%08x, ref 0x%08x\n",
+						        i, a.seg, a.dword, a.what, b.value, a.value);
+					diffs240++;
+				}
+			}
+		}
+		failures += check(ref240Ok && dyn240Ok && refPlan.count == dynPlan.count && diffs240 == 0,
+		                  "pipe2: dynamic ODM2 DSC 4K240 matches Linux table (%zu diff(s), ref=%zu dyn=%zu, %s)",
+		                  diffs240, refPlan.count, dynPlan.count, why);
 	}
 	Pipe2::use(first);
 	return failures;

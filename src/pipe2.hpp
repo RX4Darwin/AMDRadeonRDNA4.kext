@@ -78,7 +78,7 @@ bool use(uint8_t hpd, bool tmds = false, uint8_t pipe = 1, bool uhd = false, boo
 // sequence for the rig's Samsung's DSC decoder (its DPCD 0x060 caps) on four HBR3 lanes with FEC, DISPCLK 1.39 GHz.
 // A card test of the DSC sequence (rdna4-dscboot=1), selected by this alone (use() never picks it).
 const Edid::DetailedTiming &dscTiming();   // 3840x2160@144, the 10 bpc DSC table's (useDsc(4)), not selected
-void useDsc(int variant = 1);   // rdna4-dscboot: 1 4K144 DSC, 2 4K60 DSC forced, 3 4K at 729 MHz uncompressed, 4 4K144 DSC 10 bpc
+void useDsc(int variant = 1);   // rdna4-dscboot: 1 4K144 DSC, 2 4K60 DSC forced, 3 4K at 729 MHz uncompressed, 4 4K144 DSC 10 bpc, 5 4K240 ODM 2:1 DSC 10 bpc
 // Whether a table lights its pipe at 3840x2160; whether the connector on that
 // HPD pin has one.
 constexpr uint16_t kUhdWidth = 3840;
@@ -141,13 +141,14 @@ struct Target {
 	// instead of using the table's fixed 1332.75 MHz values.
 	struct DscStream {
 		bool        enabled;
+		bool        odm2;     // ODM 2:1 combine (pipes 0+1, DSC0+DSC1)
 		uint8_t     bpc;      // 8 or 10
 		Dsc::Config config;
 		Dsc::Pps    pps;
 	} dsc;
 };
 
-constexpr size_t kMaxSteps = 640;
+constexpr size_t kMaxSteps = 960;
 constexpr size_t kMaxCmds  = 4;
 constexpr size_t kMaxAux   = 8;
 
