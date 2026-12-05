@@ -912,6 +912,7 @@ static BOOL vramTargets(void)
 	uint32_t _shadowSeed;   // a planar surface's seed when last refreshed (_shadowSeeded)
 	BOOL _shadowSeeded;
 	RDNA4MTLTexture *_parent;   // a view's
+	NSUInteger _parentLevel, _parentSlice;    // a view's: the level and slice of _parent it starts at
 	NSHashTable<RDNA4MTLTexture *> *_views;   // its views, while they live (viewMade:): they follow it into the card's memory (moveToVram:)
 	RDNA4Held *_held;
 	RDNA4Shared *_shared;   // (WindowServer) an app's surface: the app's VRAM copy, while it shares one
@@ -1273,6 +1274,7 @@ static char gCopyKey;
 	if (!(self = [super init]))
 		return nil;
 	const NSUInteger l = levels.location, have = MAX(t->_levels, (NSUInteger)1);
+	_parentLevel = l, _parentSlice = slices.location;
 	// A depth texture's depth viewed as a depth format (Apple's GL-on-Metal renderer views the depth it samples: OpenMW's water and soft
 	// particles read the scene's depth through 2300 refused views, 2026-11-22): its VRAM, level 0, slice 0. ponytail: no stencil views.
 	if (t->_isDepth) {
@@ -1371,6 +1373,8 @@ static char gCopyKey;
 }
 
 - (id<MTLTexture>)parentTexture { return _parent; }
+- (NSUInteger)parentRelativeLevel { return _parentLevel; }   // (unanswered, every view claimed level 0 of slice 0)
+- (NSUInteger)parentRelativeSlice { return _parentSlice; }
 
 - (RDNA4MTLTexture *)level:(NSUInteger)level { return [self level:level slice:0]; }
 
