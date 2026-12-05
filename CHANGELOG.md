@@ -7,6 +7,16 @@ otherwise). The newest version is on top. How versions and branches work is in `
 
 - **Metal** writes back IOSurfaces modified through fragment texture arguments. On an RX 9070 XT running Tahoe 26.7.3,
   Finder’s Clear Dark icon regained its right-hand face fill in the Dock after switching the icon style to Solid and back.
+- **GFXOFF stays off before the GC is touched, in a VM**: under a hypervisor, `DisallowGfxOff` is retried (up to 10 s) until
+  the SMU confirms it, and `EnableAllSmuFeatures` gets 10 s. If the SMU never confirms, the GC bring-up stops before any GC
+  register access (`Compute,GfxOffGuard`) and the displays stay up, instead of the next access hanging the host's bus. On a
+  Radeon AI PRO R9700 passed through to Proxmox the SMU answers only after several seconds on every boot. Bare metal is
+  unchanged; `rdna4-gfxoffguard=1` turns the guard on there too, `=0` off.
+- **The memory clock is held for a display whose vertical blank is too short for a switch** (under 450 us, as Linux's DML
+  decides): grey bands shot across a 3440x1440@100 display (a 336 us blank) about once a minute with it free. On firmware
+  with idle DPM (GC 12.0.1 from SMU 102.19.0, GC 12.0.0 from 104.24.0) it is held as Linux's DCN 4.01 does: UCLK and FCLK
+  minimums at their top levels, active and idle, then UCLK switching disallowed. Held with `SetHardMinByFreq` alone, an
+  R9700's SMU left a metrics transfer unanswered for 12 to 30 minutes. `rdna4-memidle=0` keeps that older hold.
 
 ## 0.5.0 (2026-12-03)
 
