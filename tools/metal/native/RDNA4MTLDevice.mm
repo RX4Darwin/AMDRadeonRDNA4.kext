@@ -5076,6 +5076,69 @@ static RDNA4MTLTexture *cardOnly(id<MTLTexture> t)
 	return !r.memory && ![r mipInVram:0] && !r.isDepth && r.samples == 1 && r.gpuBase ? r : nil;
 }
 
+static NSUInteger levelSide(NSUInteger side, NSUInteger level) { return MAX(side >> level, (NSUInteger)1); }
+
+// The images of each level: an array's slices, six faces for each cube.
+static NSUInteger imageCount(id<MTLTexture> t)
+{
+	return t.arrayLength * (t.textureType == MTLTextureTypeCube || t.textureType == MTLTextureTypeCubeArray ? 6 : 1);
+}
+
+// A texture whose images the whole-texture and the slice-and-level copies go through one by one: not depth, multisampled, 3D or block
+// compressed (those are left as they were).
+static BOOL copiesImages(id<MTLTexture> t)
+{
+	if (![(id)t isKindOfClass:[RDNA4MTLTexture class]])
+		return NO;
+	RDNA4MTLTexture *r = (RDNA4MTLTexture *)t;
+	return !r.isDepth && r.samples == 1 && r.textureType != MTLTextureType3D && !bcBlockBytes(r.pixelFormat);
+}
+
+// The bytes the card moves for each row of `width` texels from the left edge of both: it copies whole 4-byte words, so a row of a narrow
+// format (R8, RG8, the small mip levels of most) that goes whole into a texture only the card reaches takes the padding after it along.
+// 0: not a row the card can copy.
+static NSUInteger wholeRowBytes(RDNA4MTLTexture *f, RDNA4MTLTexture *t, NSUInteger width)
+{
+	const NSUInteger bytes = width * f.bpp, words = (bytes + 3) & ~(NSUInteger)3;
+	if ((f.rowBytes | t.rowBytes) & 3)
+		return 0;
+	if (words != bytes && !(cardOnly(t) && width == f.width && width == t.width && words <= MIN(f.rowBytes, t.rowBytes)))
+		return 0;
+	return words;
+}
+
+// Whether copyFromTexture: below can copy one whole image. The slice-and-level copy leaves out one it cannot, rather than failing the
+// command buffer: the iOS Simulator takes any command buffer error as fatal.
+static BOOL canCopyImage(id<MTLTexture> from, NSUInteger fromSlice, NSUInteger fromLevel, id<MTLTexture> to, NSUInteger toSlice,
+                         NSUInteger toLevel, NSUInteger width)
+{
+	if (!copiesImages(from) || !copiesImages(to))
+		return NO;
+	RDNA4MTLTexture *f = [(RDNA4MTLTexture *)from level:fromLevel slice:fromSlice], *t = [(RDNA4MTLTexture *)to level:toLevel slice:toSlice];
+	if (!f || !t || f.bpp != t.bpp)
+		return NO;
+	if (cardOnly(from) || cardOnly(to))
+		return f.gpuBase && t.gpuBase && !f.shadowed && !t.shadowed && wholeRowBytes(f, t, width);
+	return (((RDNA4MTLTexture *)from).memory || [(RDNA4MTLTexture *)from mipInVram:0]) &&   // (the CPU's: colourOnly)
+	       (((RDNA4MTLTexture *)to).memory || [(RDNA4MTLTexture *)to mipInVram:0]);
+}
+
+// The first pair of levels of one size, one of them level 0 (how Metal pairs the levels of a whole-texture copy).
+static BOOL pairedLevels(id<MTLTexture> from, id<MTLTexture> to, NSUInteger *fromBase, NSUInteger *toBase)
+{
+	for (NSUInteger l = 0; l < from.mipmapLevelCount; l++)
+		if (levelSide(from.width, l) == to.width && levelSide(from.height, l) == to.height) {
+			*fromBase = l, *toBase = 0;
+			return YES;
+		}
+	for (NSUInteger l = 1; l < to.mipmapLevelCount; l++)
+		if (levelSide(to.width, l) == from.width && levelSide(to.height, l) == from.height) {
+			*fromBase = 0, *toBase = l;
+			return YES;
+		}
+	return NO;
+}
+
 - (void)copyFromBuffer:(id<MTLBuffer>)from sourceOffset:(NSUInteger)fromOffset toBuffer:(id<MTLBuffer>)to
      destinationOffset:(NSUInteger)toOffset size:(NSUInteger)size
 {
@@ -5192,8 +5255,9 @@ static RDNA4MTLTexture *cardOnly(id<MTLTexture> t)
 		RDNA4MTLTexture *f = [(RDNA4MTLTexture *)from level:fromLevel slice:fromSlice], *t = [(RDNA4MTLTexture *)to level:toLevel slice:toSlice];
 		if (f && t && f.bpp == t.bpp && f.samples == 1 && t.samples == 1 && !f.isDepth && !t.isDepth && f.gpuBase && t.gpuBase && !f.shadowed &&
 		    !t.shadowed) {
+			const NSUInteger words = fromOrigin.x || toOrigin.x ? 0 : wholeRowBytes(f, t, size.width);   // (whole narrow rows)
 			cardRowCopy(_commandBuffer, f.gpuBase + fromOrigin.y * f.rowBytes + fromOrigin.x * f.bpp, f.rowBytes,
-			            t.gpuBase + toOrigin.y * t.rowBytes + toOrigin.x * t.bpp, t.rowBytes, size.width * t.bpp, size.height);
+			            t.gpuBase + toOrigin.y * t.rowBytes + toOrigin.x * t.bpp, t.rowBytes, words ?: size.width * t.bpp, size.height);
 			[_commandBuffer drewInto:t];
 			return;
 		}
@@ -5240,9 +5304,41 @@ static RDNA4MTLTexture *cardOnly(id<MTLTexture> t)
 	}];
 }
 
+// Whole images of a range of slices and levels (RDNA4_ANSWER_MISSING took this, and nothing was copied).
+- (void)copyFromTexture:(id<MTLTexture>)from sourceSlice:(NSUInteger)fromSlice sourceLevel:(NSUInteger)fromLevel
+              toTexture:(id<MTLTexture>)to destinationSlice:(NSUInteger)toSlice destinationLevel:(NSUInteger)toLevel
+             sliceCount:(NSUInteger)slices levelCount:(NSUInteger)levels
+{
+	[_commandBuffer writesTo:to];
+	for (NSUInteger l = 0; l < levels && fromLevel + l < from.mipmapLevelCount && toLevel + l < to.mipmapLevelCount; l++) {
+		const MTLSize size = MTLSizeMake(MIN(levelSide(from.width, fromLevel + l), levelSide(to.width, toLevel + l)),
+		                                 MIN(levelSide(from.height, fromLevel + l), levelSide(to.height, toLevel + l)), 1);
+		for (NSUInteger s = 0; s < slices && fromSlice + s < imageCount(from) && toSlice + s < imageCount(to); s++) {
+			if (!canCopyImage(from, fromSlice + s, fromLevel + l, to, toSlice + s, toLevel + l, size.width)) {
+				RTRACE(20, @"a texture copy left out: level %lu slice %lu, format %lu type %lu to format %lu type %lu, %lu texels a row",
+				       (unsigned long)(fromLevel + l), (unsigned long)(fromSlice + s), (unsigned long)from.pixelFormat,
+				       (unsigned long)from.textureType, (unsigned long)to.pixelFormat, (unsigned long)to.textureType,
+				       (unsigned long)size.width);
+				continue;
+			}
+			[self copyFromTexture:from sourceSlice:fromSlice + s sourceLevel:fromLevel + l sourceOrigin:MTLOriginMake(0, 0, 0)
+			           sourceSize:size toTexture:to destinationSlice:toSlice + s destinationLevel:toLevel + l
+			    destinationOrigin:MTLOriginMake(0, 0, 0)];
+		}
+	}
+}
+
+// Every level and slice the two have in common (level 0 of slice 0 was all that arrived).
 - (void)copyFromTexture:(id<MTLTexture>)from toTexture:(id<MTLTexture>)to
 {
 	[_commandBuffer writesTo:to];
+	NSUInteger fromBase = 0, toBase = 0;
+	if (copiesImages(from) && copiesImages(to) && pairedLevels(from, to, &fromBase, &toBase)) {
+		[self copyFromTexture:from sourceSlice:0 sourceLevel:fromBase toTexture:to destinationSlice:0 destinationLevel:toBase
+		           sliceCount:MIN(imageCount(from), imageCount(to))
+		           levelCount:MIN(from.mipmapLevelCount - fromBase, to.mipmapLevelCount - toBase)];
+		return;
+	}
 	[self copyFromTexture:from sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
 	           sourceSize:MTLSizeMake(MIN(from.width, to.width), MIN(from.height, to.height), 1) toTexture:to destinationSlice:0
 	     destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
