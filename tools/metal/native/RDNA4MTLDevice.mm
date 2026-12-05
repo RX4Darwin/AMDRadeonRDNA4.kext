@@ -646,6 +646,7 @@ static BOOL isTargetFormat(MTLPixelFormat f)
 - (void)present:(BOOL)on;             // the kext presents the surface's frames from the VRAM copy (or from its memory again)
 @property (readonly) uint32_t surfaceID;
 @property (readonly) BOOL drawn;       // (work queue) bytes drawn in VRAM are not written back yet
+@property (readonly) BOOL presented;   // the kext presents it from VRAM (WindowServer's), or WindowServer reads it there (an app's)
 - (void)cpuTouched;                   // the CPU may have written the surface: filled again before the next use
 @end
 static RDNA4Held *heldFor(IOSurfaceRef surface, BOOL make, RDNA4MTLDevice *device, RDNA4MTLBuffer *host);
@@ -3101,6 +3102,7 @@ static void deviceIdle(RDNA4MTLDevice *device)
 
 - (uint64_t)gpu { return _vram.gpu; }
 - (uint32_t)surfaceID { return IOSurfaceGetID(_surface); }
+- (BOOL)presented { return _presented; }
 
 // The kext presents the surface's frames from the VRAM copy, or from the surface's memory again.
 - (void)present:(BOOL)on
@@ -5775,7 +5777,13 @@ static int64_t earlyBacklog(void)
 		// WindowServer's neither, unless it has a held surface to write back (the copies are made on the work queue): its main thread
 		// waited in waitUntilScheduled behind the command buffer before, 30 % of its time while a window was dragged over two displays,
 		// and the frames of the display beside came late (2026-11-29).
-		const BOOL heldBack = heldOn() && heldDrawnElsewhere();
+		// An app's too, when it drew into a held surface WindowServer cannot read in VRAM (its share refused: the kext's table of shared
+		// sources was full of a Chromium app's window surfaces, each kept 5 s): written back now, not at the idle write-back, or WindowServer
+		// composed the surface's old pixels between current frames and the window flickered (2026-12-04).
+		BOOL unsharedDrawn = NO;
+		for (RDNA4Held *h in heldOn() ? @[] : self->_writtenHeld.allObjects)
+			unsharedDrawn = unsharedDrawn || !h.presented;
+		const BOOL heldBack = heldOn() ? heldDrawnElsewhere() : unsharedDrawn;
 		const BOOL canOverlap = !shadowsDrawn && !self->_drawables.count && !heldBack;
 		void (^finish)(NSError *) = ^(NSError *drained) {
 			self->_error = why ?: drained;
