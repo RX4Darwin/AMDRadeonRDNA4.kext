@@ -29,8 +29,7 @@ enum { kMtlcNext = 0, kMtlcDeliver = 1 };
  * + 16 n (n 0-15). */
 #define RDNA4_MTLC_TABLE_TEXTURES 64u
 /* Textures 16-30 (Metalterm's fragment shader samples 17): their T#s at RDNA4_MTLC_TABLE_TEXTURES_HIGH + 32 (n - 16) of the stage's table,
- * past the levels' T#s (level 0 only: a shader sampling at explicit LODs uses textures 0-15 alone). An array of textures is within one of
- * the two ranges. */
+ * past the levels' T#s (their levels: RDNA4_MTLC_LEVEL_SLOT below). An array of textures is within one of the two ranges. */
 #define RDNA4_MTLC_TABLE_TEXTURES_HIGH 0x4200u
 #define RDNA4_MTLC_TEXTURES 31u
 #define RDNA4_MTLC_TEXTURE_AT(n) ((n) < 16 ? RDNA4_MTLC_TABLE_TEXTURES + 32u * (n) : RDNA4_MTLC_TABLE_TEXTURES_HIGH + 32u * ((n) - 16))
@@ -75,3 +74,9 @@ enum { kMtlcNext = 0, kMtlcDeliver = 1 };
 #define RDNA4_MTLC_LEVEL_FIRST 0xbc0u
 #define RDNA4_MTLC_LEVEL_STRIDE 0x800u
 #define RDNA4_MTLC_LEVELS 8u
+/* Texture n's place among a stage's level-L T#s: textures 16-30 after 0-15's, in the half of each stage's 0x400 bytes that 0-15 leave free.
+ * From their level 0 T# (RDNA4_MTLC_TABLE_TEXTURES_HIGH) that is RDNA4_MTLC_LEVEL_FIRST_HIGH (negative) + RDNA4_MTLC_LEVEL_STRIDE (L - 1).
+ * The fragment stage's level 7 of them would be where the vertex stage's textures 16-30 are (+0x400 + RDNA4_MTLC_TABLE_TEXTURES_HIGH of
+ * the page): it is not written, and a fragment shader reads level 6 of them instead (a game's shaders, 2026-12-04). */
+#define RDNA4_MTLC_LEVEL_SLOT(n) ((n) < 16 ? 32u * (n) : 0x200u + 32u * ((n) - 16))
+#define RDNA4_MTLC_LEVEL_FIRST_HIGH ((int)(RDNA4_MTLC_TABLE_TEXTURES + RDNA4_MTLC_LEVEL_FIRST + 0x200u) - (int)RDNA4_MTLC_TABLE_TEXTURES_HIGH)

@@ -92,7 +92,8 @@ constexpr uint32_t kMaxLogLines = 30000;   // M1 reads the protocol from this lo
 constexpr uint32_t kTargetId = 0xffffff;
 // A draw's state page (mGfxMisc): the stages' tables in its first 0x1000 bytes, then its textures' levels (RDNA4_MTLC_LEVEL_FIRST)
 constexpr uint32_t kLevelsAt = 0x1000, kMiscPage = 0x5000;
-static_assert(kLevelsAt + RDNA4_MTLC_LEVEL_STRIDE * (RDNA4_MTLC_LEVELS - 2) + 0x400 + 32 * 16 <= 0x400 + RDNA4_MTLC_TABLE_TEXTURES_HIGH, "the levels end before textures 16-30");
+static_assert(kLevelsAt + RDNA4_MTLC_LEVEL_STRIDE * (RDNA4_MTLC_LEVELS - 2) + 0x400 + RDNA4_MTLC_LEVEL_SLOT(16) <= 0x400 + RDNA4_MTLC_TABLE_TEXTURES_HIGH,
+              "the levels end before textures 16-30 (the fragment stage's level 7 of textures 16-30 is not written)");
 static_assert(0x800 + RDNA4_MTLC_TEXTURE_AT(RDNA4_MTLC_TEXTURES) <= kMiscPage, "textures 16-30 fit the state page");
 static_assert(0x400 + RDNA4_MTLC_TABLE_TEXTURES + RDNA4_MTLC_LEVEL_FIRST == kLevelsAt, "level 1 of the vertex stage's texture 0");
 // GpuCoreCount: the compute units of the card, 64 on the RX 9070 XT, 56 on
@@ -483,7 +484,7 @@ public:
 	bool stageTextures(uint32_t task, const Bindings &bound, uint32_t *table, StagedTexture (&out)[RDNA4_MTLC_TEXTURES], bool talk, const char *stageName,
 	                   bool writes, uint32_t texturesWritten = 0, unsigned textures = RDNA4_MTLC_TEXTURES);
 	bool releaseTextures(uint32_t task, StagedTexture (&staged)[RDNA4_MTLC_TEXTURES], bool copyBack);
-	void levelImages(uint32_t task, const Bindings &bound, const uint32_t *table, uint32_t *levels);
+	void levelImages(uint32_t task, const Bindings &bound, const uint32_t *table, uint32_t *levels, bool fragment);
 	bool mapGuest(uint32_t task, uint64_t va, uint64_t bytes, uint64_t &handle, uint64_t &gpu, bool write = false);
 	bool mapGuestPages(uint32_t task, uint64_t first, uint64_t count, bool write, uint64_t &handle, uint64_t &gpu);
 	IOBufferMemoryDescriptor *mHolePage { nullptr };   // what a window's pages that are not there are mapped to
@@ -4818,14 +4819,16 @@ bool RDNA4PvHost::levelRange(uint32_t task, uint32_t id, uint32_t level, uint64_
 // level, or for an IOSurface, an array or a 3D texture, the one before (level 0: the T# stageTextures wrote). The draw's own target level
 // is not read by its shader (the glass's blurs read the level before); the others were written back by stageTextures (flushHeldIn over
 // the whole texture).
-void RDNA4PvHost::levelImages(uint32_t task, const Bindings &bound, const uint32_t *table, uint32_t *levels)
+void RDNA4PvHost::levelImages(uint32_t task, const Bindings &bound, const uint32_t *table, uint32_t *levels, bool fragment)
 {
-	for (uint32_t k = 0; k < 16; k++) {
+	// textures 16-30's after 0-15's (RDNA4_MTLC_LEVEL_SLOT); the fragment stage's level 7 of them is the vertex stage's textures 16-30, not
+	// written (its shaders read level 6)
+	for (uint32_t k = 0; k < RDNA4_MTLC_TEXTURES; k++) {
 		const uint32_t *before = table + RDNA4_MTLC_TEXTURE_AT(k) / 4;
 		const uint32_t id = bound.texture[k];
 
-		for (uint32_t level = 1; level < RDNA4_MTLC_LEVELS; level++) {
-			uint32_t *t = levels + (RDNA4_MTLC_LEVEL_STRIDE * (level - 1) + 32 * k) / 4;
+		for (uint32_t level = 1; level < (fragment && k >= 16 ? RDNA4_MTLC_LEVELS - 1 : RDNA4_MTLC_LEVELS); level++) {
+			uint32_t *t = levels + (RDNA4_MTLC_LEVEL_STRIDE * (level - 1) + RDNA4_MTLC_LEVEL_SLOT(k)) / 4;
 			TextureSource src;
 			const TextureFormat *fm = id && textureSource(task, id, src, level) ? textureFormat(src.format) : nullptr;
 			const uint64_t bytes = fm ? static_cast<uint64_t>(src.rowBytes) * src.height : 0;
@@ -7074,7 +7077,7 @@ void RDNA4PvHost::runDraw(uint32_t task, uint32_t target, uint32_t pipeline, con
 		uint32_t *table = reinterpret_cast<uint32_t *>(&misc[(0x400 + 0x400 * st) / 8]);
 		ok = stageTextures(task, bound[st], table, stagedTextures[st], talk, st ? "fragment" : "vertex", st && noColour);
 		if (ok && (levelStages >> st & 1))
-			levelImages(task, bound[st], table, levels + 0x400 * st / 4);
+			levelImages(task, bound[st], table, levels + 0x400 * st / 4, st == 1);
 	}
 	mDrawTarget = 0;
 	mPhaseNs[0] += nowNs() - texturesFrom;
@@ -7411,12 +7414,12 @@ void RDNA4PvHost::runDraw(uint32_t task, uint32_t target, uint32_t pipeline, con
 			step = "state in";
 			r = upload(mGfxMisc, misc, RDNA4_TRIRUN_PAGE, miscAt);
 
+		if (r == kIOReturnSuccess && levelStages)   // the levels' T#s, for a shader that reads them (before textures 16-30: the upload spans them)
+			r = upload(mGfxMisc, levels, sizeof(levels), miscAt + kLevelsAt);
+
 		if (r == kIOReturnSuccess && highTextures)   // the vertex stage's T#s of textures 16-30 to the fragment stage's
 			r = upload(mGfxMisc, &misc[(0x400 + RDNA4_MTLC_TABLE_TEXTURES_HIGH) / 8], 0x400 + 32 * (RDNA4_MTLC_TEXTURES - 16),
 			           miscAt + 0x400 + RDNA4_MTLC_TABLE_TEXTURES_HIGH);
-
-		if (r == kIOReturnSuccess && levelStages)   // the levels' T#s, for a shader that reads them
-			r = upload(mGfxMisc, levels, sizeof(levels), miscAt + kLevelsAt);
 		}
 
 		// A texture a draw before it in the open batch drew into, sampled (in place: a display's frame on the card, which Tahoe's glass reads

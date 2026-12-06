@@ -23,6 +23,10 @@ bundle)
 	d=$b/Contents/Resources/Licenses
 	mkdir -p "$d"
 	put LICENSE "$d/LICENSE"
+	# Mesa's BC7 decoder, in the Metal driver of every build: its notice, the header's first comment (MIT)
+	[ -f tools/metal/native/RDNA4BC7.h ] || die "no tools/metal/native/RDNA4BC7.h"
+	sed -n '1,/\*\//p' tools/metal/native/RDNA4BC7.h > "$d/Mesa-BC7"
+	grep -q "Permission is hereby granted" "$d/Mesa-BC7" || die "no licence in RDNA4BC7.h"
 	if [ -e "$b/Contents/Frameworks/libvulkan_radeon.dylib" ]; then
 		m=Build/radv-build/mesa
 		put "$m/docs/license.rst" "$d/Mesa-license.rst"

@@ -36,6 +36,7 @@
 #include <kern/clock.h>
 #include <libkern/c++/OSObject.h>
 #include <sys/proc.h>
+#include <sys/sysctl.h>
 
 #define RLOG(fmt, ...)  rdna4Log("AMDRadeonRDNA4: runtime: " fmt "\n", ## __VA_ARGS__)
 #define CLOG(...) RLOG(__VA_ARGS__)
@@ -2524,6 +2525,22 @@ uint64_t *RDNA4Compute::vaBitsOf(RtClient &c)
 	return bits;
 }
 
+// The host memory all clients may have wired: half the installed memory, at most kHostMaxTotal (16 GB: 8 GiB; 32 GB and more: 10 GiB).
+// Read once; a size the kernel does not give is taken as 16 GB.
+uint64_t RDNA4Compute::hostMaxTotal() {
+	static uint64_t total;
+	if (!total) {
+		uint64_t memory = 0;
+		size_t len = sizeof(memory);
+		if (sysctlbyname("hw.memsize", &memory, &len, nullptr, 0) || !memory)
+			memory = 16ull << 30;
+		total = memory / 2 < kHostMaxTotal ? memory / 2 : kHostMaxTotal;
+		RLOG("host memory: %llu MiB for all clients, %llu MiB for one (%llu MiB installed)", total >> 20,
+		     (kHostMaxClient < total ? kHostMaxClient : total) >> 20, memory >> 20);
+	}
+	return total;
+}
+
 // VA for a buffer of `bytes`, 64 KiB aligned; 0 if there is none.
 uint64_t RDNA4Compute::vaTake(RtClient &c, uint64_t bytes)
 {
@@ -2640,11 +2657,15 @@ IOReturn RDNA4Compute::rtAllocHost(const void *owner, task_t task, uint64_t byte
 	const uint64_t rounded = (bytes + GpuVm::kPageBytes - 1) & ~(GpuVm::kPageBytes - 1);
 	IOBufferMemoryDescriptor *memory = IOBufferMemoryDescriptor::inTaskWithOptions(
 		kernel_task, kIODirectionInOut, rounded, GpuVm::kPageBytes);
-	if (!memory)
-		return kIOReturnNoMemory;
-	IOMemoryMap *map = memory->createMappingInTask(task, 0, kIOMapAnywhere);
+	IOMemoryMap *map = memory ? memory->createMappingInTask(task, 0, kIOMapAnywhere) : nullptr;
 	if (!map) {
-		memory->release();
+		uint64_t repeats;
+		RtClient *c = vmClientFor(owner);
+		if (c && reportHostRefusal(c->hostRefusals.memory, repeats))
+			RLOG("host memory refused: unix_us=%llu vmid=%u %llu bytes: %s, client %llu bytes repeats=%llu", hostFailureTimeUs(), c->vmid,
+			     rounded, memory ? "no mapping in the task" : "no wired memory", c->hostBytes, repeats);
+		if (memory)
+			memory->release();
 		return kIOReturnNoMemory;
 	}
 	return mapHostLocked(owner, memory, map, map->getAddress(), false, bytes, flags, handle, gpu, user);
@@ -2694,13 +2715,14 @@ IOReturn RDNA4Compute::hostChecks(const void *owner, uint64_t bytes, uint64_t fl
 	const uint64_t rounded = (bytes + GpuVm::kPageBytes - 1) & ~(GpuVm::kPageBytes - 1);
 	if (rounded < bytes || rounded > kHostMaxBuffer)
 		return kIOReturnNoResources;
-	const bool clientFull = counted && rounded > kHostMaxClient - c->hostBytes;
-	const bool totalFull = counted && rounded > kHostMaxTotal - hostBytesTotal;
+	const uint64_t maxClient = hostMaxClient(), maxTotal = hostMaxTotal();
+	const bool clientFull = counted && rounded > maxClient - c->hostBytes;
+	const bool totalFull = counted && rounded > maxTotal - hostBytesTotal;
 	if (clientFull || totalFull) {
 		auto reportQuota = [&](HostRefusals::Window &window, const char *resource) {
 			if (reportHostRefusal(window, repeats))
 				RLOG("host allocation quota: unix_us=%llu vmid=%u request %llu bytes, client %llu/%llu, total %llu/%llu resource=%s repeats=%llu",
-				     hostFailureTimeUs(), c->vmid, rounded, c->hostBytes, kHostMaxClient, hostBytesTotal, kHostMaxTotal, resource, repeats);
+				     hostFailureTimeUs(), c->vmid, rounded, c->hostBytes, maxClient, hostBytesTotal, maxTotal, resource, repeats);
 		};
 		if (clientFull)
 			reportQuota(c->hostRefusals.clientBytes, "client-bytes");
@@ -2811,6 +2833,11 @@ IOReturn RDNA4Compute::mapHostLocked(const void *owner, IOMemoryDescriptor *memo
                 (flags & RDNA4_HOST_EXECUTABLE) != 0, (flags & RDNA4_HOST_READ_ONLY) != 0)) {
 		if (pageBuses)
 			IOFree(pageBuses, pageCount * sizeof(uint64_t));
+		uint64_t repeats;
+		if (reportHostRefusal(c->hostRefusals.gpuMapping, repeats))
+			RLOG("host GPU mapping failed: unix_us=%llu vmid=%u %llu bytes at VA 0x%llx: %s, %u/%u table pages, client %llu bytes repeats=%llu",
+			     hostFailureTimeUs(), c->vmid, rounded, b.va, b.va ? "page tables" : "no VA", c->sp ? c->sp->s.pages() : 0,
+			     c->sp ? c->sp->s.quota() : 0, c->hostBytes, repeats);
 		if (b.va) {
 			vmUnmap(*c, b.va, rounded);
 			vaGive(*c, b.va, rounded);

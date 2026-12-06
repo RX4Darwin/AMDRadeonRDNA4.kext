@@ -1108,8 +1108,13 @@ private:
 	static constexpr uint64_t kHostMaxBuffer = 256ull << 20;
 	// With 1 GiB a client WindowServer ran out on three 3840x2160 displays (its surfaces' shadows alone were 1066 MiB), and MPS
 	// retried the failed allocation without end on WindowServer's main thread: the desktop froze (2026-11-29).
-	static constexpr uint64_t kHostMaxClient = 4ull << 30;
-	static constexpr uint64_t kHostMaxTotal = 8ull << 30;
+	// A game keeps about 3 GiB of textures in host memory (2026-12-04): 6 GiB leaves it room, as the page tables' 8 GiB of VA does.
+	// Both are ceilings: all clients together get half the Mac's memory, at most kHostMaxTotal (hostMaxTotal), and one client never
+	// more than that (hostMaxClient): host memory is wired, and a fixed 10 GiB would pin most of a 16 GB Mac's.
+	static constexpr uint64_t kHostMaxClient = 6ull << 30;
+	static constexpr uint64_t kHostMaxTotal = 10ull << 30;
+	static uint64_t hostMaxTotal();
+	static uint64_t hostMaxClient() { return kHostMaxClient < hostMaxTotal() ? kHostMaxClient : hostMaxTotal(); }
 	static constexpr uint32_t kMaxIbOutstanding = 16;
 	static constexpr uint32_t kMaxGfxIbOutstanding = 128;  // a client's gfx IBs in flight: the paravirtual host submits draws without waiting,
 	                                                       // the native device up to 64 (its draws' slots)

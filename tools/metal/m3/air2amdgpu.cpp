@@ -126,6 +126,79 @@ static int64_t mdInt(const MDNode *n, unsigned i) {
 	return c ? c->getSExtValue() : -1;
 }
 
+// A buffer's struct as the AIR describes it (air.struct_type_info: offset, size, array count, type name, member name per member, a nested
+// struct's own node before its member): "{member|member}", a member "offset,size,count,type,name[,{nested}]" (argumentText)
+static std::string structText(const MDNode *n, int depth = 0) {
+	std::string s = "{";
+	for (unsigned k = 0; n && depth < 8 && k < n->getNumOperands();) {
+		const MDNode *nested = nullptr;
+		if (mdString(n, k) == "air.struct_type_info") {
+			nested = k + 1 < n->getNumOperands() ? dyn_cast<MDNode>(n->getOperand(k + 1)) : nullptr;
+			k += 2;
+		}
+		if (k + 5 > n->getNumOperands() || mdInt(n, k) < 0 || mdString(n, k + 4).empty())
+			break;
+		if (s.size() > 1)
+			s += "|";
+		s += std::to_string(mdInt(n, k)) + "," + std::to_string(mdInt(n, k + 1)) + "," + std::to_string(mdInt(n, k + 2)) + "," +
+		     mdString(n, k + 3) + "," + mdString(n, k + 4);
+		if (nested)
+			s += "," + structText(nested, depth + 1);
+		k += 5;
+	}
+	return s + "}";
+}
+
+// The function's buffers, textures and samplers as Metal's reflection lists them (the native device's MTLRenderPipelineReflection: a game
+// binds what its pipelines' reflection lists, and nothing without it: every draw black, 2026-12-04). A line each, tab-separated:
+//   B active location size align name type struct      T active location type access name      S active location name
+static std::string argumentText(const MDNode *inputs) {
+	std::string out;
+	for (const MDOperand &op : inputs->operands()) {
+		const auto *a = dyn_cast<MDNode>(op);
+		if (!a)
+			continue;
+		const std::string kind = mdString(a, 1);
+		if (kind != "air.buffer" && kind != "air.texture" && kind != "air.sampler")
+			continue;
+		bool unused = false;
+		int64_t location = -1, size = 0, align = 0;
+		std::string name, type, access = "sample";
+		const MDNode *members = nullptr;
+		for (unsigned k = 2; k < a->getNumOperands(); k++) {
+			const std::string key = mdString(a, k);
+			unused |= key == "air.arg_unused";
+			if (key == "air.location_index")
+				location = mdInt(a, k + 1);
+			else if (key == "air.arg_type_size")
+				size = mdInt(a, k + 1);
+			else if (key == "air.buffer_size" && !size)
+				size = mdInt(a, k + 1);
+			else if (key == "air.arg_type_align_size")
+				align = mdInt(a, k + 1);
+			else if (key == "air.arg_name")
+				name = mdString(a, k + 1);
+			else if (key == "air.arg_type_name")
+				type = mdString(a, k + 1);
+			else if (key == "air.struct_type_info")
+				members = k + 1 < a->getNumOperands() ? dyn_cast<MDNode>(a->getOperand(k + 1)) : nullptr;
+			else if (key == "air.read" || key == "air.write" || key == "air.read_write" || key == "air.sample")
+				access = key.substr(4);
+		}
+		if (location < 0 || name.empty())
+			continue;
+		const std::string active = unused ? "0" : "1";
+		if (kind == "air.buffer")
+			out += "B\t" + active + "\t" + std::to_string(location) + "\t" + std::to_string(size) + "\t" + std::to_string(align) + "\t" + name + "\t" +
+			       type + "\t" + (members ? structText(members) : "") + "\n";
+		else if (kind == "air.texture")
+			out += "T\t" + active + "\t" + std::to_string(location) + "\t" + type + "\t" + access + "\t" + name + "\n";
+		else
+			out += "S\t" + active + "\t" + std::to_string(location) + "\t" + name + "\n";
+	}
+	return out;
+}
+
 // One of the position arguments as the AIR function wants it (uint or ushort, scalar or up to three), from three i32 components.
 static Value *asType(IRBuilder<> &b, Type *t, Value *const xyz[3]) {
 	auto *v = dyn_cast<FixedVectorType>(t);
@@ -515,6 +588,16 @@ static std::string linkRayQueries(Module &m) {
 	return "";
 }
 
+// (translateShader) a draw's explicit LODs read the host's level table (RDNA4_MTLC_LEVEL_FIRST); off: level 0, as kernels' do. gTableArg:
+// the entry's first user SGPR holding the stage's table address (its low half; the high half after it).
+static bool gLevelTables = true;
+static unsigned gTableArg = 0;
+// The host fills textures 16-30's level T#s too (RDNA4_MTLC_LEVEL_SLOT): said by the native driver with the argument "levels-high" after the
+// output file. Without it (an older driver, the kext's serve mode) a shader that reads textures 16-30 samples explicit LODs at level 0: a
+// host that does not fill them leaves zeros there, and an all-zero T# can stall the texture unit (a translator installed under a running
+// WindowServer of the driver before hung the gfx ring, 2026-12-04).
+static bool gHighLevels = false;
+
 static std::string legalize(Function &k) {
 	LLVMContext &ctx = k.getContext();
 	PointerType *global = PointerType::get(ctx, 1);
@@ -643,12 +726,19 @@ static std::string legalize(Function &k) {
 		};
 		// Level `level` (0-7) of a draw's texture as an image of its own: its level 0 T#, else the host's level table entry past it
 		// (RDNA4_MTLC_LEVEL_FIRST; the shader marked rdna4-levels so the host writes it). Draws' shaders only: kernels' tables have none.
-		const bool drawStage = k.getCallingConv() == CallingConv::AMDGPU_PS || k.getCallingConv() == CallingConv::AMDGPU_GS;
+		const bool drawStage = (k.getCallingConv() == CallingConv::AMDGPU_PS || k.getCallingConv() == CallingConv::AMDGPU_GS) && gLevelTables;
+		// Textures 16-30 (their T#s from RDNA4_MTLC_TABLE_TEXTURES_HIGH of the table): their levels at RDNA4_MTLC_LEVEL_FIRST_HIGH, a
+		// fragment shader's level 7 of them as level 6 (include/rdna4mtlc.h RDNA4_MTLC_LEVEL_SLOT). Which range: the T#'s place in the table.
 		auto levelDescriptor = [&](Value *texture, Value *level) {
 			k.addFnAttr("rdna4-levels");
-			Value *past = b.CreateAdd(b.CreateMul(level, b.getInt32(RDNA4_MTLC_LEVEL_STRIDE)), b.getInt32(RDNA4_MTLC_LEVEL_FIRST - RDNA4_MTLC_LEVEL_STRIDE));
+			Value *table = b.CreateOr(b.CreateZExt(k.getArg(gTableArg), b.getInt64Ty()), b.CreateShl(b.CreateZExt(k.getArg(gTableArg + 1), b.getInt64Ty()), 32));
+			Value *high = b.CreateICmpUGE(b.CreateSub(b.CreatePtrToInt(texture, b.getInt64Ty()), table), b.getInt64(RDNA4_MTLC_TABLE_TEXTURES_HIGH));
+			if (k.getCallingConv() == CallingConv::AMDGPU_PS)
+				level = b.CreateSelect(high, b.CreateBinaryIntrinsic(Intrinsic::umin, level, b.getInt32(RDNA4_MTLC_LEVELS - 2)), level);
+			Value *first = b.CreateSelect(high, b.getInt32(static_cast<uint32_t>(RDNA4_MTLC_LEVEL_FIRST_HIGH)), b.getInt32(RDNA4_MTLC_LEVEL_FIRST));
+			Value *past = b.CreateAdd(b.CreateMul(level, b.getInt32(RDNA4_MTLC_LEVEL_STRIDE)), b.CreateSub(first, b.getInt32(RDNA4_MTLC_LEVEL_STRIDE)));
 			Value *at = b.CreateSelect(b.CreateICmpEQ(level, b.getInt32(0)), b.getInt32(0), past);
-			return descriptor(b.CreateGEP(b.getInt8Ty(), texture, b.CreateZExt(at, b.getInt64Ty())), 8);
+			return descriptor(b.CreateGEP(b.getInt8Ty(), texture, b.CreateSExt(at, b.getInt64Ty())), 8);
 		};
 		// An explicit LOD sampled as levels floor(lod) and the next, each at its level 0, blended by the LOD's fraction (a linear mip filter).
 		// ponytail: always blended (a nearest mip filter too), the sampler's LOD clamps ignored.
@@ -661,6 +751,13 @@ static std::string legalize(Function &k) {
 			Value *l1 = b.CreateBinaryIntrinsic(Intrinsic::umin, b.CreateAdd(l0, b.getInt32(1)), b.getInt32(RDNA4_MTLC_LEVELS - 1));
 			Value *s0 = sampleAt(l0), *s1 = sampleAt(l1);
 			return b.CreateFAdd(s0, b.CreateFMul(b.CreateFSub(s1, s0), b.CreateVectorSplat(4, fraction)));
+		};
+		// What a texture call returns: {texel, i8 0}, or in older AIR the texel alone (a game's shaders, macOS 10.11 AIR,
+		// 2026-12-04). texelType: the texel's type either way.
+		auto texelType = [&]() -> Type * { return c->getType()->isStructTy() ? cast<StructType>(c->getType())->getElementType(0) : c->getType(); };
+		auto wrapTexel = [&](Value *texel) -> Value * {
+			return c->getType()->isStructTy() ? b.CreateInsertValue(b.CreateInsertValue(PoisonValue::get(c->getType()), texel, 0), b.getInt8(0), 1)
+			                                  : texel;
 		};
 		// Texture calls with ushort coordinates (".i16" after the name) are the uint ones with their coordinates widened.
 		std::string texName = name.str();
@@ -772,15 +869,18 @@ static std::string legalize(Function &k) {
 			}
 			if (half)
 				texel = b.CreateFPTrunc(texel, FixedVectorType::get(b.getHalfTy(), 4));
-			// an integer texture's uint4 / int4 (or ushort4 / short4): the loaded float4's bits, as integer texels are stored
+			// an integer texture's uint4 / int4 (or ushort4 / short4): the loaded float4's bits, as integer texels are stored. The call
+			// returns {texel, i8} or, in older AIR, the texel alone (a game's shaders, 2026-12-04)
 			if (readInt)
 				texel = b.CreateIntCast(b.CreateBitCast(texel, FixedVectorType::get(b.getInt32Ty(), 4)),
-				                        cast<StructType>(c->getType())->getElementType(0), tex.starts_with("read_texture_2d.s"));
+				                        texelType(), tex.starts_with("read_texture_2d.s"));
 			// {texel, i8 0}, or older AIR's texel alone
-			r = c->getType()->isStructTy() ? b.CreateInsertValue(b.CreateInsertValue(PoisonValue::get(c->getType()), texel, 0), b.getInt8(0), 1) : texel;
+			r = wrapTexel(texel);
 		} else if (tex.starts_with("sample_texture_2d_grad.v4f")) {
 			// (texture, sampler, float2 coord, float2 dPdx, float2 dPdy, float min LOD, i1, int2 offset, i32): explicit gradients
 			// (Unity's xlatMtlMain shaders, Daggerfall Unity) as image_sample_d: dsdh, dtdh = dPdx, dsdv, dtdv = dPdy.
+			if (c->arg_size() < 8)
+				return f->getName().str() + " with fewer operands than known";
 			auto *offset = dyn_cast<Constant>(c->getArgOperand(7));
 			if (!offset || !match(c->getArgOperand(5), m_AnyZeroFP()))
 				return f->getName().str() + " with a run-time offset or a minimum LOD is not supported yet";
@@ -802,17 +902,26 @@ static std::string legalize(Function &k) {
 			                                 {v4f, ft, ft, t->getType(), sm->getType()}, args);
 			if (tex.starts_with("sample_texture_2d_grad.v4f16"))
 				texel = b.CreateFPTrunc(texel, FixedVectorType::get(b.getHalfTy(), 4));
-			r = b.CreateInsertValue(b.CreateInsertValue(PoisonValue::get(c->getType()), texel, 0), b.getInt8(0), 1);
+			r = wrapTexel(texel);
+		} else if (tex.starts_with("sample_compare_depth_cube.f32")) {
+			// (texture, sampler, i32, float3 direction, float reference, i1 level, float bias or LOD[, float min LOD, i32]): a point light's
+			// shadow lookup. ponytail: a depth cube keeps only face 0 of level 0 in memory (RDNA4MTLTexture depthLevel:slice: makes the
+			// others as attachments of their own), so there is nothing to compare with: 1.0, lit (a game's, 2026-12-04; before,
+			// the whole shader was refused and its draws left out).
+			r = wrapTexel(ConstantFP::get(b.getFloatTy(), 1.0));
 		} else if (tex.starts_with("sample_depth_2d.f32") || tex.starts_with("sample_compare_depth_2d.f32")) {
 			// depth2d: sample (texture, sampler, i32, float2 coord, i1, int2 offset, i1 level, float bias or LOD, float min LOD, i32) and
 			// sample_compare with the reference after the coordinates (the sampler's DEPTH_COMPARE_FUNC: ref OP texel, 1.0 or 0.0). The
 			// texture's T# is its depth as 32_FLOAT, 64KB_2D (RDNA4MTLTexture descriptor:). Shadow maps (Daggerfall Unity).
 			const bool compare = tex.starts_with("sample_compare");
 			const unsigned at = compare ? 5 : 4;   // the i1 after the coordinates (and the reference)
+			if (c->arg_size() < at + 4)
+				return f->getName().str() + " with fewer operands than known";
 			auto *offset = dyn_cast<Constant>(c->getArgOperand(at + 1));
 			auto *level = dyn_cast<ConstantInt>(c->getArgOperand(at + 2));
 			Value *value = c->getArgOperand(at + 3);
-			if (!offset || !level || !match(c->getArgOperand(at + 4), m_AnyZeroFP()))
+			// (older AIR, a game's shadow maps: nothing after the value, no minimum LOD and no i32)
+			if (!offset || !level || (c->arg_size() > at + 4 && !match(c->getArgOperand(at + 4), m_AnyZeroFP())))
 				return f->getName().str() + " with a run-time offset or level kind, or a minimum LOD, is not supported yet";
 			uint32_t packed = 0;
 			for (unsigned i = 0; i < 2; i++)
@@ -847,7 +956,7 @@ static std::string legalize(Function &k) {
 				types.push_back(ft);   // the bias's own overload
 			types.append({ft, t->getType(), sm->getType()});
 			Value *d = b.CreateIntrinsic(ids[compare][packed != 0][mode], types, args);
-			r = b.CreateInsertValue(b.CreateInsertValue(PoisonValue::get(c->getType()), d, 0), b.getInt8(0), 1);
+			r = wrapTexel(d);
 		} else if (tex.starts_with("read_depth_2d.f32")) {
 			// depth2d read (texture, sampler, i32, uint2 or ushort2, int2 offset, lod, i32): its depth as 32_FLOAT (as the sample
 			// above) through image_load(_mip). G-buffer depth in Quake II's ray-traced effects (BeauBender/quake2's ref_metal). Without the
@@ -866,14 +975,20 @@ static std::string legalize(Function &k) {
 			                                   {b.getInt32(1), x, y, t, b.getInt32(0), b.getInt32(0)})
 			               : b.CreateIntrinsic(Intrinsic::amdgcn_image_load_mip_2d, {b.getFloatTy(), b.getInt32Ty(), t->getType()},
 			                                   {b.getInt32(1), x, y, b.CreateZExtOrTrunc(lod, b.getInt32Ty()), t, b.getInt32(0), b.getInt32(0)});
-			r = b.CreateInsertValue(b.CreateInsertValue(PoisonValue::get(c->getType()), d, 0), b.getInt8(0), 1);
-		} else if (tex.starts_with("sample_texture_cube.v4f")) {
+			r = wrapTexel(d);
+		} else if (tex.starts_with("sample_texture_cube.v4f") || tex.starts_with("sample_texture_cube_array.v4f")) {
 			// (texture, sampler, float3 direction, i1 level, float bias or LOD, float min LOD, i32): vkQuake's sky through MoltenVK
 			// (2026-11-21). The direction as the hardware's cube coordinates, as Mesa's ac_prepare_cube_coords: the face (cubeid) and
-			// s, t = sc, tc / |ma| + 1.5 (cubema is twice the major axis).
-			auto *level = dyn_cast<ConstantInt>(c->getArgOperand(3));
-			Value *value = c->getArgOperand(4);
-			if (!level || !match(c->getArgOperand(5), m_AnyZeroFP()))
+			// s, t = sc, tc / |ma| + 1.5 (cubema is twice the major axis). A cube array's (a game's reflections, 2026-12-04):
+			// the uint slice after the direction, the face slice * 8 + cubeid (ac_prepare_cube_coords; the texture's slices are its
+			// cubes' faces, 6 each, and its T# typed CUBE).
+			const bool array = tex.starts_with("sample_texture_cube_array");
+			const unsigned at = array ? 4 : 3;   // the i1 level kind
+			if (c->arg_size() < at + 2)
+				return f->getName().str() + " with fewer operands than known";
+			auto *level = dyn_cast<ConstantInt>(c->getArgOperand(at));
+			Value *value = c->getArgOperand(at + 1);
+			if (!level || (c->arg_size() > at + 2 && !match(c->getArgOperand(at + 2), m_AnyZeroFP())))   // (older AIR: no minimum LOD)
 				return f->getName().str() + " with a run-time level kind or a minimum LOD is not supported yet";
 			Value *t = descriptor(c->getArgOperand(0), 8), *dir = c->getArgOperand(2);
 			Value *sm = constSampler.count(c) ? static_cast<Value *>(constSampler[c]) : descriptor(c->getArgOperand(1), 4);
@@ -885,6 +1000,8 @@ static std::string legalize(Function &k) {
 			Value *sc = b.CreateFAdd(b.CreateFMul(b.CreateIntrinsic(Intrinsic::amdgcn_cubesc, {}, {x, y, z}), invma), bias15);
 			Value *tc = b.CreateFAdd(b.CreateFMul(b.CreateIntrinsic(Intrinsic::amdgcn_cubetc, {}, {x, y, z}), invma), bias15);
 			Value *face = b.CreateIntrinsic(Intrinsic::amdgcn_cubeid, {}, {x, y, z});
+			if (array)
+				face = b.CreateFAdd(b.CreateFMul(b.CreateUIToFP(c->getArgOperand(3), ft), ConstantFP::get(ft, 8.0)), face);
 			const bool zero = match(value, m_AnyZeroFP()), lod = level->isOne(), bias = !lod && !zero;
 			const bool quads = k.getCallingConv() == CallingConv::AMDGPU_PS;   // implicit LODs need pixel quads (as the 2D case)
 			const unsigned mode = !quads && !(lod && !zero) ? 3 : bias ? 1 : lod ? (zero ? 3 : 2) : 0;
@@ -909,9 +1026,9 @@ static std::string legalize(Function &k) {
 				                         {b.getInt32(15), sc, tc, face, lt, sm, b.getFalse(), b.getInt32(0), b.getInt32(0)});
 			})
 			                                      : b.CreateIntrinsic(ids[mode], types, args);
-			if (tex.starts_with("sample_texture_cube.v4f16"))
+			if (tex.starts_with("sample_texture_cube.v4f16") || tex.starts_with("sample_texture_cube_array.v4f16"))
 				texel = b.CreateFPTrunc(texel, FixedVectorType::get(b.getHalfTy(), 4));
-			r = b.CreateInsertValue(b.CreateInsertValue(PoisonValue::get(c->getType()), texel, 0), b.getInt8(0), 1);   // {texel, i8 0}
+			r = wrapTexel(texel);   // {texel, i8 0}
 		} else if (tex.starts_with("gather_texture_2d.v4f")) {
 			// (texture, sampler, float2 coord, i1, int2 offset, i32 component, i32): one component of the four texels around the coordinate
 			// (MoltenVK's shaders from vkQuake, 2026-11-17), image_gather4 at level 0 with that component's dmask; the order of the four is
@@ -935,7 +1052,7 @@ static std::string legalize(Function &k) {
 			                                 {v4f, b.getFloatTy(), t->getType(), sm->getType()}, args);
 			if (tex.starts_with("gather_texture_2d.v4f16"))
 				texel = b.CreateFPTrunc(texel, FixedVectorType::get(b.getHalfTy(), 4));
-			r = b.CreateInsertValue(b.CreateInsertValue(PoisonValue::get(c->getType()), texel, 0), b.getInt8(0), 1);   // {texel, i8 0}
+			r = wrapTexel(texel);   // {texel, i8 0}
 		} else if (tex.starts_with("sample_texture_2d_array.v4f")) {
 			// (texture, sampler, float2 coord, uint slice, i1, int2 offset, i1 level, float bias or LOD, float min LOD, i32): kitty's glyph
 			// atlas through AppleMetalOpenGLRenderer (2026-11-12). The slice is the T#'s array layer, given as a float. An explicit LOD as
@@ -968,7 +1085,7 @@ static std::string legalize(Function &k) {
 			if (half)
 				texel = b.CreateFPTrunc(texel, FixedVectorType::get(b.getHalfTy(), 4));
 			// {texel, i8 0}, or older AIR's texel alone
-			r = c->getType()->isStructTy() ? b.CreateInsertValue(b.CreateInsertValue(PoisonValue::get(c->getType()), texel, 0), b.getInt8(0), 1) : texel;
+			r = wrapTexel(texel);
 		} else if (tex.starts_with("read_texture_2d_array.v4f")) {
 			// (texture, uint2 or int2 coord, uint slice, uint lod, i32): kitty's glyph atlas read at the texel (2026-11-12).
 			const bool half = tex.starts_with("read_texture_2d_array.v4f16");
@@ -986,7 +1103,7 @@ static std::string legalize(Function &k) {
 			                                       {b.getInt32(15), x, y, slice, b.CreateZExtOrTrunc(lod, b.getInt32Ty()), t, b.getInt32(0), b.getInt32(0)});
 			if (half)
 				texel = b.CreateFPTrunc(texel, FixedVectorType::get(b.getHalfTy(), 4));
-			r = b.CreateInsertValue(b.CreateInsertValue(PoisonValue::get(c->getType()), texel, 0), b.getInt8(0), 1);   // {texel, i8 0}
+			r = wrapTexel(texel);   // {texel, i8 0}
 		} else if (tex.starts_with("atomic_fetch_") && tex.contains("_explicit_texture_2d.")) {
 			// atomic_fetch_<op>_explicit_texture_2d.{u,s}.v4i32 (texture, uint2 coord, uint4 value, i32 order, i32 scope): the old texel in x
 			// (vkQuake's depth pyramid ORs into an R32Uint image); the image atomic on .x, relaxed as Metal's texture atomics are
@@ -1023,7 +1140,7 @@ static std::string legalize(Function &k) {
 			                                 {b.getInt32(15), b.CreateAnd(x, 16383), b.CreateLShr(x, 14), t, b.getInt32(0), b.getInt32(0)});
 			if (half)
 				texel = b.CreateFPTrunc(texel, FixedVectorType::get(b.getHalfTy(), 4));
-			r = b.CreateInsertValue(b.CreateInsertValue(PoisonValue::get(c->getType()), texel, 0), b.getInt8(0), 1);   // {texel, i8 0}
+			r = wrapTexel(texel);   // {texel, i8 0}
 		} else if (tex.starts_with("sample_texture_1d_array.v4f")) {
 			// (texture, sampler, float x, uint slice, i1, int offset, i1 level, float bias or LOD, float min LOD, i32): WindowServer's colour
 			// lookup tables, one mip level, so read at level 0 (sample_lz); the slice is the T#'s array layer, given as a float.
@@ -1038,7 +1155,7 @@ static std::string legalize(Function &k) {
 			                                 {b.getInt32(15), c->getArgOperand(2), slice, t, sm, b.getFalse(), b.getInt32(0), b.getInt32(0)});
 			if (half)
 				texel = b.CreateFPTrunc(texel, FixedVectorType::get(b.getHalfTy(), 4));
-			r = b.CreateInsertValue(b.CreateInsertValue(PoisonValue::get(c->getType()), texel, 0), b.getInt8(0), 1);   // {texel, i8 0}
+			r = wrapTexel(texel);   // {texel, i8 0}
 		} else if (tex.starts_with("write_texture_2d.v4f") || tex.starts_with("write_texture_2d.u.v4i") || tex.starts_with("write_texture_2d.s.v4i")) {
 			// (texture, uint2 or ushort2 coord, float4 or half4 value, i32 lod, i32 access); or an integer texture's uint4 / int4 (or
 			// ushort4 / short4) value (VideoToolbox's VTMTSComputeFunction), stored as the bits of a float4 as Mesa does: the intrinsic
@@ -1072,9 +1189,16 @@ static std::string legalize(Function &k) {
 			Value *z = array ? b.CreateZExtOrTrunc(c->getArgOperand(2), b.getInt32Ty()) : coord(xyz, 2);
 			b.CreateIntrinsic(array ? Intrinsic::amdgcn_image_store_2darray : Intrinsic::amdgcn_image_store_3d, {v4f, b.getInt32Ty(), t->getType()},
 			                  {value, b.getInt32(15), coord(xyz, 0), coord(xyz, 1), z, t, b.getInt32(0), b.getInt32(0)});
-		} else if (tex.starts_with("read_texture_3d.v4f")) {
-			// (texture, sampler, uint3 coord, int3 offset, i32 lod, i32): the offset added, a level other than 0 through image_load_mip
-			Value *t = descriptor(c->getArgOperand(0), 8), *xyz = c->getArgOperand(2), *offset = c->getArgOperand(3), *lod = c->getArgOperand(4);
+		} else if (tex.starts_with("read_texture_3d.v4f") || tex.starts_with("read_texture_3d.u.v4i") || tex.starts_with("read_texture_3d.s.v4i")) {
+			// (texture, sampler, uint3 coord, int3 offset, i32 lod, i32): the offset added, a level other than 0 through image_load_mip.
+			// Older AIR has no sampler and no offset: (texture, uint3 coord, i32 lod) (a game's, 2026-12-04). An integer texture's
+			// uint4 / int4: the loaded float4's bits, as the 2D case.
+			const bool samplerless = c->arg_size() >= 3 && c->getArgOperand(1)->getType()->isVectorTy();
+			if (c->arg_size() < (samplerless ? 3u : 5u))
+				return f->getName().str() + " with fewer operands than known";
+			Value *t = descriptor(c->getArgOperand(0), 8), *xyz = c->getArgOperand(samplerless ? 1 : 2);
+			Value *lod = c->getArgOperand(samplerless ? 2 : 4);
+			Value *offset = samplerless ? ConstantAggregateZero::get(xyz->getType()) : c->getArgOperand(3);
 			Value *v[3];
 			for (unsigned i = 0; i < 3; i++) {
 				v[i] = b.CreateZExtOrTrunc(b.CreateExtractElement(xyz, uint64_t(i)), b.getInt32Ty());
@@ -1090,7 +1214,9 @@ static std::string legalize(Function &k) {
 			                                        b.getInt32(0)});
 			if (tex.starts_with("read_texture_3d.v4f16"))
 				texel = b.CreateFPTrunc(texel, FixedVectorType::get(b.getHalfTy(), 4));
-			r = b.CreateInsertValue(b.CreateInsertValue(PoisonValue::get(c->getType()), texel, 0), b.getInt8(0), 1);   // {texel, i8 0}
+			else if (!tex.starts_with("read_texture_3d.v4f"))
+				texel = b.CreateIntCast(b.CreateBitCast(texel, FixedVectorType::get(b.getInt32Ty(), 4)), texelType(), tex.starts_with("read_texture_3d.s"));
+			r = wrapTexel(texel);   // {texel, i8 0}
 		} else if (tex.starts_with("gather_texture_2d_array.v4f")) {
 			// (texture, sampler, float2 coord, uint slice, i1, int2 offset, i32 component, i32): as gather_texture_2d's, the slice the
 			// T#'s array layer as a float
@@ -1114,7 +1240,7 @@ static std::string legalize(Function &k) {
 			                                 {v4f, b.getFloatTy(), t->getType(), sm->getType()}, args);
 			if (tex.starts_with("gather_texture_2d_array.v4f16"))
 				texel = b.CreateFPTrunc(texel, FixedVectorType::get(b.getHalfTy(), 4));
-			r = b.CreateInsertValue(b.CreateInsertValue(PoisonValue::get(c->getType()), texel, 0), b.getInt8(0), 1);   // {texel, i8 0}
+			r = wrapTexel(texel);   // {texel, i8 0}
 		} else if (name == "fence_texture_2d") {   // the thread's texture writes seen by its reads after: their memory, in order
 			b.CreateFence(AtomicOrdering::AcquireRelease, ctx.getOrInsertSyncScopeID("agent"));
 		} else if (name.starts_with("get_sample_position.")) {   // ponytail: the pixel's centre, as [[sample_id]] is 0 (see there)
@@ -1273,8 +1399,8 @@ static std::string legalize(Function &k) {
 				texel = b.CreateFPTrunc(texel, FixedVectorType::get(b.getHalfTy(), 4));
 			else if (!tex.starts_with("read_texture_2d_ms.v4f"))
 				texel = b.CreateIntCast(b.CreateBitCast(texel, FixedVectorType::get(b.getInt32Ty(), 4)),
-				                        cast<StructType>(c->getType())->getElementType(0), tex.starts_with("read_texture_2d_ms.s"));
-			r = b.CreateInsertValue(b.CreateInsertValue(PoisonValue::get(c->getType()), texel, 0), b.getInt8(0), 1);   // {texel, i8 0}
+				                        texelType(), tex.starts_with("read_texture_2d_ms.s"));
+			r = wrapTexel(texel);   // {texel, i8 0}
 		} else if (auto cl = clampOps.find(op.str()); cl != clampOps.end()) {   // (x, low, high): min(max(x, low), high)
 			Value *lo = b.CreateIntrinsic(cl->second.first, {c->getType()}, {c->getArgOperand(0), c->getArgOperand(1)});
 			r = b.CreateIntrinsic(cl->second.second, {c->getType()}, {lo, c->getArgOperand(2)});
@@ -1732,7 +1858,8 @@ static std::string translateShader(Module &m, Function *air, const MDNode *md, b
 	if (!outputs || !inputs)
 		return "the AIR shader's metadata is not as expected";
 	// The inputs: index -> where its value comes from (-1: unused, poison).
-	// 0 vertex id, 1 instance id, 2 base instance, 3 the fragment's position, 4 colour attachment 0, 5 front facing, 100 + n buffer n, 200 + n texture n, 300 + n sampler n,
+	// 0 vertex id, 1 instance id, 2 base instance, 3 the fragment's position, 4 colour attachment 0, 5 front facing, 6 sample id (0),
+	// 7 base vertex, 100 + n buffer n, 200 + n texture n, 300 + n sampler n,
 	// 400 + n input n
 	std::map<unsigned, int> from;
 	// A value between the stages (index: its argument or member); sprite: the point's coordinate, which the hardware makes (no name)
@@ -1770,6 +1897,8 @@ static std::string translateShader(Module &m, Function *air, const MDNode *md, b
 			from[index] = 1;
 		else if (vertex && kind == "air.base_instance")   // ANGLE's vertex shaders (WebGL) read it
 			from[index] = 2;
+		else if (vertex && kind == "air.base_vertex")   // the draw's base vertex (vertexStart without indices): the first vertex, s10
+			from[index] = 7;   // (a game's vertex shaders, SPIRV-Cross's for BaseVertex: 67 of them refused, 2026-12-04)
 		else if (!vertex && kind == "air.fragment_input" && !unused) {
 			// The interpolation: air.flat, or air.center / air.centroid with air.perspective / air.no_perspective; the hardware's
 			// barycentric inputs PERSP_CENTER 4 and LINEAR_CENTER 8 (the arguments below).
@@ -2211,6 +2340,7 @@ static std::string translateShader(Module &m, Function *air, const MDNode *md, b
 			               : from[k] == 0 ? b.CreateZExtOrTrunc(vid, air->getArg(k)->getType())   // uint or ushort
 			               : from[k] == 1 ? b.CreateZExtOrTrunc(b.CreateAdd(f->getArg(kInstanceId), f->getArg(kBaseInstance)), air->getArg(k)->getType())   // with the base instance
 			               : from[k] == 2 ? b.CreateZExtOrTrunc(f->getArg(kBaseInstance), air->getArg(k)->getType())
+			               : from[k] == 7 ? b.CreateZExtOrTrunc(f->getArg(kFirstVertex), air->getArg(k)->getType())
 			               : from[k] >= 400 ? fromVec4(inValues[static_cast<unsigned>(from[k] - 400)], air->getArg(k)->getType())
 			               : from[k] == 3 ? fromVec4(fragPosition(), air->getArg(k)->getType())
 			               : from[k] == 4 ? fromVec4(framebuffer(), air->getArg(k)->getType())
@@ -2361,6 +2491,10 @@ static std::string translateShader(Module &m, Function *air, const MDNode *md, b
 
 	SmallVector<char, 0> object;
 	bool localArrays = false;
+	// Levels through the host's level table for textures 0-30; a shader that reads textures through handles (31-127, or an array across
+	// the ranges) has no level T#s for them: it samples every explicit LOD at its texture's level 0, as kernels do (before, refused).
+	gLevelTables = !(texturesRead & RDNA4_MTLC_TXRD_HANDLES) && (gHighLevels || !(texturesRead >> 16));
+	gTableArg = kTable;
 	if (std::string why = compile(m, f, air, true, object, &localArrays); !why.empty())
 		return why;
 	// The code and the registers LLVM chose (PAL metadata: amdpal.pipelines[0].registers, register number -> value).
@@ -2416,8 +2550,8 @@ static std::string translateShader(Module &m, Function *air, const MDNode *md, b
 		return "no code or no register values in the shader object";
 	if (localArrays && scratch)
 		return "the shader needs " + std::to_string(scratch) + " bytes of scratch memory (a local array not kept in registers)";
-	if (f->hasFnAttribute("rdna4-levels") && texturesRead >> 16)
-		return "explicit LODs with textures 16-30: their levels have no T#s yet";
+	if (f->hasFnAttribute("rdna4-levels") && (texturesRead & RDNA4_MTLC_TXRD_HANDLES))
+		return "explicit LODs with textures through handles: their levels have no T#s";
 	const uint32_t head[8] = {0x58464752 /* "RGFX" */, vertex ? 1u : 2u, static_cast<uint32_t>(code.size()), regs[0], regs[1], regs[2], regs[3],
 	                          static_cast<uint32_t>(vars.size()) | writes << 20 | (attachment > 0 ? static_cast<uint32_t>(attachment) << 28 : 0) |
 	                          (noColour ? 1u << 31 : 0) | (f->hasFnAttribute("rdna4-levels") ? 1u << 16 : 0) | (dualMember >= 0 || layerMember >= 0 ? 1u << 18 : 0) | (depthMember >= 0 ? 1u << 19 : 0) |
@@ -2439,6 +2573,12 @@ static std::string translateShader(Module &m, Function *air, const MDNode *md, b
 	}
 	if (posm[0])
 		out.hsaco.append(reinterpret_cast<const char *>(posm), sizeof(posm));
+	// then {"ARGR", u32 bytes, argumentText padded to 4 bytes}: the arguments for the native device's reflection (older drivers stop at POSM)
+	std::string args = argumentText(inputs);
+	args.resize((args.size() + 3) & ~size_t(3), '\0');
+	const uint32_t argr[2] = {0x52475241 /* "ARGR" */, static_cast<uint32_t>(args.size())};
+	out.hsaco.append(reinterpret_cast<const char *>(argr), sizeof(argr));
+	out.hsaco += args;
 	out.buffers = 0;
 	out.written = written;
 	out.texturesWritten = 0;
@@ -2916,7 +3056,8 @@ int main(int argc, char **argv) {
 	cl::ParseCommandLineOptions(2, llvmArgs);
 	if (argc == 2 && StringRef(argv[1]) == "--serve")
 		return serve();
-	if (argc != 4)
+	gHighLevels = argc == 5 && StringRef(argv[4]) == "levels-high";
+	if (argc != 4 && !gHighLevels)
 		return fail("usage: air2amdgpu <kernel.air|.metallib> <kernel name> <out.hsaco>  |  air2amdgpu --serve");
 	auto input = MemoryBuffer::getFile(argv[1]);
 	if (!input)
