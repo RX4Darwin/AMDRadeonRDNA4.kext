@@ -410,6 +410,24 @@ bool RDNA4Device::raiseDispclkFor(uint32_t pixelKHz, bool odm2)
 	return true;
 }
 
+void RDNA4Device::releaseOdm2Dcfclk()
+{
+	if (!dcfclkOdm2Held || !smu)
+		return;
+	uint32_t mhz = 0;
+	for (const HardMin &c : kRaised) {
+		if (c.id == kPpclkDcfclk) {
+			mhz = c.mhz;
+			(void)Trial::option(c.option, mhz);
+			if (mhz == kTopLevel)
+				mhz = topDpmLevel(c.id);
+			break;
+		}
+	}
+	if (smuSetHardMin(kPpclkDcfclk, "DCFCLK (single-pipe)", mhz))
+		dcfclkOdm2Held = false;
+}
+
 /* Whether every clock a 3840x2160 pipe needs is held high enough. */
 bool RDNA4Device::raiseDisplayClocks()
 {

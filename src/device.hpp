@@ -309,6 +309,7 @@ public:
 	uint32_t dispclkHeldKHz { 0 };
 	uint32_t dispclkForKHz(uint32_t pixelKHz) const;
 	bool raiseDispclkFor(uint32_t pixelKHz, bool odm2 = false);
+	void releaseOdm2Dcfclk();
 	bool dcfclkOdm2Held { false };
 	DpTrain::Result retrainBootLink(const char *why);
 	// rdna4-dcninit=1, a test of lighting the displays when nothing set them up, on a warm card, in a cold start's

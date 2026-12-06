@@ -3979,6 +3979,8 @@ bool RDNA4Device::relightBootPipe(bool dsc, const Edid::DetailedTiming *targetTi
 	dscLit = ok && dsc;
 	odm2Lit = dscLit && litOdm2;
 	dscVariant = dscLit ? litVariant : 0;
+	if (wasOdm2 && !odm2Lit)
+		releaseOdm2Dcfclk();
 	if (compute)
 		compute->rtScanoutSetOdmPeer(0, odm2Lit ? 1 : -1);
 	if (ok && hwCursorReady && hwCursorSet) {
@@ -4706,6 +4708,10 @@ bool RDNA4Device::lightSecondPipe(uint32_t level, IOPhysicalAddress64 surfacePhy
 		return false;
 	}
 	const Pipe2::Config &c = Pipe2::config();
+	if (odm2Lit && c.pipe == 1) {
+		FBLOG("pipe2: not lit: pipe 1 is in use by the boot display's ODM 2:1 combine");
+		return false;
+	}
 	if (pipe.otg == c.pipe || pipe.opp == c.pipe || pipe.hubp == c.pipe || pipe.dig == c.dig ||
 	    pipe.link == c.link) {
 		FBLOG("pipe2: not lit: the firmware's pipe (OTG%u OPP%u HUBP%u DIG%u link %u) uses a block of the "
@@ -5266,6 +5272,8 @@ void RDNA4Device::secondLinkBack() {
 }
 
 uint8_t RDNA4Device::secondSinkHpd(bool orAnother) {
+	if (odm2Lit && xp().pipe == 1)
+		return 0;
 	// DC_GPIO_HPD_Y: one byte per pin, HPD1 lowest (probeEDID).
 	const uint32_t raw = regReadDmu(2, 0x28f7);
 	if (raw == 0xFFFFFFFF)
