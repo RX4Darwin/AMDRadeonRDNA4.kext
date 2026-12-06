@@ -498,6 +498,15 @@ kern_return_t allocHostBuffer(rdna4_t *gpu, uint64_t bytes, rdna4_buffer_t *buf,
 
 static void deviceIdle(RDNA4MTLDevice *device);   // (below: the device's work queue declared first)
 
+// What the caches hold back for reuse (surfaces' imports, freed host memory) given up; NO when they held nothing. Tried once where memory
+// ran out: WindowServer's address space did with three 4K video players, and the texture it then lacked aborted it (2026-12-02).
+static BOOL dropKept(rdna4_t *gpu);
+
+static bool outOfMemory(kern_return_t kr)
+{
+	return kr == kIOReturnNoMemory || kr == kIOReturnNoResources;
+}
+
 @implementation RDNA4MTLBuffer {
 	RDNA4MTLDevice *_device;
 	rdna4_buffer_t _buf;
@@ -529,6 +538,10 @@ static void deviceIdle(RDNA4MTLDevice *device);   // (below: the device's work q
 	const StatTime timed { kStatAllocUs };
 	statAdd(kStatAllocs, 1), statAdd(kStatImports, 1), statAdd(kStatImportBytes, bytes);
 	kern_return_t kr = ((uintptr_t)pointer & 4095) ? kIOReturnBadArgument : rdna4_import_host(device.gpu, pointer, bytes, 0, &_buf);
+
+	if (outOfMemory(kr) && dropKept(device.gpu))
+		kr = rdna4_import_host(device.gpu, pointer, bytes, 0, &_buf);
+
 	// memory this process may only read (Core Animation's shared with WindowServer): for the GPU to read, so its updates are seen (copied,
 	// the menu bar's app menus never changed after the first)
 	if (kr == KERN_PROTECTION_FAILURE && !(kr = rdna4_import_host(device.gpu, pointer, bytes, RDNA4_HOST_READ_ONLY, &_buf)))
@@ -558,7 +571,11 @@ static void deviceIdle(RDNA4MTLDevice *device);   // (below: the device's work q
 	const uint64_t bytes = ((length ?: 1) + 4095) & ~4095ull;
 	const StatTime timed { kStatAllocUs };
 	statAdd(kStatAllocs, 1), statAdd(kStatAllocBytes, bytes);
-	const kern_return_t kr = allocHostBuffer(device.gpu, bytes, &_buf, &_cpu, zeroed);
+	kern_return_t kr = allocHostBuffer(device.gpu, bytes, &_buf, &_cpu, zeroed);
+
+	if (outOfMemory(kr) && dropKept(device.gpu))
+		kr = allocHostBuffer(device.gpu, bytes, &_buf, &_cpu, zeroed);
+
 	if (kr) {
 		rdna4Error([NSString stringWithFormat:@"a buffer of %lu bytes", (unsigned long)length], kr);
 		if (kr == kIOReturnNoResources)
@@ -837,14 +854,16 @@ static NSError *copyRowsOnCard(RDNA4MTLDevice *device, uint64_t from, uint64_t f
 // An IOSurface's memory mapped into the GPU, shared by the textures made of it and kept 2 s after the last was made: WindowServer makes
 // textures of the same surfaces (the displays', the windows') every frame, and each import and its free were kext calls of about 1 ms,
 // 2 s of every 5 while a window moved (2026-11-20). The import holds the surface.
+static NSMutableDictionary<NSNumber *, NSArray *> *gImportsKept;   // (importedSurface's) ID -> {import, last use (s)}
+
 static RDNA4MTLBuffer *importedSurface(RDNA4MTLDevice *device, IOSurfaceRef surface, void *base, size_t bytes)
 {
-	static NSMutableDictionary<NSNumber *, NSArray *> *kept;   // ID -> {import, last use (s)}
+	NSMutableDictionary<NSNumber *, NSArray *> *kept;
 	static CFAbsoluteTime swept;
 	const CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
 	NSNumber *key = @(IOSurfaceGetID(surface));
 	@synchronized([RDNA4MTLBuffer class]) {
-		kept = kept ?: [NSMutableDictionary dictionary];
+		kept = gImportsKept = gImportsKept ?: [NSMutableDictionary dictionary];
 		if (now - swept > 1) {
 			swept = now;
 			for (NSNumber *k in kept.allKeys)
@@ -868,6 +887,26 @@ static RDNA4MTLBuffer *importedSurface(RDNA4MTLDevice *device, IOSurfaceRef surf
 		kept[key] = @[ b, @(now) ];
 	}
 	return b;
+}
+
+static BOOL dropKept(rdna4_t *gpu)
+{
+	NSUInteger n = 0;
+
+	@synchronized([RDNA4MTLBuffer class]) {
+		n += gImportsKept.count;
+		[gImportsKept removeAllObjects];
+	}
+
+	if (poolPurge(gpu))
+		n++;
+
+	static int logged;
+
+	if (n && logged++ < 8)
+		RLOG(@"RDNA4MTL: out of memory: kept imports and freed buffers given up");
+
+	return n > 0;
 }
 
 // Private render targets in the card's memory (_vramTarget), unless RDNA4_RTHOST is set (host memory, as before 2026-11-24).
