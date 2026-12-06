@@ -6038,6 +6038,14 @@ static int64_t earlyBacklog(void)
 		const BOOL delayScheduled = shadowsDrawn || heldBack;
 		if (!delayScheduled)
 			scheduledNow();
+		// The rest once its draws are done. A GL app's next command buffer need not wait for that: the ring keeps them in order with its
+		// barriers, and OpenMW's render thread spent half its time in waitUntilScheduled behind each one's wait for the card (2026-11-24).
+		// WindowServer's neither, unless it has a held surface to write back (the copies are made on the work queue): its main thread
+		// waited in waitUntilScheduled behind the command buffer before, 30 % of its time while a window was dragged over two displays,
+		// and the frames of the display beside came late (2026-11-29).
+		// An app's too, when it drew into a held surface WindowServer cannot read in VRAM (its share refused: the kext's table of shared
+		// sources was full of a Chromium app's window surfaces, each kept 5 s): written back now, not at the idle write-back, or WindowServer
+		// composed the surface's old pixels between current frames and the window flickered (2026-12-04).
 		const BOOL canOverlap = !shadowsDrawn && !self->_drawables.count && !heldBack;
 		void (^finish)(NSError *) = ^(NSError *drained) {
 			self->_error = why ?: drained;
