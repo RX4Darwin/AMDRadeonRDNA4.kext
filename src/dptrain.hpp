@@ -53,6 +53,12 @@ struct Link {
 	bool    fec;     // forward error correction (a DSC stream needs it): made ready on both ends before training
 };
 
+// Decode DPCD 0x2216 (128B132B_TRAINING_AUX_RD_INTERVAL) into microseconds.
+// Bit 7 (UNIT): 0 = 2 ms, 1 = 1 ms; bits [6:0] (VALUE): (VALUE + 1) * unit.
+constexpr uint32_t uhbrAuxRdIntervalUs(uint8_t raw) {
+	return (static_cast<uint32_t>(raw & 0x7fu) + 1u) * ((raw & 0x80u) ? 1000u : 2000u);
+}
+
 // The symbol clock of an 8b/10b rate (what the transmitter is enabled with), and what
 // a link carries: 8 of every 10 bits on each lane for 8b/10b, or 96.41% effective
 // efficiency (96.71% data efficiency x 99.7% downspread) for 128b/132b UHBR.
@@ -141,6 +147,7 @@ struct Io {
 	bool (*drive)(void *ctx, uint8_t lane, uint8_t swing, uint8_t preEmphasis);   // one lane, levels 0..3
 	void (*delayUs)(void *ctx, uint32_t us);
 	bool (*fecReady)(void *ctx, bool ready);        // the link encoder's FEC ready (Link::fec only)
+	bool (*ffe)(void *ctx, uint8_t preset);         // 128b/132b TX FFE preset (0..15, single call for all lanes)
 };
 
 enum class Result : uint8_t {
@@ -148,9 +155,11 @@ enum class Result : uint8_t {
 	BadLink,         // not a link this sink has
 	Io,              // the hardware or the AUX channel failed
 	ClockRecovery,   // no lock on TPS1 at any drive the sink asked for
-	Equalisation,    // no equalisation, symbol lock or alignment in six tries
+	Equalisation,    // no equalisation, symbol lock or alignment in six tries (8b/10b) or EQ phase (128b/132b)
 	ClockLost,       // clock recovery went away during equalisation
 	LinkLost,        // trained, but the status afterwards said otherwise
+	Cds,             // 128b/132b CDS (symbol lock + CDS interlane align) timed out
+	LtFailed,        // 128b/132b sink asserted LT_FAILED_128b_132b (DPCD 0x204 bit 4)
 };
 const char *resultName(Result r);
 
@@ -158,7 +167,8 @@ struct Report {
 	Result  result;
 	uint8_t attempts;              // 1..kAttempts
 	Result  tries[4];              // what each attempt ended in
-	uint8_t swing, preEmphasis;    // the drive the lanes ended on
+	uint8_t swing, preEmphasis;    // the drive the lanes ended on (8b/10b)
+	uint8_t ffePreset;             // the TX FFE preset the lanes ended on (128b/132b)
 	uint8_t status[6];             // the last LANE0_1_STATUS .. ADJUST_REQUEST_LANE2_3 read
 };
 

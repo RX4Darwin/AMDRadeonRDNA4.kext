@@ -6684,6 +6684,243 @@ static int testAtomBiosPathRecords() {
 	return failures;
 }
 
+static int testDp21LinkTrainingAndHpo() {
+	int failures = 0;
+
+	// 1. DPCD 0x2216 (128B132B_TRAINING_AUX_RD_INTERVAL) decoding
+	failures += check(DpTrain::uhbrAuxRdIntervalUs(0x00) == 2000 &&
+	                  DpTrain::uhbrAuxRdIntervalUs(0x07) == 16000 &&
+	                  DpTrain::uhbrAuxRdIntervalUs(0x80) == 1000 &&
+	                  DpTrain::uhbrAuxRdIntervalUs(0x87) == 8000,
+	                  "dp21: uhbrAuxRdIntervalUs decoding");
+
+	// 2. Simulated 128b/132b sink matching tools/gen/pipegen dp21_4k144_ffe0 / ffe3 golden traces
+	struct Sim128b {
+		uint8_t wantFfe { 0 };
+		uint8_t eqRoundsBeforeLock { 1 };
+		bool    forceLtFailed { false };
+		uint8_t eqRounds { 0 };
+		uint8_t curPattern { 0 };
+		uint8_t ffeSent { 0xff };
+		uint32_t phyOnCount { 0 }, phyOffCount { 0 }, ffeCount { 0 };
+		char    log[4096] {};
+		size_t  logLen { 0 };
+
+		void append(const char *fmt, ...) __attribute__((format(printf, 2, 3))) {
+			va_list ap;
+			va_start(ap, fmt);
+			if (logLen < sizeof(log) - 1)
+				logLen += static_cast<size_t>(vsnprintf(log + logLen, sizeof(log) - logLen, fmt, ap));
+			va_end(ap);
+		}
+		static bool read(void *ctx, uint32_t addr, uint8_t *data, size_t len) {
+			auto *s = static_cast<Sim128b *>(ctx);
+			memset(data, 0, len);
+			if (addr == 0x205 && len == 1) {
+				data[0] = 0x00;
+			} else if (addr == 0x2216 && len == 1) {
+				data[0] = 0x00; // 2000 us
+			} else if (addr == 0x202 && len == 6) {
+				const uint8_t req = static_cast<uint8_t>((s->wantFfe & 0xfu) | ((s->wantFfe & 0xfu) << 4));
+				data[4] = req;
+				data[5] = req;
+				if (s->forceLtFailed && s->curPattern == 0x02) {
+					data[2] = 0x10; // LT_FAILED_128b_132b
+				} else if (s->curPattern == 0x02) {
+					s->eqRounds++;
+					if (s->eqRounds >= s->eqRoundsBeforeLock && s->ffeSent == s->wantFfe) {
+						data[0] = 0x33;
+						data[1] = 0x33;
+						data[2] = 0x04; // EQ_INTERLANE_ALIGN_DONE_128b_132b
+					} else {
+						data[0] = 0x11;
+						data[1] = 0x11;
+						data[2] = 0x00;
+					}
+				} else if (s->curPattern == 0x03) {
+					data[0] = 0x77;
+					data[1] = 0x77;
+					data[2] = 0x0d; // INTERLANE_ALIGN | EQ_ALIGN | CDS_ALIGN
+				}
+			} else if (addr == 0x200 && len == 6) {
+				data[2] = 0x77;
+				data[3] = 0x77;
+				data[4] = 0x0d;
+			}
+			s->append("R:%x:%zu;", addr, len);
+			return true;
+		}
+		static bool write(void *ctx, uint32_t addr, const uint8_t *data, size_t len) {
+			auto *s = static_cast<Sim128b *>(ctx);
+			if (addr == 0x102 && len >= 1)
+				s->curPattern = data[0];
+			s->append("W:%x:", addr);
+			for (size_t i = 0; i < len; i++)
+				s->append("%02x", data[i]);
+			s->append(";");
+			return true;
+		}
+		static bool phyOn(void *ctx, const DpTrain::Link &l) {
+			auto *s = static_cast<Sim128b *>(ctx);
+			s->phyOnCount++;
+			s->append("PHYON:%u:%02x;", l.lanes, l.rate);
+			return true;
+		}
+		static bool phyOff(void *ctx) {
+			auto *s = static_cast<Sim128b *>(ctx);
+			s->phyOffCount++;
+			s->append("PHYOFF;");
+			return true;
+		}
+		static bool pattern(void *ctx, DpTrain::Pattern p) {
+			auto *s = static_cast<Sim128b *>(ctx);
+			s->append("PAT:%u;", static_cast<unsigned>(p));
+			return true;
+		}
+		static bool drive(void *, uint8_t, uint8_t, uint8_t) { return false; } // never used for 128b/132b
+		static void delayUs(void *ctx, uint32_t us) {
+			auto *s = static_cast<Sim128b *>(ctx);
+			s->append("D:%u;", us);
+		}
+		static bool ffe(void *ctx, uint8_t preset) {
+			auto *s = static_cast<Sim128b *>(ctx);
+			s->ffeCount++;
+			s->ffeSent = preset;
+			s->append("FFE:%u;", preset);
+			return true;
+		}
+	};
+
+	DpTrain::Sink sink {};
+	sink.rev = 0x14;
+	sink.maxRate = DpTrain::kHbr3;
+	sink.maxLanes = 4;
+	DpTrain::parseUhbrCaps(0x03, 0x05, 0x00, sink); // 128b/132b + UHBR10 & UHBR13.5
+	const DpTrain::Link uhbr135 { 4, DpTrain::kUhbr13_5, false };
+
+	// Golden trace parity: FFE 0 (dp21_4k144_ffe0.txt) and FFE 3 (dp21_4k144_ffe3.txt)
+	for (uint8_t preset : { uint8_t(0), uint8_t(3) }) {
+		Sim128b sim {};
+		sim.wantFfe = preset;
+		DpTrain::Io io { &sim, Sim128b::read, Sim128b::write, Sim128b::phyOn, Sim128b::phyOff,
+		                 Sim128b::pattern, Sim128b::drive, Sim128b::delayUs, nullptr, Sim128b::ffe };
+		DpTrain::Report rep {};
+		const DpTrain::Result r = DpTrain::bringUp(io, sink, uhbr135, &rep);
+		char expected[512];
+		snprintf(expected, sizeof(expected),
+		         "PHYON:4:04;W:600:01;W:102:00;R:205:1;W:108:02;W:107:10;W:101:04;W:100:04;"
+		         "PAT:1;W:102:01;R:2216:1;R:202:6;FFE:%u;PAT:2;W:102:02%02x%02x%02x%02x;"
+		         "D:2000;R:202:6;R:2216:1;W:102:03;D:2500;R:202:6;"
+		         "W:102:00;R:205:1;PAT:0;D:5000;R:200:6;",
+		         preset, preset, preset, preset, preset);
+		failures += check(r == DpTrain::Result::Ok && rep.attempts == 1 && rep.ffePreset == preset &&
+		                  strcmp(sim.log, expected) == 0,
+		                  "dp21: 128b/132b LT FFE=%u matches Linux golden sequence (got: %s)", preset, sim.log);
+	}
+
+	// Multi-round EQ adjustment (round 1 not locked -> writes 4-byte 0x103..0x106 + FFE -> round 2 locks)
+	{
+		Sim128b sim {};
+		sim.wantFfe = 2;
+		sim.eqRoundsBeforeLock = 2;
+		DpTrain::Io io { &sim, Sim128b::read, Sim128b::write, Sim128b::phyOn, Sim128b::phyOff,
+		                 Sim128b::pattern, Sim128b::drive, Sim128b::delayUs, nullptr, Sim128b::ffe };
+		DpTrain::Report rep {};
+		const DpTrain::Result r = DpTrain::bringUp(io, sink, uhbr135, &rep);
+		failures += check(r == DpTrain::Result::Ok && rep.attempts == 1 && rep.ffePreset == 2 &&
+		                  sim.ffeCount == 2 && strstr(sim.log, "W:103:02020202;") != nullptr,
+		                  "dp21: 128b/132b multi-round EQ FFE update");
+	}
+
+	// LT_FAILED triggers 4 attempts with D3 + phyOff between attempts
+	{
+		Sim128b sim {};
+		sim.forceLtFailed = true;
+		DpTrain::Io io { &sim, Sim128b::read, Sim128b::write, Sim128b::phyOn, Sim128b::phyOff,
+		                 Sim128b::pattern, Sim128b::drive, Sim128b::delayUs, nullptr, Sim128b::ffe };
+		DpTrain::Report rep {};
+		const DpTrain::Result r = DpTrain::bringUp(io, sink, uhbr135, &rep);
+		failures += check(r == DpTrain::Result::LtFailed && rep.attempts == 4 &&
+		                  sim.phyOnCount == 4 && sim.phyOffCount == 3 &&
+		                  strstr(sim.log, "W:600:02;PHYOFF;") != nullptr,
+		                  "dp21: 128b/132b LT_FAILED retry + D3/phyOff");
+	}
+
+	// BadLink when sink lacks UHBR20 or 128b/132b coding
+	{
+		Sim128b sim {};
+		DpTrain::Io io { &sim, Sim128b::read, Sim128b::write, Sim128b::phyOn, Sim128b::phyOff,
+		                 Sim128b::pattern, Sim128b::drive, Sim128b::delayUs, nullptr, Sim128b::ffe };
+		const DpTrain::Link uhbr20 { 4, DpTrain::kUhbr20, false };
+		failures += check(DpTrain::bringUp(io, sink, uhbr20) == DpTrain::Result::BadLink,
+		                  "dp21: reject unsupported UHBR20");
+		DpTrain::Sink noUhbr = sink;
+		noUhbr.coding128b132b = false;
+		failures += check(DpTrain::bringUp(io, noUhbr, uhbr135) == DpTrain::Result::BadLink,
+		                  "dp21: reject UHBR when coding128b132b=false");
+	}
+
+	// 3. HPO register step builders and DMUB transmitter commands (match dp21_4k144_ffe0/ffe3 golden traces)
+	{
+		ModeSet::Step steps[DpPhy::kMaxSteps] {};
+		size_t n = DpPhy::hpoPatternSteps(0, DpTrain::Tps1, steps);
+		failures += check(n == 1 && steps[0].seg == 2 && steps[0].dword == 0x36b4 &&
+		                  steps[0].mask == 0x30u && steps[0].value == 0x00u,
+		                  "dp21: hpoPatternSteps inst0 TPS1");
+		n = DpPhy::hpoPatternSteps(1, DpTrain::Tps2, steps);
+		failures += check(n == 1 && steps[0].dword == 0x3788 && steps[0].value == 0x10u,
+		                  "dp21: hpoPatternSteps inst1 TPS2 (stride 0xd4)");
+		n = DpPhy::hpoPatternSteps(0, DpTrain::Video, steps);
+		failures += check(n == 1 && steps[0].dword == 0x36b4 && steps[0].value == 0x20u,
+		                  "dp21: hpoPatternSteps inst0 Video");
+
+		n = DpPhy::hpoOffSteps(0, steps);
+		failures += check(n == 2 && steps[0].dword == 0x36b4 && steps[0].mask == 1u && steps[0].value == 0 &&
+		                  steps[1].dword == 0x369f && steps[1].mask == 1u && steps[1].value == 0,
+		                  "dp21: hpoOffSteps inst0");
+
+		n = DpPhy::hpoSatSteps(0, 0, 0x32, steps);
+		failures += check(n == 6 && steps[0].dword == 0x36bf && steps[0].mask == 0x7f07u && steps[0].value == 0x3200u &&
+		                  steps[3].dword == 0x36c2 && steps[3].value == 0 &&
+		                  steps[4].dword == 0x36b8 && steps[4].mask == 3u && steps[4].value == 1u &&
+		                  steps[5].op == ModeSet::Op::WaitClear && steps[5].dword == 0x36b5 && steps[5].mask == 0x30000u,
+		                  "dp21: hpoSatSteps 50 slots matches Linux");
+
+		// 4K@144 10 bpc: 64 * (1332750 * 30) / 52061400 = 49.15120... -> X=49 (0x31), Y=ceil(frac * 2^25)
+		uint32_t x = 0, y = 0;
+		DpPhy::computeHpoVcRate(64ULL * 1332750ULL * 30ULL, DpTrain::bandwidthKbps(uhbr135), x, y);
+		failures += check(x == 49 && y >= 0x4d6900u && y <= 0x4d6a00u,
+		                  "dp21: computeHpoVcRate 4K@144 10bpc (x=%u y=0x%07x)", x, y);
+		n = DpPhy::hpoVcRateSteps(0, 0, x, y, steps);
+		failures += check(n == 2 && steps[0].op == ModeSet::Op::Write && steps[0].dword == 0x36b9 &&
+		                  (steps[0].value >> 25) == 49u &&
+		                  steps[1].op == ModeSet::Op::WaitClear && steps[1].dword == 0x36b5 && steps[1].mask == 0x1000u,
+		                  "dp21: hpoVcRateSteps matches Linux");
+
+		Dmub::Cmd cmd {};
+		DpPhy::buildHpoEnable(cmd, 0, 1, 0, uhbr135);
+		failures += check((cmd[1] & 0xffu) == 0 && ((cmd[1] >> 8) & 0xffu) == Dmub::TransmitterActionEnable &&
+		                  ((cmd[1] >> 16) & 0xffu) == Dmub::EncoderModeDpMst && ((cmd[1] >> 24) & 0xffu) == 4 &&
+		                  cmd[2] == 135000u && (cmd[3] & 0xffu) == 1 && ((cmd[3] >> 24) & 0xffu) == 0,
+		                  "dp21: buildHpoEnable DMUB payload");
+
+		DpPhy::buildHpoFfe(cmd, 0, 1, uhbr135, 3);
+		failures += check((cmd[1] & 0xffu) == 0 && ((cmd[1] >> 8) & 0xffu) == DpPhy::kActionSetDrive &&
+		                  ((cmd[1] >> 16) & 0xffu) == 3 && ((cmd[1] >> 24) & 0xffu) == 4 &&
+		                  cmd[2] == 135000u && (cmd[3] & 0xffu) == 1 &&
+		                  ((cmd[3] >> 24) & 0xffu) == DpPhy::kHpoInstanceNone,
+		                  "dp21: buildHpoFfe DMUB payload");
+
+		DpPhy::buildHpoDisable(cmd, 0, 1);
+		failures += check((cmd[1] & 0xffu) == 0 && ((cmd[1] >> 8) & 0xffu) == Dmub::TransmitterActionDisable &&
+		                  (cmd[3] & 0xffu) == 1 && ((cmd[3] >> 24) & 0xffu) == DpPhy::kHpoInstanceNone,
+		                  "dp21: buildHpoDisable DMUB payload");
+	}
+
+	printf("dp21: 128b/132b LT and HPO PHY/DMUB checks %s\n", failures ? "FAIL" : "ok");
+	return failures;
+}
+
 int main(int argc, char **argv) {
 	if (argc > 2) {
 		fprintf(stderr, "usage: %s [vbios.rom]\n", argv[0]);
@@ -6733,6 +6970,7 @@ int main(int argc, char **argv) {
 	failures += testLinuxRefFormat();
 	failures += testTrial();
 	failures += testAtomBiosPathRecords();
+	failures += testDp21LinkTrainingAndHpo();
 
 	if (failures) {
 		fprintf(stderr, "\n%d check(s) failed\n", failures);

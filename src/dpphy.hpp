@@ -64,7 +64,21 @@ void buildDrive(Dmub::Cmd cmd, uint8_t link, uint8_t hpd, uint8_t connectorObjId
                 uint8_t swing, uint8_t preEmphasis);
 void buildDisable(Dmub::Cmd cmd, uint8_t link, uint8_t hpd, uint8_t connectorObjId);
 
+// 128b/132b HPO DP link encoder (dcn31_hpo_dp_link_encoder.c / dcn32_hpo_dp_link_encoder.c).
+// `hpoInst` is the HPO DP link encoder instance (0..1; stride 0xd4 dwords in DMU seg 2).
+size_t hpoPatternSteps(uint8_t hpoInst, DpTrain::Pattern p, ModeSet::Step *out);
+size_t hpoOffSteps(uint8_t hpoInst, ModeSet::Step *out);
+size_t hpoSatSteps(uint8_t hpoInst, uint8_t streamInst, uint8_t slots, ModeSet::Step *out);
+size_t hpoVcRateSteps(uint8_t hpoInst, uint8_t streamInst, uint32_t x, uint32_t y, ModeSet::Step *out);
+// Convert average MTP slots (`num / den`) into X (7-bit integer) and Y (25-bit ceiling fraction).
+void computeHpoVcRate(uint64_t num, uint64_t den, uint32_t &x, uint32_t &y);
+
+void buildHpoEnable(Dmub::Cmd cmd, uint8_t link, uint8_t hpd, uint8_t hpoInst, const DpTrain::Link &l);
+void buildHpoFfe(Dmub::Cmd cmd, uint8_t link, uint8_t hpd, const DpTrain::Link &l, uint8_t ffePreset);
+void buildHpoDisable(Dmub::Cmd cmd, uint8_t link, uint8_t hpd);
+
 constexpr uint8_t kActionSetDrive = 11;   // TRANSMITTER_CONTROL_SET_VOLTAGE_AND_PREEMPASIS
+constexpr uint8_t kHpoInstanceNone = 0xf4; // (uint8_t)(0 - ENGINE_ID_HPO_DP_0) in amdgpu transmitter_control_v1_7
 
 } // namespace DpPhy
 
