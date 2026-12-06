@@ -3054,17 +3054,29 @@ void RDNA4Device::buildModeTable() {
 	// High-refresh modes over DSC, past what the link carries uncompressed: offered for every EDID timing the sink's
 	// DSC decoder and DISPCLK ceiling support (dscConfigFor), and switched to by lighting pipe 0 with computed DSC and
 	// timing registers (relightBootPipe).
-	if (modesetRequested && pipe.valid() && pipe.signal == Pipe::Signal::DpSst && bootDpLinkKnown && bootDpSink.hasDsc) {
+	const uint8_t uhbrRate = bootUhbrRate();
+	if (modesetRequested && pipe.valid() && pipe.signal == Pipe::Signal::DpSst && bootDpLinkKnown &&
+	    (bootDpSink.hasDsc || uhbrRate != 0)) {
 		Modes::Mode listed[Modes::MaxModes];
 		const size_t n = Modes::build(edidAll, edidAllLen, Modes::Limits { 0, 0, kDispclkCeilingKHz * 2 }, listed, Modes::MaxModes);
 		for (size_t i = 0; i < n; i++) {
 			const Modes::Mode &m = listed[i];
 			if (m.t.pixelClockKHz <= lim.maxPixelClockKHz)
 				continue;
+			if (uhbrRate && dscModeFits(m.t) && !dscNeedsOdm2(m.t)) {
+				Hpo::Payload pay {};
+				if (Hpo::computePayload(m.t, 30 * 16, DpTrain::Link { 4, uhbrRate, false }, pay)) {
+					Modes::ensure(modeTable, modeCount, Modes::MaxModes, m.t, Modes::SourceBoot);
+					FBLOG("modes: %ux%u@%u.%03u (%u kHz) offered over DP 2.1 UHBR uncompressed 10 bpc (%u slots, DISPCLK %u kHz)",
+					      m.t.hActive, m.t.vActive, m.refreshMilliHz / 1000, m.refreshMilliHz % 1000, m.t.pixelClockKHz,
+					      pay.slots, dispclkForKHz(m.t.pixelClockKHz));
+					continue;
+				}
+			}
 			Dsc::Config cfg {};
 			Dsc::Pps pps {};
 			bool odm2 = false;
-			if (!dscConfigFor(m.t, cfg, pps, &odm2))
+			if (!bootDpSink.hasDsc || !dscConfigFor(m.t, cfg, pps, &odm2))
 				continue;
 			Modes::ensure(modeTable, modeCount, Modes::MaxModes, m.t, Modes::SourceBoot);
 			const uint32_t perPipeKHz = odm2 ? (m.t.pixelClockKHz + 1) / 2 : m.t.pixelClockKHz;
@@ -4509,8 +4521,8 @@ IOReturn RDNA4Device::applyModeRaw(const Modes::Mode &m) {
 		      dispclkForKHz(perPipeKHz), wantOdm2 ? " / DCFCLK 1000 MHz (ODM 2:1)" : "", dispclkHeldKHz);
 		return kIOReturnUnsupported;
 	}
-	if (toDsc || dscLit) {
-		if (toDsc && dscLit && Edid::sameTiming(m.t, liveTiming))
+	if (toDsc || dscLit || uhbrLit) {
+		if (toDsc && (dscLit || uhbrLit) && Edid::sameTiming(m.t, liveTiming))
 			return kIOReturnSuccess;
 		const char *refused = toDsc && !dscModeFits(m.t) ? ": the boot display cannot run it now" :
 		                      bootReleased ? ": the boot pipe is released" : nullptr;
