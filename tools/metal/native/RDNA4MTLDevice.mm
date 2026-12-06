@@ -6026,24 +6026,18 @@ static int64_t earlyBacklog(void)
 						h(self);
 				});
 		};
-		// A buffer that drew into shadows (surfaces the card cannot draw in place) is scheduled only once their pixels are back in the
-		// surfaces: iTerm2 presents its drawable when waitUntilScheduled returns (presentsWithTransaction), and WindowServer composed the
-		// surface as the frame before left it: the end of the text vanished now and then and came back (2026-11-21).
+		// A buffer that drew into shadows (surfaces the card cannot draw in place) or a held surface another process reads
+		// right away (e.g. a screenshot IOSurface when WindowServer/capture IPC waits on waitUntilScheduled, or an unshared
+		// app drawable) is scheduled only once its pixels are back in the surface's host memory, so readers never race the
+		// write-back copy and see blank/partial rows.
 		const BOOL shadowsDrawn = self->_drawnShadows.count > 0 && !shadowsOnCard;
-		if (!shadowsDrawn)
-			scheduledNow();
-		// The rest once its draws are done. A GL app's next command buffer need not wait for that: the ring keeps them in order with its
-		// barriers, and OpenMW's render thread spent half its time in waitUntilScheduled behind each one's wait for the card (2026-11-24).
-		// WindowServer's neither, unless it has a held surface to write back (the copies are made on the work queue): its main thread
-		// waited in waitUntilScheduled behind the command buffer before, 30 % of its time while a window was dragged over two displays,
-		// and the frames of the display beside came late (2026-11-29).
-		// An app's too, when it drew into a held surface WindowServer cannot read in VRAM (its share refused: the kext's table of shared
-		// sources was full of a Chromium app's window surfaces, each kept 5 s): written back now, not at the idle write-back, or WindowServer
-		// composed the surface's old pixels between current frames and the window flickered (2026-12-04).
 		BOOL unsharedDrawn = NO;
 		for (RDNA4Held *h in heldOn() ? @[] : self->_writtenHeld.allObjects)
 			unsharedDrawn = unsharedDrawn || !h.presented;
 		const BOOL heldBack = heldOn() ? heldDrawnElsewhere() : unsharedDrawn;
+		const BOOL delayScheduled = shadowsDrawn || heldBack;
+		if (!delayScheduled)
+			scheduledNow();
 		const BOOL canOverlap = !shadowsDrawn && !self->_drawables.count && !heldBack;
 		void (^finish)(NSError *) = ^(NSError *drained) {
 			self->_error = why ?: drained;
@@ -6052,11 +6046,12 @@ static int64_t earlyBacklog(void)
 			for (NSArray *done in shadowsDrawn ? @[] : onCard)
 				[(RDNA4MTLTexture *)done[0] wroteBackOnCard:[done[1] unsignedIntValue]];
 			[self->_drawnShadows removeAllObjects];
-			// held surfaces the kext does not present (a screenshot's, read by screencaptureui as soon as this completes): their pixels into
-			// their memory now, not at the idle write-back (screenshots came out all transparent, 2026-11-22)
+			// held surfaces the kext does not present (a screenshot's, read by screencaptureui/capture IPC as soon as this
+			// schedules/completes): their pixels into their memory now, not at the idle write-back (screenshots came out
+			// all transparent, 2026-11-22; partial blank top band when capture raced scheduledNow, 2026-12-07)
 			if (!self->_error && heldBack)
 				self->_error = heldWriteBackAll(device, NO);
-			if (shadowsDrawn)
+			if (delayScheduled)
 				scheduledNow();
 			const uint64_t done = nowUs();
 			self->_doneUs = done;
