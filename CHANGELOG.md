@@ -15,6 +15,9 @@ otherwise). The newest version is on top. How versions and branches work is in `
   EDID and DPCD 0x060–0x06F capabilities, and adds ODM 2:1 combine (`HUBP0+HUBP1`, `DSC0+DSC1`, 1000 MHz `DCFCLK`, dual-HUBP
   flip and hardware cursor, 1 ms VBL wrap floor) for modes exceeding the single-pipe `DISPCLK` ceiling. Verified on an RX 9070 XT
   under macOS Tahoe 26.6.2 (TCL 32X3B 4K@120/144/240 Hz and 1080p@480 Hz HDR10 + variable refresh).
+- Metal now supplies the compiler used to retrieve stitchable functions’ return types and arguments.
+  On an RX 9070 XT running Tahoe 26.7.3, Preview could open, zoom and reopen a PNG that previously crashed
+  in Core Image’s `clamp_alpha` filter. A PNG with transparency also opened and zoomed successfully.
 
 ## 0.5.0 (2026-12-03)
 
