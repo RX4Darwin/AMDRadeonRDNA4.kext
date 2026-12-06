@@ -139,4 +139,101 @@ void buildDisable(Dmub::Cmd cmd, uint8_t link, uint8_t hpd, uint8_t connectorObj
 	Dmub::buildTransmitterControl(cmd, tx);
 }
 
+// --- 128b/132b HPO DP link encoder (dcn_4_1_0_offset.h, base_idx 2, stride 0xd4) ---
+
+namespace {
+
+constexpr uint32_t kHpoStride          = 0xd4;
+constexpr uint32_t kHpoLinkClkCtrl     = 0x369f;   // DP_LINK_ENC_CLOCK_CONTROL: [0] DP_LINK_ENC_CLOCK_EN
+constexpr uint32_t kHpoSym32Control    = 0x36b4;   // DP_DPHY_SYM32_CONTROL: [0] DPHY_ENABLE, [5:4] MODE
+constexpr uint32_t kHpoSym32Status     = 0x36b5;   // DP_DPHY_SYM32_STATUS: [12] RATE_UPDATE_PENDING, [17:16] SAT_UPDATE_PENDING
+constexpr uint32_t kHpoSym32SatUpdate  = 0x36b8;   // DP_DPHY_SYM32_SAT_UPDATE: [1:0] SAT_UPDATE
+constexpr uint32_t kHpoSym32VcRate0    = 0x36b9;   // DP_DPHY_SYM32_VC_RATE_CNTL0..3: [31:25] X, [24:0] Y
+constexpr uint32_t kHpoSym32SatVc0     = 0x36bf;   // DP_DPHY_SYM32_SAT_VC0..3: [2:0] SOURCE, [14:8] SLOT_COUNT
+
+} // namespace
+
+size_t hpoPatternSteps(uint8_t hpoInst, DpTrain::Pattern p, ModeSet::Step *out) {
+	const uint32_t reg = kHpoSym32Control + static_cast<uint32_t>(hpoInst) * kHpoStride;
+	const uint32_t mode = p == DpTrain::Tps1 ? 0x00u : p == DpTrain::Tps2 ? 0x10u : 0x20u;
+	out[0] = ModeSet::Step { ModeSet::Op::Update, 2, false, reg, 0x00000030u, mode, 0, "hpo sym32 mode" };
+	return 1;
+}
+
+size_t hpoOffSteps(uint8_t hpoInst, ModeSet::Step *out) {
+	const uint32_t base = static_cast<uint32_t>(hpoInst) * kHpoStride;
+	out[0] = ModeSet::Step { ModeSet::Op::Update, 2, false, kHpoSym32Control + base, 0x00000001u, 0, 0, "hpo dphy disable" };
+	out[1] = ModeSet::Step { ModeSet::Op::Update, 2, false, kHpoLinkClkCtrl + base, 0x00000001u, 0, 0, "hpo link clock off" };
+	return 2;
+}
+
+size_t hpoSatSteps(uint8_t hpoInst, uint8_t streamInst, uint8_t slots, ModeSet::Step *out) {
+	const uint32_t base = static_cast<uint32_t>(hpoInst) * kHpoStride;
+	const uint32_t vc0 = (static_cast<uint32_t>(slots & 0x7fu) << 8) | (streamInst & 0x7u);
+	size_t n = 0;
+	out[n++] = ModeSet::Step { ModeSet::Op::Update, 2, false, kHpoSym32SatVc0 + base, 0x00007f07u, vc0, 0, "hpo sat vc0" };
+	for (uint32_t i = 1; i < 4; i++)
+		out[n++] = ModeSet::Step { ModeSet::Op::Update, 2, false, kHpoSym32SatVc0 + i + base, 0x00007f07u, 0, 0, "hpo sat vc clear" };
+	out[n++] = ModeSet::Step { ModeSet::Op::Update, 2, false, kHpoSym32SatUpdate + base, 0x00000003u, 0x00000001u, 0, "hpo sat update" };
+	out[n++] = ModeSet::Step { ModeSet::Op::WaitClear, 2, false, kHpoSym32Status + base, 0x00030000u, 0, 20000, "hpo sat update done" };
+	return n;
+}
+
+size_t hpoVcRateSteps(uint8_t hpoInst, uint8_t streamInst, uint32_t x, uint32_t y, ModeSet::Step *out) {
+	const uint32_t base = static_cast<uint32_t>(hpoInst) * kHpoStride;
+	const uint32_t val = ((x & 0x7fu) << 25) | (y & 0x01ffffffu);
+	out[0] = ModeSet::Step { ModeSet::Op::Write, 2, false, kHpoSym32VcRate0 + (streamInst & 3u) + base, 0, val, 0, "hpo vc rate" };
+	out[1] = ModeSet::Step { ModeSet::Op::WaitClear, 2, false, kHpoSym32Status + base, 0x00001000u, 0, 10, "hpo vc rate done" };
+	return 2;
+}
+
+void computeHpoVcRate(uint64_t num, uint64_t den, uint32_t &x, uint32_t &y) {
+	if (!den) {
+		x = y = 0;
+		return;
+	}
+	x = static_cast<uint32_t>(num / den);
+	const uint64_t rem = num % den;
+	uint64_t frac = rem ? (((rem << 25) + den - 1u) / den) : 0;
+	if (frac >= (1ULL << 25)) {
+		x++;
+		frac = 0;
+	}
+	y = static_cast<uint32_t>(frac);
+}
+
+void buildHpoEnable(Dmub::Cmd cmd, uint8_t link, uint8_t hpd, uint8_t hpoInst, const DpTrain::Link &l) {
+	Dmub::TransmitterControl tx {};
+	tx.phyId = link;
+	tx.action = Dmub::TransmitterActionEnable;
+	tx.digMode = Dmub::EncoderModeDpMst;
+	tx.laneNum = l.lanes;
+	tx.symclk10kHz = DpTrain::linkRateMbps(l.rate) * 10u;
+	tx.hpdSel = hpd;
+	tx.hpoInstance = hpoInst;
+	Dmub::buildTransmitterControl(cmd, tx);
+}
+
+void buildHpoFfe(Dmub::Cmd cmd, uint8_t link, uint8_t hpd, const DpTrain::Link &l, uint8_t ffePreset) {
+	Dmub::TransmitterControl tx {};
+	tx.phyId = link;
+	tx.action = kActionSetDrive;
+	tx.digMode = ffePreset & 0x0fu;
+	tx.laneNum = l.lanes;
+	tx.symclk10kHz = DpTrain::linkRateMbps(l.rate) * 10u;
+	tx.hpdSel = hpd;
+	tx.hpoInstance = kHpoInstanceNone;
+	Dmub::buildTransmitterControl(cmd, tx);
+}
+
+void buildHpoDisable(Dmub::Cmd cmd, uint8_t link, uint8_t hpd) {
+	Dmub::TransmitterControl tx {};
+	tx.phyId = link;
+	tx.action = Dmub::TransmitterActionDisable;
+	tx.digMode = Dmub::EncoderModeDp;
+	tx.hpdSel = hpd;
+	tx.hpoInstance = kHpoInstanceNone;
+	Dmub::buildTransmitterControl(cmd, tx);
+}
+
 } // namespace DpPhy

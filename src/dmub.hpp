@@ -108,9 +108,10 @@ inline void clear(Cmd cmd) {
 }
 
 // Values used by the VBIOS-family payloads (atomfirmware.h).
-constexpr uint8_t EncoderModeDp   = 0;
-constexpr uint8_t EncoderModeDvi  = 2;
-constexpr uint8_t EncoderModeHdmi = 3;
+constexpr uint8_t EncoderModeDp    = 0;
+constexpr uint8_t EncoderModeDvi   = 2;
+constexpr uint8_t EncoderModeHdmi  = 3;
+constexpr uint8_t EncoderModeDpMst = 5;   // ATOM_ENCODER_MODE_DP_MST (also used by 128b/132b HPO)
 constexpr uint8_t TransmitterActionDisable = 0;
 constexpr uint8_t TransmitterActionEnable  = 1;
 constexpr uint8_t EncoderActionStreamSetup = 0x0f;
