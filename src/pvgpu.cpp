@@ -1183,7 +1183,11 @@ struct PresentSource { uint32_t sid; const void *client; uint64_t clientHandle, 
 // (app: an app's own drawable in its VRAM (pvShareSource), which WindowServer reads from there (pvMapSource) while the surface's seed is `seed`)
 // (32 were too few for three 3840x2160 displays: WindowServer's frames past them were refused, written back from VRAM and copied from
 // host memory, 2.4 to 3.9 ms a frame and not 0.6: which surfaces got a place differed from boot to boot, 2026-11-29)
-constexpr uint32_t kPresentSources = 256;
+// (256 were too few too once apps shared their drawables (pvShareSource, the native device's appHeld): a Chromium app's window surfaces,
+// each kept 5 s, filled them, and a game's drawables were refused beside it: each frame written back from VRAM and composed from host
+// memory, presented late, the game waiting for drawables about 50 ms every few frames, 2026-12-04)
+constexpr uint32_t kPresentSources = 2048;
+constexpr uint32_t kScanoutSidsMax = 256;   // (debug.rdna4_pvscanoutsids: those displays show, a few; its buffer on the kernel stack)
 PresentSource gSources[kPresentSources];
 IOLock *gSourceLock { IOLockAlloc() };
 void hostTick(OSObject *owner, IOTimerEventSource *) {
@@ -1256,11 +1260,11 @@ SYSCTL_PROC(_debug, OID_AUTO, rdna4_pvframe, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFL
 static int scanoutSidsSysctl SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
-	uint32_t sids[kPresentSources], n = 0;
+	uint32_t sids[kScanoutSidsMax], n = 0;
 
 	IOLockLock(gSourceLock);
 	for (const PresentSource &p : gSources)
-		if (p.sid && p.handle && !p.dead)
+		if (p.sid && p.handle && !p.dead && n < kScanoutSidsMax)
 			sids[n++] = p.sid;
 	IOLockUnlock(gSourceLock);
 
