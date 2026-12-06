@@ -19,6 +19,7 @@ static struct dc_bios g_bios;
 static struct resource_pool g_pool;
 
 static bool g_link_detail;     /* the "dplink" scenario */
+static bool g_dp21;            /* the "dp21" scenario (128b/132b UHBR over HPO) */
 
 /* ---- the BIOS command callbacks: on DCN 4.01 these become DMUB commands; record what was asked ---- */
 static enum bp_result bios_encoder_control(struct dc_bios *bp, struct bp_encoder_control *c)
@@ -32,9 +33,20 @@ static enum bp_result bios_encoder_control(struct dc_bios *bp, struct bp_encoder
 static enum bp_result bios_transmitter_control(struct dc_bios *bp, struct bp_transmitter_control *c)
 {
 	if (rec_log_reads)
-		fprintf(stderr, "DMUB  transmitter_control action=%d engine=%d transmitter=%d lanes=%d pixclk=%u pll=%d signal=%d hpd=%d depth=%d coherent=%d\n",
+		fprintf(stderr, "DMUB  transmitter_control action=%d engine=%d transmitter=%d lanes=%d pixclk=%u pll=%d signal=%d hpd=%d depth=%d coherent=%d hpo=%d drive=0x%02x\n",
 		c->action, c->engine_id, c->transmitter, c->lanes_number, c->pixel_clock, c->pll_id, c->signal, c->hpd_sel,
-		c->color_depth, c->coherent);
+		c->color_depth, c->coherent,
+		c->hpo_engine_id >= ENGINE_ID_HPO_DP_0 ? (int)c->hpo_engine_id - ENGINE_ID_HPO_DP_0 : -1,
+		c->lane_settings);
+	if (g_dp21) {
+		char what[144];
+		const int hpo = c->hpo_engine_id >= ENGINE_ID_HPO_DP_0 ? (int)c->hpo_engine_id - ENGINE_ID_HPO_DP_0 : -1;
+		snprintf(what, sizeof(what),
+			 "dmub:transmitter_control:action=%d:phy=%d:hpo=%d:sig=%d:lanes=%d:symclk10k=%u:drive=0x%02x",
+			 c->action, c->transmitter, hpo, c->signal, c->lanes_number, c->pixel_clock / 10, c->lane_settings);
+		rec_mark(what, c->action);
+		return BP_RESULT_OK;
+	}
 	if (g_link_detail) {    /* a DisplayPort link is brought up in several of these: say which */
 		char what[112];
 		snprintf(what, sizeof(what), "dmub:transmitter_control:action=%d:lanes=%d:symclk=%u:lane=%d:drive=0x%02x",
@@ -71,9 +83,10 @@ struct cfg {
 	int hpd;       /* 0-based HPD source */
 	bool dp;       /* the "dp" scenario: retime a DisplayPort stream that is already lit (sequence_dp) */
 	bool train;    /* the "dplink" scenario: light a DisplayPort stream on a dark pipe, training its link */
+	bool dp21;     /* the "dp21" scenario: light a 128b/132b UHBR13.5 DisplayPort stream over HPO */
 	bool dual;     /* the "dpdual" scenario: an HDMI stream on a DisplayPort connector, through a passive DP++ adapter */
 	bool y420;     /* "y420": the HDMI stream in YCbCr 4:2:0, half the TMDS clock (amdgpu's force_yuv420_output) */
-	bool dsc;      /* "dsc" (after dplink, sink kind d): the stream compressed, as dc_dsc_compute_config chooses */
+	bool dsc;      /* "dsc" (after dplink/dp21): the stream compressed, as dc_dsc_compute_config chooses */
 	bool drr;      /* the "drr" scenario: variable refresh on a lit DisplayPort stream (sequence_drr) */
 	bool audio;    /* the "audio" scenario: audio on a lit DisplayPort stream (sequence_audio) */
 	struct dc_dsc_config dsc_cfg;
@@ -124,6 +137,11 @@ static void dml_stream(struct dml2_display_cfg *d, int i, const struct dc_crtc_t
 	s->output.output_format = t->pixel_encoding == PIXEL_ENCODING_YCBCR420 ? dml2_420 : dml2_444;
 	if (!dsc)
 		s->output.output_dp_link_rate = dml2_dp_rate_na;
+	if (g_dp21 && (getenv("PIPEGEN_ODM2") || i == 1)) {
+		s->output.output_encoder = dml2_dp2p0;
+		if (!dsc)
+			s->output.output_dp_link_rate = dml2_dp_rate_uhbr13p5;
+	}
 	s->output.output_disabled = true;
 	s->overrides.odm_mode = getenv("PIPEGEN_ODM2") ? dml2_odm_mode_combine_2to1 : dml2_odm_mode_auto;
 	s->overrides.disable_dynamic_odm = !getenv("PIPEGEN_ODM2");
@@ -230,6 +248,7 @@ static void run_dml(struct cfg *c)
 #include "dcn31/dcn31_vpg.h"
 #include "dcn401/dcn401_mpc.h"
 #include "dcn10/dcn10_stream_encoder.h"
+#include "dcn31/dcn31_hpo_dp_stream_encoder.h"
 
 /* ---- "dplink": the monitor at the other end of the AUX channel ----
  *
@@ -242,17 +261,19 @@ static void run_dml(struct cfg *c)
  *   c  DPCD 1.2 with TPS2 only
  * Every transfer is recorded: "aux:w:<address>:<bytes>" and "aux:r:<address>:<bytes>". */
 static uint8_t g_dpcd[0x800];
+static uint8_t g_dpcd_2215, g_dpcd_2216;
 static int g_sink_swing, g_sink_pre;
 
 static void sink_reset(const struct cfg *c)
 {
 	memset(g_dpcd, 0, sizeof(g_dpcd));
+	g_dpcd_2215 = g_dpcd_2216 = 0;
 	g_dpcd[0x000] = c->sink_kind == 'a' ? 0x14 : 0x12;        /* DPCD_REV */
 	g_dpcd[0x001] = 0x1e;                                     /* MAX_LINK_RATE HBR3 */
 	g_dpcd[0x002] = c->sink_kind == 'c' ? 0x84 : 0xc4;        /* enhanced framing, TPS3, four lanes */
 	g_dpcd[0x003] = c->sink_kind == 'a' ? 0x81 : 0x01;        /* TPS4, 0.5 % down-spread */
 	g_dpcd[0x00e] = c->sink_kind == 'b' ? 0x01 : 0x00;        /* TRAINING_AUX_RD_INTERVAL */
-	if (c->sink_kind == 'd') {     /* kind a with a DSC 1.2 decoder and FEC (dscgen.c's first sink) */
+	if (c->sink_kind == 'd' || c->sink_kind == 'e') {     /* DSC 1.2 decoder and FEC (e: + 128b/132b UHBR) */
 		static const uint8_t dsc[16] = { 0x01, 0x21, 0x00, 0x05, 0x2b, 0x00, 0x01, 0x00,
 						 0x00, 0x07, 0x06, 0x11, 0x08, 0x00, 0x00, 0x00 };
 		const char *caps = getenv("PIPEGEN_DSC_CAPS");   /* a real sink's DPCD 0x060-0x06F, 32 hex digits */
@@ -263,6 +284,11 @@ static void sink_reset(const struct cfg *c)
 			;
 		g_dpcd[0x090] = 0x01;                                 /* FEC_CAPABLE */
 	}
+	if (c->sink_kind == 'e') {
+		g_dpcd[0x006] = 0x03;                                 /* DP_8b_10b_SUPPORTED | DP_128b_132b_SUPPORTED */
+		g_dpcd_2215 = 0x07;                                   /* UHBR10 | UHBR20 | UHBR13_5 */
+		g_dpcd_2216 = 0x00;                                   /* 128b/132b_TRAINING_AUX_RD_INTERVAL (2000 us) */
+	}
 	g_sink_swing = c->sink_swing; g_sink_pre = c->sink_pre;
 }
 
@@ -270,6 +296,24 @@ static void sink_settle(void)
 {
 	int pattern = g_dpcd[0x102] & 0x0f, lanes = g_dpcd[0x101] & 0x1f, aligned = lanes > 0;
 
+	if (g_dpcd[0x108] & 0x02) {     /* 128b/132b channel coding */
+		g_dpcd[0x205] &= ~0x08; /* clear DP_INTRA_HOP_AUX_REPLY_INDICATION */
+		if (!pattern)
+			return;
+		memset(&g_dpcd[0x202], 0, 6);
+		for (int l = 0; l < lanes; l++) {
+			int ffe = g_dpcd[0x103 + l] & 0x0f;
+			int eq = pattern >= 2 && ffe >= g_sink_swing;
+			int sym = pattern >= 3 && eq;
+
+			g_dpcd[0x202 + l / 2] |= ((eq ? 0x03 : 0x00) | (sym ? 0x04 : 0x00)) << (4 * (l & 1));
+			g_dpcd[0x206 + l / 2] |= (g_sink_swing & 0x0f) << (4 * (l & 1));
+			aligned = aligned && eq;
+		}
+		if (aligned)
+			g_dpcd[0x204] = pattern >= 3 ? (0x01 | 0x04 | 0x08) : 0x04;
+		return;
+	}
 	if (!pattern)           /* out of training: the lanes stay as they were trained */
 		return;
 	memset(&g_dpcd[0x202], 0, 6);
@@ -299,6 +343,8 @@ static void aux_mark(char dir, uint32_t address, const uint8_t *data, uint32_t s
 bool dm_helpers_dp_read_dpcd(struct dc_context *ctx, const struct dc_link *link, uint32_t address, uint8_t *data,
 			     uint32_t size)
 {
+	if (address == 0x2215 && size == 1) { *data = g_dpcd_2215; aux_mark('r', address, data, size); return true; }
+	if (address == 0x2216 && size == 1) { *data = g_dpcd_2216; aux_mark('r', address, data, size); return true; }
 	if (address + size > sizeof(g_dpcd)) { memset(data, 0, size); aux_mark('r', address, data, size); return true; }
 	sink_settle();
 	memcpy(data, &g_dpcd[address], size);
@@ -310,10 +356,14 @@ bool dm_helpers_dp_write_dpcd(struct dc_context *ctx, const struct dc_link *link
 			      const uint8_t *data, uint32_t size)
 {
 	aux_mark('w', address, data, size);
-	if (address + size <= sizeof(g_dpcd))
+	if (address == 0x2215 && size == 1) g_dpcd_2215 = data[0];
+	else if (address == 0x2216 && size == 1) g_dpcd_2216 = data[0];
+	else if (address + size <= sizeof(g_dpcd))
 		memcpy(&g_dpcd[address], data, size);
 	if (address <= 0x101 && address + size > 0x100)     /* a new rate or lane count: the lock is gone */
 		memset(&g_dpcd[0x202], 0, 6);
+	if (address == 0x2c0 || address == 0x1c2)
+		g_dpcd[0x2c0] |= 0x03;                      /* VC_PAYLOAD_TABLE_UPDATED | ACT_HANDLED */
 	return true;
 }
 
@@ -328,6 +378,11 @@ void write_scdc_data(struct ddc_service *ddc, uint32_t pix_clk, bool lte_340_scr
 	rec_mark("scdc:write_tmds_config", pix_clk > 340000 ? 3 : lte_340_scramble ? 1 : 0);
 }
 void read_scdc_data(struct ddc_service *ddc) { rec_mark("scdc:read_status", 0); }
+enum dc_link_encoding_format dc_link_get_highest_encoding_format(const struct dc_link *link)
+{
+	return link->verified_link_cap.link_rate >= LINK_RATE_UHBR10 ? DC_LINK_ENCODING_DP_128b_132b
+								     : DC_LINK_ENCODING_DP_8b_10b;
+}
 static bool no_128b_132b(struct pipe_ctx *p) { return false; }
 static enum dp_link_encoding enc_8b_10b(const struct dc_link_settings *s) { return DP_8b_10b_ENCODING; }
 static void no_trace(struct dc_link *l, uint8_t s) { }
@@ -381,7 +436,7 @@ static void make_state(const struct cfg *c)
 	 * link with a DP-HDMI dongle. */
 	link->dc = dc; link->ctx = &g_ctx; link->connector_signal = c->dual ? SIGNAL_TYPE_DISPLAY_PORT : signal;
 	if (c->train) {         /* a link to train: the sink of sink_reset(), as detection would have read it */
-		struct dc_link_settings want = { LANE_COUNT_FOUR, LINK_RATE_HIGH2, LINK_SPREAD_DISABLED };
+		struct dc_link_settings want = { LANE_COUNT_FOUR, c->dp21 ? LINK_RATE_UHBR13_5 : LINK_RATE_HIGH2, LINK_SPREAD_DISABLED };
 		const char *other = getenv("PIPEGEN_DP_LINK");          /* "lanes rate", rate as LINK_BW_SET has it */
 		int lanes, rate;
 
@@ -390,14 +445,22 @@ static void make_state(const struct cfg *c)
 		}
 
 		sink_reset(c);
-		if (c->dsc && !other)   /* the link the DSC config was chosen against (dsc_choose) */
+		if (c->dsc && !other && !c->dp21)   /* the link the DSC config was chosen against (dsc_choose) */
 			want.link_rate = LINK_RATE_HIGH3;
 		dc->link_srv = link_create_link_service();
 		link->dpcd_caps.dpcd_rev.raw = g_dpcd[0x000];
 		link->dpcd_caps.max_ln_count.raw = g_dpcd[0x002];
 		link->dpcd_caps.max_down_spread.raw = g_dpcd[0x003];
-		link->reported_link_cap = link->verified_link_cap = (struct dc_link_settings){
-			LANE_COUNT_FOUR, LINK_RATE_HIGH3, LINK_SPREAD_05_DOWNSPREAD_30KHZ };
+		if (c->dp21) {
+			link->dpcd_caps.channel_coding_cap.raw = g_dpcd[0x006];
+			link->dpcd_caps.dp_128b_132b_supported_link_rates.raw = g_dpcd_2215;
+			link->dpcd_caps.fec_cap.raw = g_dpcd[0x090];
+			link->reported_link_cap = link->verified_link_cap = (struct dc_link_settings){
+				LANE_COUNT_FOUR, LINK_RATE_UHBR13_5, LINK_SPREAD_05_DOWNSPREAD_30KHZ };
+		} else {
+			link->reported_link_cap = link->verified_link_cap = (struct dc_link_settings){
+				LANE_COUNT_FOUR, LINK_RATE_HIGH3, LINK_SPREAD_05_DOWNSPREAD_30KHZ };
+		}
 		pipe->link_config.dp_link_settings = want;
 	} else if (c->dp) {     /* a trained link: four lanes at HBR3, as the firmware brings a 4K sink up */
 		link->cur_link_settings.lane_count = LANE_COUNT_FOUR;
@@ -457,6 +520,10 @@ static void make_state(const struct cfg *c)
 	pipe->stream_res.tg = g_pool.timing_generators[c->pipe];
 	pipe->stream_res.opp = g_pool.opps[c->pipe];
 	pipe->stream_res.stream_enc = dcn401_stream_encoder_create(ENGINE_ID_DIGA + c->dig, &g_ctx);
+	if (c->dp21) {
+		pipe->stream_res.hpo_dp_stream_enc = g_pool.hpo_dp_stream_enc[0];
+		pipe->link_res.hpo_dp_link_enc = g_pool.hpo_dp_link_enc[0];
+	}
 	pipe->plane_res.hubp = g_pool.hubps[c->pipe];
 	pipe->plane_res.dpp = g_pool.dpps[c->pipe];
 	pipe->plane_res.mpcc_inst = c->pipe;
@@ -540,7 +607,8 @@ static void sequence(const struct cfg *c)
 		 * has taken effect; the plan waits for that state where Linux polls for it. */
 		struct dcn20_opp *opp = TO_DCN20_OPP(pipe->stream_res.opp);
 		struct dcn10_stream_encoder *se = DCN10STRENC_FROM_STRENC(pipe->stream_res.stream_enc);
-		struct dcn31_vpg *vpg = DCN31_VPG_FROM_VPG(pipe->stream_res.stream_enc->vpg);
+		struct dcn31_vpg *vpg = DCN31_VPG_FROM_VPG(c->dp21 ? pipe->stream_res.hpo_dp_stream_enc->vpg
+								   : pipe->stream_res.stream_enc->vpg);
 		struct dcn401_mpc *mpc = TO_DCN401_MPC(g_pool.mpc);
 
 		/* dcn20_wait_for_blank_complete: up to 1000 x 100 us for the pattern generator to latch */
@@ -549,7 +617,12 @@ static void sequence(const struct cfg *c)
 		 * step before enabled it */
 		rec_poke_field(se->regs->DIG_FE_CLK_CNTL, DIG0_DIG_FE_CLK_CNTL__DIG_FE_SYMCLK_FE_G_CLOCK_ON_MASK,
 			       DIG0_DIG_FE_CLK_CNTL__DIG_FE_SYMCLK_FE_G_CLOCK_ON_MASK);
-		if (c->train) {
+		if (c->dp21) {
+			struct dcn31_hpo_dp_stream_encoder *hse =
+				DCN3_1_HPO_DP_STREAM_ENC_FROM_HPO_STREAM_ENC(pipe->stream_res.hpo_dp_stream_enc);
+
+			rec_poke(hse->regs->DP_SYM32_ENC_SDP_AUDIO_CONTROL0, 0);
+		} else if (c->train) {
 			/* the encoder was never used: it sends no secondary packets, so the info-packet update
 			 * leaves the secondary stream off (as in the "dp" scenario) */
 			rec_poke(se->regs->DP_SEC_CNTL, 0);
@@ -959,6 +1032,17 @@ static void setup(void)
 			g_pool.dscs[i] = dcn401_dsc_create(ctx, i);
 		nev = keep;
 	}
+	if (g_dp21) {
+		const int keep = nev;
+		g_dc.caps.dp_hpo = true;
+		for (int i = 0; i < 4; i++) {
+			g_pool.hpo_dp_stream_enc[i] = dcn401_hpo_dp_stream_encoder_create(ENGINE_ID_HPO_DP_0 + i, ctx);
+			g_pool.hpo_dp_link_enc[i] = dcn401_hpo_dp_link_encoder_create(i, ctx);
+		}
+		g_pool.hpo_dp_stream_enc_count = 4;
+		g_pool.hpo_dp_link_enc_count = 4;
+		nev = keep;
+	}
 	for (int i = 0; i < 4; i++)        /* dcn401_init_hw */
 		g_pool.opps[i]->mpc_tree_params.opp_id = g_pool.opps[i]->inst;
 	g_pool.mpc = dcn401_mpc_create(ctx, 4, 4);
@@ -974,7 +1058,7 @@ static void setup(void)
 
 /* ---- "dsc": the configuration amdgpu chooses for the stream, as apply_dsc_policy_for_stream asks
  * dc_dsc_compute_config for it: the sink's DPCD 0x060 caps (no branch device), the default options, the link (HBR3 x4
- * or PIPEGEN_DP_LINK) with FEC
+ * or PIPEGEN_DP_LINK, or UHBR13.5 x4 for dp21) with FEC
  * (dp_link_bandwidth_kbps), DCN 4.01's encoder with the bounding box's top DISPCLK (2 GHz) and DSCCLK a third of it
  * (dcn401_get_max_clock_khz), ODM combine up to 4 (dcn401_resource_construct). */
 static unsigned dsc_max_clock(struct clk_mgr *m, enum clk_type t) { return t == CLK_TYPE_DSCCLK ? 2000000 / 3 : 2000000; }
@@ -985,14 +1069,22 @@ static void dsc_choose(struct cfg *c)
 	static struct clk_mgr_funcs funcs = { .get_max_clock_khz = dsc_max_clock };
 	struct dsc_dec_dpcd_caps caps = { 0 };
 	struct dc_dsc_config_options opt;
-	const char *other = getenv("PIPEGEN_DP_LINK");          /* as make_state: "lanes rate", else HBR3 x4 */
-	unsigned lanes = 4, rate = LINK_RATE_HIGH3;
+	const char *other = getenv("PIPEGEN_DP_LINK");          /* as make_state: "lanes rate", else HBR3 / UHBR13.5 x4 */
+	unsigned lanes = 4, rate = c->dp21 ? LINK_RATE_UHBR13_5 : LINK_RATE_HIGH3;
 
 	if (other && sscanf(other, "%u %u", &lanes, &rate) != 2) { fprintf(stderr, "bad PIPEGEN_DP_LINK\n"); exit(2); }
 	g_dsc_lanes = lanes;
-	g_dsc_rate = rate == LINK_RATE_HIGH3 ? dml2_dp_rate_hbr3 : rate == LINK_RATE_HIGH2 ? dml2_dp_rate_hbr2 : dml2_dp_rate_hbr;
-	const uint32_t kbps = rate * LINK_RATE_REF_FREQ_IN_KHZ * BITS_PER_DP_BYTE * lanes / 10000 *
-			      (DATA_EFFICIENCY_8b_10b_x10000 / 100 * DATA_EFFICIENCY_8b_10b_FEC_EFFICIENCY_x100);
+	g_dsc_rate = rate == LINK_RATE_UHBR20 ? dml2_dp_rate_uhbr20 :
+		     rate == LINK_RATE_UHBR13_5 ? dml2_dp_rate_uhbr13p5 :
+		     rate == LINK_RATE_UHBR10 ? dml2_dp_rate_uhbr10 :
+		     rate == LINK_RATE_HIGH3 ? dml2_dp_rate_hbr3 :
+		     rate == LINK_RATE_HIGH2 ? dml2_dp_rate_hbr2 : dml2_dp_rate_hbr;
+	const enum dc_link_encoding_format enc =
+		rate >= LINK_RATE_UHBR10 ? DC_LINK_ENCODING_DP_128b_132b : DC_LINK_ENCODING_DP_8b_10b;
+	const uint32_t kbps = enc == DC_LINK_ENCODING_DP_128b_132b
+		? (uint32_t)((uint64_t)rate * 10000ULL * lanes / 10000 * DATA_EFFICIENCY_128b_132b_x10000)
+		: rate * LINK_RATE_REF_FREQ_IN_KHZ * BITS_PER_DP_BYTE * lanes / 10000 *
+		  (DATA_EFFICIENCY_8b_10b_x10000 / 100 * DATA_EFFICIENCY_8b_10b_FEC_EFFICIENCY_x100);
 
 	setup();
 	sink_reset(c);
@@ -1001,8 +1093,8 @@ static void dsc_choose(struct cfg *c)
 	dc_dsc_get_default_config_option(&g_dc, &opt);
 	opt.force_dsc_when_not_needed = getenv("PIPEGEN_DSC_FORCE") != NULL;   /* a test: DSC on a stream that fits without */
 	if (!dc_dsc_parse_dsc_dpcd(&g_dc, &g_dpcd[0x060], no_branch, &caps) ||
-	    (!opt.force_dsc_when_not_needed && dc_bandwidth_in_kbps_from_timing(&c->t, DC_LINK_ENCODING_DP_8b_10b) <= kbps) ||
-	    !dc_dsc_compute_config(g_pool.dscs[c->pipe], &caps, &opt, kbps, &c->t, DC_LINK_ENCODING_DP_8b_10b, &c->dsc_cfg)) {
+	    (!opt.force_dsc_when_not_needed && dc_bandwidth_in_kbps_from_timing(&c->t, enc) <= kbps) ||
+	    !dc_dsc_compute_config(g_pool.dscs[c->pipe], &caps, &opt, kbps, &c->t, enc, &c->dsc_cfg)) {
 		fprintf(stderr, "DSC: not used on this link (the stream fits uncompressed, or no configuration fits)\n");
 		exit(1);
 	}
@@ -1038,6 +1130,11 @@ int main(int argc, char **argv)
 		c.sink_kind = argv[2][0]; c.sink_swing = atoi(argv[3]); c.sink_pre = atoi(argv[4]);
 		argv += 4; argc -= 4;
 		if (argc > 1 && !strcmp(argv[1], "dsc")) { c.dsc = g_dsc = true; argv++; argc--; }
+	} else if (argc > 2 && !strcmp(argv[1], "dp21")) {
+		c.dp = c.train = g_link_detail = c.dp21 = g_dp21 = true;
+		c.sink_kind = 'e'; c.sink_swing = atoi(argv[2]);
+		argv += 2; argc -= 2;
+		if (argc > 1 && !strcmp(argv[1], "dsc")) { c.dsc = g_dsc = true; argv++; argc--; }
 	}
 	if (argc > 3 && !strcmp(argv[1], "on")) {
 		c.surf_w = (unsigned)strtoul(argv[2], NULL, 0); c.surf_h = (unsigned)strtoul(argv[3], NULL, 0);
@@ -1045,7 +1142,7 @@ int main(int argc, char **argv)
 	}
 	verbose = argc > 17;
 	if (argc < 17) {
-		fprintf(stderr, "usage: pipegen [dp | drr | audio | dpdual | dplink K S P] [on W H] pipe dig link hpd  hactive hfront hsync hback  vactive vfront vsync "
+		fprintf(stderr, "usage: pipegen [dp | drr | audio | dpdual | dplink K S P [dsc] | dp21 FFE [dsc]] [on W H] pipe dig link hpd  hactive hfront hsync hback  vactive vfront vsync "
 				"vback  khz hpositive vpositive vic [verbose]\n  hpd counts from 1, as the VBIOS path records do\n"
 				"  dp: the reference for retiming a lit DisplayPort stream instead of the second-pipe plan\n"
 				"  drr: variable refresh on, off, and the trigger after a flip, on a lit DisplayPort stream\n"
@@ -1054,6 +1151,7 @@ int main(int argc, char **argv)
 				"  y420: (after dpdual, or alone for HDMI) the HDMI stream in YCbCr 4:2:0\n"
 				"  dplink K S P [dsc]: light a DisplayPort stream, training its link against a simulated sink of kind\n"
 				"                K (a, b, c, d) that wants voltage swing S and pre-emphasis P; dsc (kind d): compressed\n"
+				"  dp21 FFE [dsc]: light a 128b/132b UHBR13.5 DisplayPort stream over HPO, requesting TX-FFE preset FFE\n"
 				"  on W H: the plane shows the top-left of a W x H surface, as after a mode switch\n");
 		return 2;
 	}

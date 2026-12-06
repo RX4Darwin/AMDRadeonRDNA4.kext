@@ -511,12 +511,18 @@ private:
 	uint8_t dscVariant { 0 };   // the useDsc table pipe 0 was lit from while dscLit
 	bool dscNeedsOdm2(const Edid::DetailedTiming &t) const;
 	bool dscModeFits(const Edid::DetailedTiming &t);   // the boot display can run t over DSC
-	bool dscConfigFor(const Edid::DetailedTiming &t, Dsc::Config &cfg, Dsc::Pps &pps, bool *odm2 = nullptr);
+	bool uhbrUncompressedFits(const Edid::DetailedTiming &t);   // the boot display can run t uncompressed over DP 2.1 UHBR
+	bool dscConfigFor(const Edid::DetailedTiming &t, Dsc::Config &cfg, Dsc::Pps &pps, bool *odm2 = nullptr,
+	                  bool useUhbr = false);
 	bool relightBootPipe(bool dsc, const Edid::DetailedTiming *targetTiming = nullptr);   // pipe 0 lit again from Linux's DSC table or its 3840x2160 one (applyMode)
 	bool dscLit { false };   // rdna4-dscboot: pipe 0 runs Linux's DSC test stream (coldStart); mode switches refused
 	bool odm2Lit { false };  // pipe 0 + pipe 1 combined (ODM 2:1, dual DSC) while dscLit
+	bool uhbrLit { false };  // rdna4-uhbr=1: pipe 0 runs DP 2.1 128b/132b UHBR over HPO
+	uint8_t uhbrLinkRate { 0 }; // active UHBR rate (kUhbr10 / kUhbr13_5) while uhbrLit
+	uint8_t bootUhbrRate();
 	bool readReceiverCaps(uint8_t aux, uint8_t (&caps)[16]);   // DPCD 0x000, or the extended block at 0x2200 (Linux's rule)
 	void readDscCaps(uint8_t aux, DpTrain::Sink &sink, const char *who);   // DPCD 1.4: the sink's DSC decoder, logged
+	void readUhbrCaps(uint8_t aux, const uint8_t caps[16], DpTrain::Sink &sink, const char *who);   // DP 2.x: 128b/132b UHBR & LTTPR caps, logged
 	void memoryClockFollowDisplays();   // UCLK held at its top level for a 4K-class extra display or a fast boot mode (clk.cpp)
 	bool raiseDisplayClocks();
 	uint32_t topDpmLevel(uint32_t clk);

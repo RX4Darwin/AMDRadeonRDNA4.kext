@@ -124,6 +124,12 @@ namespace P0Hpd1Dsc144b10 {
 namespace P01Hpd1Dsc240b10 {
 #include "pipe2_linux_p01_dp1_dsc240_10.inc"
 }
+namespace P0Hpd1Dp21_144 {
+#include "pipe2_linux_p0_dp21_144_10.inc"
+}
+namespace P01Hpd1Dp21_240Dsc {
+#include "pipe2_linux_p01_dp21_240_dsc.inc"
+}
 namespace P0Hpd1Dsc60 {
 #include "pipe2_linux_p0_dp1_dsc60.inc"
 }
@@ -317,6 +323,15 @@ constexpr Table kDsc240Odm2Table = { P01Hpd1Dsc240b10::kConfig, P01Hpd1Dsc240b10
                                      sizeof(P01Hpd1Dsc240b10::kGen) / sizeof(Gen), nullptr, 0,
                                      P01Hpd1Dsc240b10::kModeTimings, 1, nullptr, P01Hpd1Dsc240b10::kAux,
                                      countOf(P01Hpd1Dsc240b10::kAux), nullptr, 0 };
+// DP 2.1 UHBR13.5 128b/132b HPO tables: 4K@144 uncompressed 10 bpc (variant 6) and 4K@240 ODM 2:1 16 bpp DSC (variant 7).
+constexpr Table kDp21_144Table = { P0Hpd1Dp21_144::kConfig, P0Hpd1Dp21_144::kGen,
+                                   sizeof(P0Hpd1Dp21_144::kGen) / sizeof(Gen), nullptr, 0,
+                                   P0Hpd1Dp21_144::kModeTimings, 1, nullptr, P0Hpd1Dp21_144::kAux,
+                                   countOf(P0Hpd1Dp21_144::kAux), nullptr, 0 };
+constexpr Table kDp21_240DscTable = { P01Hpd1Dp21_240Dsc::kConfig, P01Hpd1Dp21_240Dsc::kGen,
+                                      sizeof(P01Hpd1Dp21_240Dsc::kGen) / sizeof(Gen), nullptr, 0,
+                                      P01Hpd1Dp21_240Dsc::kModeTimings, 1, nullptr, P01Hpd1Dp21_240Dsc::kAux,
+                                      countOf(P01Hpd1Dp21_240Dsc::kAux), nullptr, 0 };
 // The same at the GOP's 3840x2160@60 (533.25 MHz, one pixel a cycle), DSC forced on: a card test that tells the DSC set-up
 // from the 144 Hz rate.
 constexpr Table kDsc60Table = { P0Hpd1Dsc60::kConfig, P0Hpd1Dsc60::kGen, sizeof(P0Hpd1Dsc60::kGen) / sizeof(Gen), nullptr, 0,
@@ -415,6 +430,8 @@ void useDsc(int variant) {
 	case 3: cur = &kHiTable; break;
 	case 4: cur = &kDsc10Table; break;
 	case 5: cur = &kDsc240Odm2Table; break;
+	case 6: cur = &kDp21_144Table; break;
+	case 7: cur = &kDp21_240DscTable; break;
 	default: cur = &kDscTable; break;
 	}
 }
@@ -534,7 +551,9 @@ bool build(const Target &t, Plan &out, const char **why) {
 		}
 	}
 	const bool dynDsc = t.part == Part::Light && t.dsc.enabled && t.now.pixelClockKHz != 0;
-	const bool moved = (t.part != Part::Light || dynDsc) && t.now.pixelClockKHz;
+	const bool dynUhbr = t.part == Part::Light && t.uhbr.enabled && t.now.pixelClockKHz != 0;
+	const bool dynStream = dynDsc || dynUhbr;
+	const bool moved = (t.part != Part::Light || dynStream) && t.now.pixelClockKHz;
 	const Edid::DetailedTiming &timing = moved ? t.now : c.timing;
 	// What the HDMI link carries: in YCbCr 4:2:0 half the pixel clock. A 4:2:0
 	// table's pipe may run a smaller mode in RGB.
@@ -542,19 +561,25 @@ bool build(const Target &t, Plan &out, const char **why) {
 	const uint32_t khz = ModeSet::tmdsKHz(timing.pixelClockKHz, y420);
 	const uint32_t planKHz = ModeSet::tmdsKHz(c.timing.pixelClockKHz, c.y420);
 
-	// Dynamic DSC stream substitution: when lighting a DSC table for an arbitrary
-	// EDID timing, recompute the OTG, DP DTO, DLG, OPTC DSC, DSC engine and VPG
-	// PPS registers from `timing` and `t.dsc` (docs/dsc-plan.md step 4).
+	// Dynamic DSC / UHBR HPO stream substitution: when lighting a DSC or DP 2.1 HPO table
+	// for an arbitrary EDID timing, recompute OTG, DP DTO, DLG, DSC engine/PPS, and HPO
+	// MSA/SAT/VC-rate/HBLANK registers from `timing`, `t.dsc`, and `t.uhbr`.
 	OtgTiming::Regs dscRg {};
 	uint32_t dscRegs[Dsc::kEngineRegs] {};
 	uint32_t dscPps[4][9] {};
+	uint32_t hpoMsa[9] {};
 	uint32_t dscVstartup = 0;
 	size_t dscPpsIdx = 0;
-	if (dynDsc) {
+	if (dynStream) {
 		if (!OtgTiming::compute(timing, dscRg) || timing.interlaced) {
-			err = "target DSC timing not programmable";
+			err = "target timing not programmable";
 			return false;
 		}
+		dscVstartup = timing.vBlank > 2 ? timing.vBlank - 1u : 2u;
+		if (dscVstartup > 0x3ffu)
+			dscVstartup = 0x3ffu;
+	}
+	if (dynDsc) {
 		Dsc::Config engCfg = t.dsc.config;
 		Dsc::Timing engDt { timing.hActive, timing.vActive, timing.hTotal(), timing.vTotal(),
 		                    timing.pixelClockKHz, t.dsc.bpc ? t.dsc.bpc : static_cast<uint8_t>(10) };
@@ -564,12 +589,17 @@ bool build(const Target &t, Plan &out, const char **why) {
 		}
 		Dsc::engineRegs(engCfg, engDt, t.dsc.pps, t.dsc.odm2, dscRegs);
 		Dsc::ppsPackets(t.dsc.pps, dscPps);
-		dscVstartup = timing.vBlank > 2 ? timing.vBlank - 1u : 2u;
-		if (dscVstartup > 0x3ffu)
-			dscVstartup = 0x3ffu;
+	}
+	if (dynUhbr) {
+		ModeSet::Step attrSteps[16] {};
+		const Hpo::StreamAttr sa { timing, t.uhbr.bpc ? t.uhbr.bpc : static_cast<uint8_t>(10), dynDsc, false };
+		const size_t nsa = Hpo::streamAttributeSteps(0, sa, attrSteps);
+		for (size_t i = 0; i < nsa; i++)
+			if (attrSteps[i].seg == 2 && attrSteps[i].dword >= 0x3662 && attrSteps[i].dword <= 0x366a)
+				hpoMsa[attrSteps[i].dword - 0x3662] = attrSteps[i].value;
 	}
 	auto dscValue = [&](const Gen &g, uint32_t v) -> uint32_t {
-		if (!dynDsc)
+		if (!dynStream)
 			return v;
 		constexpr uint64_t kDpRefClkHz = 720000000ULL;
 		const uint64_t pixHz = static_cast<uint64_t>(khz) * 1000ULL;
@@ -658,17 +688,31 @@ bool build(const Target &t, Plan &out, const char **why) {
 				return (g.value || t.dsc.odm2) ? (pipeW & 0x1fffu) : v;
 			return v;
 		case 0x2069:
-			if (dscPpsIdx < 36) {
+		case 0x3652:
+			if (dynDsc && dscPpsIdx < 36) {
 				const uint32_t w = dscPps[dscPpsIdx / 9][dscPpsIdx % 9];
 				dscPpsIdx++;
 				return w;
 			}
 			return v;
+		case 0x3662: case 0x3663: case 0x3664: case 0x3665: case 0x3666:
+		case 0x3667: case 0x3668: case 0x3669: case 0x366a:
+			return dynUhbr ? hpoMsa[g.dword - 0x3662] : v;
+		case 0x366b:
+			return (dynUhbr && g.value) ? static_cast<uint32_t>(t.uhbr.payload.hblankMinSymWidth) : v;
+		case 0x36b9:
+			return (dynUhbr && g.value)
+			       ? (((t.uhbr.payload.rateX & 0x7fu) << 25) | (t.uhbr.payload.rateY & 0x01ffffffu)) : v;
+		case 0x36bf:
+			return (dynUhbr && g.mask == 0x7f07u && g.value)
+			       ? (static_cast<uint32_t>(t.uhbr.payload.slots & 0x7fu) << 8) : v;
 		default:
-			for (size_t k = 0; k < Dsc::kEngineRegs; k++)
-				if (g.dword == Dsc::kEngineReg[k] ||
-				    (t.dsc.odm2 && g.dword == Dsc::kEngineReg[k] + Dsc::kEngineStride))
-					return dscRegs[k];
+			if (dynDsc) {
+				for (size_t k = 0; k < Dsc::kEngineRegs; k++)
+					if (g.dword == Dsc::kEngineReg[k] ||
+					    (t.dsc.odm2 && g.dword == Dsc::kEngineReg[k] + Dsc::kEngineStride))
+						return dscRegs[k];
+			}
 			return v;
 		}
 	};
@@ -769,8 +813,12 @@ bool build(const Target &t, Plan &out, const char **why) {
 		case 'a':
 			ok = g.arg < cur->naux && out.naux < kMaxAux &&
 			     step(ModeSet::Op::Aux, g, 0, 0, static_cast<uint32_t>(out.naux));
-			if (ok)
-				out.aux[out.naux++] = cur->aux[g.arg];
+			if (ok) {
+				AuxWrite aw = cur->aux[g.arg];
+				if (dynUhbr && aw.address == 0x1c2 && aw.len == 1 && aw.data[0] != 0)
+					aw.data[0] = t.uhbr.payload.slots;
+				out.aux[out.naux++] = aw;
+			}
 			break;
 		case 't': ok = step(ModeSet::Op::Train, g, 0, 0, 0); break;
 		case 'M': ok = step(ModeSet::Op::Write, g, 0, msa[g.arg & 3], 0); break;
@@ -786,9 +834,12 @@ bool build(const Target &t, Plan &out, const char **why) {
 			// the PHY must really go off.
 			if (c.dp && c.link != 0)
 				break;
-			if (Dmub::Cmd *cmd = dmub(g))
-				DpPhy::buildDisable(*cmd, c.link, c.hpd, t.connectorObjId);
-			else
+			if (Dmub::Cmd *cmd = dmub(g)) {
+				if (DpTrain::isUhbr(t.linkRate))
+					DpPhy::buildHpoDisable(*cmd, c.link, c.hpd);
+				else
+					DpPhy::buildDisable(*cmd, c.link, c.hpd, t.connectorObjId);
+			} else
 				ok = false;
 			break;
 		case 'P': case 'E': case 'X': {
