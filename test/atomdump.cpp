@@ -3130,6 +3130,48 @@ static int testPipe2() {
 		failures += check(ref240Ok && dyn240Ok && refPlan.count == dynPlan.count && diffs240 == 0,
 		                  "pipe2: dynamic ODM2 DSC 4K240 matches Linux table (%zu diff(s), ref=%zu dyn=%zu, %s)",
 		                  diffs240, refPlan.count, dynPlan.count, why);
+
+		// Arbitrary resolution dynamic DSC geometry: 1920x1080@480Hz on the single-pipe 10 bpc DSC table
+		// must overwrite all DPG/DSCL/HUBP/pitch/OPTC/MSA 3840x2160 geometry registers.
+		Pipe2::useDsc(4);
+		t.part = Pipe2::Part::Light;
+		const Edid::DetailedTiming fhd480 { 1185000, 1920, 80, 8, 32, 1080, 160, 3, 5, true, false, false };
+		Dsc::Config cfg480 {};
+		Dsc::Pps pps480 {};
+		const Dsc::Timing dt480 { fhd480.hActive, fhd480.vActive, fhd480.hTotal(), fhd480.vTotal(), fhd480.pixelClockKHz, 10 };
+		const bool chosen480 = tclParsed &&
+		                       Dsc::choose(tclCaps, dt480, Dsc::linkKbps(4, DpTrain::kHbr3, true),
+		                                   Dsc::Source { 1300000 / 3, 1300000 }, cfg480) &&
+		                       Dsc::pps(cfg480, dt480, pps480);
+		t.now = fhd480;
+		t.dsc = Pipe2::Target::DscStream { true, false, 10, cfg480, pps480 };
+		const bool dyn480Ok = chosen480 && Pipe2::build(t, dynPlan, &why);
+		uint32_t dpgDim = 0, dsclRec = 0, dsclMpc = 0, hubpDim = 0, hubpPitch = 0;
+		uint32_t optcBpp480 = 0, optcSlice480 = 0, msa480 = 0;
+		size_t stale4k = 0;
+		for (size_t i = 0; dyn480Ok && i < dynPlan.count; i++) {
+			const auto &s = dynPlan.steps[i];
+			if (s.seg == 2) {
+				if (s.dword == 0x1856) dpgDim = s.value;
+				if (s.dword == 0x0d1f) dsclRec = s.value;
+				if (s.dword == 0x0d20) dsclMpc = s.value;
+				if (s.dword == 0x05eb) hubpDim = s.value;
+				if (s.dword == 0x0607 && s.mask == 0xffffu) hubpPitch = s.value;
+				if (s.dword == 0x1acd) optcBpp480 = s.value;
+				if (s.dword == 0x1ace && s.mask == 0x1fff0000u) optcSlice480 = s.value;
+				if (s.dword == 0x2165) msa480 = s.value;
+			}
+			if (s.value == 0x08700f00u || s.value == 0x0f000870u || (s.mask == 0xffffu && s.value == 0x0effu))
+				stale4k++;
+		}
+		const uint32_t wantHV = (1920u << 16) | 1080u;
+		const uint32_t wantVH = (1080u << 16) | 1920u;
+		failures += check(chosen480 && dyn480Ok && dpgDim == wantHV && dsclRec == wantVH && dsclMpc == wantVH &&
+		                  hubpDim == wantVH && hubpPitch == 1919u && optcBpp480 == pps480.bytesPerPixel &&
+		                  optcSlice480 == ((cfg480.sliceWidth & 0x1fffu) << 16) && msa480 == wantHV && stale4k == 0,
+		                  "pipe2: dynamic DSC 1080p@480Hz geometry (dpg 0x%x, dscl 0x%x/0x%x, hubp 0x%x, pitch %u, "
+		                  "bpp 0x%x, slice 0x%x, msa 0x%x, stale4k %zu, %s)",
+		                  dpgDim, dsclRec, dsclMpc, hubpDim, hubpPitch, optcBpp480, optcSlice480, msa480, stale4k, why);
 	}
 	Pipe2::use(first);
 	return failures;

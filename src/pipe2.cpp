@@ -573,6 +573,9 @@ bool build(const Target &t, Plan &out, const char **why) {
 			return v;
 		constexpr uint64_t kDpRefClkHz = 720000000ULL;
 		const uint64_t pixHz = static_cast<uint64_t>(khz) * 1000ULL;
+		const uint32_t pipeW = t.dsc.odm2 ? timing.hActive / 2u : timing.hActive;
+		const uint32_t dimVH = (static_cast<uint32_t>(timing.vActive) << 16) | (pipeW & 0xffffu);
+		const uint32_t dimHV = (pipeW << 16) | (static_cast<uint32_t>(timing.vActive) & 0xffffu);
 		if (g.seg == 1) {
 			if (g.dword == 0x0082) return static_cast<uint32_t>(kDpRefClkHz);
 			if (g.dword == 0x0081) return static_cast<uint32_t>(pixHz % kDpRefClkHz);
@@ -626,8 +629,34 @@ bool build(const Target &t, Plan &out, const char **why) {
 		case 0x0654:
 		case 0x0730: return (g.dword == 0x0654 || t.dsc.odm2)
 		                    ? static_cast<uint32_t>((50000ULL << 19) / khz) : v;
-		case 0x1acd: return t.dsc.pps.bytesPerPixel;
-		case 0x1ace: return g.mask == 0x1fff0000u ? ((t.dsc.config.sliceWidth & 0x1fffu) << 16) : v;
+		case 0x1856: return dimHV;
+		case 0x18b0: return t.dsc.odm2 ? dimHV : v;
+		case 0x18b4: return t.dsc.odm2 ? (pipeW & 0xffffu) : v;
+		case 0x0d1f:
+		case 0x0d20: return dimVH;
+		case 0x0e8a:
+		case 0x0e8b: return t.dsc.odm2 ? dimVH : v;
+		case 0x05eb:
+		case 0x05ed:
+		case 0x05ef:
+		case 0x05f1: return dimVH;
+		case 0x06c7:
+		case 0x06c9:
+		case 0x06cb:
+		case 0x06cd: return t.dsc.odm2 ? dimVH : v;
+		case 0x06c5:
+		case 0x06c8:
+		case 0x06ca:
+		case 0x06cc: return t.dsc.odm2 ? (pipeW & 0xffffu) : v;
+		case 0x0607: return g.mask == 0x0000ffffu ? ((timing.hActive - 1u) & 0xffffu) : v;
+		case 0x06e3: return (t.dsc.odm2 && g.mask == 0x0000ffffu) ? ((timing.hActive - 1u) & 0xffffu) : v;
+		case 0x1acd: return g.value ? t.dsc.pps.bytesPerPixel : 0u;
+		case 0x1ace:
+			if (g.mask == 0x1fff0000u)
+				return g.value ? ((t.dsc.config.sliceWidth & 0x1fffu) << 16) : 0u;
+			if (g.mask == 0x00001fffu)
+				return (g.value || t.dsc.odm2) ? (pipeW & 0x1fffu) : v;
+			return v;
 		case 0x2069:
 			if (dscPpsIdx < 36) {
 				const uint32_t w = dscPps[dscPpsIdx / 9][dscPpsIdx % 9];
