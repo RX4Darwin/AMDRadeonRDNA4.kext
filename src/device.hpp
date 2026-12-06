@@ -615,6 +615,9 @@ private:
 	IOMemoryMap *cursorMap { nullptr };
 	uint64_t cursorMcAddr { 0 };
 	uint32_t cursorWidth { 0 }, cursorHeight { 0 };
+	uint64_t cursorImageKey[Pipe::kMaxOtg] {};      // loadCursorStage: a hash of the image each pipe's sprite holds (0: unknown)
+	uint16_t cursorImageArea[Pipe::kMaxOtg][2] {};  // the width and height of the sprite that image covers
+	uint32_t cursorImageLoads { 0 };                // images loaded into a sprite (the first few logged)
 	uint32_t cursorCtlBase { 0 };                // HUBP CURSOR_CONTROL without the enable bit
 	// The pipe the cursor calls program: the device's own (0xff), or an extra head's for the paravirtual display on it
 	// (PvScanout::cursorImage / cursorMove, under ExtraHold); the sprite is shared, the enable bits are each pipe's.
@@ -645,7 +648,7 @@ private:
 	uint32_t cursorLockDepth { 0 }, cursorLatchLogs { 0 };
 	bool cursorUseLock { true };   // rdna4-cursorlock=0 turns the lock handling off (A/B control)
 	bool cursorGopHeld { false };  // the lock was found held at arming; released at the end of the first bracket
-	void cursorProgramPlane(bool enable);
+	void cursorProgramPlane(bool enable, bool waitLatch = true);
 	void cursorSelfTest();
 	// W32: cursor request scheduling (DCN_CUR0_TTU_CNTL0/1). cursorRegProbe only reads and is callable from
 	// the compute thread (flip hook); cursorProgramTtu writes, only inside the rdna4-cursor=2 lock bracket.
