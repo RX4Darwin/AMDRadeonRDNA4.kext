@@ -653,6 +653,8 @@ static BOOL isTargetFormat(MTLPixelFormat f)
 static RDNA4Held *heldFor(IOSurfaceRef surface, BOOL make, RDNA4MTLDevice *device, RDNA4MTLBuffer *host);
 static BOOL appHeld(void);
 static BOOL heldOn(void);
+static char kWorkQueueKey;   // (dispatch_get_specific) set on every device's work queue
+static void heldReadBack(RDNA4Held *held, RDNA4MTLDevice *device);
 
 // (WindowServer) An app's drawable that the app keeps in VRAM (an app's RDNA4Held, rdna4_share_source), mapped here for reading
 // (rdna4_map_source): Core Animation composites it from the card's memory, not from the surface's (a 4K game's frame read over the bus
@@ -2109,6 +2111,10 @@ static char gCopyKey;
 		return;
 	}
 	[self refresh];   // (a shadowed surface: its copy current, unless draws not yet written back made it newer)
+	// What the card drew into the held copy written back first: otherwise only 100 ms after the last command buffer, and a read right
+	// after one completed saw the old pixels (issue 51's selfread test, 2026-12-06)
+	if (RDNA4Held *held = self.held)
+		heldReadBack(held, _device);
 	for (NSUInteger y = 0; [self fits:r level:level] && y < r.size.height; y++)
 		memcpy((uint8_t *)bytes + y * bpr, [self at:level x:r.origin.x y:r.origin.y + y z:r.origin.z], r.size.width * self.bpp);
 }
@@ -3438,6 +3444,20 @@ static NSError *heldWriteBackAll(RDNA4MTLDevice *device, BOOL shownToo = YES)
 	if (any && !why)
 		why = [device gpuBarrier:NULL count:0];   // the L2 written back (RELEASE_MEM) after the copies
 	return why ?: any ? [device drainGfx] : nil;
+}
+
+// What the card drew into `held` written back into its surface, waited for (a CPU read of it next).
+static void heldReadBack(RDNA4Held *held, RDNA4MTLDevice *device)
+{
+	void (^back)(void) = ^{
+		NSError *why = nil;
+		if ([held writeBack:&why] && !why)
+			(void)([device gpuBarrier:NULL count:0] ?: [device drainGfx]);
+	};
+	if (dispatch_get_specific(&kWorkQueueKey))   // (a step on the work queue: run there already)
+		back();
+	else if (dispatch_queue_t work = device.work)
+		dispatch_sync(work, back);
 }
 
 // (work queue, after each command buffer) The held surfaces written back 100 ms after the last command buffer, or now if a second went
@@ -6594,6 +6614,7 @@ static void abortStack(int sig)
 		RTRACE(4, @"RDNA4MTLDevice: the runtime client through the accelerator: %s", rdna4_error(viaAccel));
 	// user-interactive: WindowServer's main thread waits for its submits (commitAndWaitUntilSubmitted); at the default QoS it ran at 31
 	_work = dispatch_queue_create("RDNA4MTL work", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
+	dispatch_queue_set_specific(_work, &kWorkQueueKey, &kWorkQueueKey, NULL);
 	RLOG(@"RDNA4MTLDevice: for service 0x%x (registry ID 0x%llx): the kext's runtime client: %s", service, _registryID,
 	      _open ? "open" : rdna4_error(kr));
 	return _open ? self : nil;   // no device without the GPU (the router then makes Apple's)
