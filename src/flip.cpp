@@ -69,22 +69,27 @@ bool setRotation(RDNA4Compute &compute, uint8_t hubp, uint32_t degrees) {
 	if (hubp >= Pipe::kMaxOtg)
 		return false;
 
-	const uint32_t base = static_cast<uint32_t>(hubp) * Pipe::Reg::kHubpStride;
-	const uint32_t image = compute.rd(IpDiscovery::HwDmu, GfxReg::Reg { 2, kHubpSurfaceConfig + base });
-
-	if (image == kBad)
+	auto writeOne = [&](uint8_t h) {
+		const uint32_t base = static_cast<uint32_t>(h) * Pipe::Reg::kHubpStride;
+		const uint32_t image = compute.rd(IpDiscovery::HwDmu, GfxReg::Reg { 2, kHubpSurfaceConfig + base });
+		if (image == kBad)
+			return false;
+		const uint32_t want = (image & ~kRotationMask) | (angleBits(degrees) << 8);
+		if (want != image)
+			compute.wr(IpDiscovery::HwDmu, GfxReg::Reg { 2, kHubpSurfaceConfig + base }, want);
+		if (h == hubp && gRotation[h] != degrees) {
+			gRotation[h] = degrees;
+			FLOG("HUBP%u: scanout turned %u degrees (DCSURF_SURFACE_CONFIG 0x%08x -> 0x%08x)", h, degrees, image, want);
+		} else if (h != hubp && want != image) {
+			FLOG("HUBP%u: scanout turned %u degrees (DCSURF_SURFACE_CONFIG 0x%08x -> 0x%08x)", h, degrees, image, want);
+		}
+		return true;
+	};
+	if (!writeOne(hubp))
 		return false;
-
-	const uint32_t want = (image & ~kRotationMask) | (angleBits(degrees) << 8);
-
-	if (want != image)
-		compute.wr(IpDiscovery::HwDmu, GfxReg::Reg { 2, kHubpSurfaceConfig + base }, want);
-
-	if (gRotation[hubp] != degrees) {
-		gRotation[hubp] = degrees;
-		FLOG("HUBP%u: scanout turned %u degrees (DCSURF_SURFACE_CONFIG 0x%08x -> 0x%08x)", hubp, degrees, image, want);
-	}
-
+	const int8_t peer = __atomic_load_n(&gOdmPeer[hubp], __ATOMIC_ACQUIRE);
+	if (peer >= 0)
+		(void)writeOne(static_cast<uint8_t>(peer));
 	return true;
 }
 

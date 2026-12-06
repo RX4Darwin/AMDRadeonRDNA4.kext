@@ -4016,6 +4016,8 @@ bool RDNA4Device::relightBootPipe(bool dsc, const Edid::DetailedTiming *targetTi
 		releaseOdm2Dcfclk();
 	if (compute)
 		compute->rtScanoutSetOdmPeer(0, odm2Lit ? 1 : -1);
+	if (ok)
+		applyPanelRotation();
 	if (ok && hwCursorReady && hwCursorSet) {
 		const uint8_t prevPipe = cursorPipe;
 		cursorPipe = 0xff;
@@ -4293,17 +4295,39 @@ bool RDNA4Device::applyPanelRotation() {
 	else {
 		// no runtime (rdna4-compute=0: nothing flips on the card then): the register alone
 		constexpr uint32_t kAngleMask = 3u << 8;
-		const uint32_t cfg = regReadDmu(2, 0x05e5 + hubpOff());
-
-		if (cfg == 0xffffffffu) {
-			FBLOG("rot180: HUBP%u surface config unreadable (0x%08x)", pipe.hubp, cfg);
+		auto writeRot = [&](uint8_t h) {
+			const uint32_t reg = 0x05e5 + static_cast<uint32_t>(h) * Pipe::Reg::kHubpStride;
+			const uint32_t cfg = regReadDmu(2, reg);
+			if (cfg == 0xffffffffu) {
+				FBLOG("rot180: HUBP%u surface config unreadable (0x%08x)", h, cfg);
+				return false;
+			}
+			const uint32_t want = (cfg & ~kAngleMask) | (degrees == 180 ? 2u << 8 : 0u);
+			return want == cfg || regWriteDmu(2, reg, want);
+		};
+		if (!writeRot(pipe.hubp))
 			return false;
+		if (odm2Lit && pipe.hubp + 1 < Pipe::kMaxOtg)
+			(void)writeRot(static_cast<uint8_t>(pipe.hubp + 1));
+	}
+	// ODM 2:1 splits the scanout horizontally across HUBP0 (panel left) and HUBP1 (panel right).
+	// On a 180-degree inverted panel, panel left is screen right and panel right is screen left,
+	// so swap the two HUBPs' VIEWPORT_X_START (pipeW vs 0) when rotated 180 degrees.
+	if (odm2Lit && pipe.hubp + 1 < Pipe::kMaxOtg && liveTimingValid && liveTiming.hActive >= 2) {
+		const uint32_t pipeW = liveTiming.hActive / 2u;
+		const uint32_t x0 = degrees == 180 ? pipeW : 0u;
+		const uint32_t x1 = degrees == 180 ? 0u : pipeW;
+		static constexpr uint32_t kVpRegs[4] = { 0x05e9, 0x05ec, 0x05ee, 0x05f0 };
+		const uint32_t off0 = static_cast<uint32_t>(pipe.hubp) * Pipe::Reg::kHubpStride;
+		const uint32_t off1 = static_cast<uint32_t>(pipe.hubp + 1) * Pipe::Reg::kHubpStride;
+		for (uint32_t r : kVpRegs) {
+			const uint32_t v0 = regReadDmu(2, r + off0);
+			const uint32_t v1 = regReadDmu(2, r + off1);
+			if (v0 != 0xffffffffu)
+				(void)regWriteDmu(2, r + off0, (v0 & 0xffff0000u) | (x0 & 0xffffu));
+			if (v1 != 0xffffffffu)
+				(void)regWriteDmu(2, r + off1, (v1 & 0xffff0000u) | (x1 & 0xffffu));
 		}
-
-		const uint32_t want = (cfg & ~kAngleMask) | (degrees == 180 ? 2u << 8 : 0u);
-
-		if (want != cfg && !regWriteDmu(2, 0x05e5 + hubpOff(), want))
-			return false;
 	}
 
 	if (owner)
