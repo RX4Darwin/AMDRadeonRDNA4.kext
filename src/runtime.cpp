@@ -2979,6 +2979,12 @@ bool RDNA4Compute::rtScanoutFlip(uint8_t hubp, uint64_t mc) {
 	return true;
 }
 
+bool RDNA4Compute::rtScanoutSetRotation(uint8_t hubp, uint32_t degrees) {
+	Locked g(rtLock);
+
+	return Flip::setRotation(*this, hubp, degrees);
+}
+
 bool RDNA4Compute::rtScanoutShown(uint8_t hubp, uint64_t &requested, uint64_t &inUse) {
 	Locked g(rtLock);
 

@@ -231,6 +231,7 @@ private:
 	friend uint8_t Flip::hubpShowing(RDNA4Compute &compute, uint64_t mc);
 	friend bool Flip::request(RDNA4Compute &compute, uint8_t hubp, uint64_t mc);
 	friend bool Flip::shown(RDNA4Compute &compute, uint8_t hubp, uint64_t &requested, uint64_t &inUse);
+	friend bool Flip::setRotation(RDNA4Compute &compute, uint8_t hubp, uint32_t degrees);
 	friend bool Flip::underflowed(RDNA4Compute &compute, uint8_t hubp);
 	friend uint8_t Flip::otgOf(RDNA4Compute &compute, uint8_t hubp);
 	friend bool Flip::scan(RDNA4Compute &compute, uint8_t otg, uint32_t &line, uint32_t &lines, uint32_t &blankStart);
@@ -1000,6 +1001,8 @@ public:
 	bool rtScanoutHubp(uint64_t barPhys, uint8_t &hubp, uint64_t &mc);
 	uint64_t rtBufferMc(const void *owner, uint64_t handle);
 	bool rtScanoutFlip(uint8_t hubp, uint64_t mc);
+	// The scanout read turned by `degrees` (0 or 180, rdna4-rot180; Flip::setRotation).
+	bool rtScanoutSetRotation(uint8_t hubp, uint32_t degrees);
 	bool rtScanoutShown(uint8_t hubp, uint64_t &requested, uint64_t &inUse);
 	bool rtScanoutUnderflowed(uint8_t hubp);
 	uint8_t rtScanoutOtg(uint8_t hubp);

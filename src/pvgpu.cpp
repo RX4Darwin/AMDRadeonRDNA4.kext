@@ -9048,6 +9048,15 @@ void RDNA4PvHost::setUpFlips(ScanoutMap &sm, uint32_t port)
 			sm.mc[k + 1] = 0;
 	}
 
+	// rdna4-rot180 (device.cpp): the runtime keeps the angle every flip has to write. The device's own write at boot is latched
+	// away by the mode set that follows it, so it is handed over here, before the first flip.
+	{
+		uint32_t degrees = 0;
+
+		if (PvScanout::panelRotation(port, degrees))
+			gCompute->rtScanoutSetRotation(hubp, degrees);
+	}
+
 	sm.flips = sm.mc[1] && sm.mc[2];
 	pvlog("host: present: port %u: HUBP%u (OTG%u) reads its scanout at MC 0x%llx; frames %s", port, hubp, sm.otg, mc,
 	      sm.flips ? "flipped at vblank between it and two buffers of ours" : "copied into it (no VRAM for flipping)");

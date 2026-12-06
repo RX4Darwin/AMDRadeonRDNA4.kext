@@ -7,6 +7,9 @@ otherwise). The newest version is on top. How versions and branches work is in `
 
 - **Metal** writes back IOSurfaces modified through fragment texture arguments. On an RX 9070 XT running Tahoe 26.7.3,
   Finder’s Clear Dark icon regained its right-hand face fill in the Dock after switching the icon style to Solid and back.
+- **180-degree panel rotation (`rdna4-rot180=1`, `sysctl debug.rdna4_rot180=0/1`)**: off by default; for a panel mounted inverted,
+  each flip keeps `DCSURF_SURFACE_CONFIG.ROTATION_ANGLE` at 180 degrees on the boot display's HUBP and the hardware cursor's image
+  and position are mirrored with it. Tested on an RX 9070 XT under macOS Tahoe 26.6.2 (4K DisplayPort).
 
 ## 0.5.0 (2026-12-03)
 
