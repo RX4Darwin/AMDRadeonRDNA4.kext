@@ -10,6 +10,7 @@
 #include "device.hpp"
 #include "klog.hpp"
 #include "dpphy.hpp"
+#include "hpo.hpp"
 #include "drr.hpp"
 #include "edid.hpp"
 #include "dmub.hpp"
@@ -3317,13 +3318,15 @@ static const char *triesText(const DpTrain::Report &rep, char *out, size_t cap) 
 
 DpTrain::Result RDNA4Device::trainLink(uint8_t aux, uint8_t link, uint8_t hpd, uint8_t conn, const DpTrain::Sink &sink,
                                        const DpTrain::Link &settings, bool offFirst, DpTrain::Report &rep) {
+	const bool uhbr = DpTrain::isUhbr(settings.rate);
 	struct Ctx {
 		RDNA4Device  *dev;
-		uint8_t       aux, link, hpd, conn;
+		uint8_t       aux, link, hpd, conn, hpoInst;
+		bool          uhbr;
 		DpTrain::Link settings;
 		bool steps(const ModeSet::Step *s, size_t n) { return dev->runSteps(s, n, nullptr, 0, "dptrain", dev->otgOff()); }
 		bool dmub(const Dmub::Cmd &cmd) { return dev->dmubSubmit(&cmd, 1, "dptrain"); }
-	} ctx { this, aux, link, hpd, conn, settings };
+	} ctx { this, aux, link, hpd, conn, static_cast<uint8_t>(link < 2 ? link : 0), uhbr, settings };
 	DpTrain::Io io {};
 	io.ctx = &ctx;
 	io.read = [](void *c, uint32_t address, uint8_t *data, size_t len) {
@@ -3338,6 +3341,10 @@ DpTrain::Result RDNA4Device::trainLink(uint8_t aux, uint8_t link, uint8_t hpd, u
 		auto *x = static_cast<Ctx *>(c);
 		ModeSet::Step s[DpPhy::kMaxSteps];
 		Dmub::Cmd cmd;
+		if (x->uhbr) {
+			DpPhy::buildHpoEnable(cmd, x->link, x->hpd, x->hpoInst, l);
+			return x->steps(s, Hpo::ioEnableSteps(s)) && x->dmub(cmd);
+		}
 		DpPhy::buildEnable(cmd, x->link, x->hpd, l);
 		return x->steps(s, DpPhy::configureSteps(x->link, l.lanes, s)) && x->dmub(cmd);
 	};
@@ -3345,18 +3352,30 @@ DpTrain::Result RDNA4Device::trainLink(uint8_t aux, uint8_t link, uint8_t hpd, u
 		auto *x = static_cast<Ctx *>(c);
 		ModeSet::Step s[DpPhy::kMaxSteps];
 		Dmub::Cmd cmd;
+		if (x->uhbr) {
+			DpPhy::buildHpoDisable(cmd, x->link, x->hpd);
+			return x->dmub(cmd) && x->steps(s, DpPhy::hpoOffSteps(x->hpoInst, s));
+		}
 		DpPhy::buildDisable(cmd, x->link, x->hpd, x->conn);
 		return x->dmub(cmd) && x->steps(s, DpPhy::offSteps(x->link, s));
 	};
 	io.pattern = [](void *c, DpTrain::Pattern p) {
 		auto *x = static_cast<Ctx *>(c);
 		ModeSet::Step s[DpPhy::kMaxSteps];
+		if (x->uhbr)
+			return x->steps(s, DpPhy::hpoPatternSteps(x->hpoInst, p, s));
 		return x->steps(s, DpPhy::patternSteps(x->link, p, s));
 	};
 	io.drive = [](void *c, uint8_t, uint8_t swing, uint8_t preEmphasis) {
 		auto *x = static_cast<Ctx *>(c);
 		Dmub::Cmd cmd;
 		DpPhy::buildDrive(cmd, x->link, x->hpd, x->conn, x->settings, swing, preEmphasis);
+		return x->dmub(cmd);
+	};
+	io.ffe = [](void *c, uint8_t preset) {
+		auto *x = static_cast<Ctx *>(c);
+		Dmub::Cmd cmd;
+		DpPhy::buildHpoFfe(cmd, x->link, x->hpd, x->settings, preset);
 		return x->dmub(cmd);
 	};
 	io.fecReady = [](void *c, bool ready) {
