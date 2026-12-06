@@ -81,32 +81,54 @@ constexpr uint32_t pack4(uint8_t b0, uint8_t b1, uint8_t b2, uint8_t b3) {
 
 } // namespace
 
-bool computePayload(const Edid::DetailedTiming &t, uint32_t bitsPerPixel16, const DpTrain::Link &link, Payload &out) {
+bool computePayload(const Edid::DetailedTiming &t, uint32_t bitsPerPixel16, const DpTrain::Link &link,
+                    Payload &out, uint8_t numSlicesH) {
 	out = Payload {};
-	if (!DpTrain::isUhbr(link.rate) || !t.pixelClockKHz || !bitsPerPixel16)
+	if (!DpTrain::isUhbr(link.rate) || !t.pixelClockKHz || !bitsPerPixel16 || !t.hTotal())
 		return false;
 	const uint64_t linkKbps = DpTrain::bandwidthKbps(link);
 	if (!linkKbps)
 		return false;
-	// avg_slots = 64 * (pixelClockKHz * bitsPerPixel16 / 16) / linkKbps = (4 * pixelClockKHz * bitsPerPixel16) / linkKbps
-	const uint64_t num = 4ULL * static_cast<uint64_t>(t.pixelClockKHz) * bitsPerPixel16;
+
+	const uint64_t rawKbps = (static_cast<uint64_t>(t.pixelClockKHz) * bitsPerPixel16 + 15ULL) / 16ULL;
+	uint64_t streamKbps = rawKbps;
+	if (numSlicesH > 0) {
+		// dc_dsc.c: dc_dsc_stream_bandwidth_overhead_in_kbps = ceil(num_slices_h * 256 * pix_clk_khz / h_total)
+		const uint64_t hTotal = t.hTotal();
+		const uint64_t overheadKbps =
+		    (static_cast<uint64_t>(numSlicesH) * 256ULL * static_cast<uint64_t>(t.pixelClockKHz) + hTotal - 1ULL) / hTotal;
+		streamKbps += overheadKbps;
+	} else {
+		// dc_dsc.c: apply_128b_132b_stream_overhead — pixel-to-128-bit-symbol packing padding per active line
+		const uint64_t symNum = static_cast<uint64_t>(t.hActive) * bitsPerPixel16;
+		if (symNum) {
+			const uint64_t symCeil = (symNum + 2047ULL) / 2048ULL;
+			if (symCeil * 2048ULL != symNum)
+				streamKbps = (rawKbps * symCeil * 2048ULL + symNum - 1ULL) / symNum;
+		}
+	}
+
+	// avg_slots = 64 * streamKbps / linkKbps
+	const uint64_t num = 64ULL * streamKbps;
 	const uint64_t slots = (num + linkKbps - 1u) / linkKbps;
 	if (!slots || slots > 63u)
 		return false;
 	out.slots = static_cast<uint8_t>(slots);
 	DpPhy::computeHpoVcRate(num, linkKbps, out.rateX, out.rateY);
 
-	// hblank_min_symbol_width = floor((h_blank * link_bw_kbps * avg_slots) / (pix_clk_khz * 8192))
-	// With avg_slots = (4 * pix_clk_khz * bpp16) / link_bw_kbps, this simplifies exactly to
-	// floor((h_blank * bpp16) / 2048).
+	// link_hwss_hpo_dp.c: set_hpo_dp_hblank_min_symbol_width
+	// floor((h_blank / pix_clk_khz) / (128 / link_bw_kbps * 64) * (64 * streamKbps / link_bw_kbps))
+	// = floor((h_blank * streamKbps) / (pix_clk_khz * 128))
 	const uint64_t hBlank = t.hBlank;
-	out.hblankMinSymWidth = static_cast<uint16_t>((hBlank * bitsPerPixel16) / 2048ULL);
+	out.hblankMinSymWidth =
+	    static_cast<uint16_t>((hBlank * streamKbps) / (static_cast<uint64_t>(t.pixelClockKHz) * 128ULL));
 	return true;
 }
 
 size_t ioEnableSteps(ModeSet::Step *out) {
 	Builder b { out };
 	b.update(3, kHpoTopHwControl, 0x1u, 0x1u, "hpo top io enable");
+	b.update(1, kGateDisableCntl5, 0xc0u, 0xc0u, "dccg dpstreamclk0 gate disable");
 	return b.n;
 }
 

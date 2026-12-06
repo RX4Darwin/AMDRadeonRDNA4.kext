@@ -41,10 +41,14 @@ struct Payload {
 
 // Compute MTP slot count, throttled VCP X.Y rate, and HBLANK_MINIMUM_SYMBOL_WIDTH for a 128b/132b
 // stream at `bitsPerPixel16` (bits per pixel in 1/16, e.g. 480 = 30 bpp uncompressed 10 bpc,
-// 256 = 16.0 bpp DSC). Returns false if the mode exceeds 63 MTP slots on `link`.
-bool computePayload(const Edid::DetailedTiming &t, uint32_t bitsPerPixel16, const DpTrain::Link &link, Payload &out);
+// 256 = 16.0 bpp DSC). Pass `numSlicesH > 0` for DSC streams so Linux's DSC slice overhead
+// (dc_dsc_stream_bandwidth_overhead_in_kbps) is included; pass 0 for uncompressed streams
+// (apply_128b_132b_stream_overhead). Returns false if the mode exceeds 63 MTP slots on `link`.
+bool computePayload(const Edid::DetailedTiming &t, uint32_t bitsPerPixel16, const DpTrain::Link &link,
+                    Payload &out, uint8_t numSlicesH = 0);
 
-// Ensure HPO_TOP_HW_CONTROL.HPO_IO_EN = 1 (DMU seg 3, 0x0e44).
+// Ensure HPO_TOP_HW_CONTROL.HPO_IO_EN = 1 (DMU seg 3, 0x0e44) and DPSTREAMCLK0 is un-gated
+// (DCCG_GATE_DISABLE_CNTL5, DMU seg 1, 0x0069 bits 6..7).
 size_t ioEnableSteps(ModeSet::Step *out);
 
 // OPTC401 OTG_OUT_MUX (DMU seg 2, 0x1b43 + otg * 0x80): 2 = HPO, 0 = DIO.

@@ -6937,11 +6937,12 @@ static int testDp21HpoStreamAndPayload() {
 	                  pay.slots, pay.rateX, pay.rateY, pay.hblankMinSymWidth);
 
 	// 4K@240 16 bpp DSC over UHBR13.5 x 4 fits under 63 slots; 4K@240 uncompressed 30 bpp exceeds 63 slots
-	const Edid::DetailedTiming t4k240 { 2418370, 3840, 160, 48, 32, 2160, 210, 3, 5, true, false, false };
+	const Edid::DetailedTiming t4k240 { 2418370, 3840, 414, 176, 88, 2160, 210, 127, 8, true, false, false };
 	Hpo::Payload pay240 {};
-	failures += check(Hpo::computePayload(t4k240, 16 * 16, uhbr135, pay240) &&
-	                  pay240.slots >= 47 && pay240.slots <= 50,
-	                  "dp21-hpo: 4K@240 16bpp DSC payload fits (slots=%u)", pay240.slots);
+	failures += check(Hpo::computePayload(t4k240, 16 * 16, uhbr135, pay240, 8) &&
+	                  pay240.slots == 49 && pay240.rateX == 48 && pay240.hblankMinSymWidth == 0x35u,
+	                  "dp21-hpo: 4K@240 16bpp 8-slice DSC payload matches Linux (slots=%u x=%u y=0x%x hblank=0x%x)",
+	                  pay240.slots, pay240.rateX, pay240.rateY, pay240.hblankMinSymWidth);
 	failures += check(!Hpo::computePayload(t4k240, 30 * 16, uhbr135, pay240),
 	                  "dp21-hpo: 4K@240 uncompressed 30bpp exceeds 63 slots");
 
@@ -7049,6 +7050,25 @@ static int testDp21HpoStreamAndPayload() {
 		t.now = t4k144;
 		t.uhbr = Pipe2::Target::UhbrStream { true, 10, pay };
 		const bool ok144 = Pipe2::build(t, plan, &why);
+		// Parity check: dynamic build on the table's own timing must match raw table step-for-step!
+		Pipe2::Plan raw144 {};
+		Pipe2::Target traw = t;
+		traw.now = {};
+		traw.uhbr = {};
+		const bool raw144Ok = Pipe2::build(traw, raw144, &why);
+		size_t diffs144 = 0;
+		for (size_t i = 0; ok144 && raw144Ok && i < plan.count && i < raw144.count; i++) {
+			const auto &a = plan.steps[i];
+			const auto &b = raw144.steps[i];
+			if (a.op != b.op || a.seg != b.seg || a.dword != b.dword || a.mask != b.mask || a.value != b.value) {
+				if (diffs144 < 10)
+					printf("  dp21-144 diff step %zu (%s): %u:0x%04x got 0x%08x want 0x%08x\n",
+					       i, b.what ? b.what : "?", b.seg, b.dword, a.value, b.value);
+				diffs144++;
+			}
+		}
+		failures += check(ok144 && raw144Ok && plan.count == raw144.count && diffs144 == 0,
+		                  "dp21-pipe2: useDsc(6) dynamic 4K@144 parity with raw Linux table (%zu diffs)", diffs144);
 		bool hasTrain = false, hasAux1c2 = false, hasSat = false, hasVcRate = false, hasHblank = false;
 		for (size_t i = 0; ok144 && i < plan.count; i++) {
 			const auto &s = plan.steps[i];
@@ -7090,20 +7110,42 @@ static int testDp21HpoStreamAndPayload() {
 		Dsc::Config cfg240 {};
 		Dsc::Pps pps240 {};
 		DpTrain::DscCaps tclCaps {};
-		static constexpr uint8_t kTclDsc[16] = {
-			0x01, 0x21, 0x03, 0x7f, 0x3b, 0x07, 0x01, 0x00, 0x00, 0x1f, 0x0e, 0x11, 0x08, 0x00, 0x00, 0x04
+		// Synthetic DPCD 0x60..0x6f matching pipegen's sink (dpcd[5]=0x00: 9-bit linebuf, dpcd[6]=0x01: block_pred=1)
+		static constexpr uint8_t kPipegenDsc[16] = {
+			0x01, 0x21, 0x03, 0x7f, 0x3b, 0x00, 0x01, 0x00, 0x00, 0x1f, 0x0e, 0x11, 0x08, 0x00, 0x00, 0x04
 		};
 		const Dsc::Timing dt240 { t4k240.hActive, t4k240.vActive, t4k240.hTotal(), t4k240.vTotal(), t4k240.pixelClockKHz, 10 };
-		const bool dsc240Ok = DpTrain::parseDscCaps(kTclDsc, tclCaps) &&
+		const bool dsc240Ok = DpTrain::parseDscCaps(kPipegenDsc, tclCaps) &&
 		                      Dsc::choose(tclCaps, dt240, DpTrain::bandwidthKbps(uhbr135), Dsc::Source { 1300000 / 3, 1300000 }, cfg240) &&
 		                      Dsc::pps(cfg240, dt240, pps240) &&
-		                      Hpo::computePayload(t4k240, cfg240.bpp16, uhbr135, pay240);
+		                      Hpo::computePayload(t4k240, cfg240.bpp16, uhbr135, pay240, cfg240.slicesH);
 		t.dsc = Pipe2::Target::DscStream { true, true, 10, cfg240, pps240 };
 		t.uhbr = Pipe2::Target::UhbrStream { true, 10, pay240 };
 		const bool ok240 = dsc240Ok && Pipe2::build(t, plan, &why);
-		failures += check(ok240 && cfg240.bpp16 == 16 * 16 && plan.count > 700,
-		                  "dp21-pipe2: useDsc(7) 4K@240 ODM 2:1 16bpp DSC builds cleanly (%s, bpp16=%u, %zu steps)",
-		                  why, cfg240.bpp16, plan.count);
+		Pipe2::Plan raw240 {};
+		Pipe2::Target traw240 = t;
+		traw240.now = {};
+		traw240.dsc = {};
+		traw240.uhbr = {};
+		const bool raw240Ok = Pipe2::build(traw240, raw240, &why);
+		size_t diffs240 = 0;
+		for (size_t i = 0; ok240 && raw240Ok && i < plan.count && i < raw240.count; i++) {
+			const auto &a = plan.steps[i];
+			const auto &b = raw240.steps[i];
+			if (a.op != b.op || a.seg != b.seg || a.dword != b.dword || a.mask != b.mask || a.value != b.value) {
+				// Allow 0x36b9 VC rate Y fractional rounding within 0x2000 (0.0002 slots/MTP vs dc_fixpt).
+				if (a.seg == 2 && a.dword == 0x36b9 && (a.value >> 25) == (b.value >> 25) &&
+				    (a.value > b.value ? a.value - b.value : b.value - a.value) < 0x2000u)
+					continue;
+				if (diffs240 < 20)
+					printf("  dp21-240 diff step %zu (%s): %u:0x%04x got 0x%08x want 0x%08x\n",
+					       i, b.what ? b.what : "?", b.seg, b.dword, a.value, b.value);
+				diffs240++;
+			}
+		}
+		failures += check(ok240 && raw240Ok && plan.count == raw240.count && diffs240 == 0 && cfg240.bpp16 == 16 * 16,
+		                  "dp21-pipe2: useDsc(7) dynamic 4K@240 ODM 2:1 16bpp DSC parity with raw Linux table (%zu diffs, %zu steps)",
+		                  diffs240, plan.count);
 	}
 
 	printf("dp21: HPO stream encoder, DCCG, VPG PPS and payload checks %s\n", failures ? "FAIL" : "ok");

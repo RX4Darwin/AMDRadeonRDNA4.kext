@@ -3193,12 +3193,17 @@ bool RDNA4Device::runSteps(const ModeSet::Step *steps, size_t count, const Dmub:
 			}
 			// DP 2.1 HPO SAT update done (DP_DPHY_SYM32_STATUS SAT_UPDATE_PENDING): wait for sink ACT_HANDLED.
 			if (ok && s.seg == 2 && s.dword == 0x36b5 && s.mask == 0x00030000u) {
+				uint8_t st = 0;
+				bool actOk = false;
 				for (uint32_t t = 0; t < 30; t++) {
-					uint8_t st = 0;
-					if (dpcdRead(xp().aux, 0x2c0, &st, 1) && (st & 0x02))
+					if (dpcdRead(xp().aux, 0x2c0, &st, 1) && (st & 0x02)) {
+						actOk = true;
 						break;
+					}
 					IOSleep(5);
 				}
+				if (!actOk)
+					FBLOG("%s: dp21: ACT_HANDLED not set in DPCD 0x2c0 (0x%02x)", tag, st);
 			}
 			break;
 		}
@@ -3219,12 +3224,18 @@ bool RDNA4Device::runSteps(const ModeSet::Step *steps, size_t count, const Dmub:
 				      static_cast<unsigned long>(i), s.what);
 			else if (aux[s.arg].address == 0x1c2) {
 				// DP 2.1 SST payload allocation: wait for sink VC_PAYLOAD_TABLE_UPDATED before SAT/ACT.
+				uint8_t st = 0;
+				bool tblOk = false;
 				for (uint32_t t = 0; t < 30; t++) {
-					uint8_t st = 0;
-					if (dpcdRead(xp().aux, 0x2c0, &st, 1) && (st & 0x01))
+					if (dpcdRead(xp().aux, 0x2c0, &st, 1) && (st & 0x01)) {
+						tblOk = true;
 						break;
+					}
 					IOSleep(5);
 				}
+				if (!tblOk)
+					FBLOG("%s: dp21: VC_PAYLOAD_TABLE_UPDATED not set in DPCD 0x2c0 (0x%02x, slots=%u)", tag, st,
+					      aux[s.arg].data[0]);
 			}
 			break;
 		case ModeSet::Op::Train:
@@ -4067,7 +4078,7 @@ bool RDNA4Device::relightBootPipe(bool dsc, const Edid::DetailedTiming *targetTi
 				Dsc::Config cfg {};
 				Dsc::Pps pps {};
 				if (!dscConfigFor(wantDsc, cfg, pps, &wantOdm2) ||
-				    !Hpo::computePayload(wantDsc, cfg.bpp16, uhbrLink, pay)) {
+				    !Hpo::computePayload(wantDsc, cfg.bpp16, uhbrLink, pay, cfg.slicesH)) {
 					why = "no UHBR ODM 2:1 DSC configuration for timing";
 					return false;
 				}
@@ -4172,6 +4183,17 @@ bool RDNA4Device::relightBootPipe(bool dsc, const Edid::DetailedTiming *targetTi
 	FBLOG("dsc: pipe 0 %s %ux%u (%u kHz, %s)%s%s; OTG0 measured %u.%03u Hz",
 	      ok ? "lit again at" : "FAILED to light at", liveTiming.hActive, liveTiming.vActive, liveTiming.pixelClockKHz,
 	      modeDesc, *why ? ": " : "", why, mHz / 1000, mHz % 1000);
+	if (uhbrLit) {
+		uint8_t dp2c0 = 0, dp202[3] {};
+		(void)dpcdRead(sinkAuxInst, 0x2c0, &dp2c0, 1);
+		(void)dpcdRead(sinkAuxInst, 0x202, dp202, sizeof(dp202));
+		FBLOG("dp21: hpo state: slots=%u x=%u y=0x%x hblank=%u | gate5=0x%08x dpstream=0x%08x sym32se=0x%08x "
+		      "hpo_io=0x%08x linkclk=0x%08x dphy=0x%08x stat=0x%08x vid=0x%08x | dpcd 0x2c0=0x%02x 0x202=%02x%02x%02x",
+		      t.uhbr.payload.slots, t.uhbr.payload.rateX, t.uhbr.payload.rateY, t.uhbr.payload.hblankMinSymWidth,
+		      regReadDmu(1, 0x0069), regReadDmu(1, 0x004a), regReadDmu(1, 0x0065), regReadDmu(3, 0x0e44),
+		      regReadDmu(2, 0x369f), regReadDmu(2, 0x36b4), regReadDmu(2, 0x36b5), regReadDmu(2, 0x3685),
+		      dp2c0, dp202[0], dp202[1], dp202[2]);
+	}
 	return ok;
 }
 
@@ -6068,6 +6090,10 @@ IOReturn RDNA4Device::enableExtraAudio() {
 IOReturn RDNA4Device::enableBootAudio() {
 	if (!pipe.valid() || pipe.isTmds()) {
 		FBLOG("audio: the boot display is %s: no audio for it now", pipe.valid() ? "on HDMI" : "not lit");
+		return kIOReturnUnsupported;
+	}
+	if (uhbrLit) {
+		FBLOG("audio: the boot display is on DP 2.1 HPO: DIO audio skipped");
 		return kIOReturnUnsupported;
 	}
 	return enableAudio(pipe.dig, edidAll, edidAllLen);
