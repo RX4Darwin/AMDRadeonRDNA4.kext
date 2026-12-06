@@ -5562,18 +5562,20 @@ IOReturn RDNA4Device::setBootHdr(bool on) {
 	uint8_t features = 0;
 	const bool vsc = on && dpcdRead(sinkAuxInst, kDpcdFeatureList, &features, 1) && (features & kVscColorimetrySupported);
 	// HDR at 10 bits a component where the link carries 30 bits a pixel at the mode's clock, as Linux drives the Samsung (8 bits
-	// banded PQ's gradients); SDR, or a mode that does not fit, at 8. A DSC stream is lit at 10 already and left alone.
-	const bool compressed = regReadDmu(2, Hdr::kDpPixelFormat + o) & kCompressed;
+	// banded PQ's gradients); SDR, or a mode that does not fit, at 8. A DSC stream is lit at 10 already and left alone, but its
+	// VSC SDP must still announce the stream's actual component depth from DP_PIXEL_FORMAT (10 bpc), not 8.
+	const uint32_t dpFmt = regReadDmu(2, Hdr::kDpPixelFormat + o);
+	const bool compressed = dpFmt & kCompressed;
 	const uint64_t carried = static_cast<uint64_t>(bootDpLink.lanes) * DpTrain::symbolClockKHz(bootDpLink.rate) * 8;
 	const bool ten = on && !compressed && liveTimingValid && static_cast<uint64_t>(liveTiming.pixelClockKHz) * 30 <= carried;
-	const uint32_t depth = ten ? 2 : 1;
+	const uint32_t depth = compressed ? ((dpFmt & kPixelDepthMask) >> kPixelDepthShift) : (ten ? 2 : 1);
 	if (on) {
 		uint32_t sdp[9];
 		update(kVpgMemPwr, kMemLightSleepDis | kMemLightSleepForce, kMemLightSleepDis);   // vpg31_poweron
 		staticMetadataSdp(sdp);
 		writePacket(kPacket, sdp);
 		if (vsc) {
-			vscBt2020Sdp(sdp, depth);   // (the sink's format: it must say what the stream carries)
+			vscBt2020Sdp(sdp, depth ? depth : 2);   // (the sink's format: it must say what the stream carries)
 			writePacket(kVscPacket, sdp);
 		}
 	}
