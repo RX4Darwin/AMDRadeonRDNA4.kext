@@ -497,7 +497,60 @@ void RDNA4Device::smuStarted()
  */
 constexpr uint32_t kBootUclkFreeKHz = 600000;   // the boot pipe's fastest pixel clock with memory free
 
+/*
+ * A mode whose vertical blank is too short to hide a memory clock switch: the
+ * display's planes run dry while the firmware changes UCLK. As Linux's DML
+ * decides p-state support in the blank (DCN 4's DRAM clock change blackout of
+ * about 400 us), with a margin. An LG ULTRAGEAR's 3440x1440 at 99.990 Hz (a
+ * 50-line blank of 336 us) showed grey bands with memory free; 4K60's blank
+ * (about 740 us) runs clean (#46, 2026-12-04).
+ */
+constexpr uint32_t kUclkSwitchBlankUs = 450;
+
+static bool blankTooShort(const Edid::DetailedTiming &t)
+{
+	if (!t.pixelClockKHz || !t.vBlank)
+		return false;
+
+	const uint64_t blankUs = static_cast<uint64_t>(t.vBlank) * t.hTotal() * 1000 / t.pixelClockKHz;
+
+	return blankUs < kUclkSwitchBlankUs;
+}
+
 void RDNA4Device::memoryClockFollowDisplays()
+{
+	if (memoryLock)
+		IOLockLock(memoryLock);
+
+	memoryPstateFollowDisplays();
+	memoryClockFollowDisplaysLocked();
+
+	if (memoryLock)
+		IOLockUnlock(memoryLock);
+}
+
+/*
+ * Memory clock changes allowed at any time (allowMemoryPstate) while every lit
+ * mode's vertical blank hides a switch, the GOP's setting otherwise: a short
+ * blank is never forced through one, and the firmware's switches wait out
+ * their timeouts there instead (rdna4-pstateallow=0: always the GOP's).
+ * ponytail: the blank alone, not DML's p-state check with the planes' DET.
+ */
+void RDNA4Device::memoryPstateFollowDisplays()
+{
+	bool fit = !(liveTimingValid && blankTooShort(liveTiming));
+
+	for (const ExtraPipe &p : extra)
+		fit = fit && !(p.lit && blankTooShort(p.target.now));
+
+	if (pstateAllowed == fit && pstateKnown)
+		return;
+
+	allowMemoryPstate(fit, fit ? "the displays' blanks hide a switch" : "a display's blank is too short for a switch");
+	pstateAllowed = fit, pstateKnown = true;
+}
+
+void RDNA4Device::memoryClockFollowDisplaysLocked()
 {
 	uint32_t asked = 0;
 

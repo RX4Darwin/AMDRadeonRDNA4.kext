@@ -2704,6 +2704,8 @@ bool RDNA4Device::init(IOPCIDevice *pci, IOService *ownerService) {
 		return false;
 	if (!extraLock)
 		extraLock = IORecursiveLockAlloc();
+	if (!memoryLock)
+		memoryLock = IOLockAlloc();
 
 	uint32_t nosleep = 0;
 	if (PE_parse_boot_argn("rdna4-nosleep", &nosleep, sizeof(nosleep)) && nosleep != 0) {
@@ -2853,6 +2855,8 @@ bool RDNA4Device::init(IOPCIDevice *pci, IOService *ownerService) {
 		logPciState("boot");
 	}
 	applyPanelRotation();   // rdna4-rot180: the scanout of the pipe the firmware lit is read turned
+	if (rmmio && !coldBoot)
+		memoryClockFollowDisplays();
 	FBLOG("init: device ready (%ux%u console, %lu mode(s))", fbWidth, fbHeight,
 	      static_cast<unsigned long>(modeCount));
 	return true;
@@ -2871,6 +2875,10 @@ RDNA4Device::~RDNA4Device() {
 	if (extraLock) {
 		IORecursiveLockFree(extraLock);
 		extraLock = nullptr;
+	}
+	if (memoryLock) {
+		IOLockFree(memoryLock);
+		memoryLock = nullptr;
 	}
 	if (onDieDisc) {
 		IOFree(onDieDisc, 10 << 10);
@@ -3800,6 +3808,31 @@ void RDNA4Device::keepArbiter() {
 		regWriteDmu(2, kGopArbFirst + kChangeCntl, coldGopArb[kChangeCntl]);
 	FBLOG("dcninit: DCHUBBUB arbiter: %u of %u registers differed from the boot's, set again (first 0x%04x: 0x%08x, the boot's 0x%08x)",
 	      differ, kGopArbCount, kGopArbFirst + first, was, coldGopArb[first]);
+	pstateKnown = false;   // (the boot's arbiter again)
+	memoryClockFollowDisplays();
+}
+
+// Whether the memory and fabric clocks may change at any time (DCHUBBUB_ARB_DRAM_STATE_CNTL ALLOW_PSTATE_CHANGE_FORCE_VALUE and
+// _ENABLE), as memoryPstateFollowDisplays decides it. The GOP's arbiter never allows it and the kext does not schedule the changes
+// as amdgpu's DC does (FAMS2 through the DMCUB), so every UCLK or FCLK switch the SMU began waited out its 2.7 s timeout: the SMU's
+// answers took seconds, and the video engine, whose work starts with such a switch, ran one job in about 50 ms out of every 2.7 s
+// (card, 2026-12-02: HEVC decode 6 to 315 frames/s; no flicker seen at 2560x1440 and 4K60). Holding UCLK and FCLK at their top
+// levels instead does not stop them (2026-12-06: decode at 3 frames/s). rdna4-pstateallow=0 keeps the GOP's setting.
+void RDNA4Device::allowMemoryPstate(bool allow, const char *why) {
+	constexpr uint32_t kDramStateCntl = 0x04fc, kPstateForce = 0x30;   // segment 2; FORCE_VALUE [4], FORCE_ENABLE [5]
+	uint32_t on = 1;
+
+	if (!rmmio || (PE_parse_boot_argn("rdna4-pstateallow", &on, sizeof(on)) && !on))
+		return;
+
+	const uint32_t was = regReadDmu(2, kDramStateCntl);
+
+	if (was == 0xffffffff)
+		return;
+
+	regWriteDmu(2, kDramStateCntl, allow ? was | kPstateForce : was & ~kPstateForce);
+	FBLOG("dcninit: memory clock changes %s (%s): DCHUBBUB_ARB_DRAM_STATE_CNTL 0x%08x -> 0x%08x", allow ? "allowed" : "the GOP's",
+	      why, was, regReadDmu(2, kDramStateCntl));
 }
 
 // 3840x2160@144 needs DSC on four HBR3 lanes, a decoder that takes the table's 10 bpc RGB stream (relightBootPipe),

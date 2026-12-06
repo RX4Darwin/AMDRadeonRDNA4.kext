@@ -245,7 +245,11 @@ public:
 	static uint32_t snapRead(void *ctx, uint8_t seg, uint32_t dword);
 	static void snapDiff(void *ctx, const RegSnap::Reg &was, uint32_t now);
 	volatile bool uhdClocks { false };   // set by smuStarted, on the compute thread
+	// memoryClockFollowDisplays runs on the compute thread (smuStarted) and the display's: two at once interleaved their
+	// SMU messages, and one's level query got the other's answer (card, 2026-12-06)
+	IOLock *memoryLock { nullptr };
 	bool uclkHeld { false }, uclkKnown { false };   // memoryClockFollowDisplays: what UCLK's hard minimum is now
+	bool pstateAllowed { false }, pstateKnown { false };   // memoryPstateFollowDisplays: what DCHUBBUB's arbiter is set to
 	bool pipe2DpAllowed { false };
 	bool readSecondEdid(uint8_t hpd);
 	// Display sleep and wake of the pipe lightSecondPipe lit, as amdgpu does
@@ -449,6 +453,7 @@ private:
 	void saveRebar();
 	bool asicInit(const char *when);
 	void keepArbiter();
+	void allowMemoryPstate(bool allow, const char *why);
 	void restoreRebar();
 	// rdna4-syssleep=1: logPciState at the system's sleep and wake (roadmap item 5, stage 2).
 	IONotifier *sleepWakeNotifier { nullptr };
@@ -515,6 +520,8 @@ private:
 	void memoryClockFollowDisplays();   // UCLK held at its top level for a 4K-class extra display or a fast boot mode (clk.cpp)
 	bool raiseDisplayClocks();
 	uint32_t topDpmLevel(uint32_t clk);
+	void memoryClockFollowDisplaysLocked();
+	void memoryPstateFollowDisplays();   // memory clock changes allowed while the lit modes' blanks hide them (clk.cpp)
 	void logDisplayClocks();
 	uint32_t dpmLevelCount(const SmuMailbox &mb, uint32_t clk);
 	void logDpmLevels(const SmuMailbox &mb, uint32_t clk, const char *name);

@@ -1706,7 +1706,8 @@ static void returnAfterDiscards(Module &m) {
 // (relocation-free, the entry at its start), then per attribute
 // {u32 hash of its AIR name (FNV-1a), u32 flags: bit 0 flat, bit 1 the point's coordinate (no name)}: the vertex function's outputs in ring-slot order, the fragment function's
 // inputs in hardware-input order; the host matches them by name (SPI_PS_INPUT_CNTL_n). Then {"TXRD", u32 bit n: texture n is used}, and for a
-// vertex shader whose position is a buffer's float4x4 times an attribute, {"POSM", u32 the attribute, u32 the buffer}.
+// vertex shader whose position is a buffer's float4x4 times an attribute, {"POSM", u32 the attribute, u32 the buffer}; last, for a shader that
+// uses scratch, {"SCRT", u32 its bytes a lane}.
 // Both stages get two user SGPRs, the address of the stage's table (the host's): 64-bit buffer addresses by Metal buffer index at +0, and in
 // both stages the textures' T#s (8 dwords) at +64 + 32 n and the samplers' S#s (4 dwords) at +576 + 16 n (n 0-15).
 //   vertex   amdgpu_gs, an NGG shader as src/shaders/nggcol.s: s3 = merged_wave_info ([7:0] vertices, [15:8] primitives, [27:24] wave in
@@ -2392,7 +2393,7 @@ static std::string translateShader(Module &m, Function *air, const MDNode *md, b
 			if (auto v = sym.getValue(); !v || *v != 0)
 				return "the shader's entry is not at the start of its code";
 	uint32_t regs[4] = {};   // RSRC1, RSRC2, SPI_PS_INPUT_ENA, SPI_PS_INPUT_ADDR
-	uint64_t scratch = 0;    // the bytes of scratch its stages reserve
+	uint64_t scratch = 0;    // the bytes of scratch a lane of its stages reserves
 	const uint64_t want[4] = {vertex ? 0x2c8au : 0x2c0au, vertex ? 0x2c8bu : 0x2c0bu, 0xa1b3, 0xa1b4};
 	const auto &ef = elf->getELFFile();
 	if (auto shdrs = ef.sections())
@@ -2445,6 +2446,12 @@ static std::string translateShader(Module &m, Function *air, const MDNode *md, b
 	}
 	if (posm[0])
 		out.hsaco.append(reinterpret_cast<const char *>(posm), sizeof(posm));
+	// last, for a shader that spills into scratch: {"SCRT", u32 the bytes of scratch a lane of its stages reserves}; the native device
+	// refuses a draw whose lanes need more than its scratch ring holds
+	if (scratch) {
+		const uint32_t scrt[2] = {0x54524353 /* "SCRT" */, static_cast<uint32_t>(scratch)};
+		out.hsaco.append(reinterpret_cast<const char *>(scrt), sizeof(scrt));
+	}
 	out.buffers = 0;
 	out.written = written;
 	out.texturesWritten = 0;
