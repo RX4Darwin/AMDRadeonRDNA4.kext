@@ -237,7 +237,7 @@ public:
 	bool pipeInUse(uint32_t p) const;
 	void freeIdleDet(const Pipe2::Config &c);
 	uint32_t detShare(uint32_t plan, uint32_t others) const;
-	uint32_t shrinkCompbuf(const Pipe2::Config &c, uint32_t others);
+	uint32_t shrinkCompbuf(const Pipe2::Config &c, uint32_t others, uint32_t want = 0);
 	void logUnderflow(const char *when);
 	// rdna4-wakediff=1: snapshot after lighting, compared after each wake.
 	void snapAfterLight(const Pipe2::Plan &plan);
@@ -303,12 +303,14 @@ public:
 	// the kext holds (dispclkTargetKHz); the boot pixel clock if either is not known. The link is not retrained.
 	uint32_t bootDpMaxKHz();
 	uint32_t bootDpLinkKHz { 0 };   // what the firmware's link carries at 8 bpc, read when the mode table is built
-	uint32_t dispclkTargetKHz();
+	uint32_t dispclkTargetKHz() const;
 	// DISPCLK raised for a mode (clk.cpp): what it needs, and up to what the kext raises it.
 	static constexpr uint32_t kDispclkCeilingKHz = 1400000;
 	uint32_t dispclkHeldKHz { 0 };
-	uint32_t dispclkForKHz(uint32_t pixelKHz);
-	bool raiseDispclkFor(uint32_t pixelKHz);
+	uint32_t dispclkForKHz(uint32_t pixelKHz) const;
+	bool raiseDispclkFor(uint32_t pixelKHz, bool odm2 = false);
+	void releaseOdm2Dcfclk();
+	bool dcfclkOdm2Held { false };
 	DpTrain::Result retrainBootLink(const char *why);
 	// rdna4-dcninit=1, a test of lighting the displays when nothing set them up, on a warm card, in a cold start's
 	// order: once the kext's DMUB firmware runs and the display clocks are raised (smuStarted). The lit extra pipes
@@ -502,9 +504,12 @@ private:
 	bool smuHardMinMet(uint32_t clk);
 	bool smuSetHardMin(uint32_t clk, const char *name, uint32_t mhz);
 	uint8_t dscVariant { 0 };   // the useDsc table pipe 0 was lit from while dscLit
-	bool dscModeFits(const Edid::DetailedTiming &t);   // the boot display can run t (the DSC table's) over DSC
-	bool relightBootPipe(bool dsc);   // pipe 0 lit again from Linux's DSC table or its 3840x2160 one (applyMode)
+	bool dscNeedsOdm2(const Edid::DetailedTiming &t) const;
+	bool dscModeFits(const Edid::DetailedTiming &t);   // the boot display can run t over DSC
+	bool dscConfigFor(const Edid::DetailedTiming &t, Dsc::Config &cfg, Dsc::Pps &pps, bool *odm2 = nullptr);
+	bool relightBootPipe(bool dsc, const Edid::DetailedTiming *targetTiming = nullptr);   // pipe 0 lit again from Linux's DSC table or its 3840x2160 one (applyMode)
 	bool dscLit { false };   // rdna4-dscboot: pipe 0 runs Linux's DSC test stream (coldStart); mode switches refused
+	bool odm2Lit { false };  // pipe 0 + pipe 1 combined (ODM 2:1, dual DSC) while dscLit
 	bool readReceiverCaps(uint8_t aux, uint8_t (&caps)[16]);   // DPCD 0x000, or the extended block at 0x2200 (Linux's rule)
 	void readDscCaps(uint8_t aux, DpTrain::Sink &sink, const char *who);   // DPCD 1.4: the sink's DSC decoder, logged
 	void memoryClockFollowDisplays();   // UCLK held at its top level for a 4K-class extra display or a fast boot mode (clk.cpp)

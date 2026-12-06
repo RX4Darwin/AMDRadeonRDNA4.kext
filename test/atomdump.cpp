@@ -3017,6 +3017,161 @@ static int testPipe2() {
 			              !(dsc.steps[i].value & 1));
 		failures += check(down && off && Edid::sameTiming(Pipe2::config().timing, Pipe2::dscTiming()),
 		                  "pipe2: the DSC table's sleep part turns DSC off (%s)", why);
+
+		// Dynamic DSC substitution: feeding Samsung's 10 bpc 4K144 timing and DPCD caps through Dsc::choose +
+		// Pipe2::build must reproduce pipe2_linux_p0_dp1_dsc144_10.inc's Light plan step-for-step, and TCL 32X3B's
+		// 4K120 (1066.56 MHz) and 4K144 (1333.33 MHz) timings must build cleanly with updated DTO/OTG/OPTC/PPS.
+		Pipe2::useDsc(4);
+		t.part = Pipe2::Part::Light;
+		t.now = {};
+		t.dsc = {};
+		static Pipe2::Plan refPlan, dynPlan;
+		const bool refOk = Pipe2::build(t, refPlan, &why);
+		static constexpr uint8_t kSamsungDsc[16] = {
+			0x01, 0x21, 0x00, 0x76, 0x2b, 0x01, 0x01, 0x00, 0x00, 0x0f, 0x0e, 0x01, 0x08, 0x00, 0x00, 0x00
+		};
+		DpTrain::DscCaps samCaps {};
+		Dsc::Config samCfg {};
+		Dsc::Pps samPps {};
+		const Edid::DetailedTiming &samT = Pipe2::dscTiming();
+		const Dsc::Timing samDt { samT.hActive, samT.vActive, samT.hTotal(), samT.vTotal(), samT.pixelClockKHz, 10 };
+		const bool samChosen = DpTrain::parseDscCaps(kSamsungDsc, samCaps) &&
+		                       Dsc::choose(samCaps, samDt, Dsc::linkKbps(4, DpTrain::kHbr3, true),
+		                                   Dsc::Source { 1400000 / 3, 1400000 }, samCfg) &&
+		                       Dsc::pps(samCfg, samDt, samPps);
+		t.now = samT;
+		t.dsc = Pipe2::Target::DscStream { true, false, 10, samCfg, samPps };
+		const bool dynOk = samChosen && Pipe2::build(t, dynPlan, &why);
+		size_t diffs = 0;
+		if (refOk && dynOk && refPlan.count == dynPlan.count) {
+			for (size_t i = 0; i < refPlan.count; i++) {
+				const auto &a = refPlan.steps[i], &b = dynPlan.steps[i];
+				if (a.op != b.op || a.seg != b.seg || a.dword != b.dword || a.mask != b.mask || a.value != b.value) {
+					if (!diffs)
+						fprintf(stderr, "pipe2: dynamic DSC diff at step %zu (%u:0x%04x %s): got 0x%08x, ref 0x%08x\n",
+						        i, a.seg, a.dword, a.what, b.value, a.value);
+					diffs++;
+				}
+			}
+		}
+		failures += check(refOk && dynOk && refPlan.count == dynPlan.count && diffs == 0,
+		                  "pipe2: dynamic DSC 4K144 matches Linux table (%zu diff(s), %s)", diffs, why);
+
+		// TCL 32X3B DPCD 0x060..0x06F: 4K@120 (1066.56 MHz) and 4K@144.05 (1333.33 MHz) over 4x HBR3 10 bpc DSC.
+		static constexpr uint8_t kTclDsc[16] = {
+			0x01, 0x21, 0x03, 0x7f, 0x3b, 0x07, 0x01, 0x00, 0x00, 0x1f, 0x0e, 0x11, 0x08, 0x00, 0x00, 0x04
+		};
+		DpTrain::DscCaps tclCaps {};
+		const bool tclParsed = DpTrain::parseDscCaps(kTclDsc, tclCaps);
+		const Edid::DetailedTiming tclModes[2] = {
+			{ 1066560, 3840, 160, 32, 64, 2160, 62, 8, 10, true, false, false },
+			{ 1333330, 3840, 160, 8, 32, 2160, 154, 8, 10, true, false, false },
+		};
+		for (const Edid::DetailedTiming &tm : tclModes) {
+			Dsc::Config cfg {};
+			Dsc::Pps pps {};
+			const Dsc::Timing dt { tm.hActive, tm.vActive, tm.hTotal(), tm.vTotal(), tm.pixelClockKHz, 10 };
+			const uint32_t dispclk = tm.pixelClockKHz > 1100000 ? 1400000 : 1200000;
+			const bool ok = tclParsed &&
+			                Dsc::choose(tclCaps, dt, Dsc::linkKbps(4, DpTrain::kHbr3, true),
+			                            Dsc::Source { dispclk / 3, dispclk }, cfg) &&
+			                Dsc::pps(cfg, dt, pps);
+			t.now = tm;
+			t.dsc = Pipe2::Target::DscStream { true, false, 10, cfg, pps };
+			const bool builtDyn = ok && Pipe2::build(t, dynPlan, &why);
+			uint32_t dtoPhase = 0, vtotal = 0, optcBpp = 0, vstartup = 0, vtg = 0;
+			for (size_t i = 0; builtDyn && i < dynPlan.count; i++) {
+				const auto &s = dynPlan.steps[i];
+				if (s.seg == 1 && s.dword == 0x0081) dtoPhase = s.value;
+				if (s.seg == 2 && s.dword == 0x1b2f) vtotal = s.value;
+				if (s.seg == 2 && s.dword == 0x1acd) optcBpp = s.value;
+				if (s.seg == 2 && s.dword == 0x1b85) vstartup = s.value;
+				if (s.seg == 2 && s.dword == 0x0530 && s.mask == 0x7fff7fffu) vtg = s.value;
+			}
+			const uint32_t wantPhase = static_cast<uint32_t>((static_cast<uint64_t>(tm.pixelClockKHz) * 1000ULL) % 720000000ULL);
+			const uint32_t wantFp2 = (tm.vBlank - 1u) - ((tm.vBlank - tm.vSyncOffset) + 1u);
+			failures += check(builtDyn && dtoPhase == wantPhase && vtotal == tm.vTotal() - 1u &&
+			                  optcBpp == pps.bytesPerPixel && vstartup == tm.vBlank - 1u && (vtg & 0x7fffu) == wantFp2,
+			                  "pipe2: dynamic DSC %ux%u %u kHz (dto 0x%x/0x%x, vt %u, bpp 0x%x, vs %u, fp2 %u/%u)",
+			                  tm.hActive, tm.vActive, tm.pixelClockKHz, dtoPhase, wantPhase, vtotal, optcBpp, vstartup,
+			                  vtg & 0x7fffu, wantFp2);
+		}
+
+		// TCL 32X3B 4K@239.870 (2418.37 MHz) ODM 2:1 + Dual DSC (8 slices, 9.0 bpp, 10 bpc):
+		// dynamic substitution must reproduce pipe2_linux_p01_dp1_dsc240_10.inc's Light plan step-for-step.
+		Pipe2::useDsc(5);
+		t.part = Pipe2::Part::Light;
+		t.now = {};
+		t.dsc = {};
+		const bool ref240Ok = Pipe2::build(t, refPlan, &why);
+		const Edid::DetailedTiming tcl240 { 2418370, 3840, 414, 176, 88, 2160, 210, 127, 8, true, false, false };
+		Dsc::Config cfg240 {};
+		Dsc::Pps pps240 {};
+		const Dsc::Timing dt240 { tcl240.hActive, tcl240.vActive, tcl240.hTotal(), tcl240.vTotal(), tcl240.pixelClockKHz, 10 };
+		const bool chosen240 = tclParsed &&
+		                       Dsc::choose(tclCaps, dt240, Dsc::linkKbps(4, DpTrain::kHbr3, true),
+		                                   Dsc::Source { 1300000 / 3, 1300000 }, cfg240) &&
+		                       Dsc::pps(cfg240, dt240, pps240);
+		t.now = tcl240;
+		t.dsc = Pipe2::Target::DscStream { true, true, 10, cfg240, pps240 };
+		const bool dyn240Ok = chosen240 && Pipe2::build(t, dynPlan, &why);
+		size_t diffs240 = 0;
+		if (ref240Ok && dyn240Ok && refPlan.count == dynPlan.count) {
+			for (size_t i = 0; i < refPlan.count; i++) {
+				const auto &a = refPlan.steps[i], &b = dynPlan.steps[i];
+				if (a.op != b.op || a.seg != b.seg || a.dword != b.dword || a.mask != b.mask || a.value != b.value) {
+					if (diffs240 < 5)
+						fprintf(stderr, "pipe2: dynamic ODM2 DSC240 diff at step %zu (%u:0x%04x %s): got 0x%08x, ref 0x%08x\n",
+						        i, a.seg, a.dword, a.what, b.value, a.value);
+					diffs240++;
+				}
+			}
+		}
+		failures += check(ref240Ok && dyn240Ok && refPlan.count == dynPlan.count && diffs240 == 0,
+		                  "pipe2: dynamic ODM2 DSC 4K240 matches Linux table (%zu diff(s), ref=%zu dyn=%zu, %s)",
+		                  diffs240, refPlan.count, dynPlan.count, why);
+
+		// Arbitrary resolution dynamic DSC geometry: 1920x1080@480Hz on the single-pipe 10 bpc DSC table
+		// must overwrite all DPG/DSCL/HUBP/pitch/OPTC/MSA 3840x2160 geometry registers.
+		Pipe2::useDsc(4);
+		t.part = Pipe2::Part::Light;
+		const Edid::DetailedTiming fhd480 { 1185000, 1920, 80, 8, 32, 1080, 160, 3, 5, true, false, false };
+		Dsc::Config cfg480 {};
+		Dsc::Pps pps480 {};
+		const Dsc::Timing dt480 { fhd480.hActive, fhd480.vActive, fhd480.hTotal(), fhd480.vTotal(), fhd480.pixelClockKHz, 10 };
+		const bool chosen480 = tclParsed &&
+		                       Dsc::choose(tclCaps, dt480, Dsc::linkKbps(4, DpTrain::kHbr3, true),
+		                                   Dsc::Source { 1300000 / 3, 1300000 }, cfg480) &&
+		                       Dsc::pps(cfg480, dt480, pps480);
+		t.now = fhd480;
+		t.dsc = Pipe2::Target::DscStream { true, false, 10, cfg480, pps480 };
+		const bool dyn480Ok = chosen480 && Pipe2::build(t, dynPlan, &why);
+		uint32_t dpgDim = 0, dsclRec = 0, dsclMpc = 0, hubpDim = 0, hubpPitch = 0;
+		uint32_t optcBpp480 = 0, optcSlice480 = 0, msa480 = 0;
+		size_t stale4k = 0;
+		for (size_t i = 0; dyn480Ok && i < dynPlan.count; i++) {
+			const auto &s = dynPlan.steps[i];
+			if (s.seg == 2) {
+				if (s.dword == 0x1856) dpgDim = s.value;
+				if (s.dword == 0x0d1f) dsclRec = s.value;
+				if (s.dword == 0x0d20) dsclMpc = s.value;
+				if (s.dword == 0x05eb) hubpDim = s.value;
+				if (s.dword == 0x0607 && s.mask == 0xffffu) hubpPitch = s.value;
+				if (s.dword == 0x1acd) optcBpp480 = s.value;
+				if (s.dword == 0x1ace && s.mask == 0x1fff0000u) optcSlice480 = s.value;
+				if (s.dword == 0x2165) msa480 = s.value;
+			}
+			if (s.value == 0x08700f00u || s.value == 0x0f000870u || (s.mask == 0xffffu && s.value == 0x0effu))
+				stale4k++;
+		}
+		const uint32_t wantHV = (1920u << 16) | 1080u;
+		const uint32_t wantVH = (1080u << 16) | 1920u;
+		failures += check(chosen480 && dyn480Ok && dpgDim == wantHV && dsclRec == wantVH && dsclMpc == wantVH &&
+		                  hubpDim == wantVH && hubpPitch == 1919u && optcBpp480 == pps480.bytesPerPixel &&
+		                  optcSlice480 == ((cfg480.sliceWidth & 0x1fffu) << 16) && msa480 == wantHV && stale4k == 0,
+		                  "pipe2: dynamic DSC 1080p@480Hz geometry (dpg 0x%x, dscl 0x%x/0x%x, hubp 0x%x, pitch %u, "
+		                  "bpp 0x%x, slice 0x%x, msa 0x%x, stale4k %zu, %s)",
+		                  dpgDim, dsclRec, dsclMpc, hubpDim, hubpPitch, optcBpp480, optcSlice480, msa480, stale4k, why);
 	}
 	Pipe2::use(first);
 	return failures;

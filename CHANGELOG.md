@@ -10,6 +10,11 @@ otherwise). The newest version is on top. How versions and branches work is in `
 - **180-degree panel rotation (`rdna4-rot180=1`, `sysctl debug.rdna4_rot180=0/1`)**: off by default; for a panel mounted inverted,
   each flip keeps `DCSURF_SURFACE_CONFIG.ROTATION_ANGLE` at 180 degrees on the boot display's HUBP and the hardware cursor's image
   and position are mirrored with it. Tested on an RX 9070 XT under macOS Tahoe 26.6.2 (4K DisplayPort).
+- **High-refresh DisplayPort DSC (up to 4K@240 Hz with ODM 2:1 + dual DSC and 1080p@480 Hz, plus VRR)**: generalizes boot-display
+  DSC mode switching to compute OTG, DTO, DLG, `VTG0_CONTROL.FP2`, DSC engine, and PPS registers dynamically from any sink's
+  EDID and DPCD 0x060–0x06F capabilities, and adds ODM 2:1 combine (`HUBP0+HUBP1`, `DSC0+DSC1`, 1000 MHz `DCFCLK`, dual-HUBP
+  flip and hardware cursor, 1 ms VBL wrap floor) for modes exceeding the single-pipe `DISPCLK` ceiling. Verified on an RX 9070 XT
+  under macOS Tahoe 26.6.2 (TCL 32X3B 4K@120/144/240 Hz and 1080p@480 Hz HDR10 + variable refresh).
 
 ## 0.5.0 (2026-12-03)
 

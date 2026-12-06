@@ -68,6 +68,10 @@ uint8_t hubpShowing(RDNA4Compute &compute, uint64_t mc);
 // hubp401_program_surface_flip_and_addr). Nothing is waited for.
 bool request(RDNA4Compute &compute, uint8_t hubp, uint64_t mc);
 
+// Pair HUBP `hubp` with an ODM 2:1 peer HUBP (`peer >= 0`) so request() atomically flips both under OTG_MASTER_UPDATE_LOCK.
+// Pass `peer < 0` to clear.
+void setOdmPeer(uint8_t hubp, int8_t peer);
+
 // What HUBP `hubp` was last asked to show (`requested`) and what it reads now (`inUse`, DCSURF_SURFACE_EARLIEST_INUSE): the same
 // once the request latched. False when they cannot be read.
 bool shown(RDNA4Compute &compute, uint8_t hubp, uint64_t &requested, uint64_t &inUse);

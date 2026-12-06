@@ -3027,15 +3027,26 @@ void RDNA4Device::buildModeTable() {
 	currentModeId = defaultModeId = modeTable[bootIdx].id;
 	liveTiming = stretched ? bootTiming : modeTable[bootIdx].t;
 	liveTimingValid = bootTimingValid;
-	// 3840x2160@144 over DSC, past what the link carries uncompressed: offered when the sink lists it and the boot
-	// display can run it (dscModeFits); switched to by lighting pipe 0 again from Linux's table (applyMode).
-	if (modesetRequested && dscModeFits(Pipe2::dscTiming())) {
+	// High-refresh modes over DSC, past what the link carries uncompressed: offered for every EDID timing the sink's
+	// DSC decoder and DISPCLK ceiling support (dscConfigFor), and switched to by lighting pipe 0 with computed DSC and
+	// timing registers (relightBootPipe).
+	if (modesetRequested && pipe.valid() && pipe.signal == Pipe::Signal::DpSst && bootDpLinkKnown && bootDpSink.hasDsc) {
 		Modes::Mode listed[Modes::MaxModes];
-		const Edid::DetailedTiming &dsc = Pipe2::dscTiming();
-		const size_t n = Modes::build(edidAll, edidAllLen, Modes::Limits { 0, 0, dsc.pixelClockKHz }, listed, Modes::MaxModes);
-		if (Modes::match(listed, n, dsc) >= 0) {
-			Modes::ensure(modeTable, modeCount, Modes::MaxModes, dsc, Modes::SourceBoot);
-			FBLOG("modes: 3840x2160@144 offered over DSC (DISPCLK raised to %u kHz for it)", dispclkForKHz(dsc.pixelClockKHz));
+		const size_t n = Modes::build(edidAll, edidAllLen, Modes::Limits { 0, 0, kDispclkCeilingKHz * 2 }, listed, Modes::MaxModes);
+		for (size_t i = 0; i < n; i++) {
+			const Modes::Mode &m = listed[i];
+			if (m.t.pixelClockKHz <= lim.maxPixelClockKHz)
+				continue;
+			Dsc::Config cfg {};
+			Dsc::Pps pps {};
+			bool odm2 = false;
+			if (!dscConfigFor(m.t, cfg, pps, &odm2))
+				continue;
+			Modes::ensure(modeTable, modeCount, Modes::MaxModes, m.t, Modes::SourceBoot);
+			const uint32_t perPipeKHz = odm2 ? (m.t.pixelClockKHz + 1) / 2 : m.t.pixelClockKHz;
+			FBLOG("modes: %ux%u@%u.%03u (%u kHz) offered over DSC%s (%u slices, %u.%04u bpp, DISPCLK %u kHz)",
+			      m.t.hActive, m.t.vActive, m.refreshMilliHz / 1000, m.refreshMilliHz % 1000, m.t.pixelClockKHz,
+			      odm2 ? " ODM 2:1" : "", cfg.slicesH, cfg.bpp16 / 16, (cfg.bpp16 % 16) * 625, dispclkForKHz(perPipeKHz));
 		}
 	}
 	for (size_t i = 0; i < modeCount; i++) {
@@ -3794,21 +3805,53 @@ void RDNA4Device::keepArbiter() {
 // 3840x2160@144 needs DSC on four HBR3 lanes, a decoder that takes the table's 10 bpc RGB stream (relightBootPipe),
 // DISPCLK raised to DML's 1384.6 MHz (raiseDispclkFor, when switched to) and a console of that size for the plane
 // Linux's table shows, on the boot pipe the table is for (docs/dsc-plan.md).
+bool RDNA4Device::dscNeedsOdm2(const Edid::DetailedTiming &t) const {
+	return dispclkForKHz(t.pixelClockKHz) > kDispclkCeilingKHz;
+}
+
 bool RDNA4Device::dscModeFits(const Edid::DetailedTiming &t) {
-	return pipe.valid() && pipe.signal == Pipe::Signal::DpSst && !pipe.otg && !pipe.hubp && !pipe.dig && !pipe.link &&
-	       pipe.hpd == 1 && bootDpLinkKnown && bootDpSink.hasDsc && DpTrain::dscDecodesRgb(bootDpSink.dsc, 10) &&
-	       bootDpSink.maxRate >= DpTrain::kHbr3 && bootDpSink.maxLanes >= 4 && dispclkTargetKHz() &&
-	       dispclkForKHz(t.pixelClockKHz) <= kDispclkCeilingKHz && fbDepth == 32 &&
-	       fbWidth == t.hActive && fbHeight == t.vActive && fbRowBytes == t.hActive * 4u;
+	if (!pipe.valid() || pipe.signal != Pipe::Signal::DpSst || pipe.otg || pipe.hubp || pipe.dig || pipe.link ||
+	    pipe.hpd != 1 || !bootDpLinkKnown || !bootDpSink.hasDsc || !DpTrain::dscDecodesRgb(bootDpSink.dsc, 10) ||
+	    bootDpSink.maxRate < DpTrain::kHbr3 || bootDpSink.maxLanes < 4 || !dispclkTargetKHz() || fbDepth != 32 ||
+	    fbWidth != t.hActive || fbHeight != t.vActive || fbRowBytes != t.hActive * 4u)
+		return false;
+	if (!dscNeedsOdm2(t))
+		return true;
+	// ODM 2:1 combines pipe 0 + pipe 1 (dual HUBP/DPP/MPCC/OPP/DSC): requires even width, per-pipe DISPCLK within
+	// ceiling, and pipe 1 not lit by an extra display.
+	if ((t.hActive & 1u) || dispclkForKHz((t.pixelClockKHz + 1) / 2) > kDispclkCeilingKHz)
+		return false;
+	for (const ExtraPipe &x : extra)
+		if (x.pipe == 1 && x.lit)
+			return false;
+	return true;
+}
+
+bool RDNA4Device::dscConfigFor(const Edid::DetailedTiming &t, Dsc::Config &cfg, Dsc::Pps &pps, bool *odm2) {
+	if (!dscModeFits(t))
+		return false;
+	const bool useOdm2 = dscNeedsOdm2(t);
+	if (odm2)
+		*odm2 = useOdm2;
+	const uint32_t perPipeKHz = useOdm2 ? (t.pixelClockKHz + 1) / 2 : t.pixelClockKHz;
+	const uint32_t dispclk = dispclkForKHz(perPipeKHz);
+	const Dsc::Timing dt { t.hActive, t.vActive, t.hTotal(), t.vTotal(), t.pixelClockKHz, 10 };
+	if (!Dsc::choose(bootDpSink.dsc, dt, Dsc::linkKbps(4, DpTrain::kHbr3, true), Dsc::Source { dispclk / 3, dispclk }, cfg))
+		return false;
+	if (useOdm2 && (cfg.slicesH < 2 || (cfg.slicesH & 1u) || cfg.slicesH > 8))
+		return false;
+	return Dsc::pps(cfg, dt, pps);
 }
 
 // Pipe 0 taken down from the table it runs (the DSC one, or the 3840x2160 one at the mode it was switched to) and lit
-// again from the other, its link trained for it: the switch into and out of 3840x2160@144 over DSC. Each is Linux's
-// own sequence (tools/gen/pipegen). The memory clock is held before the DSC stream starts (memoryClockFollowDisplays).
-// False if a part was not built or did not run; the pipe may be dark then.
+// again from the other, its link trained for it: the switch into, between, and out of high-refresh DSC modes. Each is
+// Linux's own sequence (tools/gen/pipegen) with timing, DSC engine and PPS registers computed for `targetTiming`. The
+// memory clock is held before the DSC stream starts (memoryClockFollowDisplays). False if a part was not built or did
+// not run; the pipe may be dark then.
 // ponytail: not across a hot-plug of the boot display (its link comes back trained for the GOP's stream).
-bool RDNA4Device::relightBootPipe(bool dsc) {
+bool RDNA4Device::relightBootPipe(bool dsc, const Edid::DetailedTiming *targetTiming) {
 	constexpr uint8_t kVariant = 4;   // 10 bpc, as Linux runs it
+	const Edid::DetailedTiming &wantDsc = targetTiming ? *targetTiming : Pipe2::dscTiming();
 	// The plane keeps what it shows now: the console, or the native desktop's frame it was last flipped to.
 	AtomBios::DisplayPath path {};
 	const uint64_t surface = bootScanout();
@@ -3845,50 +3888,85 @@ bool RDNA4Device::relightBootPipe(bool dsc) {
 		(void)Pipe2::use(1, false, 0, true);
 	t.part = Pipe2::Part::Sleep;
 	t.now = liveTiming;
-	// Blender MPCC0 out of OPP0's tree, as mpc1_remove_mpcc leaves it and the cold start's dcn401_init_hw does: the
-	// lighting requires it (and sets it up itself after).
+	const bool wasOdm2 = odm2Lit;
+	// Blender MPCC0 (and MPCC1 + HUBP1 when tearing down ODM 2:1) out of OPP's tree, as mpc1_remove_mpcc leaves it and
+	// the cold start's dcn401_init_hw does: the lighting requires it (and sets it up itself after).
 	static constexpr ModeSet::Step kMpccOff[] = {
 		{ ModeSet::Op::Write, 3, false, 0x0000, 0, 0xf, 0, "MPCC0_MPCC_TOP_SEL: none" },
 		{ ModeSet::Op::Write, 3, false, 0x0001, 0, 0xf, 0, "MPCC0_MPCC_BOT_SEL: none" },
 		{ ModeSet::Op::Write, 3, false, 0x0002, 0, 0xf, 0, "MPCC0_MPCC_OPP_ID: none" },
 		{ ModeSet::Op::Update, 3, false, 0x02f2, 0xf, 0xf, 0, "MPC_OUT0_MUX: no blender" },
 	};
+	static constexpr ModeSet::Step kOdm2PeerOff[] = {
+		{ ModeSet::Op::Update, 2, false, 0x06d0, 0x00000001, 0x00000001, 0, "HUBP1_DCHUBP_CNTL: blank" },
+		{ ModeSet::Op::Write, 3, false, 0x0015, 0, 0xf, 0, "MPCC1_MPCC_TOP_SEL: none" },
+		{ ModeSet::Op::Write, 3, false, 0x0016, 0, 0xf, 0, "MPCC1_MPCC_BOT_SEL: none" },
+		{ ModeSet::Op::Write, 3, false, 0x0017, 0, 0xf, 0, "MPCC1_MPCC_OPP_ID: none" },
+		{ ModeSet::Op::Update, 3, false, 0x02f6, 0xf, 0xf, 0, "MPC_OUT1_MUX: no blender" },
+	};
 	// Down, then the timing generator stopped (the sleep part leaves it running; the lighting requires it stopped),
 	// as the cold start does.
 	static ModeSet::Step otgStop[16];
 	size_t notg = 0;
+	if (compute && wasOdm2)
+		compute->rtScanoutSetOdmPeer(0, -1);
 	const bool down = Pipe2::build(t, *plan, &why) &&
 	                  runSteps(plan->steps, plan->count, plan->cmds, plan->ncmds, "dsc: down", otgOff(), plan->aux) &&
 	                  DcnInit::steps(otgStop, 16, notg, DcnInit::Table::OtgOff) &&
 	                  runSteps(otgStop, notg, nullptr, 0, "dsc: otg off", otgOff()) &&
-	                  runSteps(kMpccOff, sizeof(kMpccOff) / sizeof(kMpccOff[0]), nullptr, 0, "dsc: blender off", 0);
+	                  runSteps(kMpccOff, sizeof(kMpccOff) / sizeof(kMpccOff[0]), nullptr, 0, "dsc: blender off", 0) &&
+	                  (!wasOdm2 || runSteps(kOdm2PeerOff, sizeof(kOdm2PeerOff) / sizeof(kOdm2PeerOff[0]), nullptr, 0, "dsc: odm2 peer off", 0));
 	dscLit = false;
+	odm2Lit = false;
+	uint8_t litVariant = 0;
+	bool litOdm2 = false;
 	auto light = [&](bool withDsc) {
-		if (withDsc)
-			Pipe2::useDsc(kVariant);
-		else
+		t.dsc = {};
+		bool wantOdm2 = false;
+		if (withDsc) {
+			Dsc::Config cfg {};
+			Dsc::Pps pps {};
+			if (!dscConfigFor(wantDsc, cfg, pps, &wantOdm2)) {
+				why = "no DSC configuration for timing";
+				return false;
+			}
+			const uint8_t variant = wantOdm2 ? 5 : kVariant;
+			Pipe2::useDsc(variant);
+			t.now = wantDsc;
+			t.dsc = Pipe2::Target::DscStream { true, wantOdm2, 10, cfg, pps };
+			liveTiming = reqTiming = wantDsc;
+			litVariant = variant;
+			litOdm2 = wantOdm2;
+		} else {
 			(void)Pipe2::use(1, false, 0, true);
+			t.now = {};
+			liveTiming = reqTiming = Pipe2::config().timing;
+			litVariant = 0;
+			litOdm2 = false;
+		}
 		boot.link = withDsc ? DpTrain::Link { 4, DpTrain::kHbr3, true } : bootDpLink;
-		liveTiming = reqTiming = Pipe2::config().timing;
 		liveTimingValid = reqTimingValid = true;
 		memoryClockFollowDisplays();
-		// The table gives pipe 0 DET segments for it alone (14 for the DSC stream): next to a lit second pipe it gets
-		// what is left, as a second pipe's lighting does (2026-11-26: both displays lost their picture without).
+		// The table gives pipe 0 DET segments for it alone (14 for single-pipe DSC, 10 each for ODM 2:1): next to a lit
+		// second pipe it gets what is left, as a second pipe's lighting does (2026-11-26: both displays lost their
+		// picture without).
 		const Pipe2::Config &c = Pipe2::config();
 		freeIdleDet(c);
 		uint32_t others = 0;
 		for (uint32_t i = 0; i < 4; i++)
-			if (i != c.pipe)
+			if (i != c.pipe && (!wantOdm2 || i != c.pipe + 1))
 				others += regReadDmu(c.detSeg, c.detCtrl[i]) & 0x1f;
-		others += shrinkCompbuf(c, others);
-		t.detSegments = static_cast<uint8_t>(detShare(c.detSegments, others));
-		FBLOG("dsc: DET segments: %u for pipe 0 (the table's %u), %u held by the others", t.detSegments, c.detSegments, others);
-		if (!t.detSegments) {
+		const uint32_t detWant = wantOdm2 ? c.detSegments * 2 : c.detSegments;
+		others += shrinkCompbuf(c, others, detWant);
+		const uint32_t share = detShare(detWant, others);
+		t.detSegments = static_cast<uint8_t>(wantOdm2 ? share / 2 : share);
+		FBLOG("dsc: DET segments: %u%s for pipe 0 (the table's %u), %u held by the others", t.detSegments,
+		      wantOdm2 ? "x2 (ODM 2:1)" : "", c.detSegments, others);
+		if (!t.detSegments || (wantOdm2 && t.detSegments < kMinDetSegments)) {
 			why = "no DET segments left for pipe 0";
 			return false;
 		}
 		t.part = Pipe2::Part::Light;
-		t.now = {};
 		t.linkRate = boot.link.rate;
 		return Pipe2::build(t, *plan, &why) &&
 		       runSteps(plan->steps, plan->count, plan->cmds, plan->ncmds, "dsc: light", otgOff(), plan->aux);
@@ -3899,15 +3977,27 @@ bool RDNA4Device::relightBootPipe(bool dsc) {
 	if (fellBack)
 		FBLOG("dsc: the DSC stream did not light (%s): pipe 0 lit from the 3840x2160 table again", why);
 	dscLit = ok && dsc;
-	dscVariant = dscLit ? kVariant : 0;
+	odm2Lit = dscLit && litOdm2;
+	dscVariant = dscLit ? litVariant : 0;
+	if (wasOdm2 && !odm2Lit)
+		releaseOdm2Dcfclk();
+	if (compute)
+		compute->rtScanoutSetOdmPeer(0, odm2Lit ? 1 : -1);
+	if (ok && hwCursorReady && hwCursorSet) {
+		const uint8_t prevPipe = cursorPipe;
+		cursorPipe = 0xff;
+		cursorProgramPlane(cursorEnabledHw[0]);
+		cursorPipe = prevPipe;
+	}
 	xpOverride = nullptr;
 	IOFree(plan, sizeof(Pipe2::Plan));
 	useSlotTable();
 	const uint64_t periodNs = ok ? measureFramePeriodNs(otgOff()) : 0;
 	const uint32_t mHz = periodNs ? static_cast<uint32_t>(1000000000000ULL / periodNs) : 0;
-	FBLOG("dsc: pipe 0 %s %s%s%s; OTG0 measured %u.%03u Hz", ok ? "lit again from" : "FAILED to light from",
-	      dsc ? "the DSC table (3840x2160@144, 10 bpc, four HBR3 lanes)" : "the 3840x2160 table", *why ? ": " : "", why,
-	      mHz / 1000, mHz % 1000);
+	FBLOG("dsc: pipe 0 %s %ux%u (%u kHz, %s)%s%s; OTG0 measured %u.%03u Hz",
+	      ok ? "lit again at" : "FAILED to light at", liveTiming.hActive, liveTiming.vActive, liveTiming.pixelClockKHz,
+	      odm2Lit ? "DSC 10 bpc ODM 2:1, four HBR3 lanes" : dsc ? "DSC 10 bpc, four HBR3 lanes" : "uncompressed",
+	      *why ? ": " : "", why, mHz / 1000, mHz % 1000);
 	return ok;
 }
 
@@ -4195,18 +4285,20 @@ bool RDNA4Device::applyPanelRotation() {
 IOReturn RDNA4Device::applyModeRaw(const Modes::Mode &m) {
 	// Into or out of the DSC stream: pipe 0 lit again from the other table; a mode other than the 3840x2160 table's is
 	// then switched to from there as usual.
-	if (!raiseDispclkFor(m.t.pixelClockKHz)) {
-		FBLOG("modes: switch to id %u refused: DISPCLK %u kHz for it not held (held %u)", m.id,
-		      dispclkForKHz(m.t.pixelClockKHz), dispclkHeldKHz);
+	const bool toDsc = m.t.pixelClockKHz > bootDpMaxKHz() && dscModeFits(m.t);
+	const bool wantOdm2 = toDsc && dscNeedsOdm2(m.t);
+	if (!raiseDispclkFor(m.t.pixelClockKHz, wantOdm2)) {
+		const uint32_t perPipeKHz = wantOdm2 ? (m.t.pixelClockKHz + 1) / 2 : m.t.pixelClockKHz;
+		FBLOG("modes: switch to id %u refused: DISPCLK %u kHz%s for it not held (held %u)", m.id,
+		      dispclkForKHz(perPipeKHz), wantOdm2 ? " / DCFCLK 1000 MHz (ODM 2:1)" : "", dispclkHeldKHz);
 		return kIOReturnUnsupported;
 	}
-	const bool toDsc = Edid::sameTiming(m.t, Pipe2::dscTiming());
 	if (toDsc || dscLit) {
-		if (toDsc && dscLit)
+		if (toDsc && dscLit && Edid::sameTiming(m.t, liveTiming))
 			return kIOReturnSuccess;
 		const char *refused = toDsc && !dscModeFits(m.t) ? ": the boot display cannot run it now" :
 		                      bootReleased ? ": the boot pipe is released" : nullptr;
-		if (refused || !relightBootPipe(toDsc)) {
+		if (refused || !relightBootPipe(toDsc, toDsc ? &m.t : nullptr)) {
 			FBLOG("modes: switch to id %u %s the DSC stream FAILED%s", m.id, toDsc ? "into" : "out of",
 			      refused ? refused : "");
 			return kIOReturnIOError;
@@ -4616,6 +4708,10 @@ bool RDNA4Device::lightSecondPipe(uint32_t level, IOPhysicalAddress64 surfacePhy
 		return false;
 	}
 	const Pipe2::Config &c = Pipe2::config();
+	if (odm2Lit && c.pipe == 1) {
+		FBLOG("pipe2: not lit: pipe 1 is in use by the boot display's ODM 2:1 combine");
+		return false;
+	}
 	if (pipe.otg == c.pipe || pipe.opp == c.pipe || pipe.hubp == c.pipe || pipe.dig == c.dig ||
 	    pipe.link == c.link) {
 		FBLOG("pipe2: not lit: the firmware's pipe (OTG%u OPP%u HUBP%u DIG%u link %u) uses a block of the "
@@ -5014,6 +5110,8 @@ bool RDNA4Device::pipeInUse(uint32_t p) const
 {
 	if (p == pipe.otg)   // released too, its timing generator runs on; its plane keeps its DET unless it could be freed
 		return !bootDetFreed;
+	if (p == 1 && odm2Lit)
+		return true;
 
 	for (const ExtraPipe &x : extra) {
 		if (x.pipe == p && x.lit)
@@ -5045,13 +5143,14 @@ void RDNA4Device::freeIdleDet(const Pipe2::Config &c)
  * here are linear, nothing uses it. With it overcommitted every plane
  * underflowed (two 4K pipes, card, 2026-11-04). Returns what it keeps.
  */
-uint32_t RDNA4Device::shrinkCompbuf(const Pipe2::Config &c, uint32_t others)
+uint32_t RDNA4Device::shrinkCompbuf(const Pipe2::Config &c, uint32_t others, uint32_t want)
 {
 	constexpr uint32_t kCompbufCtrl = 0x04ba;
 	const uint32_t v = regReadDmu(c.detSeg, kCompbufCtrl);
 	const uint32_t now = v >> 8 & 0x1f;
-	const uint32_t room = others + c.detSegments < Pipe2::kDetSegmentsTotal ?
-			      Pipe2::kDetSegmentsTotal - others - c.detSegments : 0;
+	const uint32_t need = want ? want : c.detSegments;
+	const uint32_t room = others + need < Pipe2::kDetSegmentsTotal ?
+			      Pipe2::kDetSegmentsTotal - others - need : 0;
 	uint32_t got = now;
 
 	if (now <= room)
@@ -5173,6 +5272,8 @@ void RDNA4Device::secondLinkBack() {
 }
 
 uint8_t RDNA4Device::secondSinkHpd(bool orAnother) {
+	if (odm2Lit && xp().pipe == 1)
+		return 0;
 	// DC_GPIO_HPD_Y: one byte per pin, HPD1 lowest (probeEDID).
 	const uint32_t raw = regReadDmu(2, 0x28f7);
 	if (raw == 0xFFFFFFFF)

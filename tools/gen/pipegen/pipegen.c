@@ -110,7 +110,7 @@ static void dml_stream(struct dml2_display_cfg *d, int i, const struct dc_crtc_t
 	s->timing.h_blank_end = t->h_total - t->h_front_porch - w;
 	s->timing.v_blank_end = t->v_total - t->v_front_porch - h;
 	s->timing.pixel_clock_khz = t->pix_clk_100hz / 10;
-	s->timing.bpc = 8;
+	s->timing.bpc = t->display_color_depth == COLOR_DEPTH_101010 ? 10 : 8;
 	s->timing.dsc.enable = dsc ? dml2_dsc_enable : dml2_dsc_disable;
 	if (dsc) {      /* what dml21_translation_helper takes from the stream: its DSC config, link HBR3 x4 */
 		s->timing.dsc.dsc_compressed_bpp_x16 = dsc->bits_per_pixel;
@@ -125,8 +125,8 @@ static void dml_stream(struct dml2_display_cfg *d, int i, const struct dc_crtc_t
 	if (!dsc)
 		s->output.output_dp_link_rate = dml2_dp_rate_na;
 	s->output.output_disabled = true;
-	s->overrides.odm_mode = dml2_odm_mode_auto;
-	s->overrides.disable_dynamic_odm = true;
+	s->overrides.odm_mode = getenv("PIPEGEN_ODM2") ? dml2_odm_mode_combine_2to1 : dml2_odm_mode_auto;
+	s->overrides.disable_dynamic_odm = !getenv("PIPEGEN_ODM2");
 	s->overrides.hw.twait_budgeting.fclk_pstate = dml2_twait_budgeting_setting_if_needed;
 	s->overrides.hw.twait_budgeting.uclk_pstate = dml2_twait_budgeting_setting_if_needed;
 	s->overrides.hw.twait_budgeting.stutter_enter_exit = dml2_twait_budgeting_setting_if_needed;
@@ -147,7 +147,7 @@ static void dml_stream(struct dml2_display_cfg *d, int i, const struct dc_crtc_t
 	p->composition.scaler_info.rect_out_width = w;
 	p->composition.rotation_angle = dml2_rotation_0;
 	p->composition.rect_out_height_spans_vactive = true;
-	p->immediate_flip = true;
+	p->immediate_flip = !getenv("PIPEGEN_ODM2");
 	p->overrides.gpuvm_min_page_size_kbytes = dml2_socbb_dcn401.gpuvm_min_page_size_kbytes;
 }
 
@@ -164,41 +164,59 @@ static void run_dml(struct cfg *c)
 	g_prog = calloc(1, sizeof(*g_prog));
 	init->dml2_instance = inst;
 	init->options.project_id = dml2_project_dcn4x_stage2_auto_drr_svp;
-	init->options.pmo_options.disable_dyn_odm = true;
-	init->options.pmo_options.disable_dyn_odm_for_multi_stream = true;
-	init->options.pmo_options.disable_dyn_odm_for_stream_with_svp = true;
+	const int odm2 = getenv("PIPEGEN_ODM2") != NULL;
+	init->options.pmo_options.disable_dyn_odm = !odm2;
+	init->options.pmo_options.disable_dyn_odm_for_multi_stream = !odm2;
+	init->options.pmo_options.disable_dyn_odm_for_stream_with_svp = !odm2;
 	init->options.pmo_options.disable_svp = true;
 	init->options.pmo_options.disable_drr_clamped = true;
 	init->options.pmo_options.disable_drr_var = true;
 	init->options.pmo_options.disable_fams2 = true;
 	init->soc_bb = dml2_socbb_dcn401;
+	if (odm2)
+		init->soc_bb.clk_table.uclk.clk_values_khz[0] = 1187000;
 	init->soc_bb.qos_parameters = dml_dcn4_variant_a_soc_qos_params;
 	init->ip_caps = dml2_dcn401_max_ip_caps;
 	if (!dml2_initialize_instance(init)) { fprintf(stderr, "DML init failed\n"); exit(1); }
 
+	const int idx = odm2 ? 0 : 1;
 	d->gpuvm_enable = false;
 	d->gpuvm_max_page_table_levels = 4;
 	d->minimize_det_reallocation = true;
 	d->overrides.enable_subvp_implicit_pmo = true;
-	d->num_streams = 2; d->num_planes = 2;
-	dml_stream(d, 0, &c->lit, false, 0, 0, NULL);
-	dml_stream(d, 1, &c->t, !c->dsc, c->surf_w, c->surf_h, c->dsc ? &c->dsc_cfg : NULL);
+	if (odm2) {
+		d->num_streams = 1; d->num_planes = 1;
+		dml_stream(d, 0, &c->t, !c->dsc, c->surf_w, c->surf_h, c->dsc ? &c->dsc_cfg : NULL);
+	} else {
+		d->num_streams = 2; d->num_planes = 2;
+		dml_stream(d, 0, &c->lit, false, 0, 0, NULL);
+		dml_stream(d, 1, &c->t, !c->dsc, c->surf_w, c->surf_h, c->dsc ? &c->dsc_cfg : NULL);
+	}
 	bmp.dml2_instance = inst; bmp.display_config = d; bmp.programming = g_prog;
-	if (!dml2_build_mode_programming(&bmp)) { fprintf(stderr, "DML: mode not supported\n"); exit(1); }
+	if (!dml2_build_mode_programming(&bmp)) {
+		const struct dml2_mode_support_info *ms = &g_prog->informative.mode_support_info;
+		fprintf(stderr, "DML: mode not supported (DispDpp=%d Prefetch=%d VActBW=%d TotBW=%d Qos=%d Dcf=%d Pipes=%d VP=%d VRat=%d Link=%d odm=%d dpp=%u)\n",
+			ms->DISPCLK_DPPCLK_Support, ms->PrefetchSupported, ms->VActiveBandwidthSupport,
+			ms->TotalVerticalActiveBandwidthSupport, ms->qos_bandwidth_support, ms->dcfclk_support,
+			ms->TotalAvailablePipesSupport, ms->ViewportSizeSupport, ms->VRatioInPrefetchSupported,
+			ms->LinkCapacitySupport, ms->ODMMode[0], ms->DPPPerSurface[0]);
+		exit(1);
+	}
 
-	g = &g_prog->stream_programming[1].global_sync;
+	g = &g_prog->stream_programming[idx].global_sync;
 	c->vstartup = g->dcn4x.vstartup_lines; c->vupdate_offset = g->dcn4x.vupdate_offset_pixels;
 	c->vupdate_width = g->dcn4x.vupdate_vupdate_width_pixels; c->vready_offset = g->dcn4x.vready_offset_pixels;
 	c->pstate_keepout = g->dcn4x.pstate_keepout_start_lines;
-	if (g_prog->plane_programming[1].num_dpps_required != 1) {
+	if (g_prog->plane_programming[idx].num_dpps_required != (odm2 ? 2u : 1u)) {
 		fprintf(stderr, "DML: the new pipe needs %u DPPs (ODM): not modelled here\n",
-			g_prog->plane_programming[1].num_dpps_required);
+			g_prog->plane_programming[idx].num_dpps_required);
 		exit(1);
 	}
 	fprintf(stderr, "DML: dispclk %lu kHz, dpprefclk %lu kHz, dcfclk %lu kHz; new pipe dppclk %lu kHz, det %u segments, "
-		"vstartup %d\n", g_prog->min_clocks.dcn4x.dispclk_khz, g_prog->min_clocks.dcn4x.dpprefclk_khz,
-		g_prog->min_clocks.dcn4x.active.dcfclk_khz, g_prog->plane_programming[1].min_clocks.dcn4x.dppclk_khz,
-		g_prog->plane_programming[1].pipe_regs[0]->det_size, c->vstartup);
+		"vstartup %d (dpps %u)\n", g_prog->min_clocks.dcn4x.dispclk_khz, g_prog->min_clocks.dcn4x.dpprefclk_khz,
+		g_prog->min_clocks.dcn4x.active.dcfclk_khz, g_prog->plane_programming[idx].min_clocks.dcn4x.dppclk_khz,
+		g_prog->plane_programming[idx].pipe_regs[0]->det_size, c->vstartup,
+		g_prog->plane_programming[idx].num_dpps_required);
 }
 
 /* ---- the boundary to things that are not register writes ---- */
@@ -340,7 +358,8 @@ static void make_state(const struct cfg *c)
 	struct dc_link *link = calloc(1, sizeof(*link));
 	struct dc_sink *sink = calloc(1, sizeof(*sink));
 	struct encoder_init_data eid = { 0 };
-	const struct dml2_per_plane_programming *pp = &g_prog->plane_programming[1];
+	const int odm2 = getenv("PIPEGEN_ODM2") != NULL;
+	const struct dml2_per_plane_programming *pp = &g_prog->plane_programming[odm2 ? 0 : 1];
 	unsigned w = c->t.h_addressable, h = c->t.v_addressable;
 
 	eid.channel = CHANNEL_ID_DDC1 + c->link;
@@ -467,7 +486,7 @@ static void make_state(const struct cfg *c)
 	pipe->pll_settings.adjusted_pix_clk_100hz = pipe->stream_res.pix_clk_params.requested_pix_clk_100hz;
 	pipe->pll_settings.calculated_pix_clk_100hz = pipe->stream_res.pix_clk_params.requested_pix_clk_100hz;
 
-	pipe->global_sync = g_prog->stream_programming[1].global_sync;
+	pipe->global_sync = g_prog->stream_programming[odm2 ? 0 : 1].global_sync;
 	pipe->hubp_regs = *pp->pipe_regs[0];
 	pipe->unbounded_req = pp->pipe_regs[0]->rq_regs.unbounded_request_enabled;
 	pipe->det_buffer_size_kb = pp->pipe_regs[0]->det_size * 64;
@@ -482,7 +501,26 @@ static void make_state(const struct cfg *c)
 	g_pool.ref_clocks.dchub_ref_clock_inKhz = 50000;
 	TO_DCN20_HUBBUB(g_pool.hubbub)->watermarks.a.urgent_ns = rec_peek(0) ? 0x7fffffff : 0;
 
+	if (odm2) {
+		struct pipe_ctx *pipe1 = &ctx->res_ctx.pipe_ctx[c->pipe + 1];
+		*pipe1 = *pipe;
+		pipe1->pipe_idx = c->pipe + 1;
+		pipe1->stream_res.opp = g_pool.opps[c->pipe + 1];
+		pipe1->stream_res.dsc = c->dsc ? g_pool.dscs[c->pipe + 1] : NULL;
+		pipe1->plane_res.hubp = g_pool.hubps[c->pipe + 1];
+		pipe1->plane_res.dpp = g_pool.dpps[c->pipe + 1];
+		pipe1->plane_res.mpcc_inst = c->pipe + 1;
+		pipe1->hubp_regs = *pp->pipe_regs[1];
+		pipe1->unbounded_req = pp->pipe_regs[1]->rq_regs.unbounded_request_enabled;
+		pipe1->det_buffer_size_kb = pp->pipe_regs[1]->det_size * 64;
+		pipe->next_odm_pipe = pipe1;
+		pipe1->prev_odm_pipe = pipe;
+	}
+
 	if (!resource_build_scaling_params(pipe)) { fprintf(stderr, "scaling params failed\n"); exit(1); }
+	if (pipe->next_odm_pipe && !resource_build_scaling_params(pipe->next_odm_pipe)) {
+		fprintf(stderr, "scaling params (odm1) failed\n"); exit(1);
+	}
 	g_old = old; g_new = ctx; g_pipe = pipe;
 }
 
@@ -544,22 +582,32 @@ static void sequence(const struct cfg *c)
 	 * the firmware's own start-up skipped the ones it did not light. The link encoder's hw_init is left out:
 	 * it programs the AUX channel, which a TMDS link does not use and whose instance is board wiring. */
 	rec_mark("begin:init", 0);
-	if (pipe->stream_res.dsc) {
-		/* dcn32_update_dsc_pg, as the commit runs it before the stream: the engine taken out of the power gating
-		 * dcn401_init_hw leaves every DSC domain in (DOMAIN16 + engine; DOMAIN_PGFSM_PWR_STATUS 2 = gated), through the
-		 * IP request window, open as the GOP leaves it (the plan requires that further down) */
-		const uint32_t status[4] = { hwseq_reg.DOMAIN16_PG_STATUS, hwseq_reg.DOMAIN17_PG_STATUS,
-					     hwseq_reg.DOMAIN18_PG_STATUS, hwseq_reg.DOMAIN19_PG_STATUS };
-		const int inst = pipe->stream_res.dsc->inst;
-
-		rec_poke_field(status[inst], DOMAIN16_PG_STATUS__DOMAIN_PGFSM_PWR_STATUS_MASK, 2u << 30);
-		rec_poke_field(hwseq_reg.DC_IP_REQUEST_CNTL, DC_IP_REQUEST_CNTL__IP_REQUEST_EN_MASK,
-			       DC_IP_REQUEST_CNTL__IP_REQUEST_EN_MASK);
-		rec_poll("dcn32_dsc_pg_control", status[inst], DOMAIN16_PG_STATUS__DOMAIN_PGFSM_PWR_STATUS_MASK, 0, 1000);
-		g_new->res_ctx.is_dsc_acquired[inst] = true;
-		dcn32_update_dsc_pg(dc, g_new, false);
+	for (struct pipe_ctx *p = pipe; p; p = p->next_odm_pipe) {
+		if (p != pipe) {
+			struct dcn20_opp *opp1 = TO_DCN20_OPP(p->stream_res.opp);
+			struct dcn401_mpc *mpc = TO_DCN401_MPC(g_pool.mpc);
+			rec_poll("opp2_dpg_is_pending", opp1->regs->DPG_STATUS, DPG0_DPG_STATUS__DPG_DOUBLE_BUFFER_PENDING_MASK, 0, 100000);
+			rec_poke_field(mpc->mpc_regs->MPCC_MCM_1DLUT_CONTROL[p->pipe_idx], 0xffffffff, 0);
+			rec_poke_field(mpc->mpc_regs->MPCC_MCM_SHAPER_CONTROL[p->pipe_idx], 0xffffffff, 0);
+			rec_poke_field(mpc->mpc_regs->MPCC_MCM_3DLUT_MODE[p->pipe_idx], 0xffffffff, 0);
+			rec_poke_field(TO_DCN10_MPC(g_pool.mpc)->mpc_regs->MPCC_OPP_ID[p->pipe_idx], 0xf, 0xf);
+		}
+		if (p->stream_res.dsc) {
+			struct dcn401_dsc *d = TO_DCN401_DSC(p->stream_res.dsc);
+			rec_poke_field(d->dsc_regs->DSC_TOP_CONTROL, d->dsc_mask->DSC_CLOCK_EN, 0);
+			rec_poke_field(d->dsc_regs->DSCRM_DSC_FORWARD_CONFIG, d->dsc_mask->DSCRM_DSC_FORWARD_EN, 0);
+			const uint32_t status[4] = { hwseq_reg.DOMAIN16_PG_STATUS, hwseq_reg.DOMAIN17_PG_STATUS,
+						     hwseq_reg.DOMAIN18_PG_STATUS, hwseq_reg.DOMAIN19_PG_STATUS };
+			const int inst = p->stream_res.dsc->inst;
+			rec_poke_field(status[inst], DOMAIN16_PG_STATUS__DOMAIN_PGFSM_PWR_STATUS_MASK, 2u << 30);
+			rec_poke_field(hwseq_reg.DC_IP_REQUEST_CNTL, DC_IP_REQUEST_CNTL__IP_REQUEST_EN_MASK,
+				       DC_IP_REQUEST_CNTL__IP_REQUEST_EN_MASK);
+			rec_poll("dcn32_dsc_pg_control", status[inst], DOMAIN16_PG_STATUS__DOMAIN_PGFSM_PWR_STATUS_MASK, 0, 1000);
+			g_new->res_ctx.is_dsc_acquired[inst] = true;
+			dcn32_update_dsc_pg(dc, g_new, false);
+		}
+		g_pool.mpc->funcs->mpc_init_single_inst(g_pool.mpc, p->pipe_idx);
 	}
-	g_pool.mpc->funcs->mpc_init_single_inst(g_pool.mpc, c->pipe);
 	pipe->stream_res.tg->funcs->tg_init(pipe->stream_res.tg);
 
 	/* dc_commit_state_no_check: dce110_apply_ctx_to_hw for the one new stream ... */
@@ -568,7 +616,8 @@ static void sequence(const struct cfg *c)
 
 	/* ... then the planes of the new context under the update lock. dcn401_program_front_end_for_ctx is not
 	 * called whole: it also locks and reprograms every other lit pipe, and this plan leaves those alone. */
-	dc->hwss.detect_pipe_changes(g_old, g_new, &g_old->res_ctx.pipe_ctx[c->pipe], pipe);
+	for (struct pipe_ctx *p = pipe; p; p = p->next_odm_pipe)
+		dc->hwss.detect_pipe_changes(g_old, g_new, &g_old->res_ctx.pipe_ctx[p->pipe_idx], p);
 	/* dcn20_power_on_plane_resources opens the IP request window only when it finds it closed, and closes it
 	 * again. The firmware leaves it open (card survey, 2026-10-04), and then Linux does not touch it; the
 	 * plan requires it open, since the power-up write is ignored through a closed window. */
@@ -577,7 +626,8 @@ static void sequence(const struct cfg *c)
 	rec_mark("require:ip_request_open", hwseq_reg.DC_IP_REQUEST_CNTL);
 	rec_mark("begin:plane", 0);
 	dc->hwss.pipe_control_lock(dc, pipe, true);
-	dcn401_program_pipe(dc, pipe, g_new);
+	for (struct pipe_ctx *p = pipe; p; p = p->next_odm_pipe)
+		dcn401_program_pipe(dc, p, g_new);
 	dc->hwss.pipe_control_lock(dc, pipe, false);
 	/* dcn401_post_unlock_program_front_end: let the enable latch before anyone flips */
 	rec_mark("wait:flip", TO_DCN20_HUBP(hubp)->hubp_regs->DCSURF_FLIP_CONTROL);
@@ -1039,7 +1089,7 @@ int main(int argc, char **argv)
 	}
 	printf("CONFIG %d %d %d %d  %u %u %u %u  %u %u %u %u  %u %d %d  %d %u  %d\n", c.pipe, c.dig, c.link, c.hpd + 1,
 	       v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11], v[12], v[13] != 0, v[14] != 0,
-	       c.vstartup, g_prog->plane_programming[1].pipe_regs[0]->det_size, c.y420);
+	       c.vstartup, g_prog->plane_programming[getenv("PIPEGEN_ODM2") ? 0 : 1].pipe_regs[0]->det_size, c.y420);
 	emit();
 	return 0;
 }

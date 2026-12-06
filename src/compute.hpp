@@ -1003,6 +1003,7 @@ public:
 	bool rtScanoutFlip(uint8_t hubp, uint64_t mc);
 	// The scanout read turned by `degrees` (0 or 180, rdna4-rot180; Flip::setRotation).
 	bool rtScanoutSetRotation(uint8_t hubp, uint32_t degrees);
+	void rtScanoutSetOdmPeer(uint8_t hubp, int8_t peer);
 	bool rtScanoutShown(uint8_t hubp, uint64_t &requested, uint64_t &inUse);
 	bool rtScanoutUnderflowed(uint8_t hubp);
 	uint8_t rtScanoutOtg(uint8_t hubp);

@@ -61,6 +61,8 @@ uint32_t angleBits(uint32_t degrees) {
 	return degrees == 90 ? 1u : degrees == 180 ? 2u : degrees == 270 ? 3u : 0u;
 }
 
+int8_t gOdmPeer[Pipe::kMaxOtg] = { -1, -1, -1, -1 };
+
 } // namespace
 
 bool setRotation(RDNA4Compute &compute, uint8_t hubp, uint32_t degrees) {
@@ -369,36 +371,51 @@ uint8_t hubpShowing(RDNA4Compute &compute, uint64_t mc) {
 	return kNone;
 }
 
+void setOdmPeer(uint8_t hubp, int8_t peer) {
+	if (hubp >= Pipe::kMaxOtg)
+		return;
+	const int8_t v = (peer >= 0 && peer < static_cast<int8_t>(Pipe::kMaxOtg) && peer != static_cast<int8_t>(hubp))
+	                 ? peer : -1;
+	__atomic_store_n(&gOdmPeer[hubp], v, __ATOMIC_RELEASE);
+}
+
 bool request(RDNA4Compute &compute, uint8_t hubp, uint64_t mc) {
-	const uint32_t base = static_cast<uint32_t>(hubp) * Pipe::Reg::kHubpStride;
-	const uint32_t control = compute.rd(IpDiscovery::HwDmu, GfxReg::Reg { 2, kHubpFlipControl + base });
-
-	if (hubp >= Pipe::kMaxOtg || control == kBad)
+	if (hubp >= Pipe::kMaxOtg)
 		return false;
+	auto programOne = [&](uint8_t h) {
+		const uint32_t base = static_cast<uint32_t>(h) * Pipe::Reg::kHubpStride;
+		const uint32_t control = compute.rd(IpDiscovery::HwDmu, GfxReg::Reg { 2, kHubpFlipControl + base });
+		if (control == kBad)
+			return false;
+		if (control & (kHubpFlipType | kHubpStereoMode | kHubpStereoIn))   // at vblank, not at once
+			compute.wr(IpDiscovery::HwDmu, GfxReg::Reg { 2, kHubpFlipControl + base },
+			           control & ~(kHubpFlipType | kHubpStereoMode | kHubpStereoIn));
+		// A turned scanout: the angle goes with every flip (the plane's own programming latches DCSURF_SURFACE_CONFIG back to the
+		// value it holds, so a write at mode-set time alone does not hold).
+		if (gRotation[hubp]) {
+			const uint32_t image = compute.rd(IpDiscovery::HwDmu, GfxReg::Reg { 2, kHubpSurfaceConfig + base });
+			const uint32_t bits = angleBits(gRotation[hubp]) << 8;
 
-	if (control & (kHubpFlipType | kHubpStereoMode | kHubpStereoIn))   // at vblank, not at once
-		compute.wr(IpDiscovery::HwDmu, GfxReg::Reg { 2, kHubpFlipControl + base }, control & ~(kHubpFlipType | kHubpStereoMode | kHubpStereoIn));
-
-	// A turned scanout: the angle goes with every flip (the plane's own programming latches DCSURF_SURFACE_CONFIG back to the
-	// value it holds, so a write at mode-set time alone does not hold).
-	if (gRotation[hubp]) {
-		const uint32_t image = compute.rd(IpDiscovery::HwDmu, GfxReg::Reg { 2, kHubpSurfaceConfig + base });
-		const uint32_t bits = angleBits(gRotation[hubp]) << 8;
-
-		// unconditional: the plane's own programming latches the field back, and one write a flip costs nothing
-		if (image != kBad)
-			compute.wr(IpDiscovery::HwDmu, GfxReg::Reg { 2, kHubpSurfaceConfig + base }, (image & ~kRotationMask) | bits);
-		static uint32_t seen;   // (diagnostic) what the field held before the write, the first few flips
-		if (seen < 8 && image != kBad) {
-			seen++;
-			FLOG("HUBP%u: flip: DCSURF_SURFACE_CONFIG 0x%08x (angle %u) -> %u", hubp, image, (image >> 8) & 3, angleBits(gRotation[hubp]));
+			// unconditional: the plane's own programming latches the field back, and one write a flip costs nothing
+			if (image != kBad)
+				compute.wr(IpDiscovery::HwDmu, GfxReg::Reg { 2, kHubpSurfaceConfig + base }, (image & ~kRotationMask) | bits);
+			static uint32_t seen;   // (diagnostic) what the field held before the write, the first few flips
+			if (h == hubp && seen < 8 && image != kBad) {
+				seen++;
+				FLOG("HUBP%u: flip: DCSURF_SURFACE_CONFIG 0x%08x (angle %u) -> %u", h, image, (image >> 8) & 3, angleBits(gRotation[hubp]));
+			}
 		}
-	}
+		compute.wr(IpDiscovery::HwDmu, GfxReg::Reg { 2, kHubpAddressHi + base }, addressHi(mc));
+		compute.wr(IpDiscovery::HwDmu, GfxReg::Reg { 2, kHubpAddressLo + base }, addressLo(mc));
+		return true;
+	};
+	const int8_t peer = __atomic_load_n(&gOdmPeer[hubp], __ATOMIC_ACQUIRE);
+	if (peer < 0)
+		return programOne(hubp);
 
-	compute.wr(IpDiscovery::HwDmu, GfxReg::Reg { 2, kHubpAddressHi + base }, addressHi(mc));
-	compute.wr(IpDiscovery::HwDmu, GfxReg::Reg { 2, kHubpAddressLo + base }, addressLo(mc));
-
-	return true;
+	// ODM 2:1: program both HUBPs back-to-back without OTG_MASTER_UPDATE_LOCK (two MMIO pairs take <2 us vs 4167 us
+	// per 240 Hz frame, avoiding VUPDATE lock stalls under high-rate flipping).
+	return programOne(hubp) && programOne(static_cast<uint8_t>(peer));
 }
 
 bool shown(RDNA4Compute &compute, uint8_t hubp, uint64_t &requested, uint64_t &inUse) {

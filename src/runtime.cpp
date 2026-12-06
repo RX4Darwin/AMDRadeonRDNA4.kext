@@ -2985,6 +2985,10 @@ bool RDNA4Compute::rtScanoutSetRotation(uint8_t hubp, uint32_t degrees) {
 	return Flip::setRotation(*this, hubp, degrees);
 }
 
+void RDNA4Compute::rtScanoutSetOdmPeer(uint8_t hubp, int8_t peer) {
+	Flip::setOdmPeer(hubp, peer);
+}
+
 bool RDNA4Compute::rtScanoutShown(uint8_t hubp, uint64_t &requested, uint64_t &inUse) {
 	Locked g(rtLock);
 

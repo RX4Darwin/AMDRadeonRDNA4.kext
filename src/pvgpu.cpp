@@ -9845,7 +9845,7 @@ bool RDNA4PvHost::vblDue(uint32_t port, uint64_t now, bool tick)
 			if (line < mPortLastLine[port]) {
 				if (mPortSawWrap[port]) {
 					const uint64_t measured = now - mPortLastWrapNs[port];
-					if (measured >= 4000000ull && measured <= 50000000ull)
+					if (measured >= 1000000ull && measured <= 50000000ull)
 						mPortPeriodNs[port] = mPortPeriodNs[port]
 							? (3 * mPortPeriodNs[port] + measured) / 4 : measured;
 				}

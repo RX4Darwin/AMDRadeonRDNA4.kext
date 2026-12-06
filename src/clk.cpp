@@ -357,7 +357,7 @@ bool RDNA4Device::smuSetHardMin(uint32_t clk, const char *name, uint32_t mhz)
 
 /* The DISPCLK the kext holds once the firmware runs (rdna4-dispclk, else
  * kRaised's), in kHz; 0 with rdna4-dispclk=0, which leaves the clocks alone. */
-uint32_t RDNA4Device::dispclkTargetKHz()
+uint32_t RDNA4Device::dispclkTargetKHz() const
 {
 	uint32_t mhz = kRaised[0].mhz;
 
@@ -373,7 +373,7 @@ uint32_t RDNA4Device::dispclkTargetKHz()
  * only runs them faster. False if the firmware did not meet it or it is above kDispclkCeilingKHz.
  * ponytail: held until reboot after a fast mode; lowering needs every lit pipe's DTO set again, as Linux does.
  */
-uint32_t RDNA4Device::dispclkForKHz(uint32_t pixelKHz)
+uint32_t RDNA4Device::dispclkForKHz(uint32_t pixelKHz) const
 {
 	const uint32_t target = dispclkTargetKHz();
 	const uint32_t need = (pixelKHz + pixelKHz / 25 + 99999) / 100000 * 100000;
@@ -381,22 +381,51 @@ uint32_t RDNA4Device::dispclkForKHz(uint32_t pixelKHz)
 	return target && need > target ? need : target;
 }
 
-bool RDNA4Device::raiseDispclkFor(uint32_t pixelKHz)
+bool RDNA4Device::raiseDispclkFor(uint32_t pixelKHz, bool odm2)
 {
-	const uint32_t target = dispclkTargetKHz(), need = dispclkForKHz(pixelKHz);
+	const uint32_t perPipeKHz = odm2 ? (pixelKHz + 1) / 2 : pixelKHz;
+	const uint32_t target = dispclkTargetKHz(), need = dispclkForKHz(perPipeKHz);
 
 	// (rdna4-dispclk=0: the firmware's clocks, as before; a mode the target covers: what raiseDisplayClocks holds)
-	if (!target || need <= target || need <= dispclkHeldKHz)
-		return true;
-	if (need > kDispclkCeilingKHz)
-		return false;
-	if (!smu || !smuSetHardMin(kPpclkDispclk, "DISPCLK (for the mode)", need / 1000) ||
-	    !smuSetHardMin(kPpclkDppclk, "DPPCLK (for the mode)", need / 1000))
-		return false;
+	if (target && need > target && need > dispclkHeldKHz) {
+		if (need > kDispclkCeilingKHz)
+			return false;
+		if (!smu || !smuSetHardMin(kPpclkDispclk, "DISPCLK (for the mode)", need / 1000) ||
+		    !smuSetHardMin(kPpclkDppclk, "DPPCLK (for the mode)", need / 1000))
+			return false;
 
-	dispclkHeldKHz = need;
-	logDispclkDivider();
+		dispclkHeldKHz = need;
+		logDispclkDivider();
+	}
+	// ODM 2:1 (e.g. 4K@240Hz): Linux DML 2.1 asks for 950 MHz DCFCLK (above the 600 MHz kRaised default).
+	if (odm2 && !dcfclkOdm2Held) {
+		if (!smu)
+			return false;
+		const uint32_t top = topDpmLevel(kPpclkDcfclk);
+		const uint32_t want = top && top < 1000 ? top : 1000;
+		if (!smuSetHardMin(kPpclkDcfclk, "DCFCLK (for ODM 2:1)", want))
+			return false;
+		dcfclkOdm2Held = true;
+	}
 	return true;
+}
+
+void RDNA4Device::releaseOdm2Dcfclk()
+{
+	if (!dcfclkOdm2Held || !smu)
+		return;
+	uint32_t mhz = 0;
+	for (const HardMin &c : kRaised) {
+		if (c.id == kPpclkDcfclk) {
+			mhz = c.mhz;
+			(void)Trial::option(c.option, mhz);
+			if (mhz == kTopLevel)
+				mhz = topDpmLevel(c.id);
+			break;
+		}
+	}
+	if (smuSetHardMin(kPpclkDcfclk, "DCFCLK (single-pipe)", mhz))
+		dcfclkOdm2Held = false;
 }
 
 /* Whether every clock a 3840x2160 pipe needs is held high enough. */
@@ -420,8 +449,10 @@ bool RDNA4Device::raiseDisplayClocks()
 	}
 
 	logDispclkDivider();
-	if (met)   // (also after a wake: the firmware's minimums are the target's again, a fast mode raises them anew)
+	if (met) {   // (also after a wake: the firmware's minimums are the target's again, a fast mode raises them anew)
 		dispclkHeldKHz = dispclkTargetKHz();
+		dcfclkOdm2Held = false;
+	}
 
 	return met;
 }
