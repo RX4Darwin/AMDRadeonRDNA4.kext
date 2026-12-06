@@ -306,10 +306,22 @@ bool AtomBios::getPathRecords(const DisplayPath &path, PathRecords &out) const {
 				out.hpdPin = pin;
 				out.hpdPlugState = state;
 			}
+		} else if (rtype == 4 && rsize >= 6) {    // ATOM_CONNECTOR_SPEED_UPTO
+			uint32_t speed;
+			if (readU32(p + 2, speed)) {
+				out.hasMaxSpeed = true;
+				out.maxSpeedMbps = speed;
+			}
+		} else if (rtype == 20 && rsize >= 6) {   // ATOM_ENCODER_CAP_RECORD_TYPE
+			uint32_t caps;
+			if (readU32(p + 2, caps)) {
+				out.hasEncoderCaps = true;
+				out.encoderCaps = caps;
+			}
 		}
 		p += rsize;
 	}
-	return out.hasI2c || out.hasHpd;
+	return out.hasI2c || out.hasHpd || out.hasMaxSpeed || out.hasEncoderCaps;
 }
 
 size_t AtomBios::getGpioPins(GpioPin *pins, size_t maxPins) const {

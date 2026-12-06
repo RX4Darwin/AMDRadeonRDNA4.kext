@@ -219,6 +219,38 @@ bool parseCaps(const uint8_t *caps, size_t len, Sink &out) {
 	return out.rev >= 0x10 && rate && lanes;
 }
 
+void parseUhbrCaps(uint8_t codingCap, uint8_t uhbrRates, uint8_t auxRdInterval, Sink &out) {
+	out.coding128b132b = (codingCap & 0x02) != 0;
+	out.uhbrRates = out.coding128b132b ? static_cast<uint8_t>(uhbrRates & 0x07) : 0;
+	out.uhbrAuxRdInterval = out.coding128b132b ? auxRdInterval : 0;
+}
+
+// dp_parse_lttpr_repeater_count (link_dp_capability.c): 0x80->1 .. 0x01->8, else 0.
+static uint8_t parseLttprRepeaterCount(uint8_t raw) {
+	switch (raw) {
+	case 0x80: return 1;
+	case 0x40: return 2;
+	case 0x20: return 3;
+	case 0x10: return 4;
+	case 0x08: return 5;
+	case 0x04: return 6;
+	case 0x02: return 7;
+	case 0x01: return 8;
+	default:   return 0;
+	}
+}
+
+void parseLttprCaps(const uint8_t lttpr[8], Sink &out) {
+	out.lttprRev = 0;
+	out.lttprCount = 0;
+	out.lttprUhbrRates = 0;
+	if (!lttpr)
+		return;
+	out.lttprRev = lttpr[0];
+	out.lttprCount = parseLttprRepeaterCount(lttpr[2]);
+	out.lttprUhbrRates = static_cast<uint8_t>(lttpr[7] & 0x07);
+}
+
 // dc_dsc_parse_dsc_dpcd and its helpers (dsc_buff_block_size_from_dpcd, dsc_line_buff_depth_from_dpcd,
 // dsc_throughput_from_dpcd, dsc_bpp_increment_div_from_dpcd), dsc[i] = DPCD 0x060 + i.
 bool parseDscCaps(const uint8_t dsc[16], DscCaps &out) {

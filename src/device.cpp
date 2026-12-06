@@ -199,8 +199,22 @@ void RDNA4Device::publishVBIOSInfo() {
 			         i ? "," : "", conn, rec.ddcLine, rec.hpdPin);
 			strlcat(list, entry, sizeof(list));
 
-			FBLOG("connector %zu: %s objid=0x%04x encoder=0x%04x ddc-line=%u hpd-pin=%u", i,
-			      conn, paths[i].connectorObjId, paths[i].encoderObjId, rec.ddcLine, rec.hpdPin);
+			char cap[96] {};
+			size_t clen = 0;
+			if (rec.hasMaxSpeed)
+				clen += static_cast<size_t>(snprintf(cap + clen, sizeof(cap) - clen,
+				                                     " max-speed=%uMbps", rec.maxSpeedMbps));
+			if (rec.hasEncoderCaps && clen < sizeof(cap))
+				clen += static_cast<size_t>(snprintf(cap + clen, sizeof(cap) - clen,
+				                                     " enc-caps=0x%x", rec.encoderCaps));
+			if ((rec.uhbr10() || rec.uhbr13_5() || rec.uhbr20()) && clen < sizeof(cap))
+				snprintf(cap + clen, sizeof(cap) - clen, " uhbr=[%s%s%s]",
+				         rec.uhbr10() ? "10" : "",
+				         rec.uhbr13_5() ? (rec.uhbr10() ? ",13.5" : "13.5") : "",
+				         rec.uhbr20() ? ((rec.uhbr10() || rec.uhbr13_5()) ? ",20" : "20") : "");
+
+			FBLOG("connector %zu: %s objid=0x%04x encoder=0x%04x ddc-line=%u hpd-pin=%u%s", i,
+			      conn, paths[i].connectorObjId, paths[i].encoderObjId, rec.ddcLine, rec.hpdPin, cap);
 		}
 		owner->setProperty("AtomBIOS,Connectors", list);
 		owner->setProperty("AtomBIOS,ConnectorCount", static_cast<uint64_t>(n), 32);
@@ -3255,25 +3269,30 @@ bool RDNA4Device::readBootDpLink(DpTrain::Sink &sink, DpTrain::Link &link, bool 
 		return false;
 	}
 	// Receiver capability, then what the firmware told the sink: LINK_BW_SET,
-	// LANE_COUNT_SET, and from 0x202 on how the lanes are doing.
-	uint8_t caps[16] {}, set[2] {}, status[6] {};
+	// LANE_COUNT_SET, MAIN_LINK_CHANNEL_CODING_SET, and from 0x202 on how the lanes are doing.
+	uint8_t caps[16] {}, set[2] {}, codingSet = 0, status[6] {};
 	if (!readReceiverCaps(sinkAuxInst, caps) || !dpcdRead(sinkAuxInst, 0x100, set, sizeof(set)) ||
 	    !dpcdRead(sinkAuxInst, 0x202, status, sizeof(status))) {
 		FBLOG("dptrain: the sink's DPCD did not answer on AUX%u", sinkAuxInst);
 		return false;
 	}
+	(void)dpcdRead(sinkAuxInst, 0x108, &codingSet, 1);
 	const bool parsed = DpTrain::parseCaps(caps, sizeof(caps), sink);
-	if (parsed)
+	if (parsed) {
 		readDscCaps(sinkAuxInst, sink, "dptrain");
+		readUhbrCaps(sinkAuxInst, caps, sink, "dptrain");
+	}
 	link = DpTrain::Link { static_cast<uint8_t>(set[1] & 0x1f), set[0] };
+	const bool uhbrBoot = DpTrain::isUhbr(link.rate) && (codingSet & 0x02) != 0;
 	FBLOG("dptrain: sink DPCD %u.%u, up to %u lane(s) at rate 0x%02x%s%s, reading interval 0x%02x; the firmware's "
-	      "link: %u lane(s) at rate 0x%02x (LANE_COUNT_SET 0x%02x); lanes %02x %02x, aligned %u", caps[0] >> 4,
-	      caps[0] & 0xf, sink.maxLanes, sink.maxRate, sink.tps3 ? ", TPS3" : "",
-	      sink.tps4 ? ", TPS4" : "", caps[0x0e], link.lanes, link.rate, set[1], status[0],
+	      "link: %u lane(s) at rate 0x%02x (LANE_COUNT_SET 0x%02x, coding 0x%02x); lanes %02x %02x, aligned %u",
+	      caps[0] >> 4, caps[0] & 0xf, sink.maxLanes, sink.maxRate, sink.tps3 ? ", TPS3" : "",
+	      sink.tps4 ? ", TPS4" : "", caps[0x0e], link.lanes, link.rate, set[1], codingSet, status[0],
 	      status[1], status[2] & 1);
 	const bool lanes = link.lanes == 1 || link.lanes == 2 || link.lanes == 4;
-	const bool known = parsed && lanes && link.lanes <= sink.maxLanes && link.rate >= DpTrain::kRbr &&
-	                   link.rate <= sink.maxRate;
+	const bool rateOk = uhbrBoot ? (sink.coding128b132b && (sink.uhbrRates & link.rate) != 0)
+	                             : (link.rate >= DpTrain::kRbr && link.rate <= sink.maxRate);
+	const bool known = parsed && lanes && link.lanes <= sink.maxLanes && rateOk;
 	if (aligned)
 		*aligned = known && DpTrain::linkUp(status, link.lanes);
 	if (!known)
@@ -4949,6 +4968,7 @@ bool RDNA4Device::readSecondDpSink(uint8_t aux) {
 	      caps[0] & 0xf, xp().sink.maxLanes, xp().sink.maxRate, xp().sink.tps3 ? ", TPS3" : "",
 	      xp().sink.tps4 ? ", TPS4" : "");
 	readDscCaps(aux, xp().sink, "pipe2");
+	readUhbrCaps(aux, caps, xp().sink, "pipe2");
 	return true;
 }
 
@@ -4988,6 +5008,43 @@ void RDNA4Device::readDscCaps(uint8_t aux, DpTrain::Sink &sink, const char *who)
 	for (int i = 0; i < 16; i++)
 		snprintf(hex + 2 * i, 3, "%02x", dsc[i]);
 	FBLOG("%s: DSC caps (DPCD 0x060..0x06F) %s", who, hex);
+}
+
+// DP 2.0/2.1 128b/132b UHBR capabilities (DPCD 0x006/0x2206, 0x2215..0x2216) and LTTPR (0xF0000..0xF0007).
+// Read-only probing; link training remains strictly 8b/10b.
+void RDNA4Device::readUhbrCaps(uint8_t aux, const uint8_t caps[16], DpTrain::Sink &sink, const char *who) {
+	sink.coding128b132b = false;
+	sink.uhbrRates = 0;
+	sink.uhbrAuxRdInterval = 0;
+	sink.lttprRev = 0;
+	sink.lttprCount = 0;
+	sink.lttprUhbrRates = 0;
+
+	const uint8_t codingCap = caps[0x06];
+	if (codingCap & 0x02) {
+		uint8_t uhbr[2] {};
+		if (dpcdRead(aux, 0x2215, uhbr, sizeof(uhbr)))
+			DpTrain::parseUhbrCaps(codingCap, uhbr[0], uhbr[1], sink);
+		else
+			DpTrain::parseUhbrCaps(codingCap, 0, 0, sink);
+	}
+	if (sink.rev >= 0x14 || (codingCap & 0x02)) {
+		uint8_t lttpr[8] {};
+		if (dpcdRead(aux, 0xf0000, lttpr, sizeof(lttpr)))
+			DpTrain::parseLttprCaps(lttpr, sink);
+	}
+	if (sink.coding128b132b) {
+		FBLOG("%s: DP 2.x 128b/132b on AUX%u: rates=0x%02x [10G=%u 13.5G=%u 20G=%u] aux_rd_interval=0x%02x",
+		      who, aux, sink.uhbrRates,
+		      (sink.uhbrRates & DpTrain::kUhbr10) != 0,
+		      (sink.uhbrRates & DpTrain::kUhbr13_5) != 0,
+		      (sink.uhbrRates & DpTrain::kUhbr20) != 0,
+		      sink.uhbrAuxRdInterval);
+	}
+	if (sink.lttprCount > 0 || sink.lttprRev != 0) {
+		FBLOG("%s: LTTPR on AUX%u: rev=0x%02x count=%u uhbr_rates=0x%02x",
+		      who, aux, sink.lttprRev, sink.lttprCount, sink.lttprUhbrRates);
+	}
 }
 
 // The smallest link of the sink's that carries a mode at 8 bpc: what the next

@@ -517,6 +517,7 @@ private:
 	bool odm2Lit { false };  // pipe 0 + pipe 1 combined (ODM 2:1, dual DSC) while dscLit
 	bool readReceiverCaps(uint8_t aux, uint8_t (&caps)[16]);   // DPCD 0x000, or the extended block at 0x2200 (Linux's rule)
 	void readDscCaps(uint8_t aux, DpTrain::Sink &sink, const char *who);   // DPCD 1.4: the sink's DSC decoder, logged
+	void readUhbrCaps(uint8_t aux, const uint8_t caps[16], DpTrain::Sink &sink, const char *who);   // DP 2.x: 128b/132b UHBR & LTTPR caps, logged
 	void memoryClockFollowDisplays();   // UCLK held at its top level for a 4K-class extra display or a fast boot mode (clk.cpp)
 	bool raiseDisplayClocks();
 	uint32_t topDpmLevel(uint32_t clk);

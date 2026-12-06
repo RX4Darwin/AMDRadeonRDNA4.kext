@@ -36,18 +36,36 @@ namespace DpTrain {
 
 // Rates as the sink's LINK_BW_SET takes them: the lane's bit rate / 0.27 Gbit/s.
 constexpr uint8_t kRbr = 0x06, kHbr = 0x0a, kHbr2 = 0x14, kHbr3 = 0x1e;
+constexpr uint8_t kUhbr10 = 0x01, kUhbr20 = 0x02, kUhbr13_5 = 0x04;
+
+constexpr bool isUhbr(uint8_t rate) {
+	return rate == kUhbr10 || rate == kUhbr20 || rate == kUhbr13_5;
+}
+
+constexpr uint32_t linkRateMbps(uint8_t rate) {
+	return rate == kRbr ? 1620 : rate == kHbr ? 2700 : rate == kHbr2 ? 5400 : rate == kHbr3 ? 8100 :
+	       rate == kUhbr10 ? 10000 : rate == kUhbr13_5 ? 13500 : rate == kUhbr20 ? 20000 : 0;
+}
 
 struct Link {
 	uint8_t lanes;   // 1, 2 or 4
-	uint8_t rate;    // kRbr .. kHbr3
+	uint8_t rate;    // kRbr .. kHbr3, or kUhbr10 / kUhbr13_5 / kUhbr20
 	bool    fec;     // forward error correction (a DSC stream needs it): made ready on both ends before training
 };
 
-// The symbol clock of a rate (what the transmitter is enabled with), and what
-// a link carries: 8 of every 10 bits on each lane.
+// The symbol clock of an 8b/10b rate (what the transmitter is enabled with), and what
+// a link carries: 8 of every 10 bits on each lane for 8b/10b, or 96.41% effective
+// efficiency (96.71% data efficiency x 99.7% downspread) for 128b/132b UHBR.
 constexpr uint32_t symbolClockKHz(uint8_t rate) { return rate * 27000u; }
-constexpr uint32_t bandwidthKbps(const Link &l) { return l.rate * 270000u / 10 * 8 * l.lanes; }
+constexpr uint32_t bandwidthKbps(const Link &l) {
+	return isUhbr(l.rate)
+		? static_cast<uint32_t>(static_cast<uint64_t>(linkRateMbps(l.rate)) * 1000ULL * l.lanes / 10000ULL * 9641ULL)
+		: l.rate * 270000u / 10 * 8 * l.lanes;
+}
 static_assert(symbolClockKHz(kHbr2) == 540000 && bandwidthKbps(Link { 4, kHbr2 }) == 17280000, "HBR2");
+static_assert(bandwidthKbps(Link { 4, kUhbr10 }) == 38564000, "UHBR10");
+static_assert(bandwidthKbps(Link { 4, kUhbr13_5 }) == 52061400, "UHBR13.5");
+static_assert(bandwidthKbps(Link { 4, kUhbr20 }) == 77128000, "UHBR20");
 
 // The training pattern on the main link; the numbers are the sink's
 // TRAINING_PATTERN_SELECT values.
@@ -80,9 +98,19 @@ struct Sink {
 	bool    tps3, tps4; // training patterns it supports beyond TPS2
 	bool    hasDsc;     // a DSC decoder (DPCD 1.4 and DP_DSC_SUPPORT), described by dsc
 	DscCaps dsc;
+	bool    coding128b132b { false };   // MAIN_LINK_CHANNEL_CODING (0x006) bit 1
+	uint8_t uhbrRates { 0 };            // 128B132B_SUPPORTED_LINK_RATES (0x2215)
+	uint8_t uhbrAuxRdInterval { 0 };    // 128B132B_TRAINING_AUX_RD_INTERVAL (0x2216)
+	uint8_t lttprRev { 0 };             // 0xF0000 LTTPR revision
+	uint8_t lttprCount { 0 };           // 0xF0002 decoded repeater count (0..8)
+	uint8_t lttprUhbrRates { 0 };       // 0xF0007 PHY_REPEATER_128B132B_RATES
 };
 // From DPCD 0x000 on (at least four bytes). False if they are not a sink's.
 bool parseCaps(const uint8_t *caps, size_t len, Sink &out);
+// Decode DP 2.0/2.1 128b/132b UHBR capabilities (DPCD 0x006, 0x2215, 0x2216).
+void parseUhbrCaps(uint8_t codingCap, uint8_t uhbrRates, uint8_t auxRdInterval, Sink &out);
+// Decode LTTPR capabilities from DPCD 0xF0000..0xF0007 (dp_parse_lttpr_repeater_count).
+void parseLttprCaps(const uint8_t lttpr[8], Sink &out);
 // From DPCD 0x060 on: false if the sink has no DSC decoder or a field holds a value Linux refuses.
 bool parseDscCaps(const uint8_t dsc[16], DscCaps &out);
 // Whether the decoder takes an RGB stream of that bit depth (8, 10 or 12), as setup_dsc_config asks.

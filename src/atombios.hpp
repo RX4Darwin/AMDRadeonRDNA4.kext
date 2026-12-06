@@ -79,13 +79,21 @@ public:
 	// Both index into the GPIO pin LUT (gpio_id 0x90+line for DDC, pin id
 	// for HPD).
 	struct PathRecords {
-		bool    hasI2c { false };
-		uint8_t i2cId  { 0 };         // raw i2c_id byte
-		bool    i2cHwCapable { false }; // bit 7 of i2c_id
-		uint8_t ddcLine { 0 };        // i2c_id & 0x0f
-		bool    hasHpd { false };
-		uint8_t hpdPin { 0 };
-		uint8_t hpdPlugState { 0 };
+		bool     hasI2c { false };
+		uint8_t  i2cId  { 0 };         // raw i2c_id byte
+		bool     i2cHwCapable { false }; // bit 7 of i2c_id
+		uint8_t  ddcLine { 0 };        // i2c_id & 0x0f
+		bool     hasHpd { false };
+		uint8_t  hpdPin { 0 };
+		uint8_t  hpdPlugState { 0 };
+		bool     hasMaxSpeed { false };
+		uint32_t maxSpeedMbps { 0 };   // ATOM_CONNECTOR_SPEED_UPTO (4)
+		bool     hasEncoderCaps { false };
+		uint32_t encoderCaps { 0 };    // ATOM_ENCODER_CAP_RECORD_TYPE (20)
+
+		bool uhbr10() const   { return maxSpeedMbps >= 10000 || (encoderCaps & 0x20) != 0; }
+		bool uhbr13_5() const { return maxSpeedMbps >= 13500 || (encoderCaps & 0x40) != 0; }
+		bool uhbr20() const   { return maxSpeedMbps >= 20000 || (encoderCaps & 0x80) != 0; }
 	};
 
 	// One atom_gpio_pin_assignment from gpio_pin_lut v2.1 (8 bytes each).

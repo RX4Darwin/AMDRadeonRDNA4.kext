@@ -71,6 +71,7 @@ constexpr uint32_t kPpclkDispclk = 6;
 constexpr uint32_t kPpclkDppclk = 7;
 constexpr uint32_t kPpclkDprefclk = 8;
 constexpr uint32_t kPpclkDcfclk = 9;
+constexpr uint32_t kPpclkDtbclk = 10;
 
 struct Clock {
 	uint32_t id;
@@ -84,6 +85,7 @@ constexpr Clock kClocks[] = {
 	{ kPpclkDppclk, "DPPCLK" },
 	{ kPpclkDprefclk, "DPREFCLK" },
 	{ kPpclkDcfclk, "DCFCLK" },
+	{ kPpclkDtbclk, "DTBCLK" },
 };
 
 /*

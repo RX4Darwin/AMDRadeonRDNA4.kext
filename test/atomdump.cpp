@@ -1761,6 +1761,51 @@ static int testDpTrain() {
 		failures += check(DpTrain::pickLink(sink, 25175, 24, l) && l.lanes == 1 && l.rate == DpTrain::kRbr &&
 		                  !DpTrain::pickLink(sink, 1066500, 30, l), "dptrain: smallest and too-large links");
 	}
+	// DP 2.1 128b/132b UHBR bandwidth, rate helpers, DPCD 0x2215..0x2216 & LTTPR 0xF0000..0xF0007 parsing.
+	{
+		failures += check(DpTrain::isUhbr(DpTrain::kUhbr10) && DpTrain::isUhbr(DpTrain::kUhbr13_5) &&
+		                  DpTrain::isUhbr(DpTrain::kUhbr20) && !DpTrain::isUhbr(DpTrain::kHbr3) &&
+		                  !DpTrain::isUhbr(0), "dptrain: isUhbr");
+		failures += check(DpTrain::linkRateMbps(DpTrain::kRbr) == 1620 &&
+		                  DpTrain::linkRateMbps(DpTrain::kHbr) == 2700 &&
+		                  DpTrain::linkRateMbps(DpTrain::kHbr2) == 5400 &&
+		                  DpTrain::linkRateMbps(DpTrain::kHbr3) == 8100 &&
+		                  DpTrain::linkRateMbps(DpTrain::kUhbr10) == 10000 &&
+		                  DpTrain::linkRateMbps(DpTrain::kUhbr13_5) == 13500 &&
+		                  DpTrain::linkRateMbps(DpTrain::kUhbr20) == 20000 &&
+		                  DpTrain::linkRateMbps(0) == 0, "dptrain: linkRateMbps");
+		failures += check(DpTrain::bandwidthKbps(DpTrain::Link { 4, DpTrain::kHbr2 }) == 17280000u &&
+		                  DpTrain::bandwidthKbps(DpTrain::Link { 4, DpTrain::kUhbr10 }) == 38564000u &&
+		                  DpTrain::bandwidthKbps(DpTrain::Link { 4, DpTrain::kUhbr13_5 }) == 52061400u &&
+		                  DpTrain::bandwidthKbps(DpTrain::Link { 4, DpTrain::kUhbr20 }) == 77128000u &&
+		                  DpTrain::bandwidthKbps(DpTrain::Link { 1, DpTrain::kUhbr13_5 }) == 13015350u,
+		                  "dptrain: UHBR bandwidthKbps");
+		DpTrain::Sink s {};
+		DpTrain::parseUhbrCaps(0x02, 0x05, 0x81, s);
+		failures += check(s.coding128b132b && s.uhbrRates == 0x05 && s.uhbrAuxRdInterval == 0x81,
+		                  "dptrain: parseUhbrCaps enabled");
+		DpTrain::parseUhbrCaps(0x01, 0x07, 0x02, s);
+		failures += check(!s.coding128b132b && s.uhbrRates == 0 && s.uhbrAuxRdInterval == 0,
+		                  "dptrain: parseUhbrCaps 8b/10b only");
+		DpTrain::parseUhbrCaps(0x03, 0xff, 0x04, s);
+		failures += check(s.coding128b132b && s.uhbrRates == 0x07 && s.uhbrAuxRdInterval == 0x04,
+		                  "dptrain: parseUhbrCaps masks reserved rate bits");
+
+		static const struct { uint8_t raw; uint8_t count; } lttprCases[] = {
+			{ 0x80, 1 }, { 0x40, 2 }, { 0x20, 3 }, { 0x10, 4 },
+			{ 0x08, 5 }, { 0x04, 6 }, { 0x02, 7 }, { 0x01, 8 },
+			{ 0x00, 0 }, { 0x03, 0 }, { 0xff, 0 },
+		};
+		for (auto &tc : lttprCases) {
+			uint8_t lttpr[8] = { 0x20, 0x1e, tc.raw, 0xaa, 0x04, 0x00, 0x01, 0x07 };
+			DpTrain::parseLttprCaps(lttpr, s);
+			failures += check(s.lttprRev == 0x20 && s.lttprCount == tc.count && s.lttprUhbrRates == 0x07,
+			                  "dptrain: parseLttprCaps raw=0x%02x got count=%u", tc.raw, s.lttprCount);
+		}
+		DpTrain::parseLttprCaps(nullptr, s);
+		failures += check(s.lttprRev == 0 && s.lttprCount == 0 && s.lttprUhbrRates == 0,
+		                  "dptrain: parseLttprCaps null");
+	}
 
 	printf("\ndptrain: %zu runs, %zu events and %zu register writes as Linux has them %s\n",
 	       sizeof(kTrainRuns) / sizeof(kTrainRuns[0]), events, regWrites, failures ? "MISMATCH" : "ok");
@@ -6535,6 +6580,110 @@ static int testDcnInit() {
 	return failures;
 }
 
+// Synthetic AtomBIOS image verifying DisplayObjectInfo record types 4 (connector max speed)
+// and 20 (encoder caps) and the PathRecords::uhbr*() helpers without needing a ROM dump.
+static int testAtomBiosPathRecords() {
+	int failures = 0;
+	uint8_t rom[512] {};
+	auto put16 = [&](size_t off, uint16_t v) {
+		rom[off] = static_cast<uint8_t>(v & 0xff);
+		rom[off + 1] = static_cast<uint8_t>(v >> 8);
+	};
+	auto put32 = [&](size_t off, uint32_t v) {
+		rom[off + 0] = static_cast<uint8_t>(v & 0xff);
+		rom[off + 1] = static_cast<uint8_t>((v >> 8) & 0xff);
+		rom[off + 2] = static_cast<uint8_t>((v >> 16) & 0xff);
+		rom[off + 3] = static_cast<uint8_t>((v >> 24) & 0xff);
+	};
+
+	rom[0] = 0x55;
+	rom[1] = 0xaa;
+	rom[2] = 1; // 512 bytes
+	put16(0x48, 0x0080);
+
+	// atom_rom_header_v2_2 at 0x80
+	put16(0x80, 40);
+	rom[0x82] = 2;
+	rom[0x83] = 3;
+	rom[0x84] = 'A'; rom[0x85] = 'T'; rom[0x86] = 'O'; rom[0x87] = 'M';
+	put16(0xa0, 0x00c0); // master data table
+
+	// atom_master_data_table_v2_1 at 0xc0 (35 entries)
+	put16(0xc0, 4 + 35 * 2);
+	rom[0xc2] = 2;
+	rom[0xc3] = 1;
+	put16(0xc0 + 4 + 2 * AtomBios::DisplayObjectInfo, 0x0120);
+
+	// display_object_info_table_v1_5 at 0x120: 3 paths + records
+	const size_t doi = 0x120;
+	rom[doi + 2] = 1; // formatRev
+	rom[doi + 3] = 5; // contentRev
+	rom[doi + 6] = 3; // number_of_path
+
+	// Path 0 (0x128): I2C + HPD + speed 20000 Mbps + encCaps 0xe8
+	put16(doi + 8 + 0 * 16 + 0, 0x3113);
+	put16(doi + 8 + 0 * 16 + 2, 0x0038);
+	put16(doi + 8 + 0 * 16 + 4, 0x2121);
+	put16(doi + 8 + 0 * 16 + 12, 0x0008);
+	// Path 1 (0x138): I2C + speed 13500 Mbps (6-byte record) + encCaps 0x20 (UHBR10 only)
+	put16(doi + 8 + 1 * 16 + 0, 0x3213);
+	put16(doi + 8 + 1 * 16 + 2, 0x0050);
+	put16(doi + 8 + 1 * 16 + 4, 0x2221);
+	put16(doi + 8 + 1 * 16 + 12, 0x0080);
+	// Path 2 (0x148): truncated speed (size=4) & encCaps (size=4) records -> ignored
+	put16(doi + 8 + 2 * 16 + 0, 0x3313);
+	put16(doi + 8 + 2 * 16 + 2, 0x0062);
+	put16(doi + 8 + 2 * 16 + 4, 0x2321);
+	put16(doi + 8 + 2 * 16 + 12, 0x0200);
+
+	// Path 0 records at 0x158 (doi + 0x38)
+	size_t p = doi + 0x38;
+	rom[p++] = 1; rom[p++] = 4; rom[p++] = 0x90; rom[p++] = 0x00;
+	rom[p++] = 2; rom[p++] = 4; rom[p++] = 1;    rom[p++] = 1;
+	rom[p++] = 4; rom[p++] = 8; put32(p, 20000u); p += 4; put16(p, 0); p += 2;
+	rom[p++] = 20; rom[p++] = 6; put32(p, 0xe8u); p += 4;
+	rom[p++] = 0xff; rom[p++] = 2;
+
+	// Path 1 records at 0x170 (doi + 0x50)
+	rom[p++] = 1; rom[p++] = 4; rom[p++] = 0x91; rom[p++] = 0x00;
+	rom[p++] = 4; rom[p++] = 6; put32(p, 13500u); p += 4;
+	rom[p++] = 20; rom[p++] = 6; put32(p, 0x20u); p += 4;
+	rom[p++] = 0xff; rom[p++] = 2;
+
+	// Path 2 records at 0x182 (doi + 0x62)
+	rom[p++] = 4;  rom[p++] = 4; rom[p++] = 0x20; rom[p++] = 0x4e;
+	rom[p++] = 20; rom[p++] = 4; rom[p++] = 0xe8; rom[p++] = 0x00;
+	rom[p++] = 0xff; rom[p++] = 2;
+
+	put16(doi, static_cast<uint16_t>(p - doi));
+
+	uint8_t sum = 0;
+	for (size_t i = 0; i < 511; i++)
+		sum = static_cast<uint8_t>(sum + rom[i]);
+	rom[511] = static_cast<uint8_t>(-sum);
+
+	AtomBios bios;
+	failures += check(bios.init(rom, sizeof(rom)), "atombios: synthetic ROM init failed");
+
+	AtomBios::DisplayPath paths[AtomBios::MaxDisplayPaths];
+	const size_t n = bios.getDisplayPaths(paths, AtomBios::MaxDisplayPaths);
+	failures += check(n == 3, "atombios: expected 3 synthetic paths, got %zu", n);
+	if (n == 3) {
+		AtomBios::PathRecords r0 {}, r1 {}, r2 {};
+		failures += check(bios.getPathRecords(paths[0], r0) && r0.hasMaxSpeed && r0.maxSpeedMbps == 20000 &&
+		                  r0.hasEncoderCaps && r0.encoderCaps == 0xe8 && r0.uhbr10() && r0.uhbr13_5() && r0.uhbr20(),
+		                  "atombios: path 0 speed/encCaps");
+		failures += check(bios.getPathRecords(paths[1], r1) && r1.hasMaxSpeed && r1.maxSpeedMbps == 13500 &&
+		                  r1.hasEncoderCaps && r1.encoderCaps == 0x20 && r1.uhbr10() && r1.uhbr13_5() && !r1.uhbr20(),
+		                  "atombios: path 1 13500Mbps + UHBR10 encCaps");
+		failures += check(!bios.getPathRecords(paths[2], r2) && !r2.hasMaxSpeed && !r2.hasEncoderCaps &&
+		                  !r2.uhbr10() && !r2.uhbr13_5() && !r2.uhbr20(),
+		                  "atombios: path 2 truncated records must be ignored");
+	}
+	printf("atombios: synthetic path records (speed & enc-caps) %s\n", failures ? "FAIL" : "ok");
+	return failures;
+}
+
 int main(int argc, char **argv) {
 	if (argc > 2) {
 		fprintf(stderr, "usage: %s [vbios.rom]\n", argv[0]);
@@ -6583,6 +6732,7 @@ int main(int argc, char **argv) {
 	failures += testDense4GiB();
 	failures += testLinuxRefFormat();
 	failures += testTrial();
+	failures += testAtomBiosPathRecords();
 
 	if (failures) {
 		fprintf(stderr, "\n%d check(s) failed\n", failures);
