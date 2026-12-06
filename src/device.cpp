@@ -3191,6 +3191,15 @@ bool RDNA4Device::runSteps(const ModeSet::Step *steps, size_t count, const Dmub:
 				if (!s.optional)
 					return false;
 			}
+			// DP 2.1 HPO SAT update done (DP_DPHY_SYM32_STATUS SAT_UPDATE_PENDING): wait for sink ACT_HANDLED.
+			if (ok && s.seg == 2 && s.dword == 0x36b5 && s.mask == 0x00030000u) {
+				for (uint32_t t = 0; t < 30; t++) {
+					uint8_t st = 0;
+					if (dpcdRead(xp().aux, 0x2c0, &st, 1) && (st & 0x02))
+						break;
+					IOSleep(5);
+				}
+			}
 			break;
 		}
 		case ModeSet::Op::Dmub:
@@ -3208,6 +3217,15 @@ bool RDNA4Device::runSteps(const ModeSet::Step *steps, size_t count, const Dmub:
 			if (!aux || !dpcdWrite(xp().aux, aux[s.arg].address, aux[s.arg].data, aux[s.arg].len))
 				FBLOG("%s: step %lu (%s): the sink did not take the AUX write, continuing", tag,
 				      static_cast<unsigned long>(i), s.what);
+			else if (aux[s.arg].address == 0x1c2) {
+				// DP 2.1 SST payload allocation: wait for sink VC_PAYLOAD_TABLE_UPDATED before SAT/ACT.
+				for (uint32_t t = 0; t < 30; t++) {
+					uint8_t st = 0;
+					if (dpcdRead(xp().aux, 0x2c0, &st, 1) && (st & 0x01))
+						break;
+					IOSleep(5);
+				}
+			}
 			break;
 		case ModeSet::Op::Train:
 			if (!trainSecondLink()) {
@@ -3899,6 +3917,24 @@ bool RDNA4Device::dscModeFits(const Edid::DetailedTiming &t) {
 	return true;
 }
 
+uint8_t RDNA4Device::bootUhbrRate() {
+	uint32_t on = 0;
+	if (!Trial::option("rdna4-uhbr", on) || !on)
+		return 0;
+	if (!pipe.valid() || pipe.signal != Pipe::Signal::DpSst || pipe.otg || pipe.hubp || pipe.dig || pipe.link ||
+	    pipe.hpd != 1 || !bootDpLinkKnown || !bootDpSink.coding128b132b || bootDpSink.maxLanes < 4)
+		return 0;
+	AtomBios::DisplayPath path {};
+	AtomBios::PathRecords rec {};
+	if (!pathForHpd(pipe.hpd, path) || !atomBios.getPathRecords(path, rec))
+		return 0;
+	if (rec.uhbr13_5() && (bootDpSink.uhbrRates & DpTrain::kUhbr13_5))
+		return DpTrain::kUhbr13_5;
+	if (rec.uhbr10() && (bootDpSink.uhbrRates & DpTrain::kUhbr10))
+		return DpTrain::kUhbr10;
+	return 0;
+}
+
 bool RDNA4Device::dscConfigFor(const Edid::DetailedTiming &t, Dsc::Config &cfg, Dsc::Pps &pps, bool *odm2) {
 	if (!dscModeFits(t))
 		return false;
@@ -3908,7 +3944,10 @@ bool RDNA4Device::dscConfigFor(const Edid::DetailedTiming &t, Dsc::Config &cfg, 
 	const uint32_t perPipeKHz = useOdm2 ? (t.pixelClockKHz + 1) / 2 : t.pixelClockKHz;
 	const uint32_t dispclk = dispclkForKHz(perPipeKHz);
 	const Dsc::Timing dt { t.hActive, t.vActive, t.hTotal(), t.vTotal(), t.pixelClockKHz, 10 };
-	if (!Dsc::choose(bootDpSink.dsc, dt, Dsc::linkKbps(4, DpTrain::kHbr3, true), Dsc::Source { dispclk / 3, dispclk }, cfg))
+	const uint8_t uhbrRate = bootUhbrRate();
+	const uint32_t linkKbps = uhbrRate ? DpTrain::bandwidthKbps(DpTrain::Link { 4, uhbrRate, false })
+	                                   : Dsc::linkKbps(4, DpTrain::kHbr3, true);
+	if (!Dsc::choose(bootDpSink.dsc, dt, linkKbps, Dsc::Source { dispclk / 3, dispclk }, cfg))
 		return false;
 	if (useOdm2 && (cfg.slicesH < 2 || (cfg.slicesH & 1u) || cfg.slicesH > 8))
 		return false;
@@ -3954,12 +3993,16 @@ bool RDNA4Device::relightBootPipe(bool dsc, const Edid::DetailedTiming *targetTi
 	t.surface = surface;
 	t.depth = Pipe2::Depth::Plane;
 	const char *why = "";
-	if (dscLit)
+	if (dscLit || uhbrLit)
 		Pipe2::useDsc(dscVariant);
 	else
 		(void)Pipe2::use(1, false, 0, true);
 	t.part = Pipe2::Part::Sleep;
 	t.now = liveTiming;
+	if (uhbrLit) {
+		t.linkRate = uhbrLinkRate;
+		boot.link = DpTrain::Link { 4, uhbrLinkRate, false };
+	}
 	const bool wasOdm2 = odm2Lit;
 	// Blender MPCC0 (and MPCC1 + HUBP1 when tearing down ODM 2:1) out of OPP's tree, as mpc1_remove_mpcc leaves it and
 	// the cold start's dcn401_init_hw does: the lighting requires it (and sets it up itself after).
@@ -3990,12 +4033,60 @@ bool RDNA4Device::relightBootPipe(bool dsc, const Edid::DetailedTiming *targetTi
 	                  (!wasOdm2 || runSteps(kOdm2PeerOff, sizeof(kOdm2PeerOff) / sizeof(kOdm2PeerOff[0]), nullptr, 0, "dsc: odm2 peer off", 0));
 	dscLit = false;
 	odm2Lit = false;
+	uhbrLit = false;
+	uhbrLinkRate = 0;
 	uint8_t litVariant = 0;
 	bool litOdm2 = false;
-	auto light = [&](bool withDsc) {
+	bool litUhbr = false;
+	bool litDsc = false;
+	uint8_t litUhbrRate = 0;
+	auto light = [&](bool withDsc, bool tryUhbr) {
 		t.dsc = {};
+		t.uhbr = {};
 		bool wantOdm2 = false;
-		if (withDsc) {
+		litUhbr = false;
+		litDsc = false;
+		litUhbrRate = 0;
+		const uint8_t uhbrRate = (withDsc && tryUhbr) ? bootUhbrRate() : 0;
+		if (uhbrRate) {
+			const DpTrain::Link uhbrLink { 4, uhbrRate, false };
+			wantOdm2 = dscNeedsOdm2(wantDsc);
+			Hpo::Payload pay {};
+			if (!wantOdm2 && Hpo::computePayload(wantDsc, 30 * 16, uhbrLink, pay)) {
+				// DP 2.1 UHBR uncompressed 10 bpc (zero DSC!)
+				Pipe2::useDsc(6);
+				t.now = wantDsc;
+				t.uhbr = Pipe2::Target::UhbrStream { true, 10, pay };
+				boot.link = uhbrLink;
+				liveTiming = reqTiming = wantDsc;
+				litVariant = 6;
+				litOdm2 = false;
+				litUhbr = true;
+				litUhbrRate = uhbrRate;
+			} else if (wantOdm2) {
+				Dsc::Config cfg {};
+				Dsc::Pps pps {};
+				if (!dscConfigFor(wantDsc, cfg, pps, &wantOdm2) ||
+				    !Hpo::computePayload(wantDsc, cfg.bpp16, uhbrLink, pay)) {
+					why = "no UHBR ODM 2:1 DSC configuration for timing";
+					return false;
+				}
+				Pipe2::useDsc(7);
+				t.now = wantDsc;
+				t.dsc = Pipe2::Target::DscStream { true, true, 10, cfg, pps };
+				t.uhbr = Pipe2::Target::UhbrStream { true, 10, pay };
+				boot.link = uhbrLink;
+				liveTiming = reqTiming = wantDsc;
+				litVariant = 7;
+				litOdm2 = true;
+				litDsc = true;
+				litUhbr = true;
+				litUhbrRate = uhbrRate;
+			} else {
+				why = "timing exceeds single-pipe UHBR payload";
+				return false;
+			}
+		} else if (withDsc) {
 			Dsc::Config cfg {};
 			Dsc::Pps pps {};
 			if (!dscConfigFor(wantDsc, cfg, pps, &wantOdm2)) {
@@ -4006,17 +4097,19 @@ bool RDNA4Device::relightBootPipe(bool dsc, const Edid::DetailedTiming *targetTi
 			Pipe2::useDsc(variant);
 			t.now = wantDsc;
 			t.dsc = Pipe2::Target::DscStream { true, wantOdm2, 10, cfg, pps };
+			boot.link = DpTrain::Link { 4, DpTrain::kHbr3, true };
 			liveTiming = reqTiming = wantDsc;
 			litVariant = variant;
 			litOdm2 = wantOdm2;
+			litDsc = true;
 		} else {
 			(void)Pipe2::use(1, false, 0, true);
 			t.now = {};
+			boot.link = bootDpLink;
 			liveTiming = reqTiming = Pipe2::config().timing;
 			litVariant = 0;
 			litOdm2 = false;
 		}
-		boot.link = withDsc ? DpTrain::Link { 4, DpTrain::kHbr3, true } : bootDpLink;
 		liveTimingValid = reqTimingValid = true;
 		memoryClockFollowDisplays();
 		// The table gives pipe 0 DET segments for it alone (14 for single-pipe DSC, 10 each for ODM 2:1): next to a lit
@@ -4043,14 +4136,21 @@ bool RDNA4Device::relightBootPipe(bool dsc, const Edid::DetailedTiming *targetTi
 		return Pipe2::build(t, *plan, &why) &&
 		       runSteps(plan->steps, plan->count, plan->cmds, plan->ncmds, "dsc: light", otgOff(), plan->aux);
 	};
-	bool ok = down && light(dsc);
+	const bool wantUhbr = dsc && bootUhbrRate() != 0;
+	bool ok = down && light(dsc, wantUhbr);
+	if (down && !ok && wantUhbr) {
+		FBLOG("dp21: UHBR light failed (%s): falling back to 8b/10b HBR3 DSC", why);
+		ok = light(dsc, false);
+	}
 	// The DSC stream not lit: the 3840x2160 one again, so the display is not left dark.
-	const bool fellBack = down && !ok && dsc && light(false);
+	const bool fellBack = down && !ok && dsc && light(false, false);
 	if (fellBack)
 		FBLOG("dsc: the DSC stream did not light (%s): pipe 0 lit from the 3840x2160 table again", why);
-	dscLit = ok && dsc;
-	odm2Lit = dscLit && litOdm2;
-	dscVariant = dscLit ? litVariant : 0;
+	dscLit = ok && litDsc;
+	uhbrLit = ok && litUhbr;
+	uhbrLinkRate = uhbrLit ? litUhbrRate : 0;
+	odm2Lit = ok && litOdm2;
+	dscVariant = (dscLit || uhbrLit) ? litVariant : 0;
 	if (wasOdm2 && !odm2Lit)
 		releaseOdm2Dcfclk();
 	if (compute)
@@ -4066,10 +4166,12 @@ bool RDNA4Device::relightBootPipe(bool dsc, const Edid::DetailedTiming *targetTi
 	useSlotTable();
 	const uint64_t periodNs = ok ? measureFramePeriodNs(otgOff()) : 0;
 	const uint32_t mHz = periodNs ? static_cast<uint32_t>(1000000000000ULL / periodNs) : 0;
+	const char *modeDesc = uhbrLit
+	                       ? (odm2Lit ? "DP 2.1 UHBR ODM 2:1 DSC 10 bpc" : "DP 2.1 UHBR uncompressed 10 bpc")
+	                       : (odm2Lit ? "DSC 10 bpc ODM 2:1, four HBR3 lanes" : dsc ? "DSC 10 bpc, four HBR3 lanes" : "uncompressed");
 	FBLOG("dsc: pipe 0 %s %ux%u (%u kHz, %s)%s%s; OTG0 measured %u.%03u Hz",
 	      ok ? "lit again at" : "FAILED to light at", liveTiming.hActive, liveTiming.vActive, liveTiming.pixelClockKHz,
-	      odm2Lit ? "DSC 10 bpc ODM 2:1, four HBR3 lanes" : dsc ? "DSC 10 bpc, four HBR3 lanes" : "uncompressed",
-	      *why ? ": " : "", why, mHz / 1000, mHz % 1000);
+	      modeDesc, *why ? ": " : "", why, mHz / 1000, mHz % 1000);
 	return ok;
 }
 
@@ -5839,6 +5941,22 @@ IOReturn RDNA4Device::setBootHdr(bool on) {
 	if (!pipe.valid() || pipe.isTmds())
 		return kIOReturnUnsupported;
 	using namespace Hdr;
+	if (uhbrLit) {
+		uint8_t features = 0;
+		const bool vsc = on && dpcdRead(sinkAuxInst, kDpcdFeatureList, &features, 1) && (features & kVscColorimetrySupported);
+		ModeSet::Step steps[Hpo::kMaxSteps] {};
+		uint32_t sdp[9] {};
+		staticMetadataSdp(sdp);
+		(void)runSteps(steps, Hpo::vpgPacketSteps(0, kPacket, sdp, on, true, steps), nullptr, 0, "hdr: hpo meta", 0);
+		vscBt2020Sdp(sdp, 2);   // HPO UHBR streams run at 10 bpc
+		(void)runSteps(steps, Hpo::vpgPacketSteps(0, kVscPacket, sdp, vsc, true, steps), nullptr, 0, "hdr: hpo vsc", 0);
+		// HPO MSA7 (seg 2, 0x3669): byte 3 bit 6 (0x40000000) is MSA MISC1 VSC colorimetry flag.
+		const uint32_t msa7 = regReadDmu(2, 0x3669);
+		regWriteDmu(2, 0x3669, (msa7 & ~0x40000000u) | (vsc ? 0x40000000u : 0u));
+		FBLOG("hdr: boot display (HPO UHBR) metadata %s, BT.2020 %s (DPCD 0x2210 = 0x%02x), 10 bits a component%s",
+		      on ? "on (PQ)" : "off", vsc ? "in a VSC SDP" : "not signalled", features, dscLit ? " (DSC)" : "");
+		return kIOReturnSuccess;
+	}
 	const uint32_t o = digOff();
 	auto update = [&](uint32_t reg, uint32_t mask, uint32_t value) {
 		regWriteDmu(2, reg + o, (regReadDmu(2, reg + o) & ~mask) | value);

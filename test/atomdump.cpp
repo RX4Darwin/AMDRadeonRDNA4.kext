@@ -7035,6 +7035,77 @@ static int testDp21HpoStreamAndPayload() {
 	                  strcmp(psim.log, "W:2c0:01;W:1c0:01;W:1c1:00;W:1c2:32;R:2c0:1;SAT;R:202:3;R:2c0:1;") == 0,
 	                  "dp21-hpo: DPCD payload allocation matches Linux (got: %s)", psim.log);
 
+	// 5. Pipe2::build() on Linux dp21 tables: useDsc(6) 4K@144 uncompressed & useDsc(7) 4K@240 ODM 2:1 DSC
+	{
+		Pipe2::Plan plan {};
+		const char *why = "";
+		Pipe2::useDsc(6);
+		Pipe2::Target t {};
+		t.part = Pipe2::Part::Light;
+		t.depth = Pipe2::Depth::Plane;
+		t.surface = 0xc60000000ULL;
+		t.alone = true;
+		t.linkRate = DpTrain::kUhbr13_5;
+		t.now = t4k144;
+		t.uhbr = Pipe2::Target::UhbrStream { true, 10, pay };
+		const bool ok144 = Pipe2::build(t, plan, &why);
+		bool hasTrain = false, hasAux1c2 = false, hasSat = false, hasVcRate = false, hasHblank = false;
+		for (size_t i = 0; ok144 && i < plan.count; i++) {
+			const auto &s = plan.steps[i];
+			if (s.op == ModeSet::Op::Train) hasTrain = true;
+			if (s.op == ModeSet::Op::Aux && plan.aux[s.arg].address == 0x1c2 && plan.aux[s.arg].data[0] == 0x32) hasAux1c2 = true;
+			if (s.seg == 2 && s.dword == 0x36bf && s.value == 0x3200u) hasSat = true;
+			if (s.seg == 2 && s.dword == 0x36b9 && (s.value >> 25) == 49u) hasVcRate = true;
+			if (s.seg == 2 && s.dword == 0x366b && s.value == 0x25u) hasHblank = true;
+		}
+		failures += check(ok144 && hasTrain && hasAux1c2 && hasSat && hasVcRate && hasHblank,
+		                  "dp21-pipe2: useDsc(6) 4K@144 uncompressed builds cleanly (%s, %zu steps)", why, plan.count);
+
+		// Dynamic timing on useDsc(6): 4K@120 (1066560 kHz) patches 0x1c2 slots, SAT, VC rate, and MSA
+		const Edid::DetailedTiming t4k120 { 1066560, 3840, 160, 48, 32, 2160, 62, 3, 5, true, false, false };
+		Hpo::Payload pay120 {};
+		const bool p120Ok = Hpo::computePayload(t4k120, 30 * 16, uhbr135, pay120);
+		t.now = t4k120;
+		t.uhbr = Pipe2::Target::UhbrStream { true, 10, pay120 };
+		const bool ok120 = p120Ok && Pipe2::build(t, plan, &why);
+		bool slots120Ok = false;
+		for (size_t i = 0; ok120 && i < plan.count; i++)
+			if (plan.steps[i].op == ModeSet::Op::Aux && plan.aux[plan.steps[i].arg].address == 0x1c2 &&
+			    plan.aux[plan.steps[i].arg].data[0] == pay120.slots)
+				slots120Ok = true;
+		failures += check(ok120 && slots120Ok && pay120.slots == 40,
+		                  "dp21-pipe2: useDsc(6) dynamic 4K@120 uncompressed patches 0x1c2=%u slots", pay120.slots);
+
+		// Sleep on useDsc(6) emits HPO DMUB disable (hpoInstance=0xf4)
+		t.part = Pipe2::Part::Sleep;
+		const bool okSleep = Pipe2::build(t, plan, &why);
+		failures += check(okSleep && plan.ncmds == 1 && ((plan.cmds[0][1] >> 8) & 0xffu) == Dmub::TransmitterActionDisable &&
+		                  ((plan.cmds[0][3] >> 24) & 0xffu) == DpPhy::kHpoInstanceNone,
+		                  "dp21-pipe2: useDsc(6) sleep emits HPO DMUB disable");
+
+		// useDsc(7) 4K@240 ODM 2:1 16 bpp DSC over UHBR13.5
+		Pipe2::useDsc(7);
+		t.part = Pipe2::Part::Light;
+		t.now = t4k240;
+		Dsc::Config cfg240 {};
+		Dsc::Pps pps240 {};
+		DpTrain::DscCaps tclCaps {};
+		static constexpr uint8_t kTclDsc[16] = {
+			0x01, 0x21, 0x03, 0x7f, 0x3b, 0x07, 0x01, 0x00, 0x00, 0x1f, 0x0e, 0x11, 0x08, 0x00, 0x00, 0x04
+		};
+		const Dsc::Timing dt240 { t4k240.hActive, t4k240.vActive, t4k240.hTotal(), t4k240.vTotal(), t4k240.pixelClockKHz, 10 };
+		const bool dsc240Ok = DpTrain::parseDscCaps(kTclDsc, tclCaps) &&
+		                      Dsc::choose(tclCaps, dt240, DpTrain::bandwidthKbps(uhbr135), Dsc::Source { 1300000 / 3, 1300000 }, cfg240) &&
+		                      Dsc::pps(cfg240, dt240, pps240) &&
+		                      Hpo::computePayload(t4k240, cfg240.bpp16, uhbr135, pay240);
+		t.dsc = Pipe2::Target::DscStream { true, true, 10, cfg240, pps240 };
+		t.uhbr = Pipe2::Target::UhbrStream { true, 10, pay240 };
+		const bool ok240 = dsc240Ok && Pipe2::build(t, plan, &why);
+		failures += check(ok240 && cfg240.bpp16 == 16 * 16 && plan.count > 700,
+		                  "dp21-pipe2: useDsc(7) 4K@240 ODM 2:1 16bpp DSC builds cleanly (%s, bpp16=%u, %zu steps)",
+		                  why, cfg240.bpp16, plan.count);
+	}
+
 	printf("dp21: HPO stream encoder, DCCG, VPG PPS and payload checks %s\n", failures ? "FAIL" : "ok");
 	return failures;
 }
