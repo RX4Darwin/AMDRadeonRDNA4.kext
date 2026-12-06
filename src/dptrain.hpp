@@ -2,10 +2,10 @@
 //  dptrain.hpp
 //  AMDRadeonRDNA4
 //
-//  DisplayPort link training (8b/10b): what brings a link up before a stream
-//  can be sent over it. The firmware does this for the boot display and the
-//  driver has never had to; a second DisplayPort display, or the boot
-//  display after an unplug, needs it.
+//  DisplayPort link training (8b/10b and 128b/132b UHBR): what brings a link
+//  up before a stream can be sent over it. The firmware does this for the boot
+//  display and the driver has never had to; a second DisplayPort display, or
+//  the boot display after an unplug or mode switch to UHBR, needs it.
 //
 //  The procedure is amdgpu DC's (dp_enable_link_phy, dp_perform_link_training
 //  and perform_link_training_with_retries in dc/link/protocols): transmitter
@@ -17,10 +17,9 @@
 //  holds this one's sequence of DPCD transfers, patterns, drive settings and
 //  delays against Linux's, sink by sink (test/ref/dp_train_linux.inc).
 //
-//  Left out, unlike amdgpu: link training tunable PHY repeaters (LTTPR), FEC,
-//  128b/132b (UHBR) links, granting POST_LT_ADJ_REQ, and falling back to a
-//  lower rate or lane count: amdgpu does that while it detects the display,
-//  not here.
+//  Left out, unlike amdgpu: non-transparent LTTPR per-segment training, FEC,
+//  granting POST_LT_ADJ_REQ, and falling back to a lower rate or lane count:
+//  amdgpu does that while it detects the display, not here.
 //
 //  Freestanding: everything the hardware and the sink do comes through Io.
 //  Shared by the kext and the host test.

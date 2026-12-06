@@ -7118,7 +7118,7 @@ static int testDp21HpoStreamAndPayload() {
 		const bool dsc240Ok = DpTrain::parseDscCaps(kPipegenDsc, tclCaps) &&
 		                      Dsc::choose(tclCaps, dt240, DpTrain::bandwidthKbps(uhbr135), Dsc::Source { 1300000 / 3, 1300000 }, cfg240) &&
 		                      Dsc::pps(cfg240, dt240, pps240) &&
-		                      Hpo::computePayload(t4k240, cfg240.bpp16, uhbr135, pay240, cfg240.slicesH);
+		                      Hpo::computePayload(t4k240, cfg240.bpp16, uhbr135, pay240, static_cast<uint8_t>(cfg240.slicesH));
 		t.dsc = Pipe2::Target::DscStream { true, true, 10, cfg240, pps240 };
 		t.uhbr = Pipe2::Target::UhbrStream { true, 10, pay240 };
 		const bool ok240 = dsc240Ok && Pipe2::build(t, plan, &why);

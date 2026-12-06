@@ -210,20 +210,17 @@ struct Trainer {
 		return true;
 	}
 
-	// Extract per-lane TX FFE presets (0..15) for DPCD 0x103..0x106 and maximize across active lanes
-	// for the hardware DMUB call (disallow_per_lane_settings = true in amdgpu).
+	// Extract per-lane TX FFE presets (0..15) and maximize across active lanes so both DPCD 0x103..0x106
+	// and the hardware DMUB call agree (disallow_per_lane_settings = true in amdgpu).
 	void decideFfe(uint8_t dpcdLanes[4]) {
 		uint8_t maxP = 0;
-		for (uint8_t l = 0; l < 4; l++) {
-			if (l < link.lanes) {
-				const uint8_t p = st.ffe(l);
-				dpcdLanes[l] = p;
-				if (p > maxP)
-					maxP = p;
-			} else {
-				dpcdLanes[l] = 0;
-			}
+		for (uint8_t l = 0; l < link.lanes && l < 4; l++) {
+			const uint8_t p = st.ffe(l);
+			if (p > maxP)
+				maxP = p;
 		}
+		for (uint8_t l = 0; l < 4; l++)
+			dpcdLanes[l] = l < link.lanes ? maxP : 0;
 		ffePreset = maxP;
 	}
 

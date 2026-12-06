@@ -2110,9 +2110,9 @@ void RDNA4Device::setDisplayPower(bool on) {
 		return;
 	}
 
-	// DP stream encoder of the boot pipe (DP0 unless discovery found
-	// another DIG; dcn_4_1_0_offset.h, base_idx 2, DIG stride).
-	const uint32_t kDpVidStreamCntl = 0x2122 + digOff();
+	// DP stream encoder of the boot pipe: HPO DP_SYM32_ENC0 (0x3685) when running DP 2.1 UHBR,
+	// otherwise DIO DP0_DP_VID_STREAM_CNTL (0x2122 + digOff()).
+	const uint32_t kDpVidStreamCntl = uhbrLit ? 0x3685u : (0x2122u + digOff());
 	constexpr uint32_t kVidStreamEnable = 1u << 0;
 	// DPCD SET_POWER (native AUX address 0x600): D0 = 1, D3/sleep = 2.
 	constexpr uint32_t kDpcdSetPower = 0x600;
@@ -2144,6 +2144,13 @@ void RDNA4Device::setDisplayPower(bool on) {
 		// Wake the sink first so it sees video the moment the stream returns.
 		bool acked = sinkPower(0x1);
 		regWriteDmu(2, kDpVidStreamCntl, v | kVidStreamEnable);
+		if (uhbrLit && sinkAuxValid) {
+			uint8_t st[3] {};
+			if (!dpcdRead(sinkAuxInst, 0x202, st, sizeof(st)) || !DpTrain::linkUp(st, 4)) {
+				FBLOG("power: DP 2.1 UHBR link dropped in D3 (%02x %02x %02x): relighting", st[0], st[1], st[2]);
+				(void)relightBootPipe(true, &liveTiming);
+			}
+		}
 		FBLOG("power: display on (sink D0 %s, stream 0x%08x -> 0x%08x)",
 		      acked ? "acked" : "no ack", v, regReadDmu(2, kDpVidStreamCntl));
 		{
@@ -3063,7 +3070,7 @@ void RDNA4Device::buildModeTable() {
 			const Modes::Mode &m = listed[i];
 			if (m.t.pixelClockKHz <= lim.maxPixelClockKHz)
 				continue;
-			if (uhbrRate && dscModeFits(m.t) && !dscNeedsOdm2(m.t)) {
+			if (uhbrRate && uhbrUncompressedFits(m.t)) {
 				Hpo::Payload pay {};
 				if (Hpo::computePayload(m.t, 30 * 16, DpTrain::Link { 4, uhbrRate, false }, pay)) {
 					Modes::ensure(modeTable, modeCount, Modes::MaxModes, m.t, Modes::SourceBoot);
@@ -3076,7 +3083,7 @@ void RDNA4Device::buildModeTable() {
 			Dsc::Config cfg {};
 			Dsc::Pps pps {};
 			bool odm2 = false;
-			if (!bootDpSink.hasDsc || !dscConfigFor(m.t, cfg, pps, &odm2))
+			if (!bootDpSink.hasDsc || !dscConfigFor(m.t, cfg, pps, &odm2, uhbrRate != 0))
 				continue;
 			Modes::ensure(modeTable, modeCount, Modes::MaxModes, m.t, Modes::SourceBoot);
 			const uint32_t perPipeKHz = odm2 ? (m.t.pixelClockKHz + 1) / 2 : m.t.pixelClockKHz;
@@ -3832,6 +3839,16 @@ bool RDNA4Device::coldStart(uint32_t &relight) {
 		dscVariant = static_cast<uint8_t>(dscBoot);
 		liveTiming = reqTiming = Pipe2::config().timing;
 		liveTimingValid = reqTimingValid = true;
+	} else {
+		// Cold start always re-lights pipe 0 on the 8b/10b 4K60 table; clear any pre-sleep DSC/ODM2/UHBR state
+		// so the mode restore below cleanly re-enters high-refresh / UHBR / ODM 2:1 if active before sleep.
+		dscLit = false;
+		odm2Lit = false;
+		uhbrLit = false;
+		uhbrLinkRate = 0;
+		dscVariant = 0;
+		if (compute)
+			compute->rtScanoutSetOdmPeer(0, -1);
 	}
 	xpOverride = nullptr;
 	if (plan)
@@ -3940,12 +3957,22 @@ bool RDNA4Device::dscModeFits(const Edid::DetailedTiming &t) {
 	return true;
 }
 
+bool RDNA4Device::uhbrUncompressedFits(const Edid::DetailedTiming &t) {
+	const uint8_t uhbrRate = bootUhbrRate();
+	if (!uhbrRate || !dispclkTargetKHz() || fbDepth != 32 || fbWidth != t.hActive || fbHeight != t.vActive ||
+	    fbRowBytes != t.hActive * 4u || dscNeedsOdm2(t))
+		return false;
+	Hpo::Payload pay {};
+	return Hpo::computePayload(t, 30 * 16, DpTrain::Link { 4, uhbrRate, false }, pay);
+}
+
 uint8_t RDNA4Device::bootUhbrRate() {
 	uint32_t on = 0;
 	if (!Trial::option("rdna4-uhbr", on) || !on)
 		return 0;
 	if (!pipe.valid() || pipe.signal != Pipe::Signal::DpSst || pipe.otg || pipe.hubp || pipe.dig || pipe.link ||
-	    pipe.hpd != 1 || !bootDpLinkKnown || !bootDpSink.coding128b132b || bootDpSink.maxLanes < 4)
+	    pipe.hpd != 1 || !bootDpLinkKnown || !bootDpSink.coding128b132b || bootDpSink.maxLanes < 4 ||
+	    bootDpSink.lttprCount > 0)
 		return 0;
 	AtomBios::DisplayPath path {};
 	AtomBios::PathRecords rec {};
@@ -3958,7 +3985,8 @@ uint8_t RDNA4Device::bootUhbrRate() {
 	return 0;
 }
 
-bool RDNA4Device::dscConfigFor(const Edid::DetailedTiming &t, Dsc::Config &cfg, Dsc::Pps &pps, bool *odm2) {
+bool RDNA4Device::dscConfigFor(const Edid::DetailedTiming &t, Dsc::Config &cfg, Dsc::Pps &pps, bool *odm2,
+                               bool useUhbr) {
 	if (!dscModeFits(t))
 		return false;
 	const bool useOdm2 = dscNeedsOdm2(t);
@@ -3967,7 +3995,7 @@ bool RDNA4Device::dscConfigFor(const Edid::DetailedTiming &t, Dsc::Config &cfg, 
 	const uint32_t perPipeKHz = useOdm2 ? (t.pixelClockKHz + 1) / 2 : t.pixelClockKHz;
 	const uint32_t dispclk = dispclkForKHz(perPipeKHz);
 	const Dsc::Timing dt { t.hActive, t.vActive, t.hTotal(), t.vTotal(), t.pixelClockKHz, 10 };
-	const uint8_t uhbrRate = bootUhbrRate();
+	const uint8_t uhbrRate = useUhbr ? bootUhbrRate() : 0;
 	const uint32_t linkKbps = uhbrRate ? DpTrain::bandwidthKbps(DpTrain::Link { 4, uhbrRate, false })
 	                                   : Dsc::linkKbps(4, DpTrain::kHbr3, true);
 	if (!Dsc::choose(bootDpSink.dsc, dt, linkKbps, Dsc::Source { dispclk / 3, dispclk }, cfg))
@@ -4089,7 +4117,7 @@ bool RDNA4Device::relightBootPipe(bool dsc, const Edid::DetailedTiming *targetTi
 			} else if (wantOdm2) {
 				Dsc::Config cfg {};
 				Dsc::Pps pps {};
-				if (!dscConfigFor(wantDsc, cfg, pps, &wantOdm2) ||
+				if (!dscConfigFor(wantDsc, cfg, pps, &wantOdm2, true) ||
 				    !Hpo::computePayload(wantDsc, cfg.bpp16, uhbrLink, pay, static_cast<uint8_t>(cfg.slicesH))) {
 					why = "no UHBR ODM 2:1 DSC configuration for timing";
 					return false;
@@ -4112,7 +4140,7 @@ bool RDNA4Device::relightBootPipe(bool dsc, const Edid::DetailedTiming *targetTi
 		} else if (withDsc) {
 			Dsc::Config cfg {};
 			Dsc::Pps pps {};
-			if (!dscConfigFor(wantDsc, cfg, pps, &wantOdm2)) {
+			if (!dscConfigFor(wantDsc, cfg, pps, &wantOdm2, false)) {
 				why = "no DSC configuration for timing";
 				return false;
 			}
@@ -4162,7 +4190,17 @@ bool RDNA4Device::relightBootPipe(bool dsc, const Edid::DetailedTiming *targetTi
 	const bool wantUhbr = dsc && bootUhbrRate() != 0;
 	bool ok = down && light(dsc, wantUhbr);
 	if (down && !ok && wantUhbr) {
-		FBLOG("dp21: UHBR light failed (%s): falling back to 8b/10b HBR3 DSC", why);
+		FBLOG("dp21: UHBR light failed (%s): tearing down HPO and falling back to 8b/10b HBR3 DSC", why);
+		ModeSet::Step hpoClean[Hpo::kMaxSteps] {};
+		(void)runSteps(hpoClean, Hpo::blankAndDisableSteps(0, hpoClean), nullptr, 0, "dp21: cleanup", 0);
+		Dmub::Cmd hpoOffCmd {};
+		DpPhy::buildHpoDisable(hpoOffCmd, pipe.link, pipe.hpd);
+		(void)dmubSubmit(&hpoOffCmd, 1, "dp21: cleanup");
+		(void)runSteps(hpoClean, DpPhy::hpoOffSteps(0, hpoClean), nullptr, 0, "dp21: cleanup", 0);
+		if (DcnInit::steps(otgStop, 16, notg, DcnInit::Table::OtgOff))
+			(void)runSteps(otgStop, notg, nullptr, 0, "dp21: otg off", otgOff());
+		(void)runSteps(kMpccOff, sizeof(kMpccOff) / sizeof(kMpccOff[0]), nullptr, 0, "dp21: blender off", 0);
+		(void)runSteps(kOdm2PeerOff, sizeof(kOdm2PeerOff) / sizeof(kOdm2PeerOff[0]), nullptr, 0, "dp21: peer off", 0);
 		ok = light(dsc, false);
 	}
 	// The DSC stream not lit: the 3840x2160 one again, so the display is not left dark.
@@ -4197,7 +4235,7 @@ bool RDNA4Device::relightBootPipe(bool dsc, const Edid::DetailedTiming *targetTi
 	FBLOG("dsc: pipe 0 %s %ux%u (%u kHz, %s)%s%s; OTG0 measured %u.%03u Hz",
 	      ok ? "lit again at" : "FAILED to light at", liveTiming.hActive, liveTiming.vActive, liveTiming.pixelClockKHz,
 	      modeDesc, *why ? ": " : "", why, mHz / 1000, mHz % 1000);
-	if (uhbrLit) {
+	if (uhbrLit && rdna4TraceLevel > 0) {
 		uint8_t dp2c0 = 0, dp202[3] {};
 		(void)dpcdRead(sinkAuxInst, 0x2c0, &dp2c0, 1);
 		(void)dpcdRead(sinkAuxInst, 0x202, dp202, sizeof(dp202));
@@ -4483,7 +4521,7 @@ bool RDNA4Device::applyPanelRotation() {
 		if (!writeRot(pipe.hubp))
 			return false;
 		if (odm2Lit && pipe.hubp + 1 < Pipe::kMaxOtg)
-			(void)writeRot(pipe.hubp + 1);
+			(void)writeRot(static_cast<uint8_t>(pipe.hubp + 1));
 	}
 	// ODM 2:1 splits the scanout horizontally across HUBP0 (panel left) and HUBP1 (panel right).
 	// On a 180-degree inverted panel, panel left is screen right and panel right is screen left,
@@ -4496,8 +4534,12 @@ bool RDNA4Device::applyPanelRotation() {
 		const uint32_t off0 = static_cast<uint32_t>(pipe.hubp) * Pipe::Reg::kHubpStride;
 		const uint32_t off1 = static_cast<uint32_t>(pipe.hubp + 1) * Pipe::Reg::kHubpStride;
 		for (uint32_t r : kVpRegs) {
-			(void)regWriteDmu(2, r + off0, x0);
-			(void)regWriteDmu(2, r + off1, x1);
+			const uint32_t v0 = regReadDmu(2, r + off0);
+			const uint32_t v1 = regReadDmu(2, r + off1);
+			if (v0 != 0xffffffffu)
+				(void)regWriteDmu(2, r + off0, (v0 & 0xffff0000u) | (x0 & 0xffffu));
+			if (v1 != 0xffffffffu)
+				(void)regWriteDmu(2, r + off1, (v1 & 0xffff0000u) | (x1 & 0xffffu));
 		}
 	}
 
@@ -4513,7 +4555,7 @@ bool RDNA4Device::applyPanelRotation() {
 IOReturn RDNA4Device::applyModeRaw(const Modes::Mode &m) {
 	// Into or out of the DSC stream: pipe 0 lit again from the other table; a mode other than the 3840x2160 table's is
 	// then switched to from there as usual.
-	const bool toDsc = m.t.pixelClockKHz > bootDpMaxKHz() && dscModeFits(m.t);
+	const bool toDsc = m.t.pixelClockKHz > bootDpMaxKHz() && (dscModeFits(m.t) || uhbrUncompressedFits(m.t));
 	const bool wantOdm2 = toDsc && dscNeedsOdm2(m.t);
 	if (!raiseDispclkFor(m.t.pixelClockKHz, wantOdm2)) {
 		const uint32_t perPipeKHz = wantOdm2 ? (m.t.pixelClockKHz + 1) / 2 : m.t.pixelClockKHz;
@@ -4524,7 +4566,7 @@ IOReturn RDNA4Device::applyModeRaw(const Modes::Mode &m) {
 	if (toDsc || dscLit || uhbrLit) {
 		if (toDsc && (dscLit || uhbrLit) && Edid::sameTiming(m.t, liveTiming))
 			return kIOReturnSuccess;
-		const char *refused = toDsc && !dscModeFits(m.t) ? ": the boot display cannot run it now" :
+		const char *refused = toDsc && !dscModeFits(m.t) && !uhbrUncompressedFits(m.t) ? ": the boot display cannot run it now" :
 		                      bootReleased ? ": the boot pipe is released" : nullptr;
 		if (refused || !relightBootPipe(toDsc, toDsc ? &m.t : nullptr)) {
 			FBLOG("modes: switch to id %u %s the DSC stream FAILED%s", m.id, toDsc ? "into" : "out of",
@@ -5187,7 +5229,6 @@ void RDNA4Device::readDscCaps(uint8_t aux, DpTrain::Sink &sink, const char *who)
 }
 
 // DP 2.0/2.1 128b/132b UHBR capabilities (DPCD 0x006/0x2206, 0x2215..0x2216) and LTTPR (0xF0000..0xF0007).
-// Read-only probing; link training remains strictly 8b/10b.
 void RDNA4Device::readUhbrCaps(uint8_t aux, const uint8_t caps[16], DpTrain::Sink &sink, const char *who) {
 	sink.coding128b132b = false;
 	sink.uhbrRates = 0;

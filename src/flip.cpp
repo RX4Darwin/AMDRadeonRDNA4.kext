@@ -77,8 +77,10 @@ bool setRotation(RDNA4Compute &compute, uint8_t hubp, uint32_t degrees) {
 		const uint32_t want = (image & ~kRotationMask) | (angleBits(degrees) << 8);
 		if (want != image)
 			compute.wr(IpDiscovery::HwDmu, GfxReg::Reg { 2, kHubpSurfaceConfig + base }, want);
-		if (gRotation[h] != degrees) {
+		if (h == hubp && gRotation[h] != degrees) {
 			gRotation[h] = degrees;
+			FLOG("HUBP%u: scanout turned %u degrees (DCSURF_SURFACE_CONFIG 0x%08x -> 0x%08x)", h, degrees, image, want);
+		} else if (h != hubp && want != image) {
 			FLOG("HUBP%u: scanout turned %u degrees (DCSURF_SURFACE_CONFIG 0x%08x -> 0x%08x)", h, degrees, image, want);
 		}
 		return true;
