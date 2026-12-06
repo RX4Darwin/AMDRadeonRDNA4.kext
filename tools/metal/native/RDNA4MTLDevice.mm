@@ -725,6 +725,9 @@ static void bcBlock(const uint8_t *b, uint32_t bytes, bool explicitAlpha, uint8_
 // Over an IOSurface (CAMetalLayer's drawables): its memory mapped into the GPU, its rows as the surface has them.
 - (instancetype)initWithDevice:(RDNA4MTLDevice *)device descriptor:(MTLTextureDescriptor *)descriptor iosurface:(IOSurfaceRef)surface
                          plane:(NSUInteger)plane;
+// The same, a view of the texture already over the surface if it is shadowed (one copy a surface and plane)
++ (instancetype)textureWithDevice:(RDNA4MTLDevice *)device descriptor:(MTLTextureDescriptor *)descriptor iosurface:(IOSurfaceRef)surface
+                            plane:(NSUInteger)plane;
 - (void)clearTo:(MTLClearColor)colour;
 // The clear as a 32-bit pattern over `bytes` from gpuBase (a 2D colour texture whose pixel is that pattern repeated), for the card to fill
 - (BOOL)fillFor:(MTLClearColor)colour pattern:(uint32_t *)pattern bytes:(uint64_t *)bytes;
@@ -1357,6 +1360,32 @@ static char gCopyKey;
 - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)format textureType:(MTLTextureType)type levels:(NSRange)levels slices:(NSRange)slices
 {
 	return [[RDNA4MTLTexture alloc] initViewOf:self format:format type:type levels:levels slices:slices];
+}
+
+// Textures over one shadowed surface (rows the card cannot walk in place) share its copy: a later one is a view of the first that lives.
+// Each with a copy of its own, a draw through one was not seen by a sample through another in the same command buffer (the iOS Simulator's
+// GPU host, issue 51). ponytail: same size and bytes a pixel, 2D, one sample; others get a copy of their own as before.
++ (instancetype)textureWithDevice:(RDNA4MTLDevice *)device descriptor:(MTLTextureDescriptor *)d iosurface:(IOSurfaceRef)surface plane:(NSUInteger)plane
+{
+	static NSMapTable<NSString *, RDNA4MTLTexture *> *shadowed;   // surface:plane -> its first texture, while it lives
+	NSString *key = surface ? [NSString stringWithFormat:@"%u:%lu", IOSurfaceGetID(surface), (unsigned long)plane] : nil;
+	const TextureFormat *fm = textureFormat((uint32_t)d.pixelFormat);
+	const BOOL plain = key && fm && d.textureType == MTLTextureType2D && d.sampleCount <= 1 && d.mipmapLevelCount <= 1;
+	@synchronized([RDNA4MTLTexture class]) {
+		shadowed = shadowed ?: [NSMapTable strongToWeakObjectsMapTable];
+		RDNA4MTLTexture *first = plain ? [shadowed objectForKey:key] : nil;
+		if (first && first->_surface == surface && first->_width == d.width && first->_height == d.height && first->_fm->bpp == fm->bpp) {
+			RDNA4MTLTexture *v = [[RDNA4MTLTexture alloc] initViewOf:first format:d.pixelFormat type:MTLTextureType2D levels:NSMakeRange(0, 1)
+			                                                  slices:NSMakeRange(0, 1)];
+			if (v)
+				v->_usage = d.usage;
+			return v;
+		}
+		RDNA4MTLTexture *t = [[RDNA4MTLTexture alloc] initWithDevice:device descriptor:d iosurface:surface plane:plane];
+		if (t && t->_surfaceRows && plain)
+			[shadowed setObject:t forKey:key];
+		return t;
+	}
 }
 
 // A swizzled view (Apple's GL-on-Metal renderer makes one for each texture it binds; without swizzles it bound none, 2026-11-21)
@@ -7830,7 +7859,7 @@ static void padSlot(uint32_t *page, uint32_t n)
 
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor iosurface:(IOSurfaceRef)surface plane:(NSUInteger)plane
 {
-	RDNA4MTLTexture *t = [[RDNA4MTLTexture alloc] initWithDevice:self descriptor:descriptor iosurface:surface plane:plane];
+	RDNA4MTLTexture *t = [RDNA4MTLTexture textureWithDevice:self descriptor:descriptor iosurface:surface plane:plane];
 	if (!t) {   // Core Animation then has a surface it does not track (push_surface asserts "found != slist->end ()")
 		const OSType f = surface ? IOSurfaceGetPixelFormat(surface) : 0;
 		RTRACE(20, @"no texture of IOSurface %u ('%c%c%c%c' %zux%zu plane %lu) as format %lu type %lu %lux%lu usage 0x%lx", surface ? IOSurfaceGetID(surface) : 0,
