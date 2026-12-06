@@ -914,6 +914,7 @@ static BOOL vramTargets(void)
 	RDNA4MTLTexture *_parent;   // a view's
 	NSHashTable<RDNA4MTLTexture *> *_views;   // its views, while they live (viewMade:): they follow it into the card's memory (moveToVram:)
 	RDNA4Held *_held;
+	BOOL _readsHeld;        // (an app) only reads a surface: its held copy once another texture made one (held)
 	RDNA4Shared *_shared;   // (WindowServer) an app's surface: the app's VRAM copy, while it shares one
 	uint64_t _handle;       // (gpuResourceID) its T#'s slot
 	rdna4_buffer_t _vram;   // a depth or multisampled texture's, or a private render target's (_vramTarget)
@@ -1256,6 +1257,8 @@ static char gCopyKey;
 			_held = heldFor(surface, YES, device, _memory);
 		else if (_memory && !planar && _fm->bpp == 4 && bytes >= (1u << 20) && heldOn() && !heldFor(surface, NO, nil, nil))
 			_shared = sharedFor(surface, device, bytes);   // (not one of WindowServer's own frames: an app's, maybe in its VRAM)
+		else if (_memory && !planar && _fm->bpp == 4 && bytes >= (1u << 20) && appHeld())
+			_readsHeld = YES;
 	}
 	if (!_memory)
 		return nil;
@@ -1321,7 +1324,8 @@ static char gCopyKey;
 	_vramTarget = t->_vramTarget;
 	_vram = t->_vram;         // a multisampled texture's samples (its only memory) and how many: without them a view of one had address 0 and
 	_samples = t->_samples;   // one sample, and Chess's (SceneKit's) read of its 4x MSAA image through a view faulted and hung the draw (issue 23)
-	_held = t->_held;
+	_held = t.held;
+	_readsHeld = t->_readsHeld;
 	_surface = t->_surface;
 	_plane = t->_plane;
 	_surfaceRows = l ? NULL : t->_surfaceRows;   // a level of a shadowed texture: ponytail, level 0 only is kept current
@@ -1665,7 +1669,9 @@ static char gCopyKey;
 	if (!_held && _shared && level == 0)
 		if (const uint64_t shared = _shared.gpu)
 			return shared + offset;
-	return (_held ? _held.gpu : _vram.handle ? _vram.gpu : _memory.gpuAddress) + offset;
+	if (RDNA4Held *held = self.held)
+		return held.gpu + offset;
+	return (_vram.handle ? _vram.gpu : _memory.gpuAddress) + offset;
 }
 - (uint64_t)gpuBase { return [self gpuAddressOfLevel:0]; }
 - (uint8_t *)bytes
@@ -1675,7 +1681,18 @@ static char gCopyKey;
 	[_held cpuTouched];
 	return (uint8_t *)_memory.contents + _offset;
 }
-- (RDNA4Held *)held { return _held; }
+// A texture that only reads a surface uses the copy in VRAM that another texture draws into: read from the surface's memory (written back
+// about each second) it was stale, and Safari's tiles, copied from the front buffer into the back one, kept black or old regions
+// (GitHub's dashboard, 2026-12-06).
+- (RDNA4Held *)held
+{
+	if (!_held && _readsHeld)
+		@synchronized(self) {
+			if (!_held)
+				_held = heldFor(_surface, NO, nil, nil);
+		}
+	return _held;
+}
 - (void)holdAsDrawable
 {
 	if (_held || !appHeld() || !_surface || _surfaceRows || !_memory || _fm->bpp != 4 || _memory.length < (1u << 20))
@@ -3097,6 +3114,8 @@ static void deviceIdle(RDNA4MTLDevice *device)
 
 - (void)dealloc
 {
+	if (!_device)   // (its VRAM was refused: init gave up; freed with no device, WindowServer crashed, 2026-12-06)
+		return;
 	[self present:NO];
 	rdna4_free(_device.gpu, &_vram);
 }
