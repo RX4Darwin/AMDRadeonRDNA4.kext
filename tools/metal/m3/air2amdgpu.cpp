@@ -1873,7 +1873,7 @@ static std::string translateShader(Module &m, Function *air, const MDNode *md, b
 		return e && (e == f32 || e->isHalfTy() || e == i32) && (!vt || vt->getNumElements() <= 4);
 	};
 	// (Read now: compile() below deletes the AIR function once it is inlined.)
-	const bool noColour = !vertex && air->getReturnType()->isVoidTy();
+	bool noColour = !vertex && air->getReturnType()->isVoidTy();
 	int position = -1, maskMember = -1;
 	bool colourZero = false;
 	// Its colour attachment: 0 when it writes that one (the others' values are dropped), else the one other it writes (CoreGraphics' path
@@ -1978,6 +1978,8 @@ static std::string translateShader(Module &m, Function *air, const MDNode *md, b
 					posm[0] = 0x4d534f50 /* "POSM" */, posm[1] = static_cast<uint32_t>(v - 500), posm[2] = static_cast<uint32_t>(b - 100);
 				break;
 			}
+	// No colour output at all, only [[sample_mask]] and/or [[depth]] (a stencil pass, Cursor's; issue 51): no colour export, as void
+	noColour |= !vertex && attachment < 0 && others == 0 && dualMember < 0;
 	if (!vertex && !noColour && attachment < 0 && others == 1) {
 		colourMember = static_cast<unsigned>(other);
 		colourZero = colourType(air->getReturnType());
@@ -2309,9 +2311,13 @@ static std::string translateShader(Module &m, Function *air, const MDNode *md, b
 		Value *colour = callAir(nullptr);
 		if (maskMember >= 0)
 			b.CreateIntrinsic(Intrinsic::amdgcn_kill, {}, {b.CreateICmpNE(b.CreateExtractValue(colour, static_cast<unsigned>(maskMember)), b.getInt32(0))});
-		if (colour->getType()->isVoidTy()) {   // no colour (it writes textures, say): an mrt0 export with no channels ends the shader (gfx11+
-			Value *undef = PoisonValue::get(f32);   // has no null target; the host sets SPI_SHADER_COL_FORMAT to none)
-			b.CreateIntrinsic(Intrinsic::amdgcn_exp, {f32}, {b.getInt32(0), b.getInt32(0), undef, undef, undef, undef, b.getTrue(), b.getTrue()});
+		if (noColour) {   // no colour (it writes textures, say): an mrt0 export with no channels ends the shader (gfx11+ has no null
+			Value *undef = PoisonValue::get(f32);   // target; the host sets SPI_SHADER_COL_FORMAT to none), or the depth's mrtz export
+			if (depthMember >= 0)
+				b.CreateIntrinsic(Intrinsic::amdgcn_exp, {f32}, {b.getInt32(8), b.getInt32(1), b.CreateExtractValue(colour, static_cast<unsigned>(depthMember)),
+				                                                 undef, undef, undef, b.getTrue(), b.getTrue()});
+			else
+				b.CreateIntrinsic(Intrinsic::amdgcn_exp, {f32}, {b.getInt32(0), b.getInt32(0), undef, undef, undef, undef, b.getTrue(), b.getTrue()});
 		} else {
 			Value *out = toVec4(colour->getType()->isStructTy() ? b.CreateExtractValue(colour, colourMember) : colour);
 			if (depthMember >= 0 && colour->getType()->isStructTy() && static_cast<unsigned>(depthMember) != colourMember) {
