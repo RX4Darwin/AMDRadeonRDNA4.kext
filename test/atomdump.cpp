@@ -30,6 +30,7 @@
 #include "../src/pipe2.hpp"
 #include "../src/dptrain.hpp"
 #include "../src/dpphy.hpp"
+#include "../src/hpo.hpp"
 #include "../src/dpdual.hpp"
 #include "../src/amdfw.hpp"
 #include "../src/fwset.hpp"
@@ -6921,6 +6922,123 @@ static int testDp21LinkTrainingAndHpo() {
 	return failures;
 }
 
+static int testDp21HpoStreamAndPayload() {
+	int failures = 0;
+
+	// 1. 4K@144 10 bpc uncompressed over UHBR13.5 x 4 (matches dp21_4k144_ffe0.txt)
+	const Edid::DetailedTiming t4k144 { 1332750, 3840, 160, 48, 32, 2160, 154, 3, 5, true, false, false };
+	const DpTrain::Link uhbr135 { 4, DpTrain::kUhbr13_5, false };
+	Hpo::Payload pay {};
+	failures += check(Hpo::computePayload(t4k144, 30 * 16, uhbr135, pay) &&
+	                  pay.slots == 0x32 && pay.rateX == 49 &&
+	                  pay.rateY >= 0x4d6900u && pay.rateY <= 0x4d6a00u &&
+	                  pay.hblankMinSymWidth == 0x25,
+	                  "dp21-hpo: 4K@144 10bpc payload (slots=0x%02x x=%u y=0x%07x hblank=0x%x)",
+	                  pay.slots, pay.rateX, pay.rateY, pay.hblankMinSymWidth);
+
+	// 4K@240 16 bpp DSC over UHBR13.5 x 4 fits under 63 slots; 4K@240 uncompressed 30 bpp exceeds 63 slots
+	const Edid::DetailedTiming t4k240 { 2418370, 3840, 160, 48, 32, 2160, 210, 3, 5, true, false, false };
+	Hpo::Payload pay240 {};
+	failures += check(Hpo::computePayload(t4k240, 16 * 16, uhbr135, pay240) &&
+	                  pay240.slots >= 47 && pay240.slots <= 50,
+	                  "dp21-hpo: 4K@240 16bpp DSC payload fits (slots=%u)", pay240.slots);
+	failures += check(!Hpo::computePayload(t4k240, 30 * 16, uhbr135, pay240),
+	                  "dp21-hpo: 4K@240 uncompressed 30bpp exceeds 63 slots");
+
+	// 2. HPO stream attributes (MSA0..8 exact bit-for-bit parity with dp21_4k144_ffe0.txt lines 80-89)
+	ModeSet::Step steps[Hpo::kMaxSteps] {};
+	const Hpo::StreamAttr attr { t4k144, 10, false, false };
+	size_t n = Hpo::streamAttributeSteps(0, attr, steps);
+	const uint32_t wantMsa[9] = {
+		0x00000000u, 0x00000000u, 0x4f000000u, 0x700f000fu, 0x260070a0u,
+		0xb0080009u, 0x4070970au, 0x00008000u, 0x00000520u,
+	};
+	bool msaOk = (n == 12 && steps[2].dword == 0x3661 && steps[2].mask == 0x331u && steps[2].value == 0x200u);
+	for (size_t i = 0; msaOk && i < 9; i++)
+		msaOk = (steps[3 + i].dword == 0x3662u + i && steps[3 + i].value == wantMsa[i]);
+	failures += check(msaOk, "dp21-hpo: 4K@144 MSA0..8 matches dp21_4k144_ffe0.txt bit-for-bit");
+
+	// 3. DCCG stream clocks, OPTC mux, enableStream, unblank, blankAndDisable, DSC PPS
+	n = Hpo::dccgStreamClkSteps(0, 0, 0, true, steps);
+	failures += check(n == 4 && steps[1].seg == 1 && steps[1].dword == 0x004a && steps[1].value == 0x8u &&
+	                  steps[2].seg == 2 && steps[2].dword == 0x005a &&
+	                  steps[3].seg == 1 && steps[3].dword == 0x0065 && steps[3].value == 0x8u,
+	                  "dp21-hpo: dccgStreamClkSteps enable se0/otg0/phy0");
+
+	n = Hpo::optcOutMuxSteps(0, true, steps);
+	failures += check(n == 1 && steps[0].seg == 2 && steps[0].dword == 0x1b43 &&
+	                  steps[0].mask == 0x300000u && steps[0].value == 0x200000u,
+	                  "dp21-hpo: optcOutMuxSteps HPO");
+
+	n = Hpo::enableStreamSteps(0, 0, steps);
+	failures += check(n == 7 && steps[0].dword == 0x3623 && steps[5].dword == 0x365d &&
+	                  steps[6].seg == 3 && steps[6].dword == 0x0e56 && steps[6].value == 0,
+	                  "dp21-hpo: enableStreamSteps se0 -> link0");
+
+	n = Hpo::unblankSteps(0, 0, pay.hblankMinSymWidth, steps);
+	failures += check(n == 14 && steps[0].dword == 0x366b && steps[0].value == 0x25u &&
+	                  steps[1].dword == 0x3624 && steps[13].dword == 0x3626 && steps[13].value == 1u,
+	                  "dp21-hpo: unblankSteps se0/otg0");
+
+	n = Hpo::blankAndDisableSteps(0, steps);
+	failures += check(n == 14 && steps[0].dword == 0x3685 && steps[1].op == ModeSet::Op::WaitClear &&
+	                  steps[12].dword == 0x365d && steps[13].dword == 0x3623,
+	                  "dp21-hpo: blankAndDisableSteps se0");
+
+	uint32_t dummyPps[4][9] {};
+	dummyPps[0][0] = 0x007f1000u;
+	n = Hpo::dscPpsSteps(0, dummyPps, true, steps);
+	failures += check(n == 57 && steps[0].dword == 0x3677 && steps[0].value == 0x60u &&
+	                  steps[3].dword == 0x3651 && steps[3].value == 99u &&
+	                  steps[54].dword == 0x3684 && steps[54].value == 0x00030000u &&
+	                  steps[56].dword == 0x367b && steps[56].value == 1u,
+	                  "dp21-hpo: dscPpsSteps VPG5 slots 11..14 + GSP11 + VBID");
+
+	// 4. DPCD SST payload allocation sequence matches dp21_4k144_ffe0.txt
+	struct PaySim {
+		char log[256] {};
+		size_t len { 0 };
+		bool satCalled { false };
+		void add(const char *fmt, ...) __attribute__((format(printf, 2, 3))) {
+			va_list ap;
+			va_start(ap, fmt);
+			if (len < sizeof(log) - 1)
+				len += static_cast<size_t>(vsnprintf(log + len, sizeof(log) - len, fmt, ap));
+			va_end(ap);
+		}
+		static bool read(void *ctx, uint32_t addr, uint8_t *data, size_t n) {
+			auto *s = static_cast<PaySim *>(ctx);
+			if (addr == 0x2c0 && n == 1)
+				data[0] = 0x03;
+			else if (addr == 0x202 && n == 3) {
+				data[0] = 0x77; data[1] = 0x77; data[2] = 0x0d;
+			}
+			s->add("R:%x:%zu;", addr, n);
+			return true;
+		}
+		static bool write(void *ctx, uint32_t addr, const uint8_t *data, size_t n) {
+			auto *s = static_cast<PaySim *>(ctx);
+			s->add("W:%x:%02x;", addr, data[0]);
+			return true;
+		}
+		static void delayUs(void *, uint32_t) {}
+		static bool sat(void *ctx) {
+			auto *s = static_cast<PaySim *>(ctx);
+			s->satCalled = true;
+			s->add("SAT;");
+			return true;
+		}
+	} psim {};
+	DpTrain::Io pio { &psim, PaySim::read, PaySim::write, nullptr, nullptr, nullptr, nullptr, PaySim::delayUs, nullptr, nullptr };
+	const bool allocOk = Hpo::allocatePayload(pio, 4, 0x32, PaySim::sat, &psim);
+	failures += check(allocOk && psim.satCalled &&
+	                  strcmp(psim.log, "W:2c0:01;W:1c0:01;W:1c1:00;W:1c2:32;R:2c0:1;SAT;R:202:3;R:2c0:1;") == 0,
+	                  "dp21-hpo: DPCD payload allocation matches Linux (got: %s)", psim.log);
+
+	printf("dp21: HPO stream encoder, DCCG, VPG PPS and payload checks %s\n", failures ? "FAIL" : "ok");
+	return failures;
+}
+
 int main(int argc, char **argv) {
 	if (argc > 2) {
 		fprintf(stderr, "usage: %s [vbios.rom]\n", argv[0]);
@@ -6971,6 +7089,7 @@ int main(int argc, char **argv) {
 	failures += testTrial();
 	failures += testAtomBiosPathRecords();
 	failures += testDp21LinkTrainingAndHpo();
+	failures += testDp21HpoStreamAndPayload();
 
 	if (failures) {
 		fprintf(stderr, "\n%d check(s) failed\n", failures);
