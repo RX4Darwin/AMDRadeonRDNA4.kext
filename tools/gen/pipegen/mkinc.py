@@ -51,12 +51,20 @@ WAITABLE = {'DENTIST_DISPCLK_CNTL': 0x00080000}        # DENTIST_DISPCLK_CHG_DON
 # A DisplayPort stream (pipegen's "dplink" scenario, told by its AUX transfers): the DP halves of the stream and
 # link encoder, the pipe's pixel-rate DTO and its bits in the DTO's shared registers.
 dp = any(p[0] == 'MARK' and p[1].startswith('aux:') for p in lines)
+uhbr = any(p[0] == 'MARK' and p[1].startswith('dmub:transmitter_control:action=1:') and ':hpo=' in p[1] for p in lines)
 if dp:
     OWN += [f'DP{dig}_', f'DP{link}_', f'DP_DTO{pipe}_']
     SHARED['OTG_PIXEL_RATE_DIV'] |= 0xf << (1 + 5 * pipe)      # DPDTOn_INT
     SHARED['DTBCLK_P_CNTL'] = 0x7 << (3 * pipe)                # DTBCLK_Pn_SRC_SEL, _EN
     SHARED['DCCG_GATE_DISABLE_CNTL5'] = 1 << pipe              # DTBCLK_Pn_GATE_DISABLE
     SHARED['DCCG_GATE_DISABLE_CNTL3'] = 0x3 << (8 + 2 * pipe) | 0x3 << (20 + 2 * pipe)   # SYMCLK32_SEn, _LEn gates
+if uhbr:
+    OWN += [f'DP_STREAM_ENC{dig}_', f'DP_SYM32_ENC{dig}_', f'VPG{5 + dig}_',
+            f'DP_LINK_ENC{link}_', f'DP_DPHY_SYM32{link}_', f'DP_STREAM_MAPPER_CONTROL{dig}']
+    SHARED['DPSTREAMCLK_CNTL'] = 0xf << (4 * dig)
+    SHARED['SYMCLK32_SE_CNTL'] = 0xf << (4 * dig)
+    SHARED['DCCG_GATE_DISABLE_CNTL5'] |= 0x3 << (6 + 2 * dig)
+    SHARED['DCCG_GATE_DISABLE_CNTL3'] |= 0x3 << (8 + 2 * dig)
 # A compressed stream (pipegen's "dsc" scenario, told by its requirement): the pipe's own DSC engine (Linux gives pipe n
 # engine n) and its DSCCLK DTO, and its enable bit in the DTO control.
 dsc = any(p[0] == 'MARK' and p[1] == 'require:dsc_off' for p in lines)
@@ -64,12 +72,23 @@ if dsc:
     OWN += [f'DSC_TOP{pipe}_', f'DSCCIF{pipe}_', f'DSCC{pipe}_', f'DSCRM{pipe}_', f'DSCCLK{pipe}_DTO_PARAM',
             f'DOMAIN{16 + pipe}_PG_']
     SHARED['DSCCLK_DTO_CTRL'] = 1 << pipe                      # DSCCLKn_EN
+if os.environ.get('PIPEGEN_ODM2'):
+    p1 = pipe + 1
+    OWN += [f'{b}{p1}_' for b in ('HUBP', 'HUBPREQ', 'HUBPRET', 'CNVC_CFG', 'CM_CUR', 'DSCL',
+                                  'CM', 'DPP_TOP', 'MPCC', 'MPCC_OGAM', 'MPCC_MCM', 'MPC_OUT', 'OPP_PIPE', 'FMT', 'DPG')]
+    OWN += [f'CURSOR0_{p1}_', f'DOMAIN{p1}_PG_', f'DPPCLK{p1}_DTO_PARAM', f'DCHUBBUB_DET{p1}_CTRL']
+    SHARED['DPPCLK_CTRL'] |= 1 << (3 * p1)
+    SHARED['MPC_OUT_CSC_COEF_FORMAT'] |= 1 << p1
+    if dsc:
+        OWN += [f'DSC_TOP{p1}_', f'DSCCIF{p1}_', f'DSCC{p1}_', f'DSCRM{p1}_', f'DSCCLK{p1}_DTO_PARAM',
+                f'DOMAIN{16 + p1}_PG_']
+        SHARED['DSCCLK_DTO_CTRL'] |= 1 << p1
 SOURCE_OUI = bytes([0x00, 0x00, 0x1a])
 # Two things in a DisplayPort trace are not the same on every link or in every mode, and the plan works them
 # out when it runs (src/pipe2.cpp): the first DP_VID_M, 0x8000 x pixel clock / the link's symbol clock, before
 # the hardware measures it ('m'), and the four MSA words of the timing ('M'), which wake sends again.
-symclk = next((int(re.search(r':symclk=(\d+):', p[1]).group(1)) for p in lines
-               if p[0] == 'MARK' and p[1].startswith('dmub:transmitter_control:action=1:')), 0)
+symclk = 0 if uhbr else next((int(re.search(r':symclk=(\d+):', p[1]).group(1)) for p in lines
+                if p[0] == 'MARK' and p[1].startswith('dmub:transmitter_control:action=1:')), 0)
 def first_vid_m(pixel_khz):
     return 0x8000 * pixel_khz // symclk
 MSA = [f'DP{dig}_DP_MSA_TIMING_PARAM{i}' for i in range(1, 5)]
@@ -80,7 +99,7 @@ MSA = [f'DP{dig}_DP_MSA_TIMING_PARAM{i}' for i in range(1, 5)]
 TRAINING = ('enc1_configure_encoder', 'enc2_fec_set_ready', 'dcn10_link_encoder_set_dp_phy_pattern_training_pattern',
             'set_link_training_complete', 'enable_phy_bypass_mode', 'disable_prbs_mode', 'setup_panel_mode',
             'set_dp_phy_pattern_passthrough_mode', 'dp_wait_for_training_aux_rd_interval',
-            'dp_transition_to_video_idle')
+            'dp_transition_to_video_idle', 'dcn31_hpo_dp_link_enc_set_link_test_pattern')
 aux, training = [], False
 
 def classify(seg, dword):
@@ -133,13 +152,16 @@ for p in lines[1:]:
         elif training:
             assert what.startswith(('aux:', 'dmub:transmitter_control:action=1:', 'dmub:transmitter_control:action=11:')), what
             training = not what.startswith('aux:r:200:')
+        elif uhbr and what.startswith('dmub:transmitter_control:action=1:'):
+            training = True
+            emit('t', what='link training')
         elif what.startswith('aux:r:300:'):
             # dpcd_set_source_specific_data writes the source's OUI if the sink does not have it: the plan
             # writes it without asking
             aux.append((0x300, SOURCE_OUI))
             emit('a', arg=len(aux) - 1, what='DPCD source OUI')
-        elif what.startswith('aux:r:107:'):
-            pass                                        # read to see whether MSA_TIMING_PAR_IGNORE has to change: no
+        elif what.startswith('aux:r:107:') or (uhbr and what.startswith(('aux:r:2c0:', 'aux:r:202:'))):
+            pass                                        # status polls (MSA_TIMING_PAR_IGNORE, SST payload ACT/status)
         elif what.startswith('aux:w:'):
             address, data = int(what.split(':')[2], 16), bytes.fromhex(what.split(':')[3])
             if (address, data) != (0x300, SOURCE_OUI):
@@ -189,11 +211,11 @@ for p in lines[1:]:
     if func == 'vpg3_update_generic_info_packet':
         if k == 'WAIT':             # Linux sends it twice while enabling a stream: the last one is repeated
             avi_from = len(out)
-        if name == f'VPG{dig}_VPG_GENERIC_PACKET_ACCESS_CTRL':
+        if name in (f'VPG{dig}_VPG_GENERIC_PACKET_ACCESS_CTRL', f'VPG{5 + dig}_VPG_GENERIC_PACKET_ACCESS_CTRL'):
             # packet 0 is the AVI infoframe; a DSC stream's PPS goes in packets 11 to 14 (plain steps)
             assert k == 'U' and (value == 0 or dsc), 'generic packet 0 expected'
             avi_word = 0 if value == 0 else None
-        elif name == f'VPG{dig}_VPG_GENERIC_PACKET_DATA' and avi_word is not None:
+        elif name in (f'VPG{dig}_VPG_GENERIC_PACKET_DATA', f'VPG{5 + dig}_VPG_GENERIC_PACKET_DATA') and avi_word is not None:
             assert k == 'W'
             if 1 <= avi_word <= 4:
                 emit('A', seg, dword, mask, value, avi_word, what)
@@ -212,18 +234,21 @@ for p in lines[1:]:
                 # an update that sets bits outside the allowed ones (a full write only clears them)
                 sys.exit(f'refused: {what} sets {value & ~allowed:08x} outside {allowed:08x}')
             mask &= allowed; value &= allowed; k = 'U'
-    if name == f'HUBPREQ{pipe}_DCSURF_PRIMARY_SURFACE_ADDRESS_HIGH':
+    odm_pipes = (pipe, pipe + 1) if os.environ.get('PIPEGEN_ODM2') else (pipe,)
+    matched_hi = next((pp for pp in odm_pipes if name == f'HUBPREQ{pp}_DCSURF_PRIMARY_SURFACE_ADDRESS_HIGH'), None)
+    matched_lo = next((pp for pp in odm_pipes if name == f'HUBPREQ{pp}_DCSURF_PRIMARY_SURFACE_ADDRESS'), None)
+    if matched_hi is not None:
         assert k == 'W' and value == PLACEHOLDER_HI
         for vm in ('DCN_VM_SYSTEM_APERTURE_LOW_ADDR', 'DCN_VM_SYSTEM_APERTURE_HIGH_ADDR', 'DCN_VM_MX_L1_TLB_CNTL'):
             # arg: the stride of the HUBPREQ blocks; for pipe 0, which has no lit pipe beside it to copy from,
             # the kext writes what the firmware's pipe 0 held (Pipe2::Target::vm)
-            s, d = addr(f'HUBPREQ{pipe}_{vm}')
+            s, d = addr(f'HUBPREQ{matched_hi}_{vm}')
             s0, d0 = addr(f'HUBPREQ0_{vm}')
             s1, d1 = addr(f'HUBPREQ1_{vm}')
-            assert s == s0 == s1 and d - d0 == pipe * (d1 - d0)
-            emit('C', s, d, 0, 0, d1 - d0, f'as the lit pipe has it: HUBPREQ{pipe}_{vm}')
+            assert s == s0 == s1 and d - d0 == matched_hi * (d1 - d0)
+            emit('C', s, d, 0, 0, d1 - d0, f'as the lit pipe has it: HUBPREQ{matched_hi}_{vm}')
         emit('H', seg, dword, what=what)
-    elif name == f'HUBPREQ{pipe}_DCSURF_PRIMARY_SURFACE_ADDRESS':
+    elif matched_lo is not None:
         assert k == 'W' and value == PLACEHOLDER_LO
         emit('L', seg, dword, what=what)
     elif part == 'stream' and k == 'W' and name.startswith(f'DPG{pipe}_DPG_COLOUR_'):
@@ -241,10 +266,12 @@ if not dp:
 first = next(i for i, o in enumerate(out) if o[0] != 'R')
 out[first:first] = requires_late
 kinds = collections.Counter(o[0] for o in out)
-assert kinds['H'] == 1 and kinds['L'] == 1 and kinds['K'] == 3, kinds
+want_hl = 2 if os.environ.get('PIPEGEN_ODM2') else 1
+assert kinds['H'] == want_hl and kinds['L'] == want_hl and kinds['K'] == 3, kinds
 if dp:      # lit and woken by training the link, put to sleep by the transmitter going off; no VBIOS-style setup
     assert kinds['t'] == 2 and kinds['O'] == 1 and not any(kinds[k] for k in 'PXEAS6'), kinds
-    assert kinds['m'] == 2 and kinds['M'] >= 8 and kinds['M'] % 4 == 0, kinds
+    if not uhbr:
+        assert kinds['m'] == 2 and kinds['M'] >= 8 and kinds['M'] % 4 == 0, kinds
 else:
     assert kinds['P'] == 2 and kinds['X'] == 2 and kinds['E'] == 4 and kinds['A'] == 20 and kinds['6'] == 1, kinds
 
@@ -308,7 +335,7 @@ modes = [lit_state(t) for t in mode_traces]
 assert modes and modes[0][0][:15] == cfg[1:16], 'the first mode trace must be the lit mode'
 assert all(set(m[1]) == set(modes[0][1]) for m in modes), 'a mode writes a register another does not'
 keys = [k for k in modes[0][1] if any(m[1][k] != modes[0][1][k] for m in modes)]
-if dp:      # the first Mvid follows the link as well as the mode: not in the table, and the rule holds in every mode
+if dp and not uhbr:      # the first Mvid follows the link as well as the mode: not in the table, and the rule holds in every mode
     vid_m = addr(f'DP{dig}_DP_VID_M')
     assert all(m[1][vid_m][1] == first_vid_m(int(m[0][12])) for m in modes), 'DP_VID_M is not the first Mvid in a mode'
     if vid_m in keys:

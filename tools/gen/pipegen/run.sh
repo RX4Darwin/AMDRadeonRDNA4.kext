@@ -122,6 +122,15 @@ if [ "${1:-}" = audio ]; then
 	exit 0
 fi
 
+# "dp21": 128b/132b UHBR13.5 over HPO (4K144 uncompressed with FFE preset 0/3, and 4K240 with DSC + ODM 2:1).
+if [ "${1:-}" = dp21 ]; then
+	PIPEGEN_BPC=10 "$B/pipegen" dp21 0  0 0 0 1  3840 48 32 80  2160 3 5 146  1332750 1 0 0 > "$B/dp21_4k144_ffe0.txt"
+	PIPEGEN_BPC=10 "$B/pipegen" dp21 3  0 0 0 1  3840 48 32 80  2160 3 5 146  1332750 1 0 0 > "$B/dp21_4k144_ffe3.txt"
+	PIPEGEN_ODM2=1 PIPEGEN_BPC=10 "$B/pipegen" dp21 0 dsc  0 0 0 1  3840 176 88 150  2160 127 8 75  2418370 1 0 0 > "$B/dp21_4k240_dsc.txt"
+	echo "wrote $B/dp21_4k144_ffe0.txt $B/dp21_4k144_ffe3.txt $B/dp21_4k240_dsc.txt"
+	exit 0
+fi
+
 # table <file under src> [dplink <sink>] <configuration>: one table. With "dplink a 0 0" it is for a DisplayPort
 # stream, the link trained against the simulated sink that needs no lane adjustment.
 table() {

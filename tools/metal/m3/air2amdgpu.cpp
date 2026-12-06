@@ -1706,7 +1706,8 @@ static void returnAfterDiscards(Module &m) {
 // (relocation-free, the entry at its start), then per attribute
 // {u32 hash of its AIR name (FNV-1a), u32 flags: bit 0 flat, bit 1 the point's coordinate (no name)}: the vertex function's outputs in ring-slot order, the fragment function's
 // inputs in hardware-input order; the host matches them by name (SPI_PS_INPUT_CNTL_n). Then {"TXRD", u32 bit n: texture n is used}, and for a
-// vertex shader whose position is a buffer's float4x4 times an attribute, {"POSM", u32 the attribute, u32 the buffer}.
+// vertex shader whose position is a buffer's float4x4 times an attribute, {"POSM", u32 the attribute, u32 the buffer}; last, for a shader that
+// uses scratch, {"SCRT", u32 its bytes a lane}.
 // Both stages get two user SGPRs, the address of the stage's table (the host's): 64-bit buffer addresses by Metal buffer index at +0, and in
 // both stages the textures' T#s (8 dwords) at +64 + 32 n and the samplers' S#s (4 dwords) at +576 + 16 n (n 0-15).
 //   vertex   amdgpu_gs, an NGG shader as src/shaders/nggcol.s: s3 = merged_wave_info ([7:0] vertices, [15:8] primitives, [27:24] wave in
@@ -1740,6 +1741,7 @@ static std::string translateShader(Module &m, Function *air, const MDNode *md, b
 	std::vector<Var> vars;
 	uint32_t written = 0;   // bit n: buffer n is device memory the shader may write (the host maps it for writing)
 	bool writesTexture = false;
+	uint32_t fragmentWrites[RDNA4_MTLC_MAX_TEXTURES / 32] = {};
 	uint32_t texturesRead = 0;   // bit n: texture n is an argument the shader uses (the blob's "TXRD" record)
 	auto fnv = [](const std::string &name) {
 		uint32_t h = 2166136261u;
@@ -1839,8 +1841,13 @@ static std::string translateShader(Module &m, Function *air, const MDNode *md, b
 			                                                                             : static_cast<int>(RDNA4_MTLC_TEXTURES)) ||
 			    (!texture && location < 16 && location + count > 16))
 				return kind + " argument " + std::to_string(index) + ": only indices 0-" + (texture ? "127" : "15") + " so far";
+			bool writable = false;
 			for (unsigned k = 2; texture && k < a->getNumOperands(); k++)
-				writesTexture |= mdString(a, k) == "air.read_write" || mdString(a, k) == "air.write";
+				writable |= mdString(a, k) == "air.read_write" || mdString(a, k) == "air.write";
+			writesTexture |= writable;
+			if (!vertex && writable)
+				for (int n = location; n < location + count; n++)
+					fragmentWrites[n / 32] |= 1u << (n % 32);
 			from[index] = (handles ? 1000 : texture ? 200 : 300) + location;   // (1000: past the attributes' 500 + n)
 			for (int n = location; texture && n < location + count && n < static_cast<int>(RDNA4_MTLC_TEXTURES); n++)
 				texturesRead |= 1u << n;   // (the handles of 0-30 are their T#s' places in the table: those filled too)
@@ -1867,7 +1874,7 @@ static std::string translateShader(Module &m, Function *air, const MDNode *md, b
 		return e && (e == f32 || e->isHalfTy() || e == i32) && (!vt || vt->getNumElements() <= 4);
 	};
 	// (Read now: compile() below deletes the AIR function once it is inlined.)
-	const bool noColour = !vertex && air->getReturnType()->isVoidTy();
+	bool noColour = !vertex && air->getReturnType()->isVoidTy();
 	int position = -1, maskMember = -1;
 	bool colourZero = false;
 	// Its colour attachment: 0 when it writes that one (the others' values are dropped), else the one other it writes (CoreGraphics' path
@@ -1972,6 +1979,8 @@ static std::string translateShader(Module &m, Function *air, const MDNode *md, b
 					posm[0] = 0x4d534f50 /* "POSM" */, posm[1] = static_cast<uint32_t>(v - 500), posm[2] = static_cast<uint32_t>(b - 100);
 				break;
 			}
+	// No colour output at all, only [[sample_mask]] and/or [[depth]] (a stencil pass, Cursor's; issue 51): no colour export, as void
+	noColour |= !vertex && attachment < 0 && others == 0 && dualMember < 0;
 	if (!vertex && !noColour && attachment < 0 && others == 1) {
 		colourMember = static_cast<unsigned>(other);
 		colourZero = colourType(air->getReturnType());
@@ -2303,9 +2312,13 @@ static std::string translateShader(Module &m, Function *air, const MDNode *md, b
 		Value *colour = callAir(nullptr);
 		if (maskMember >= 0)
 			b.CreateIntrinsic(Intrinsic::amdgcn_kill, {}, {b.CreateICmpNE(b.CreateExtractValue(colour, static_cast<unsigned>(maskMember)), b.getInt32(0))});
-		if (colour->getType()->isVoidTy()) {   // no colour (it writes textures, say): an mrt0 export with no channels ends the shader (gfx11+
-			Value *undef = PoisonValue::get(f32);   // has no null target; the host sets SPI_SHADER_COL_FORMAT to none)
-			b.CreateIntrinsic(Intrinsic::amdgcn_exp, {f32}, {b.getInt32(0), b.getInt32(0), undef, undef, undef, undef, b.getTrue(), b.getTrue()});
+		if (noColour) {   // no colour (it writes textures, say): an mrt0 export with no channels ends the shader (gfx11+ has no null
+			Value *undef = PoisonValue::get(f32);   // target; the host sets SPI_SHADER_COL_FORMAT to none), or the depth's mrtz export
+			if (depthMember >= 0)
+				b.CreateIntrinsic(Intrinsic::amdgcn_exp, {f32}, {b.getInt32(8), b.getInt32(1), b.CreateExtractValue(colour, static_cast<unsigned>(depthMember)),
+				                                                 undef, undef, undef, b.getTrue(), b.getTrue()});
+			else
+				b.CreateIntrinsic(Intrinsic::amdgcn_exp, {f32}, {b.getInt32(0), b.getInt32(0), undef, undef, undef, undef, b.getTrue(), b.getTrue()});
 		} else {
 			Value *out = toVec4(colour->getType()->isStructTy() ? b.CreateExtractValue(colour, colourMember) : colour);
 			if (depthMember >= 0 && colour->getType()->isStructTy() && static_cast<unsigned>(depthMember) != colourMember) {
@@ -2380,7 +2393,7 @@ static std::string translateShader(Module &m, Function *air, const MDNode *md, b
 			if (auto v = sym.getValue(); !v || *v != 0)
 				return "the shader's entry is not at the start of its code";
 	uint32_t regs[4] = {};   // RSRC1, RSRC2, SPI_PS_INPUT_ENA, SPI_PS_INPUT_ADDR
-	uint64_t scratch = 0;    // the bytes of scratch its stages reserve
+	uint64_t scratch = 0;    // the bytes of scratch a lane of its stages reserves
 	const uint64_t want[4] = {vertex ? 0x2c8au : 0x2c0au, vertex ? 0x2c8bu : 0x2c0bu, 0xa1b3, 0xa1b4};
 	const auto &ef = elf->getELFFile();
 	if (auto shdrs = ef.sections())
@@ -2426,8 +2439,19 @@ static std::string translateShader(Module &m, Function *air, const MDNode *md, b
 	// earlier draw, Core Animation's own target, cost a copy of it a draw, 2026-11-20); the PV host reads up to the values only
 	const uint32_t reads[2] = {0x44525854 /* "TXRD" */, texturesRead};
 	out.hsaco.append(reinterpret_cast<const char *>(reads), sizeof(reads));
+	if (!vertex && writesTexture) {
+		const uint32_t tag = 0x52575854;   // "TXWR": writable fragment texture arguments, including arrays and handle slots
+		out.hsaco.append(reinterpret_cast<const char *>(&tag), sizeof(tag));
+		out.hsaco.append(reinterpret_cast<const char *>(fragmentWrites), sizeof(fragmentWrites));
+	}
 	if (posm[0])
 		out.hsaco.append(reinterpret_cast<const char *>(posm), sizeof(posm));
+	// last, for a shader that spills into scratch: {"SCRT", u32 the bytes of scratch a lane of its stages reserves}; the native device
+	// refuses a draw whose lanes need more than its scratch ring holds
+	if (scratch) {
+		const uint32_t scrt[2] = {0x54524353 /* "SCRT" */, static_cast<uint32_t>(scratch)};
+		out.hsaco.append(reinterpret_cast<const char *>(scrt), sizeof(scrt));
+	}
 	out.buffers = 0;
 	out.written = written;
 	out.texturesWritten = 0;

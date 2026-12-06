@@ -232,6 +232,7 @@ static void missingCall(id obj, NSInvocation *inv)
 
 @interface _MTLDevice : NSObject   // Metal's own base class (exported by Metal.framework)
 - (id)targetDeviceArchitecture;
+- (id)compiler;
 - (id<MTLBinaryArchive>)newBinaryArchiveWithDescriptor:(MTLBinaryArchiveDescriptor *)descriptor error:(NSError **)error;
 - (id<MTLLibrary>)newLibraryWithURL:(NSURL *)url error:(NSError **)error;
 - (id<MTLLibrary>)newLibraryWithData:(dispatch_data_t)data error:(NSError **)error;
@@ -498,6 +499,15 @@ kern_return_t allocHostBuffer(rdna4_t *gpu, uint64_t bytes, rdna4_buffer_t *buf,
 
 static void deviceIdle(RDNA4MTLDevice *device);   // (below: the device's work queue declared first)
 
+// What the caches hold back for reuse (surfaces' imports, freed host memory) given up; NO when they held nothing. Tried once where memory
+// ran out: WindowServer's address space did with three 4K video players, and the texture it then lacked aborted it (2026-12-02).
+static BOOL dropKept(rdna4_t *gpu);
+
+static bool outOfMemory(kern_return_t kr)
+{
+	return kr == kIOReturnNoMemory || kr == kIOReturnNoResources;
+}
+
 @implementation RDNA4MTLBuffer {
 	RDNA4MTLDevice *_device;
 	rdna4_buffer_t _buf;
@@ -529,6 +539,10 @@ static void deviceIdle(RDNA4MTLDevice *device);   // (below: the device's work q
 	const StatTime timed { kStatAllocUs };
 	statAdd(kStatAllocs, 1), statAdd(kStatImports, 1), statAdd(kStatImportBytes, bytes);
 	kern_return_t kr = ((uintptr_t)pointer & 4095) ? kIOReturnBadArgument : rdna4_import_host(device.gpu, pointer, bytes, 0, &_buf);
+
+	if (outOfMemory(kr) && dropKept(device.gpu))
+		kr = rdna4_import_host(device.gpu, pointer, bytes, 0, &_buf);
+
 	// memory this process may only read (Core Animation's shared with WindowServer): for the GPU to read, so its updates are seen (copied,
 	// the menu bar's app menus never changed after the first)
 	if (kr == KERN_PROTECTION_FAILURE && !(kr = rdna4_import_host(device.gpu, pointer, bytes, RDNA4_HOST_READ_ONLY, &_buf)))
@@ -558,7 +572,11 @@ static void deviceIdle(RDNA4MTLDevice *device);   // (below: the device's work q
 	const uint64_t bytes = ((length ?: 1) + 4095) & ~4095ull;
 	const StatTime timed { kStatAllocUs };
 	statAdd(kStatAllocs, 1), statAdd(kStatAllocBytes, bytes);
-	const kern_return_t kr = allocHostBuffer(device.gpu, bytes, &_buf, &_cpu, zeroed);
+	kern_return_t kr = allocHostBuffer(device.gpu, bytes, &_buf, &_cpu, zeroed);
+
+	if (outOfMemory(kr) && dropKept(device.gpu))
+		kr = allocHostBuffer(device.gpu, bytes, &_buf, &_cpu, zeroed);
+
 	if (kr) {
 		rdna4Error([NSString stringWithFormat:@"a buffer of %lu bytes", (unsigned long)length], kr);
 		if (kr == kIOReturnNoResources)
@@ -646,11 +664,14 @@ static BOOL isTargetFormat(MTLPixelFormat f)
 - (void)present:(BOOL)on;             // the kext presents the surface's frames from the VRAM copy (or from its memory again)
 @property (readonly) uint32_t surfaceID;
 @property (readonly) BOOL drawn;       // (work queue) bytes drawn in VRAM are not written back yet
+@property (readonly) BOOL presented;   // the kext presents it from VRAM (WindowServer's), or WindowServer reads it there (an app's)
 - (void)cpuTouched;                   // the CPU may have written the surface: filled again before the next use
 @end
 static RDNA4Held *heldFor(IOSurfaceRef surface, BOOL make, RDNA4MTLDevice *device, RDNA4MTLBuffer *host);
 static BOOL appHeld(void);
 static BOOL heldOn(void);
+static char kWorkQueueKey;   // (dispatch_get_specific) set on every device's work queue
+static void heldReadBack(RDNA4Held *held, RDNA4MTLDevice *device);
 
 // (WindowServer) An app's drawable that the app keeps in VRAM (an app's RDNA4Held, rdna4_share_source), mapped here for reading
 // (rdna4_map_source): Core Animation composites it from the card's memory, not from the surface's (a 4K game's frame read over the bus
@@ -723,6 +744,9 @@ static void bcBlock(const uint8_t *b, uint32_t bytes, bool explicitAlpha, uint8_
 // Over an IOSurface (CAMetalLayer's drawables): its memory mapped into the GPU, its rows as the surface has them.
 - (instancetype)initWithDevice:(RDNA4MTLDevice *)device descriptor:(MTLTextureDescriptor *)descriptor iosurface:(IOSurfaceRef)surface
                          plane:(NSUInteger)plane;
+// The same, a view of the texture already over the surface if it is shadowed (one copy a surface and plane)
++ (instancetype)textureWithDevice:(RDNA4MTLDevice *)device descriptor:(MTLTextureDescriptor *)descriptor iosurface:(IOSurfaceRef)surface
+                            plane:(NSUInteger)plane;
 - (void)clearTo:(MTLClearColor)colour;
 // The clear as a 32-bit pattern over `bytes` from gpuBase (a 2D colour texture whose pixel is that pattern repeated), for the card to fill
 - (BOOL)fillFor:(MTLClearColor)colour pattern:(uint32_t *)pattern bytes:(uint64_t *)bytes;
@@ -836,14 +860,16 @@ static NSError *copyRowsOnCard(RDNA4MTLDevice *device, uint64_t from, uint64_t f
 // An IOSurface's memory mapped into the GPU, shared by the textures made of it and kept 2 s after the last was made: WindowServer makes
 // textures of the same surfaces (the displays', the windows') every frame, and each import and its free were kext calls of about 1 ms,
 // 2 s of every 5 while a window moved (2026-11-20). The import holds the surface.
+static NSMutableDictionary<NSNumber *, NSArray *> *gImportsKept;   // (importedSurface's) ID -> {import, last use (s)}
+
 static RDNA4MTLBuffer *importedSurface(RDNA4MTLDevice *device, IOSurfaceRef surface, void *base, size_t bytes)
 {
-	static NSMutableDictionary<NSNumber *, NSArray *> *kept;   // ID -> {import, last use (s)}
+	NSMutableDictionary<NSNumber *, NSArray *> *kept;
 	static CFAbsoluteTime swept;
 	const CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
 	NSNumber *key = @(IOSurfaceGetID(surface));
 	@synchronized([RDNA4MTLBuffer class]) {
-		kept = kept ?: [NSMutableDictionary dictionary];
+		kept = gImportsKept = gImportsKept ?: [NSMutableDictionary dictionary];
 		if (now - swept > 1) {
 			swept = now;
 			for (NSNumber *k in kept.allKeys)
@@ -867,6 +893,26 @@ static RDNA4MTLBuffer *importedSurface(RDNA4MTLDevice *device, IOSurfaceRef surf
 		kept[key] = @[ b, @(now) ];
 	}
 	return b;
+}
+
+static BOOL dropKept(rdna4_t *gpu)
+{
+	NSUInteger n = 0;
+
+	@synchronized([RDNA4MTLBuffer class]) {
+		n += gImportsKept.count;
+		[gImportsKept removeAllObjects];
+	}
+
+	if (poolPurge(gpu))
+		n++;
+
+	static int logged;
+
+	if (n && logged++ < 8)
+		RLOG(@"RDNA4MTL: out of memory: kept imports and freed buffers given up");
+
+	return n > 0;
 }
 
 // Private render targets in the card's memory (_vramTarget), unless RDNA4_RTHOST is set (host memory, as before 2026-11-24).
@@ -911,8 +957,10 @@ static BOOL vramTargets(void)
 	uint32_t _shadowSeed;   // a planar surface's seed when last refreshed (_shadowSeeded)
 	BOOL _shadowSeeded;
 	RDNA4MTLTexture *_parent;   // a view's
+	NSUInteger _parentLevel, _parentSlice;    // a view's: the level and slice of _parent it starts at
 	NSHashTable<RDNA4MTLTexture *> *_views;   // its views, while they live (viewMade:): they follow it into the card's memory (moveToVram:)
 	RDNA4Held *_held;
+	BOOL _readsHeld;        // (an app) only reads a surface: its held copy once another texture made one (held)
 	RDNA4Shared *_shared;   // (WindowServer) an app's surface: the app's VRAM copy, while it shares one
 	uint64_t _handle;       // (gpuResourceID) its T#'s slot
 	rdna4_buffer_t _vram;   // a depth or multisampled texture's, or a private render target's (_vramTarget)
@@ -1255,6 +1303,8 @@ static char gCopyKey;
 			_held = heldFor(surface, YES, device, _memory);
 		else if (_memory && !planar && _fm->bpp == 4 && bytes >= (1u << 20) && heldOn() && !heldFor(surface, NO, nil, nil))
 			_shared = sharedFor(surface, device, bytes);   // (not one of WindowServer's own frames: an app's, maybe in its VRAM)
+		else if (_memory && !planar && _fm->bpp == 4 && bytes >= (1u << 20) && appHeld())
+			_readsHeld = YES;
 	}
 	if (!_memory)
 		return nil;
@@ -1272,6 +1322,7 @@ static char gCopyKey;
 	if (!(self = [super init]))
 		return nil;
 	const NSUInteger l = levels.location, have = MAX(t->_levels, (NSUInteger)1);
+	_parentLevel = l, _parentSlice = slices.location;
 	// A depth texture's depth viewed as a depth format (Apple's GL-on-Metal renderer views the depth it samples: OpenMW's water and soft
 	// particles read the scene's depth through 2300 refused views, 2026-11-22): its VRAM, level 0, slice 0. ponytail: no stencil views.
 	if (t->_isDepth) {
@@ -1320,7 +1371,8 @@ static char gCopyKey;
 	_vramTarget = t->_vramTarget;
 	_vram = t->_vram;         // a multisampled texture's samples (its only memory) and how many: without them a view of one had address 0 and
 	_samples = t->_samples;   // one sample, and Chess's (SceneKit's) read of its 4x MSAA image through a view faulted and hung the draw (issue 23)
-	_held = t->_held;
+	_held = t.held;
+	_readsHeld = t->_readsHeld;
 	_surface = t->_surface;
 	_plane = t->_plane;
 	_surfaceRows = l ? NULL : t->_surfaceRows;   // a level of a shadowed texture: ponytail, level 0 only is kept current
@@ -1353,6 +1405,32 @@ static char gCopyKey;
 	return [[RDNA4MTLTexture alloc] initViewOf:self format:format type:type levels:levels slices:slices];
 }
 
+// Textures over one shadowed surface (rows the card cannot walk in place) share its copy: a later one is a view of the first that lives.
+// Each with a copy of its own, a draw through one was not seen by a sample through another in the same command buffer (the iOS Simulator's
+// GPU host, issue 51). ponytail: same size and bytes a pixel, 2D, one sample; others get a copy of their own as before.
++ (instancetype)textureWithDevice:(RDNA4MTLDevice *)device descriptor:(MTLTextureDescriptor *)d iosurface:(IOSurfaceRef)surface plane:(NSUInteger)plane
+{
+	static NSMapTable<NSString *, RDNA4MTLTexture *> *shadowed;   // surface:plane -> its first texture, while it lives
+	NSString *key = surface ? [NSString stringWithFormat:@"%u:%lu", IOSurfaceGetID(surface), (unsigned long)plane] : nil;
+	const TextureFormat *fm = textureFormat((uint32_t)d.pixelFormat);
+	const BOOL plain = key && fm && d.textureType == MTLTextureType2D && d.sampleCount <= 1 && d.mipmapLevelCount <= 1;
+	@synchronized([RDNA4MTLTexture class]) {
+		shadowed = shadowed ?: [NSMapTable strongToWeakObjectsMapTable];
+		RDNA4MTLTexture *first = plain ? [shadowed objectForKey:key] : nil;
+		if (first && first->_surface == surface && first->_width == d.width && first->_height == d.height && first->_fm->bpp == fm->bpp) {
+			RDNA4MTLTexture *v = [[RDNA4MTLTexture alloc] initViewOf:first format:d.pixelFormat type:MTLTextureType2D levels:NSMakeRange(0, 1)
+			                                                  slices:NSMakeRange(0, 1)];
+			if (v)
+				v->_usage = d.usage;
+			return v;
+		}
+		RDNA4MTLTexture *t = [[RDNA4MTLTexture alloc] initWithDevice:device descriptor:d iosurface:surface plane:plane];
+		if (t && t->_surfaceRows && plain)
+			[shadowed setObject:t forKey:key];
+		return t;
+	}
+}
+
 // A swizzled view (Apple's GL-on-Metal renderer makes one for each texture it binds; without swizzles it bound none, 2026-11-21)
 - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)format textureType:(MTLTextureType)type levels:(NSRange)levels slices:(NSRange)slices
                                         swizzle:(MTLTextureSwizzleChannels)swizzle
@@ -1370,6 +1448,8 @@ static char gCopyKey;
 }
 
 - (id<MTLTexture>)parentTexture { return _parent; }
+- (NSUInteger)parentRelativeLevel { return _parentLevel; }   // (unanswered, every view claimed level 0 of slice 0)
+- (NSUInteger)parentRelativeSlice { return _parentSlice; }
 
 - (RDNA4MTLTexture *)level:(NSUInteger)level { return [self level:level slice:0]; }
 
@@ -1664,7 +1744,9 @@ static char gCopyKey;
 	if (!_held && _shared && level == 0)
 		if (const uint64_t shared = _shared.gpu)
 			return shared + offset;
-	return (_held ? _held.gpu : _vram.handle ? _vram.gpu : _memory.gpuAddress) + offset;
+	if (RDNA4Held *held = self.held)
+		return held.gpu + offset;
+	return (_vram.handle ? _vram.gpu : _memory.gpuAddress) + offset;
 }
 - (uint64_t)gpuBase { return [self gpuAddressOfLevel:0]; }
 - (uint8_t *)bytes
@@ -1674,7 +1756,18 @@ static char gCopyKey;
 	[_held cpuTouched];
 	return (uint8_t *)_memory.contents + _offset;
 }
-- (RDNA4Held *)held { return _held; }
+// A texture that only reads a surface uses the copy in VRAM that another texture draws into: read from the surface's memory (written back
+// about each second) it was stale, and Safari's tiles, copied from the front buffer into the back one, kept black or old regions
+// (GitHub's dashboard, 2026-12-06).
+- (RDNA4Held *)held
+{
+	if (!_held && _readsHeld)
+		@synchronized(self) {
+			if (!_held)
+				_held = heldFor(_surface, NO, nil, nil);
+		}
+	return _held;
+}
 - (void)holdAsDrawable
 {
 	if (_held || !appHeld() || !_surface || _surfaceRows || !_memory || _fm->bpp != 4 || _memory.length < (1u << 20))
@@ -2061,6 +2154,10 @@ static char gCopyKey;
 		return;
 	}
 	[self refresh];   // (a shadowed surface: its copy current, unless draws not yet written back made it newer)
+	// What the card drew into the held copy written back first: otherwise only 100 ms after the last command buffer, and a read right
+	// after one completed saw the old pixels (issue 51's selfread test, 2026-12-06)
+	if (RDNA4Held *held = self.held)
+		heldReadBack(held, _device);
 	for (NSUInteger y = 0; [self fits:r level:level] && y < r.size.height; y++)
 		memcpy((uint8_t *)bytes + y * bpr, [self at:level x:r.origin.x y:r.origin.y + y z:r.origin.z], r.size.width * self.bpp);
 }
@@ -2553,6 +2650,22 @@ static NSData *glStageData(MTLRenderPipelineDescriptor *desc, int k)
 	return [NSData dataWithBytes:header length:sizeof header];
 }
 
+// Metal asks the function's device for this compiler when it initializes a stitchable function's
+// arguments and return type. The paravirtual plugin also handles the GL stage data below.
+static id paravirtCompiler(id device)
+{
+	Class c = objc_getClass("MTLCompiler");
+	SEL init = sel_registerName("initWithTargetData:cacheUUID:pluginPath:device:compilerFlags:");
+	if (![c instancesRespondToSelector:init])
+		return nil;
+	const uint32_t target[2] = {2, 2};
+	dispatch_data_t data = dispatch_data_create(target, sizeof target, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+	uint8_t uuid[32] = "AMDRadeonRDNA4 GL programs";
+	NSString *plugin = @"/System/Library/Extensions/AppleParavirtGPUMetal.bundle/Contents/Resources/libAppleParavirtCompilerPlugin.dylib";
+	typedef id (*Init)(id __attribute__((ns_consumed)), SEL, id, const void *, id, id, unsigned long long) __attribute__((ns_returns_retained));
+	return ((Init)objc_msgSend)([c alloc], init, (id)data, uuid, plugin, device, 0x20ull);
+}
+
 static NSArray *glProgram(id<MTLFunction> function, NSData *stage)
 {
 	id f = function;
@@ -2569,20 +2682,17 @@ static NSArray *glProgram(id<MTLFunction> function, NSData *stage)
 		if (NSArray *hit = programs[stage])
 			return hit;
 	}
-	static id compiler;   // ponytail: one for the process (one device)
-	static std::once_flag once;
-	std::call_once(once, ^{
-		const uint32_t target[2] = {2, 2};   // Metal 2.2, the shader version our paravirtual device reports (docs/m0-pvgpu.md)
-		dispatch_data_t targetData = dispatch_data_create(target, sizeof target, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
-		uint8_t uuid[32] = "AMDRadeonRDNA4 GL programs";
-		NSString *plugin = @"/System/Library/Extensions/AppleParavirtGPUMetal.bundle/Contents/Resources/libAppleParavirtCompilerPlugin.dylib";
-		Class c = objc_getClass("MTLCompiler");
-		SEL init = sel_registerName("initWithTargetData:cacheUUID:pluginPath:device:compilerFlags:");
-		if (c && [c instancesRespondToSelector:init])   // (the plugin lives in the dyld shared cache: no file to check)
-			compiler = ((id (*)(id, SEL, id, const void *, id, id, unsigned long long))objc_msgSend)([c alloc], init, (id)targetData, uuid, plugin,
-			                                                                                           function.device ?: gGlDevice, 0x20ull);
-		RLOG(@"RDNA4MTL: OpenGL programs through %@: %@", plugin.lastPathComponent, compiler ? @"ready" : @"no MTLCompiler (not Tahoe 26.6's Metal?)");
-	});
+	id device = function.device ?: gGlDevice;
+	id compiler = nil;
+	if ([device isKindOfClass:[RDNA4MTLDevice class]]) {
+		compiler = [device compiler];
+	} else if (device) {
+		// Older GL functions can carry a different device. Keep their original compiler path.
+		static id glCompiler;
+		static std::once_flag once;
+		std::call_once(once, ^{ glCompiler = paravirtCompiler(device); });
+		compiler = glCompiler;
+	}
 	Class requestClass = objc_getClass("MTLCompileFunctionRequestData");
 	if (!compiler || !requestClass)
 		return nil;
@@ -2869,13 +2979,16 @@ enum { kMaxBufferIndex = 31, kTableBuffers = 31 };   // a stage's table holds bu
 // The RGFX header (air2amdgpu.cpp): {"RGFX", stage, code bytes, RSRC1, RSRC2, SPI_PS_INPUT_ENA, SPI_PS_INPUT_ADDR, attributes}, the code,
 // then per value between the stages {u32 name hash, u32 flags: bit 0 flat, bit 1 the point's coordinate}, then {"TXRD", u32 bit n: texture n
 // is used} (older translations have none: all used), and {"POSM", u32 attribute, u32 buffer} for a vertex shader whose position is that buffer's
-// float4x4 times that attribute.
-enum { kRgfxMagic = 0x58464752u, kHead = 8, kTxrd = 0x44525854u, kPosm = 0x4d534f50u };
+// float4x4 times that attribute, and last {"SCRT", u32 its bytes of scratch a lane} for a shader that uses scratch (older translations
+// have none: drawn as if it fits the ring).
+enum { kRgfxMagic = 0x58464752u, kHead = 8, kTxrd = 0x44525854u, kTxwr = 0x52575854u, kPosm = 0x4d534f50u, kScrt = 0x54524353u };
 
 @interface RDNA4MTLRenderPipeline : NSObject <MTLRenderPipelineState>
 - (instancetype)initWithDevice:(RDNA4MTLDevice *)device descriptor:(MTLRenderPipelineDescriptor *)descriptor error:(NSError **)error;
 @property (readonly) const uint32_t *vs, *ps;   // the RGFX blobs
 @property (readonly) BOOL broken;                // a shader did not translate: draws with it are left out
+@property (readonly) uint32_t scratchBytes;      // the most scratch a lane of either stage uses (its blob's SCRT record), 0: none or not said
+@property (readonly) const uint32_t *fragmentWrites;   // TXWR slot masks in the retained fragment blob, NULL when absent
 - (uint32_t)texturesOf:(int)stage;               // bit n: the stage's shader uses texture n (its blob's TXRD record)
 // its vertex shader's position is the float4x4 in vertex buffer `buffer` times attribute `attribute` (its blob's POSM record)
 - (BOOL)positionFrom:(uint32_t *)attribute matrix:(uint32_t *)buffer;
@@ -3023,7 +3136,7 @@ typedef struct { uint64_t src, dst, bytes; uint32_t pattern; } RDNA4Copy;   // G
 - (NSError *)upscale:(RDNA4MTLTexture *)src width:(uint32_t)sw height:(uint32_t)sh into:(RDNA4MTLTexture *)dst hdr:(BOOL)hdr;
 - (uint64_t)spareBuffer;             // what an unbound buffer slot points at: the zeroed spare buffer
 - (BOOL)drawnInFlight:(RDNA4MTLTexture *)t;   // a draw not yet waited for draws into it, a view of it or the texture it views
-- (void)drewDepth:(RDNA4MTLTexture *)t;      // (work queue) a draw wrote its depth: in flight as a draw's target is
+- (void)trackDrawWrite:(RDNA4MTLTexture *)t;      // (work queue) a draw wrote this texture: later consumers need the same barrier as for colour
 // On the card, before the next draw: a wait for the draws in flight, then the copies (none: the wait alone)
 - (NSError *)gpuBarrier:(const RDNA4Copy *)copies count:(uint32_t)count;
 - (NSError *)gpuBarrier:(const RDNA4Copy *)copies count:(uint32_t)count fresh:(BOOL)fresh;   // fresh: the caches invalidated before the copies
@@ -3095,12 +3208,15 @@ static void deviceIdle(RDNA4MTLDevice *device)
 
 - (void)dealloc
 {
+	if (!_device)   // (its VRAM was refused: init gave up; freed with no device, WindowServer crashed, 2026-12-06)
+		return;
 	[self present:NO];
 	rdna4_free(_device.gpu, &_vram);
 }
 
 - (uint64_t)gpu { return _vram.gpu; }
 - (uint32_t)surfaceID { return IOSurfaceGetID(_surface); }
+- (BOOL)presented { return _presented; }
 
 // The kext presents the surface's frames from the VRAM copy, or from the surface's memory again.
 - (void)present:(BOOL)on
@@ -3375,6 +3491,20 @@ static NSError *heldWriteBackAll(RDNA4MTLDevice *device, BOOL shownToo = YES)
 	return why ?: any ? [device drainGfx] : nil;
 }
 
+// What the card drew into `held` written back into its surface, waited for (a CPU read of it next).
+static void heldReadBack(RDNA4Held *held, RDNA4MTLDevice *device)
+{
+	void (^back)(void) = ^{
+		NSError *why = nil;
+		if ([held writeBack:&why] && !why)
+			(void)([device gpuBarrier:NULL count:0] ?: [device drainGfx]);
+	};
+	if (dispatch_get_specific(&kWorkQueueKey))   // (a step on the work queue: run there already)
+		back();
+	else if (dispatch_queue_t work = device.work)
+		dispatch_sync(work, back);
+}
+
 // (work queue, after each command buffer) The held surfaces written back 100 ms after the last command buffer, or now if a second went
 // by without (an animation that never stops).
 static void heldIdle(RDNA4MTLDevice *device)
@@ -3406,6 +3536,7 @@ static void heldIdle(RDNA4MTLDevice *device)
 	BOOL _broken;   // a shader did not translate: its draws are left out
 	MTLPixelFormat _formats[8];
 	uint32_t _textures[2], _posm[2];   // _posm: 0 or 1 + the attribute, the buffer
+	uint32_t _scratchBytes;
 }
 
 - (uint32_t)texturesOf:(int)stage { return _textures[stage & 1]; }
@@ -3587,8 +3718,15 @@ static BOOL integerFormat(MTLPixelFormat f)
 		const uint8_t *end = (const uint8_t *)h + _blob[k].length;
 		const BOOL txrd = (const uint8_t *)(rec + 2) <= end && rec[0] == kTxrd;
 		_textures[k] = txrd ? rec[1] : 0xffff;
+		if (k && txrd && (size_t)(end - (const uint8_t *)rec) >= (3 + kMaxTextures / 32) * sizeof(*rec) && rec[2] == kTxwr)
+			_fragmentWrites = rec + 3;
 		if (!k && txrd && (const uint8_t *)(rec + 5) <= end && rec[2] == kPosm && rec[3] < 16 && rec[4] < kTableBuffers)
 			_posm[0] = rec[3] + 1, _posm[1] = rec[4];
+
+		const uint32_t *scrt = (const uint32_t *)end - 2;   // (the last record)
+
+		if (txrd && scrt >= rec + 2 && scrt[0] == kScrt)
+			_scratchBytes = MAX(_scratchBytes, scrt[1]);
 	}
 	// A fragment function whose colour LLVM left out entirely (Core Animation's TkfhBvcmA2Xh_IsrcM1 is s_endpgm alone) has no export, while its
 	// header says it has a colour: drawn with a colour format the hardware waits for an export forever (WindowServer's gfx ring hung,
@@ -3641,6 +3779,7 @@ static BOOL integerFormat(MTLPixelFormat f)
 }
 
 - (BOOL)broken { return _broken; }
+- (uint32_t)scratchBytes { return _scratchBytes; }
 - (const uint32_t *)vs { return _words[0]; }
 - (const uint32_t *)ps { return _words[1]; }
 - (const uint32_t *)inputCntl { return _cntl; }
@@ -4648,6 +4787,22 @@ struct DrawStep { RDNA4Draw d; DrawReads reads; };
 				step->reads.push_back({ (uint32_t)st, (uint32_t)i, t });
 			}
 		}
+		// A fragment may store to an IOSurface through a texture argument even with every colour attachment masked off.
+		// Record only its writable slots. A read-only texture can also have ShaderWrite usage.
+		const uint32_t *fragmentWrites = _pipeline.fragmentWrites;
+		NSMutableArray<RDNA4MTLTexture *> *writtenSurfaces = nil;
+		for (unsigned word = 0; fragmentWrites && word < kMaxTextures / 32; word++) {
+			for (uint32_t bits = fragmentWrites[word]; bits; bits &= bits - 1) {
+				id tex = _textures[1][word * 32 + __builtin_ctz(bits)];
+				if (![tex isKindOfClass:[RDNA4MTLTexture class]])
+					continue;
+				RDNA4MTLTexture *t = tex;
+				if (t.onSurface && t.sampleable) {
+					[_commandBuffer writesTo:t];
+					[writtenSurfaces ?: (writtenSurfaces = [NSMutableArray array]) addObject:t];
+				}
+			}
+		}
 		if (indexBuffer) {
 			d.indexGpu = indexBuffer.gpuAddress + indexOffset;
 			d.indexBytes = indexType == MTLIndexTypeUInt32 ? 4 : 2;
@@ -4687,7 +4842,7 @@ struct DrawStep { RDNA4Draw d; DrawReads reads; };
 			}
 		__unsafe_unretained RDNA4MTLTexture *target = _targets[d.attachment];   // (the stand-in below kept by the device)
 		__unsafe_unretained RDNA4MTLDevice *device = (RDNA4MTLDevice *)self.device;
-		__unsafe_unretained RDNA4MTLTexture *depthTarget = _depth;   // (drewDepth: once the draw ran)
+		__unsafe_unretained RDNA4MTLTexture *depthTarget = _depth;   // (trackDrawWrite: once the draw ran)
 		// The other attachments it writes (Unity's deferred G-buffer: four), each a draw of its own after it into that attachment
 		// (RDNA4_MTLC_TABLE_ATTACHMENT picks the value the shader exports). ponytail: a draw a target instead of the colour block's MRTs.
 		NSMutableArray<NSNumber *> *more = nil;
@@ -4797,9 +4952,11 @@ struct DrawStep { RDNA4Draw d; DrawReads reads; };
 			for (size_t i = 0; i < step->reads.size(); i++) {
 				const DrawRead &r = step->reads[i];
 				RDNA4MTLTexture *t = r.texture;
-				if (t != target && [device drawnInFlight:t])
+				// A writable fragment binding must keep its real descriptor, even when it aliases the colour target.
+				const bool writesBinding = r.stage == 1 && fragmentWrites && (fragmentWrites[r.slot / 32] & (1u << (r.slot % 32)));
+				if ((t != target || writesBinding) && [device drawnInFlight:t])
 					barrier = YES;
-				if (t == target) {
+				if (t == target && !writesBinding) {
 					// Brought up to date before each such draw: Core Animation's draws read what the draws just before them drew, with or
 					// without a barrier (copied once a pass, its glass and Safari's toolbar showed the desktop under the windows, 2026-11-20).
 					// What was written since the last copy only, on the card: copied whole by the CPU (4K, 2000 in 5 s), it took WindowServer's
@@ -4814,10 +4971,12 @@ struct DrawStep { RDNA4Draw d; DrawReads reads; };
 			uint64_t ranges[kWrittenRanges][2];
 			// The rows it covers only, and a few around them (a sample a little outside them): it writes there only, and Core Animation's
 			// backdrops are a window's or a menu's rectangle of a 4K target (all of it copied, 10 GB/s on the card while windows moved,
-			// 2026-11-20). ponytail: a draw sampling further outside what it covers reads those rows as last copied.
+			// 2026-11-20). WindowServer only: elsewhere a draw may sample anywhere in its target (the iOS Simulator's GPU host read rows
+			// far from those it drew, issue 51), so all that was written since the last copy is copied.
 			enum { kReadMargin = 16 };
-			const uint64_t row = fresh.rowBytes, y0 = dd.covered[1] > kReadMargin ? dd.covered[1] - kReadMargin : 0,
-			               y1 = MIN((uint64_t)dd.covered[1] + dd.covered[3] + kReadMargin, (uint64_t)fresh.height);
+			static const BOOL nearOnly = !strcmp(getprogname(), "WindowServer");
+			const uint64_t row = fresh.rowBytes, y0 = nearOnly && dd.covered[1] > kReadMargin ? dd.covered[1] - kReadMargin : 0,
+			               y1 = nearOnly ? MIN((uint64_t)dd.covered[1] + dd.covered[3] + kReadMargin, (uint64_t)fresh.height) : fresh.height;
 			const uint32_t n = fresh ? [fresh takeWritten:ranges from:fresh.identity + y0 * row to:fresh.identity + y1 * row] : 0;   // 0: copied
 			RDNA4Copy copies[kWrittenRanges];
 			for (uint32_t i = 0; i < n; i++)
@@ -4840,8 +4999,15 @@ struct DrawStep { RDNA4Draw d; DrawReads reads; };
 				dd.layer = layers ? (uint32_t)l + 1 : 0;
 				RDNA4MTLTexture *into = layerTarget(dd.attachment, l, target);
 				why = into ? [device draw:&dd pipeline:pipeline target:into] : nil;
-				if (!why)
+				if (!why && into) {
 					[cb drewInto:into];
+					for (RDNA4MTLTexture *t in writtenSurfaces) {
+						[t wroteAll];
+						[t heldRows:0 to:(uint32_t)t.height width:(uint32_t)t.width];
+						[device trackDrawWrite:t];
+						[cb drewInto:t];
+					}
+				}
 				// the others: the same pixels (depth equal to what the first wrote, not written again; or, when it wrote none, the same test
 				// against the same depth: Quake II's view weapon, drawn without depth writes, was left out of its motion pass's colour; stencil
 				// tested, not written)
@@ -4858,7 +5024,7 @@ struct DrawStep { RDNA4Draw d; DrawReads reads; };
 				}
 			}
 			if (!why && dd.depthWrite)   // a draw sampling it next waits for it (a shadow map: drawn, then read in the same command buffer)
-				[device drewDepth:depthTarget];
+				[device trackDrawWrite:depthTarget];
 			statAdd(kStatDraws, 1);
 			statAdd(kStatDrawUs, nowUs() - t0);
 			return why;
@@ -5042,6 +5208,69 @@ static RDNA4MTLTexture *cardOnly(id<MTLTexture> t)
 	return !r.memory && ![r mipInVram:0] && !r.isDepth && r.samples == 1 && r.gpuBase ? r : nil;
 }
 
+static NSUInteger levelSide(NSUInteger side, NSUInteger level) { return MAX(side >> level, (NSUInteger)1); }
+
+// The images of each level: an array's slices, six faces for each cube.
+static NSUInteger imageCount(id<MTLTexture> t)
+{
+	return t.arrayLength * (t.textureType == MTLTextureTypeCube || t.textureType == MTLTextureTypeCubeArray ? 6 : 1);
+}
+
+// A texture whose images the whole-texture and the slice-and-level copies go through one by one: not depth, multisampled, 3D or block
+// compressed (those are left as they were).
+static BOOL copiesImages(id<MTLTexture> t)
+{
+	if (![(id)t isKindOfClass:[RDNA4MTLTexture class]])
+		return NO;
+	RDNA4MTLTexture *r = (RDNA4MTLTexture *)t;
+	return !r.isDepth && r.samples == 1 && r.textureType != MTLTextureType3D && !bcBlockBytes(r.pixelFormat);
+}
+
+// The bytes the card moves for each row of `width` texels from the left edge of both: it copies whole 4-byte words, so a row of a narrow
+// format (R8, RG8, the small mip levels of most) that goes whole into a texture only the card reaches takes the padding after it along.
+// 0: not a row the card can copy.
+static NSUInteger wholeRowBytes(RDNA4MTLTexture *f, RDNA4MTLTexture *t, NSUInteger width)
+{
+	const NSUInteger bytes = width * f.bpp, words = (bytes + 3) & ~(NSUInteger)3;
+	if ((f.rowBytes | t.rowBytes) & 3)
+		return 0;
+	if (words != bytes && !(cardOnly(t) && width == f.width && width == t.width && words <= MIN(f.rowBytes, t.rowBytes)))
+		return 0;
+	return words;
+}
+
+// Whether copyFromTexture: below can copy one whole image. The slice-and-level copy leaves out one it cannot, rather than failing the
+// command buffer: the iOS Simulator takes any command buffer error as fatal.
+static BOOL canCopyImage(id<MTLTexture> from, NSUInteger fromSlice, NSUInteger fromLevel, id<MTLTexture> to, NSUInteger toSlice,
+                         NSUInteger toLevel, NSUInteger width)
+{
+	if (!copiesImages(from) || !copiesImages(to))
+		return NO;
+	RDNA4MTLTexture *f = [(RDNA4MTLTexture *)from level:fromLevel slice:fromSlice], *t = [(RDNA4MTLTexture *)to level:toLevel slice:toSlice];
+	if (!f || !t || f.bpp != t.bpp)
+		return NO;
+	if (cardOnly(from) || cardOnly(to))
+		return f.gpuBase && t.gpuBase && !f.shadowed && !t.shadowed && wholeRowBytes(f, t, width);
+	return (((RDNA4MTLTexture *)from).memory || [(RDNA4MTLTexture *)from mipInVram:0]) &&   // (the CPU's: colourOnly)
+	       (((RDNA4MTLTexture *)to).memory || [(RDNA4MTLTexture *)to mipInVram:0]);
+}
+
+// The first pair of levels of one size, one of them level 0 (how Metal pairs the levels of a whole-texture copy).
+static BOOL pairedLevels(id<MTLTexture> from, id<MTLTexture> to, NSUInteger *fromBase, NSUInteger *toBase)
+{
+	for (NSUInteger l = 0; l < from.mipmapLevelCount; l++)
+		if (levelSide(from.width, l) == to.width && levelSide(from.height, l) == to.height) {
+			*fromBase = l, *toBase = 0;
+			return YES;
+		}
+	for (NSUInteger l = 1; l < to.mipmapLevelCount; l++)
+		if (levelSide(to.width, l) == from.width && levelSide(to.height, l) == from.height) {
+			*fromBase = 0, *toBase = l;
+			return YES;
+		}
+	return NO;
+}
+
 - (void)copyFromBuffer:(id<MTLBuffer>)from sourceOffset:(NSUInteger)fromOffset toBuffer:(id<MTLBuffer>)to
      destinationOffset:(NSUInteger)toOffset size:(NSUInteger)size
 {
@@ -5158,8 +5387,9 @@ static RDNA4MTLTexture *cardOnly(id<MTLTexture> t)
 		RDNA4MTLTexture *f = [(RDNA4MTLTexture *)from level:fromLevel slice:fromSlice], *t = [(RDNA4MTLTexture *)to level:toLevel slice:toSlice];
 		if (f && t && f.bpp == t.bpp && f.samples == 1 && t.samples == 1 && !f.isDepth && !t.isDepth && f.gpuBase && t.gpuBase && !f.shadowed &&
 		    !t.shadowed) {
+			const NSUInteger words = fromOrigin.x || toOrigin.x ? 0 : wholeRowBytes(f, t, size.width);   // (whole narrow rows)
 			cardRowCopy(_commandBuffer, f.gpuBase + fromOrigin.y * f.rowBytes + fromOrigin.x * f.bpp, f.rowBytes,
-			            t.gpuBase + toOrigin.y * t.rowBytes + toOrigin.x * t.bpp, t.rowBytes, size.width * t.bpp, size.height);
+			            t.gpuBase + toOrigin.y * t.rowBytes + toOrigin.x * t.bpp, t.rowBytes, words ?: size.width * t.bpp, size.height);
 			[_commandBuffer drewInto:t];
 			return;
 		}
@@ -5206,9 +5436,41 @@ static RDNA4MTLTexture *cardOnly(id<MTLTexture> t)
 	}];
 }
 
+// Whole images of a range of slices and levels (RDNA4_ANSWER_MISSING took this, and nothing was copied).
+- (void)copyFromTexture:(id<MTLTexture>)from sourceSlice:(NSUInteger)fromSlice sourceLevel:(NSUInteger)fromLevel
+              toTexture:(id<MTLTexture>)to destinationSlice:(NSUInteger)toSlice destinationLevel:(NSUInteger)toLevel
+             sliceCount:(NSUInteger)slices levelCount:(NSUInteger)levels
+{
+	[_commandBuffer writesTo:to];
+	for (NSUInteger l = 0; l < levels && fromLevel + l < from.mipmapLevelCount && toLevel + l < to.mipmapLevelCount; l++) {
+		const MTLSize size = MTLSizeMake(MIN(levelSide(from.width, fromLevel + l), levelSide(to.width, toLevel + l)),
+		                                 MIN(levelSide(from.height, fromLevel + l), levelSide(to.height, toLevel + l)), 1);
+		for (NSUInteger s = 0; s < slices && fromSlice + s < imageCount(from) && toSlice + s < imageCount(to); s++) {
+			if (!canCopyImage(from, fromSlice + s, fromLevel + l, to, toSlice + s, toLevel + l, size.width)) {
+				RTRACE(20, @"a texture copy left out: level %lu slice %lu, format %lu type %lu to format %lu type %lu, %lu texels a row",
+				       (unsigned long)(fromLevel + l), (unsigned long)(fromSlice + s), (unsigned long)from.pixelFormat,
+				       (unsigned long)from.textureType, (unsigned long)to.pixelFormat, (unsigned long)to.textureType,
+				       (unsigned long)size.width);
+				continue;
+			}
+			[self copyFromTexture:from sourceSlice:fromSlice + s sourceLevel:fromLevel + l sourceOrigin:MTLOriginMake(0, 0, 0)
+			           sourceSize:size toTexture:to destinationSlice:toSlice + s destinationLevel:toLevel + l
+			    destinationOrigin:MTLOriginMake(0, 0, 0)];
+		}
+	}
+}
+
+// Every level and slice the two have in common (level 0 of slice 0 was all that arrived).
 - (void)copyFromTexture:(id<MTLTexture>)from toTexture:(id<MTLTexture>)to
 {
 	[_commandBuffer writesTo:to];
+	NSUInteger fromBase = 0, toBase = 0;
+	if (copiesImages(from) && copiesImages(to) && pairedLevels(from, to, &fromBase, &toBase)) {
+		[self copyFromTexture:from sourceSlice:0 sourceLevel:fromBase toTexture:to destinationSlice:0 destinationLevel:toBase
+		           sliceCount:MIN(imageCount(from), imageCount(to))
+		           levelCount:MIN(from.mipmapLevelCount - fromBase, to.mipmapLevelCount - toBase)];
+		return;
+	}
 	[self copyFromTexture:from sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
 	           sourceSize:MTLSizeMake(MIN(from.width, to.width), MIN(from.height, to.height), 1) toTexture:to destinationSlice:0
 	     destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
@@ -5764,18 +6026,26 @@ static int64_t earlyBacklog(void)
 						h(self);
 				});
 		};
-		// A buffer that drew into shadows (surfaces the card cannot draw in place) is scheduled only once their pixels are back in the
-		// surfaces: iTerm2 presents its drawable when waitUntilScheduled returns (presentsWithTransaction), and WindowServer composed the
-		// surface as the frame before left it: the end of the text vanished now and then and came back (2026-11-21).
+		// A buffer that drew into shadows (surfaces the card cannot draw in place) or a held surface another process reads
+		// right away (e.g. a screenshot IOSurface when WindowServer/capture IPC waits on waitUntilScheduled, or an unshared
+		// app drawable) is scheduled only once its pixels are back in the surface's host memory, so readers never race the
+		// write-back copy and see blank/partial rows.
 		const BOOL shadowsDrawn = self->_drawnShadows.count > 0 && !shadowsOnCard;
-		if (!shadowsDrawn)
+		BOOL unsharedDrawn = NO;
+		for (RDNA4Held *h in heldOn() ? @[] : self->_writtenHeld.allObjects)
+			unsharedDrawn = unsharedDrawn || !h.presented;
+		const BOOL heldBack = heldOn() ? heldDrawnElsewhere() : unsharedDrawn;
+		const BOOL delayScheduled = shadowsDrawn || heldBack;
+		if (!delayScheduled)
 			scheduledNow();
 		// The rest once its draws are done. A GL app's next command buffer need not wait for that: the ring keeps them in order with its
 		// barriers, and OpenMW's render thread spent half its time in waitUntilScheduled behind each one's wait for the card (2026-11-24).
 		// WindowServer's neither, unless it has a held surface to write back (the copies are made on the work queue): its main thread
 		// waited in waitUntilScheduled behind the command buffer before, 30 % of its time while a window was dragged over two displays,
 		// and the frames of the display beside came late (2026-11-29).
-		const BOOL heldBack = heldOn() && heldDrawnElsewhere();
+		// An app's too, when it drew into a held surface WindowServer cannot read in VRAM (its share refused: the kext's table of shared
+		// sources was full of a Chromium app's window surfaces, each kept 5 s): written back now, not at the idle write-back, or WindowServer
+		// composed the surface's old pixels between current frames and the window flickered (2026-12-04).
 		const BOOL canOverlap = !shadowsDrawn && !self->_drawables.count && !heldBack;
 		void (^finish)(NSError *) = ^(NSError *drained) {
 			self->_error = why ?: drained;
@@ -5784,11 +6054,12 @@ static int64_t earlyBacklog(void)
 			for (NSArray *done in shadowsDrawn ? @[] : onCard)
 				[(RDNA4MTLTexture *)done[0] wroteBackOnCard:[done[1] unsignedIntValue]];
 			[self->_drawnShadows removeAllObjects];
-			// held surfaces the kext does not present (a screenshot's, read by screencaptureui as soon as this completes): their pixels into
-			// their memory now, not at the idle write-back (screenshots came out all transparent, 2026-11-22)
+			// held surfaces the kext does not present (a screenshot's, read by screencaptureui/capture IPC as soon as this
+			// schedules/completes): their pixels into their memory now, not at the idle write-back (screenshots came out
+			// all transparent, 2026-11-22; partial blank top band when capture raced scheduledNow, 2026-12-07)
 			if (!self->_error && heldBack)
 				self->_error = heldWriteBackAll(device, NO);
-			if (shadowsDrawn)
+			if (delayScheduled)
 				scheduledNow();
 			const uint64_t done = nowUs();
 			self->_doneUs = done;
@@ -6364,6 +6635,8 @@ RDNA4_ANSWER_MISSING
 @end
 
 @implementation RDNA4MTLDevice {
+	id _rdnaCompiler;
+	std::once_flag _compilerOnce;
 	id<MTLBuffer> _handles;           // (handle:words:count:) the slots, the spare T# in each free one: an explicit-LOD sample reads past its
 	NSMutableIndexSet *_freeHandles;  // handle's slot (RDNA4_MTLC_LEVEL_FIRST), and an all-zero T# can stall the texture unit
 	uint64_t _spareHandle;            // (spareHandle)
@@ -6407,6 +6680,7 @@ RDNA4_ANSWER_MISSING
 	uint64_t _drawTimePrev;      // the GPU timestamp of the last timed draw seen ended
 	BOOL _drawTimeGap;           // a dispatch or barrier slot since it
 	rdna4_program_t _resolve[2], _mipPlanes, _copyPlane;
+	rdna4_buffer_t _gfxScratch;     // the draws' scratch ring (gfxScratch), made at the first draw whose shaders use scratch
 	rdna4_program_t _fsr[2];   // easu, rcas (upscale:into:)
 	rdna4_buffer_t _fsrMid;    // EASU's output, RCAS's input: the largest drawable upscaled so far
 }
@@ -6492,6 +6766,7 @@ static void abortStack(int sig)
 		RTRACE(4, @"RDNA4MTLDevice: the runtime client through the accelerator: %s", rdna4_error(viaAccel));
 	// user-interactive: WindowServer's main thread waits for its submits (commitAndWaitUntilSubmitted); at the default QoS it ran at 31
 	_work = dispatch_queue_create("RDNA4MTL work", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
+	dispatch_queue_set_specific(_work, &kWorkQueueKey, &kWorkQueueKey, NULL);
 	RLOG(@"RDNA4MTLDevice: for service 0x%x (registry ID 0x%llx): the kext's runtime client: %s", service, _registryID,
 	      _open ? "open" : rdna4_error(kr));
 	return _open ? self : nil;   // no device without the GPU (the router then makes Apple's)
@@ -6503,13 +6778,49 @@ static void abortStack(int sig)
 	for (int i = 0; i < 4; i++)
 		if (gfx[i]->handle)
 			rdna4_free(&_gpu, gfx[i]);
+	if (_gfxScratch.handle)
+		rdna4_free(&_gpu, &_gfxScratch);
 	slabForget(&_gpu);
 	if (_open)
 		rdna4_close(&_gpu);
 	IOObjectRelease(_service);
 }
 
+- (id)compiler
+{
+	if (id compiler = [super compiler])
+		return compiler;
+	if (!_open)
+		return nil;
+	std::call_once(_compilerOnce, [self] { _rdnaCompiler = paravirtCompiler(self); });
+	return _rdnaCompiler;
+}
+
 - (rdna4_t *)gpu { return _open ? &_gpu : NULL; }
+
+// A wave's slot in the draws' scratch ring: 64 lanes of 256 bytes (an odd count of 256s spreads the channels)
+static const uint32_t kGfxScratchWaveBytes = (16u << 10) | 256u;
+
+// (work queue) The draws' scratch ring, as radeonsi's for gfx11+: SPI_TMPRING_SIZE's WAVES per shader engine (32 a CU, 64 CUs, over 4
+// engines) and WAVESIZE in 256-byte units, the ring sized for 8 engines; *tmpring its value, 0 when there is none. A fragment shader that
+// spills or keeps a local array in scratch had no ring at all: WindowServer's video wallpaper shader (TimgXcn_IybrN3Oc3mtc4nlnlnlXq,
+// SCRATCH_EN) took 6 to 18 ms a 4K draw, three quarters of its card time, and the frames of the apps on top came late (2026-12-04).
+// One size for every draw (a draw whose shaders need more a wave is refused, draw:pipeline:target:): 68 MB of VRAM in each process that draws
+// with scratch, made at its first such draw. RDNA4_GFXSCRATCH=0 leaves it out.
+- (uint64_t)gfxScratch:(uint32_t *)tmpring
+{
+	enum : uint64_t { kWaveBytes = kGfxScratchWaveBytes, kWavesPerEngine = 512, kEngines = 8 };
+	static const BOOL on = !getenv("RDNA4_GFXSCRATCH") || atoi(getenv("RDNA4_GFXSCRATCH"));   // RDNA4_GFXSCRATCH=0: none
+
+	*tmpring = 0;
+	if (!on)
+		return 0;
+	if (!_gfxScratch.handle && rdna4_alloc(&_gpu, kWaveBytes * kWavesPerEngine * kEngines, &_gfxScratch))
+		_gfxScratch = rdna4_buffer_t {};
+	*tmpring = _gfxScratch.handle ? (uint32_t)(kWavesPerEngine | (kWaveBytes >> 8) << 12) : 0;
+
+	return _gfxScratch.handle ? _gfxScratch.gpu : 0;
+}
 
 - (BOOL)gfx
 {
@@ -6547,7 +6858,7 @@ static void abortStack(int sig)
 // By the root texture: a pass draws into a level's view (level:) or a view, the next draw samples the texture; by the object, that draw
 // missed the barrier and read texels not yet written: squares in every menu's glass blur, popping in and out (2026-11-22)
 - (BOOL)drawnInFlight:(RDNA4MTLTexture *)t { return [_drawnInFlight containsObject:t.root]; }
-- (void)drewDepth:(RDNA4MTLTexture *)t
+- (void)trackDrawWrite:(RDNA4MTLTexture *)t
 {
 	if (!t)
 		return;
@@ -7426,6 +7737,25 @@ static void padSlot(uint32_t *page, uint32_t n)
 	}
 	if (overlap && (total + 16 > RDNA4_TRIRUN_PAGE / 4 || !overlapStream(ib, total, _overlapRun)))   // (the run's end barrier fits behind it)
 		return rdna4Error([NSString stringWithFormat:@"a draw's stream of %u dwords cannot overlap", total], 0);
+	// a shader with scratch (SCRATCH_EN in either stage's RSRC2): the ring set first (SPI_TMPRING_SIZE, SPI_GFX_SCRATCH_BASE_LO, _HI).
+	// One whose lanes need more than the ring's slot holds for a wave of 64 is refused: it would write into the next wave's.
+	const BOOL scratchUsed = (vs[4] | ps[4]) & 1;
+
+	if (scratchUsed && 64ull * p.scratchBytes > kGfxScratchWaveBytes)
+		return rdna4Error([NSString stringWithFormat:@"%@: %u bytes of scratch a lane, more than the ring's %u", p.names, p.scratchBytes,
+		                                             kGfxScratchWaveBytes / 64], 0);
+
+	uint32_t tmpring = 0;
+	const uint64_t scratch = scratchUsed && total + 5 + 16 <= RDNA4_TRIRUN_PAGE / 4 ? [self gfxScratch:&tmpring] : 0;
+
+	if (scratch) {
+		const uint32_t ring[5] = { 0xc0036900u, 0x1ba, tmpring, (uint32_t)(scratch >> 8), (uint32_t)(scratch >> 40) };
+
+		memmove(ib + 5, ib, total * 4);
+		memcpy(ib, ring, sizeof ring);
+		total += 5;
+	}
+
 	const BOOL timed = drawTimeOn() && total + 8 + 16 <= RDNA4_TRIRUN_PAGE / 4;
 	misc[2] = 0;
 	if (timed && !_batchCount && total + 8 + 6 + 16 <= RDNA4_TRIRUN_PAGE / 4) {   // a batch's first: the clock as the CP starts it, at +16
@@ -7749,7 +8079,7 @@ static void padSlot(uint32_t *page, uint32_t n)
 
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor iosurface:(IOSurfaceRef)surface plane:(NSUInteger)plane
 {
-	RDNA4MTLTexture *t = [[RDNA4MTLTexture alloc] initWithDevice:self descriptor:descriptor iosurface:surface plane:plane];
+	RDNA4MTLTexture *t = [RDNA4MTLTexture textureWithDevice:self descriptor:descriptor iosurface:surface plane:plane];
 	if (!t) {   // Core Animation then has a surface it does not track (push_surface asserts "found != slist->end ()")
 		const OSType f = surface ? IOSurfaceGetPixelFormat(surface) : 0;
 		RTRACE(20, @"no texture of IOSurface %u ('%c%c%c%c' %zux%zu plane %lu) as format %lu type %lu %lux%lu usage 0x%lx", surface ? IOSurfaceGetID(surface) : 0,

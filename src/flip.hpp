@@ -68,9 +68,18 @@ uint8_t hubpShowing(RDNA4Compute &compute, uint64_t mc);
 // hubp401_program_surface_flip_and_addr). Nothing is waited for.
 bool request(RDNA4Compute &compute, uint8_t hubp, uint64_t mc);
 
+// Pair HUBP `hubp` with an ODM 2:1 peer HUBP (`peer >= 0`) so request() atomically flips both under OTG_MASTER_UPDATE_LOCK.
+// Pass `peer < 0` to clear.
+void setOdmPeer(uint8_t hubp, int8_t peer);
+
 // What HUBP `hubp` was last asked to show (`requested`) and what it reads now (`inUse`, DCSURF_SURFACE_EARLIEST_INUSE): the same
 // once the request latched. False when they cannot be read.
 bool shown(RDNA4Compute &compute, uint8_t hubp, uint64_t &requested, uint64_t &inUse);
+
+// The scanout of HUBP `hubp` read turned by `degrees` (0 or 180 here; the surface's first pixel is handed to the HUBP, with no
+// address offset, as Linux DC programs a 180-degree plane). The angle is written with every flip: a write made once (at boot, at
+// a mode set) is latched away by the plane's own programming.
+bool setRotation(RDNA4Compute &compute, uint8_t hubp, uint32_t degrees);
 
 // Whether HUBP `hubp` ran out of data since the last call (DCHUBP_CNTL.HUBP_UNDERFLOW_STATUS, sticky; cleared here): its picture then
 // shows lines of garbage or of the frame before.

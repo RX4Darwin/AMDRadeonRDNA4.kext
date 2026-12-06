@@ -30,7 +30,9 @@
 #include <stdint.h>
 
 #include "dmub.hpp"
+#include "dsc.hpp"
 #include "edid.hpp"
+#include "hpo.hpp"
 #include "modeset.hpp"
 
 namespace Pipe2 {
@@ -77,7 +79,7 @@ bool use(uint8_t hpd, bool tmds = false, uint8_t pipe = 1, bool uhd = false, boo
 // sequence for the rig's Samsung's DSC decoder (its DPCD 0x060 caps) on four HBR3 lanes with FEC, DISPCLK 1.39 GHz.
 // A card test of the DSC sequence (rdna4-dscboot=1), selected by this alone (use() never picks it).
 const Edid::DetailedTiming &dscTiming();   // 3840x2160@144, the 10 bpc DSC table's (useDsc(4)), not selected
-void useDsc(int variant = 1);   // rdna4-dscboot: 1 4K144 DSC, 2 4K60 DSC forced, 3 4K at 729 MHz uncompressed, 4 4K144 DSC 10 bpc
+void useDsc(int variant = 1);   // rdna4-dscboot: 1 4K144 DSC, 2 4K60 DSC forced, 3 4K at 729 MHz uncompressed, 4 4K144 DSC 10 bpc, 5 4K240 ODM 2:1 DSC 10 bpc, 6 DP2.1 UHBR13.5 4K144 uncompressed 10 bpc, 7 DP2.1 UHBR13.5 4K240 ODM 2:1 DSC 10 bpc
 // Whether a table lights its pipe at 3840x2160; whether the connector on that
 // HPD pin has one.
 constexpr uint16_t kUhdWidth = 3840;
@@ -135,11 +137,28 @@ struct Target {
 	// rdna4-dcninit): the VM aperture is not copied from a lit HUBP but left as the hardware has it, as amdgpu leaves
 	// it on a discrete card (litHubp is then the plan's own pipe).
 	bool alone;
+	// Light of a DSC table (useDsc) for an arbitrary timing `now` (4K@120, 4K@144 of any monitor's EDID): the
+	// timing's OTG, DP DTO, DLG, OPTC DSC, DSC engine and VPG PPS registers are computed from `now` and `dsc`
+	// instead of using the table's fixed 1332.75 MHz values.
+	struct DscStream {
+		bool        enabled;
+		bool        odm2;     // ODM 2:1 combine (pipes 0+1, DSC0+DSC1)
+		uint8_t     bpc;      // 8 or 10
+		Dsc::Config config;
+		Dsc::Pps    pps;
+	} dsc;
+	// Light of a DP 2.1 128b/132b HPO table (useDsc(6) uncompressed, useDsc(7) ODM 2:1 DSC):
+	// dynamically computes HPO MSA0..8, SAT slots, VC rate X.Y, HBLANK min width, and DPCD 0x1c2.
+	struct UhbrStream {
+		bool         enabled;
+		uint8_t      bpc;      // 8 or 10
+		Hpo::Payload payload;
+	} uhbr;
 };
 
-constexpr size_t kMaxSteps = 640;
+constexpr size_t kMaxSteps = 960;
 constexpr size_t kMaxCmds  = 4;
-constexpr size_t kMaxAux   = 8;
+constexpr size_t kMaxAux   = 12;
 
 // Bytes for the sink's DPCD (an Op::Aux step names one).
 struct AuxWrite {

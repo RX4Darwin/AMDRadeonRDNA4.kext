@@ -3,6 +3,70 @@
 What each version adds, and what of it has run on the card (RX 9070 XT, macOS Big Sur 11.6.6 unless a line says
 otherwise). The newest version is on top. How versions and branches work is in `CONTRIBUTING.md`.
 
+## 0.5.1 (2026-12-06)
+
+**In short** (on the RX 9070 XT, macOS Tahoe 26.6.2, Samsung 4K144 over DSC and Lenovo 1080p144 over DisplayPort, unless a line
+says otherwise; the entries below and the commits have the details)
+- **Displays**: DSC modes computed from any sink's EDID, up to 4K at 240 Hz with ODM 2:1; DisplayPort 2.1 UHBR as an opt-in
+  (`rdna4-uhbr=1`); 180-degree panel rotation as an opt-in; HDR over DSC announced at 10 bits; the mode set before a power loss
+  comes back after a cold start or system sleep with a DSC boot display.
+- **Fewer stalls**: cursor images already loaded are not loaded again, sensor reads no longer wait 2 s for a busy SMU, video no
+  longer waits 2.7 s on each memory clock change.
+- **Metal fixes**: Safari's black and stale tiles, WindowServer running out of GPU address space with many tabs or video players,
+  window flicker in Chromium apps, blits of slices and levels, mask-only fragment shaders, Preview's Core Image crash, and screenshots
+  missing their top rows in third-party capture tools.
+
+- **Metal** writes back IOSurfaces modified through fragment texture arguments. On an RX 9070 XT running Tahoe 26.7.3,
+  Finder’s Clear Dark icon regained its right-hand face fill in the Dock after switching the icon style to Solid and back.
+- **180-degree panel rotation (`rdna4-rot180=1`, `sysctl debug.rdna4_rot180=0/1`)**: off by default; for a panel mounted inverted,
+  each flip keeps `DCSURF_SURFACE_CONFIG.ROTATION_ANGLE` at 180 degrees on the boot display's HUBP and the hardware cursor's image
+  and position are mirrored with it. Tested on an RX 9070 XT under macOS Tahoe 26.6.2 (4K DisplayPort).
+- **High-refresh DisplayPort DSC (up to 4K@240 Hz with ODM 2:1 + dual DSC and 1080p@480 Hz, plus VRR)**: generalizes boot-display
+  DSC mode switching to compute OTG, DTO, DLG, `VTG0_CONTROL.FP2`, DSC engine, and PPS registers dynamically from any sink's
+  EDID and DPCD 0x060–0x06F capabilities, and adds ODM 2:1 combine (`HUBP0+HUBP1`, `DSC0+DSC1`, 1000 MHz `DCFCLK`, dual-HUBP
+  flip and hardware cursor, 1 ms VBL wrap floor) for modes exceeding the single-pipe `DISPCLK` ceiling. Verified on an RX 9070 XT
+  under macOS Tahoe 26.6.2 (TCL 32X3B 4K@120/144/240 Hz and 1080p@480 Hz HDR10 + variable refresh).
+- Metal now supplies the compiler used to retrieve stitchable functions’ return types and arguments.
+  On an RX 9070 XT running Tahoe 26.7.3, Preview could open, zoom and reopen a PNG that previously crashed
+  in Core Image’s `clamp_alpha` filter. A PNG with transparency also opened and zoomed successfully.
+- **Texture-to-texture blits copy everything asked for.** The slice-and-level range form
+  (`copyFromTexture:sourceSlice:sourceLevel:toTexture:destinationSlice:destinationLevel:sliceCount:levelCount:`) was answered by the
+  catch-all and copied nothing; `copyFromTexture:toTexture:` copied level 0 of slice 0 only. Whole rows that are not a multiple of
+  4 bytes (R8, RG8, small mip levels) now copy into textures only the card reaches. Depth, multisampled, 3D and block-compressed
+  textures are as before, and the range form leaves out what it cannot copy instead of failing the command buffer.
+- **Texture views** answer `parentRelativeLevel` and `parentRelativeSlice` (every view claimed level 0 of slice 0).
+- Run on the card (RX 9070 XT, macOS Tahoe 26.6): `test/blit-view-probe.mm`, with the driver executable loaded by path, passes all 203
+  cases (139 fail without the change). Installed on Tahoe 26.6.2, Safari, vkQuake and Sublime Text draw as before.
+- **Safari's black, stale or misplaced tiles** (GitHub's dashboard): in an app, textures that only read an IOSurface read its memory,
+  not the app's VRAM copy, which reaches that memory about once a second. They read the VRAM copy now. Six fresh loads: 4 of 6
+  broken before, 0 of 6 after.
+- **Page tables cover a client's whole sparse address space** (16 GiB, was 4 GiB): WindowServer ran out with about 30 Safari tabs
+  (hundreds of `can't allocate memory` imports a minute) and with three 4K video players (it aborted). From #61 (jclsn); 12 loads
+  with 30 tabs, no failures.
+- **Video engine no longer waits 2.7 s on each memory clock change**: the change is allowed while every lit mode's vertical blank
+  is at least 450 us long, else left as the firmware set it. **Scratch ring for draws** whose shaders spill (WindowServer's video
+  wallpaper), refused for shaders needing more than it holds. **Out of memory**: kept imports and pooled buffers are dropped and the
+  allocation tried once more. #61 (jclsn); two displays under load for two minutes with no display underflow.
+- **Sensor reads give up on a busy SMU** after 5/50 ms instead of holding the driver's lock for 2 s each (whole-desktop freezes seen
+  on an R9700). #48 (b4rightnow).
+- **Cursor images already in the sprite are not loaded again**, and a new one clears only what the old one covered: games that set
+  their cursor several times a frame made WindowServer skip frames for 40-110 ms. #55 (b4rightnow, R9700).
+- **Window flicker in Chromium apps**: an app's held surface that WindowServer cannot read in VRAM is written back at the end of the
+  command buffer that drew it (#49), and the table of surfaces shared in VRAM holds 2048, not 256 (#56). b4rightnow, R9700.
+- **HDR over DSC** announces 10 bits a component in the VSC SDP (it said 8). #60 (AizawaHikaru233).
+- **Fragment shaders that output only a sample mask or depth** (a stencil pass) are translated, with no colour export (they were
+  refused). **Textures over one shadowed IOSurface** share one copy, so they no longer disagree. **Self-reading draws** copy all
+  written rows outside WindowServer (the 16-row margin stays in WindowServer, where it was measured). **CPU reads of a held surface
+  texture** (`getBytes`) see what the card drew. Issue #51 (rndllb's tests pass).
+- **Screenshots in third-party capture tools** no longer miss a band at the top: a command buffer that drew into a held surface is
+  scheduled only once that surface is written back. #64 (AizawaHikaru233); window drags measured unchanged (60 moves/s).
+- **180-degree rotation with ODM 2:1**: the peer pipe is rotated too and the two halves swap. #62 (AizawaHikaru233); ODM 2:1 not run
+  here (the Samsung tops out at 144 Hz).
+- **DisplayPort 2.1 (128b/132b, UHBR10/13.5/20) over the HPO encoder**, opt-in with `rdna4-uhbr=1`; the default 8b/10b path is
+  unchanged. #63 (AizawaHikaru233), verified by its author at 4K 240 Hz UHBR13.5; not run here (no DP 2.1 sink). With it, a cold
+  start clears the DSC state it found, so the mode from before a system sleep is set again (4K144 over DSC came back on the 4K60 table
+  before).
+
 ## 0.5.0 (2026-12-03)
 
 **In short** (all on the RX 9070 XT, macOS Tahoe 26.6.2; the sections below and the commits have the details)

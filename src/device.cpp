@@ -10,6 +10,7 @@
 #include "device.hpp"
 #include "klog.hpp"
 #include "dpphy.hpp"
+#include "hpo.hpp"
 #include "drr.hpp"
 #include "edid.hpp"
 #include "dmub.hpp"
@@ -18,6 +19,8 @@
 #include "dpdual.hpp"
 #include "dcninit.hpp"
 #include "compute.hpp"
+// debug.rdna4_rot180's oid (its SYSCTL_PROC is at applyPanelRotation's; init registers it here, earlier in the file)
+extern struct sysctl_oid sysctl__debug_rdna4_rot180;
 #include "hdr.hpp"
 #include "audio.hpp"
 #include "mmio_guard.hpp"
@@ -186,8 +189,8 @@ void RDNA4Device::publishVBIOSInfo() {
 		// e.g. "DisplayPort/ddc0/hpd1,DisplayPort/ddc1/hpd2,..."
 		char list[192] {};
 		for (size_t i = 0; i < n; i++) {
-			const char *conn =
-			    AtomBios::connectorName(AtomBios::connectorType(paths[i].connectorObjId));
+			const AtomBios::ConnectorType type = AtomBios::connectorType(paths[i].connectorObjId);
+			const char *conn = AtomBios::connectorName(type);
 
 			AtomBios::PathRecords rec {};
 			atomBios.getPathRecords(paths[i], rec);
@@ -197,8 +200,23 @@ void RDNA4Device::publishVBIOSInfo() {
 			         i ? "," : "", conn, rec.ddcLine, rec.hpdPin);
 			strlcat(list, entry, sizeof(list));
 
-			FBLOG("connector %zu: %s objid=0x%04x encoder=0x%04x ddc-line=%u hpd-pin=%u", i,
-			      conn, paths[i].connectorObjId, paths[i].encoderObjId, rec.ddcLine, rec.hpdPin);
+			char cap[96] {};
+			size_t clen = 0;
+			if (rec.hasMaxSpeed)
+				clen += static_cast<size_t>(snprintf(cap + clen, sizeof(cap) - clen,
+				                                     " max-speed=%uMbps", rec.maxSpeedMbps));
+			if (rec.hasEncoderCaps && clen < sizeof(cap))
+				clen += static_cast<size_t>(snprintf(cap + clen, sizeof(cap) - clen,
+				                                     " enc-caps=0x%x", rec.encoderCaps));
+			if ((type == AtomBios::ConnectorDP || type == AtomBios::ConnectorUSBC) &&
+			    (rec.uhbr10() || rec.uhbr13_5() || rec.uhbr20()) && clen < sizeof(cap))
+				snprintf(cap + clen, sizeof(cap) - clen, " uhbr=[%s%s%s]",
+				         rec.uhbr10() ? "10" : "",
+				         rec.uhbr13_5() ? (rec.uhbr10() ? ",13.5" : "13.5") : "",
+				         rec.uhbr20() ? ((rec.uhbr10() || rec.uhbr13_5()) ? ",20" : "20") : "");
+
+			FBLOG("connector %zu: %s objid=0x%04x encoder=0x%04x ddc-line=%u hpd-pin=%u%s", i,
+			      conn, paths[i].connectorObjId, paths[i].encoderObjId, rec.ddcLine, rec.hpdPin, cap);
 		}
 		owner->setProperty("AtomBIOS,Connectors", list);
 		owner->setProperty("AtomBIOS,ConnectorCount", static_cast<uint64_t>(n), 32);
@@ -2092,9 +2110,9 @@ void RDNA4Device::setDisplayPower(bool on) {
 		return;
 	}
 
-	// DP stream encoder of the boot pipe (DP0 unless discovery found
-	// another DIG; dcn_4_1_0_offset.h, base_idx 2, DIG stride).
-	const uint32_t kDpVidStreamCntl = 0x2122 + digOff();
+	// DP stream encoder of the boot pipe: HPO DP_SYM32_ENC0 (0x3685) when running DP 2.1 UHBR,
+	// otherwise DIO DP0_DP_VID_STREAM_CNTL (0x2122 + digOff()).
+	const uint32_t kDpVidStreamCntl = uhbrLit ? 0x3685u : (0x2122u + digOff());
 	constexpr uint32_t kVidStreamEnable = 1u << 0;
 	// DPCD SET_POWER (native AUX address 0x600): D0 = 1, D3/sleep = 2.
 	constexpr uint32_t kDpcdSetPower = 0x600;
@@ -2126,6 +2144,13 @@ void RDNA4Device::setDisplayPower(bool on) {
 		// Wake the sink first so it sees video the moment the stream returns.
 		bool acked = sinkPower(0x1);
 		regWriteDmu(2, kDpVidStreamCntl, v | kVidStreamEnable);
+		if (uhbrLit && sinkAuxValid) {
+			uint8_t st[3] {};
+			if (!dpcdRead(sinkAuxInst, 0x202, st, sizeof(st)) || !DpTrain::linkUp(st, 4)) {
+				FBLOG("power: DP 2.1 UHBR link dropped in D3 (%02x %02x %02x): relighting", st[0], st[1], st[2]);
+				(void)relightBootPipe(true, &liveTiming);
+			}
+		}
 		FBLOG("power: display on (sink D0 %s, stream 0x%08x -> 0x%08x)",
 		      acked ? "acked" : "no ack", v, regReadDmu(2, kDpVidStreamCntl));
 		{
@@ -2702,6 +2727,8 @@ bool RDNA4Device::init(IOPCIDevice *pci, IOService *ownerService) {
 		return false;
 	if (!extraLock)
 		extraLock = IORecursiveLockAlloc();
+	if (!memoryLock)
+		memoryLock = IOLockAlloc();
 
 	uint32_t nosleep = 0;
 	if (PE_parse_boot_argn("rdna4-nosleep", &nosleep, sizeof(nosleep)) && nosleep != 0) {
@@ -2719,6 +2746,11 @@ bool RDNA4Device::init(IOPCIDevice *pci, IOService *ownerService) {
 	isAmd = (vd & 0xffff) == 0x1002;
 	uint32_t cursor = 0;
 	ndrvCursorRequested = PE_parse_boot_argn("rdna4-cursor", &cursor, sizeof(cursor)) && cursor != 0;
+	// rdna4-rot180=1: the panel is mounted inverted; the pipe reads its scanout turned 180 degrees.
+	uint32_t rot180 = 0;
+	panelRot180 = PE_parse_boot_argn("rdna4-rot180", &rot180, sizeof(rot180)) && rot180 != 0;
+	if (panelRot180)
+		FBLOG("rot180: panel mounted inverted: the scanout is read turned 180 degrees, the cursor with it (rdna4-rot180=1)");
 	// The plane for the paravirtual displays' cursor (PvScanout::cursorReady), without rdna4-cursor's NDRV routes: on where the paravirtual
 	// GPU is built in (card-verified 2026-11-19: one arrow per display, Safari's box around the pointer gone), rdna4-pvcursor=0 turns it off.
 #ifdef AMDRadeonRDNA4_PVGPU
@@ -2832,6 +2864,7 @@ bool RDNA4Device::init(IOPCIDevice *pci, IOService *ownerService) {
 		sysctl_register_oid(&sysctl__debug_rdna4_head2sleep);
 		sysctl_register_oid(&sysctl__debug_rdna4_otghz);
 		sysctl_register_oid(&sysctl__debug_rdna4_hpdmask);
+		sysctl_register_oid(&sysctl__debug_rdna4_rot180);
 	}
 	if (systemSleepWanted() && !sleepWakeNotifier) {
 		if (rmmio && pipe.valid() && !coldBoot)   // what a cold start after the wake compares against
@@ -2844,6 +2877,9 @@ bool RDNA4Device::init(IOPCIDevice *pci, IOService *ownerService) {
 		      sleepWakeNotifier ? "registered" : "NOT registered", pciPowerNotifier ? "watched" : "NOT watched");
 		logPciState("boot");
 	}
+	applyPanelRotation();   // rdna4-rot180: the scanout of the pipe the firmware lit is read turned
+	if (rmmio && !coldBoot)
+		memoryClockFollowDisplays();
 	FBLOG("init: device ready (%ux%u console, %lu mode(s))", fbWidth, fbHeight,
 	      static_cast<unsigned long>(modeCount));
 	return true;
@@ -2862,6 +2898,10 @@ RDNA4Device::~RDNA4Device() {
 	if (extraLock) {
 		IORecursiveLockFree(extraLock);
 		extraLock = nullptr;
+	}
+	if (memoryLock) {
+		IOLockFree(memoryLock);
+		memoryLock = nullptr;
 	}
 	if (onDieDisc) {
 		IOFree(onDieDisc, 10 << 10);
@@ -3018,15 +3058,38 @@ void RDNA4Device::buildModeTable() {
 	currentModeId = defaultModeId = modeTable[bootIdx].id;
 	liveTiming = stretched ? bootTiming : modeTable[bootIdx].t;
 	liveTimingValid = bootTimingValid;
-	// 3840x2160@144 over DSC, past what the link carries uncompressed: offered when the sink lists it and the boot
-	// display can run it (dscModeFits); switched to by lighting pipe 0 again from Linux's table (applyMode).
-	if (modesetRequested && dscModeFits(Pipe2::dscTiming())) {
+	// High-refresh modes over DSC, past what the link carries uncompressed: offered for every EDID timing the sink's
+	// DSC decoder and DISPCLK ceiling support (dscConfigFor), and switched to by lighting pipe 0 with computed DSC and
+	// timing registers (relightBootPipe).
+	const uint8_t uhbrRate = bootUhbrRate();
+	if (modesetRequested && pipe.valid() && pipe.signal == Pipe::Signal::DpSst && bootDpLinkKnown &&
+	    (bootDpSink.hasDsc || uhbrRate != 0)) {
 		Modes::Mode listed[Modes::MaxModes];
-		const Edid::DetailedTiming &dsc = Pipe2::dscTiming();
-		const size_t n = Modes::build(edidAll, edidAllLen, Modes::Limits { 0, 0, dsc.pixelClockKHz }, listed, Modes::MaxModes);
-		if (Modes::match(listed, n, dsc) >= 0) {
-			Modes::ensure(modeTable, modeCount, Modes::MaxModes, dsc, Modes::SourceBoot);
-			FBLOG("modes: 3840x2160@144 offered over DSC (DISPCLK raised to %u kHz for it)", dispclkForKHz(dsc.pixelClockKHz));
+		const size_t n = Modes::build(edidAll, edidAllLen, Modes::Limits { 0, 0, kDispclkCeilingKHz * 2 }, listed, Modes::MaxModes);
+		for (size_t i = 0; i < n; i++) {
+			const Modes::Mode &m = listed[i];
+			if (m.t.pixelClockKHz <= lim.maxPixelClockKHz)
+				continue;
+			if (uhbrRate && uhbrUncompressedFits(m.t)) {
+				Hpo::Payload pay {};
+				if (Hpo::computePayload(m.t, 30 * 16, DpTrain::Link { 4, uhbrRate, false }, pay)) {
+					Modes::ensure(modeTable, modeCount, Modes::MaxModes, m.t, Modes::SourceBoot);
+					FBLOG("modes: %ux%u@%u.%03u (%u kHz) offered over DP 2.1 UHBR uncompressed 10 bpc (%u slots, DISPCLK %u kHz)",
+					      m.t.hActive, m.t.vActive, m.refreshMilliHz / 1000, m.refreshMilliHz % 1000, m.t.pixelClockKHz,
+					      pay.slots, dispclkForKHz(m.t.pixelClockKHz));
+					continue;
+				}
+			}
+			Dsc::Config cfg {};
+			Dsc::Pps pps {};
+			bool odm2 = false;
+			if (!bootDpSink.hasDsc || !dscConfigFor(m.t, cfg, pps, &odm2, uhbrRate != 0))
+				continue;
+			Modes::ensure(modeTable, modeCount, Modes::MaxModes, m.t, Modes::SourceBoot);
+			const uint32_t perPipeKHz = odm2 ? (m.t.pixelClockKHz + 1) / 2 : m.t.pixelClockKHz;
+			FBLOG("modes: %ux%u@%u.%03u (%u kHz) offered over DSC%s (%u slices, %u.%04u bpp, DISPCLK %u kHz)",
+			      m.t.hActive, m.t.vActive, m.refreshMilliHz / 1000, m.refreshMilliHz % 1000, m.t.pixelClockKHz,
+			      odm2 ? " ODM 2:1" : "", cfg.slicesH, cfg.bpp16 / 16, (cfg.bpp16 % 16) * 625, dispclkForKHz(perPipeKHz));
 		}
 	}
 	for (size_t i = 0; i < modeCount; i++) {
@@ -3147,6 +3210,20 @@ bool RDNA4Device::runSteps(const ModeSet::Step *steps, size_t count, const Dmub:
 				if (!s.optional)
 					return false;
 			}
+			// DP 2.1 HPO SAT update done (DP_DPHY_SYM32_STATUS SAT_UPDATE_PENDING): wait for sink ACT_HANDLED.
+			if (ok && s.seg == 2 && s.dword == 0x36b5 && s.mask == 0x00030000u) {
+				uint8_t st = 0;
+				bool actOk = false;
+				for (uint32_t t = 0; t < 30; t++) {
+					if (dpcdRead(xp().aux, 0x2c0, &st, 1) && (st & 0x02)) {
+						actOk = true;
+						break;
+					}
+					IOSleep(5);
+				}
+				if (!actOk)
+					FBLOG("%s: dp21: ACT_HANDLED not set in DPCD 0x2c0 (0x%02x)", tag, st);
+			}
 			break;
 		}
 		case ModeSet::Op::Dmub:
@@ -3164,6 +3241,21 @@ bool RDNA4Device::runSteps(const ModeSet::Step *steps, size_t count, const Dmub:
 			if (!aux || !dpcdWrite(xp().aux, aux[s.arg].address, aux[s.arg].data, aux[s.arg].len))
 				FBLOG("%s: step %lu (%s): the sink did not take the AUX write, continuing", tag,
 				      static_cast<unsigned long>(i), s.what);
+			else if (aux[s.arg].address == 0x1c2) {
+				// DP 2.1 SST payload allocation: wait for sink VC_PAYLOAD_TABLE_UPDATED before SAT/ACT.
+				uint8_t st = 0;
+				bool tblOk = false;
+				for (uint32_t t = 0; t < 30; t++) {
+					if (dpcdRead(xp().aux, 0x2c0, &st, 1) && (st & 0x01)) {
+						tblOk = true;
+						break;
+					}
+					IOSleep(5);
+				}
+				if (!tblOk)
+					FBLOG("%s: dp21: VC_PAYLOAD_TABLE_UPDATED not set in DPCD 0x2c0 (0x%02x, slots=%u)", tag, st,
+					      aux[s.arg].data[0]);
+			}
 			break;
 		case ModeSet::Op::Train:
 			if (!trainSecondLink()) {
@@ -3227,25 +3319,30 @@ bool RDNA4Device::readBootDpLink(DpTrain::Sink &sink, DpTrain::Link &link, bool 
 		return false;
 	}
 	// Receiver capability, then what the firmware told the sink: LINK_BW_SET,
-	// LANE_COUNT_SET, and from 0x202 on how the lanes are doing.
-	uint8_t caps[16] {}, set[2] {}, status[6] {};
+	// LANE_COUNT_SET, MAIN_LINK_CHANNEL_CODING_SET, and from 0x202 on how the lanes are doing.
+	uint8_t caps[16] {}, set[2] {}, codingSet = 0, status[6] {};
 	if (!readReceiverCaps(sinkAuxInst, caps) || !dpcdRead(sinkAuxInst, 0x100, set, sizeof(set)) ||
 	    !dpcdRead(sinkAuxInst, 0x202, status, sizeof(status))) {
 		FBLOG("dptrain: the sink's DPCD did not answer on AUX%u", sinkAuxInst);
 		return false;
 	}
+	(void)dpcdRead(sinkAuxInst, 0x108, &codingSet, 1);
 	const bool parsed = DpTrain::parseCaps(caps, sizeof(caps), sink);
-	if (parsed)
+	if (parsed) {
 		readDscCaps(sinkAuxInst, sink, "dptrain");
+		readUhbrCaps(sinkAuxInst, caps, sink, "dptrain");
+	}
 	link = DpTrain::Link { static_cast<uint8_t>(set[1] & 0x1f), set[0] };
+	const bool uhbrBoot = DpTrain::isUhbr(link.rate) && (codingSet & 0x02) != 0;
 	FBLOG("dptrain: sink DPCD %u.%u, up to %u lane(s) at rate 0x%02x%s%s, reading interval 0x%02x; the firmware's "
-	      "link: %u lane(s) at rate 0x%02x (LANE_COUNT_SET 0x%02x); lanes %02x %02x, aligned %u", caps[0] >> 4,
-	      caps[0] & 0xf, sink.maxLanes, sink.maxRate, sink.tps3 ? ", TPS3" : "",
-	      sink.tps4 ? ", TPS4" : "", caps[0x0e], link.lanes, link.rate, set[1], status[0],
+	      "link: %u lane(s) at rate 0x%02x (LANE_COUNT_SET 0x%02x, coding 0x%02x); lanes %02x %02x, aligned %u",
+	      caps[0] >> 4, caps[0] & 0xf, sink.maxLanes, sink.maxRate, sink.tps3 ? ", TPS3" : "",
+	      sink.tps4 ? ", TPS4" : "", caps[0x0e], link.lanes, link.rate, set[1], codingSet, status[0],
 	      status[1], status[2] & 1);
 	const bool lanes = link.lanes == 1 || link.lanes == 2 || link.lanes == 4;
-	const bool known = parsed && lanes && link.lanes <= sink.maxLanes && link.rate >= DpTrain::kRbr &&
-	                   link.rate <= sink.maxRate;
+	const bool rateOk = uhbrBoot ? (sink.coding128b132b && (sink.uhbrRates & link.rate) != 0)
+	                             : (link.rate >= DpTrain::kRbr && link.rate <= sink.maxRate);
+	const bool known = parsed && lanes && link.lanes <= sink.maxLanes && rateOk;
 	if (aligned)
 		*aligned = known && DpTrain::linkUp(status, link.lanes);
 	if (!known)
@@ -3269,13 +3366,15 @@ static const char *triesText(const DpTrain::Report &rep, char *out, size_t cap) 
 
 DpTrain::Result RDNA4Device::trainLink(uint8_t aux, uint8_t link, uint8_t hpd, uint8_t conn, const DpTrain::Sink &sink,
                                        const DpTrain::Link &settings, bool offFirst, DpTrain::Report &rep) {
+	const bool uhbr = DpTrain::isUhbr(settings.rate);
 	struct Ctx {
 		RDNA4Device  *dev;
-		uint8_t       aux, link, hpd, conn;
+		uint8_t       aux, link, hpd, conn, hpoInst;
+		bool          uhbr;
 		DpTrain::Link settings;
 		bool steps(const ModeSet::Step *s, size_t n) { return dev->runSteps(s, n, nullptr, 0, "dptrain", dev->otgOff()); }
 		bool dmub(const Dmub::Cmd &cmd) { return dev->dmubSubmit(&cmd, 1, "dptrain"); }
-	} ctx { this, aux, link, hpd, conn, settings };
+	} ctx { this, aux, link, hpd, conn, static_cast<uint8_t>(link < 2 ? link : 0), uhbr, settings };
 	DpTrain::Io io {};
 	io.ctx = &ctx;
 	io.read = [](void *c, uint32_t address, uint8_t *data, size_t len) {
@@ -3290,6 +3389,10 @@ DpTrain::Result RDNA4Device::trainLink(uint8_t aux, uint8_t link, uint8_t hpd, u
 		auto *x = static_cast<Ctx *>(c);
 		ModeSet::Step s[DpPhy::kMaxSteps];
 		Dmub::Cmd cmd;
+		if (x->uhbr) {
+			DpPhy::buildHpoEnable(cmd, x->link, x->hpd, x->hpoInst, l);
+			return x->steps(s, Hpo::ioEnableSteps(s)) && x->dmub(cmd);
+		}
 		DpPhy::buildEnable(cmd, x->link, x->hpd, l);
 		return x->steps(s, DpPhy::configureSteps(x->link, l.lanes, s)) && x->dmub(cmd);
 	};
@@ -3297,18 +3400,30 @@ DpTrain::Result RDNA4Device::trainLink(uint8_t aux, uint8_t link, uint8_t hpd, u
 		auto *x = static_cast<Ctx *>(c);
 		ModeSet::Step s[DpPhy::kMaxSteps];
 		Dmub::Cmd cmd;
+		if (x->uhbr) {
+			DpPhy::buildHpoDisable(cmd, x->link, x->hpd);
+			return x->dmub(cmd) && x->steps(s, DpPhy::hpoOffSteps(x->hpoInst, s));
+		}
 		DpPhy::buildDisable(cmd, x->link, x->hpd, x->conn);
 		return x->dmub(cmd) && x->steps(s, DpPhy::offSteps(x->link, s));
 	};
 	io.pattern = [](void *c, DpTrain::Pattern p) {
 		auto *x = static_cast<Ctx *>(c);
 		ModeSet::Step s[DpPhy::kMaxSteps];
+		if (x->uhbr)
+			return x->steps(s, DpPhy::hpoPatternSteps(x->hpoInst, p, s));
 		return x->steps(s, DpPhy::patternSteps(x->link, p, s));
 	};
 	io.drive = [](void *c, uint8_t, uint8_t swing, uint8_t preEmphasis) {
 		auto *x = static_cast<Ctx *>(c);
 		Dmub::Cmd cmd;
 		DpPhy::buildDrive(cmd, x->link, x->hpd, x->conn, x->settings, swing, preEmphasis);
+		return x->dmub(cmd);
+	};
+	io.ffe = [](void *c, uint8_t preset) {
+		auto *x = static_cast<Ctx *>(c);
+		Dmub::Cmd cmd;
+		DpPhy::buildHpoFfe(cmd, x->link, x->hpd, x->settings, preset);
 		return x->dmub(cmd);
 	};
 	io.fecReady = [](void *c, bool ready) {
@@ -3724,6 +3839,16 @@ bool RDNA4Device::coldStart(uint32_t &relight) {
 		dscVariant = static_cast<uint8_t>(dscBoot);
 		liveTiming = reqTiming = Pipe2::config().timing;
 		liveTimingValid = reqTimingValid = true;
+	} else {
+		// Cold start always re-lights pipe 0 on the 8b/10b 4K60 table; clear any pre-sleep DSC/ODM2/UHBR state
+		// so the mode restore below cleanly re-enters high-refresh / UHBR / ODM 2:1 if active before sleep.
+		dscLit = false;
+		odm2Lit = false;
+		uhbrLit = false;
+		uhbrLinkRate = 0;
+		dscVariant = 0;
+		if (compute)
+			compute->rtScanoutSetOdmPeer(0, -1);
 	}
 	xpOverride = nullptr;
 	if (plan)
@@ -3746,8 +3871,10 @@ bool RDNA4Device::coldStart(uint32_t &relight) {
 		FBLOG("dcninit: the mode before the power loss (%ux%u at %u kHz) set again: %s (0x%x)", wanted.hActive, wanted.vActive,
 		      wanted.pixelClockKHz, back == kIOReturnSuccess ? "done" : "FAILED, the table's timing kept", back);
 	}
-	if (ok)
+	if (ok) {
 		keepArbiter();
+		applyPanelRotation();
+	}
 	return ok;
 }
 
@@ -3778,26 +3905,115 @@ void RDNA4Device::keepArbiter() {
 		regWriteDmu(2, kGopArbFirst + kChangeCntl, coldGopArb[kChangeCntl]);
 	FBLOG("dcninit: DCHUBBUB arbiter: %u of %u registers differed from the boot's, set again (first 0x%04x: 0x%08x, the boot's 0x%08x)",
 	      differ, kGopArbCount, kGopArbFirst + first, was, coldGopArb[first]);
+	pstateKnown = false;   // (the boot's arbiter again)
+	memoryClockFollowDisplays();
+}
+
+// Whether the memory and fabric clocks may change at any time (DCHUBBUB_ARB_DRAM_STATE_CNTL ALLOW_PSTATE_CHANGE_FORCE_VALUE and
+// _ENABLE), as memoryPstateFollowDisplays decides it. The GOP's arbiter never allows it and the kext does not schedule the changes
+// as amdgpu's DC does (FAMS2 through the DMCUB), so every UCLK or FCLK switch the SMU began waited out its 2.7 s timeout: the SMU's
+// answers took seconds, and the video engine, whose work starts with such a switch, ran one job in about 50 ms out of every 2.7 s
+// (card, 2026-12-02: HEVC decode 6 to 315 frames/s; no flicker seen at 2560x1440 and 4K60). Holding UCLK and FCLK at their top
+// levels instead does not stop them (2026-12-06: decode at 3 frames/s). rdna4-pstateallow=0 keeps the GOP's setting.
+void RDNA4Device::allowMemoryPstate(bool allow, const char *why) {
+	constexpr uint32_t kDramStateCntl = 0x04fc, kPstateForce = 0x30;   // segment 2; FORCE_VALUE [4], FORCE_ENABLE [5]
+	uint32_t on = 1;
+
+	if (!rmmio || (PE_parse_boot_argn("rdna4-pstateallow", &on, sizeof(on)) && !on))
+		return;
+
+	const uint32_t was = regReadDmu(2, kDramStateCntl);
+
+	if (was == 0xffffffff)
+		return;
+
+	regWriteDmu(2, kDramStateCntl, allow ? was | kPstateForce : was & ~kPstateForce);
+	FBLOG("dcninit: memory clock changes %s (%s): DCHUBBUB_ARB_DRAM_STATE_CNTL 0x%08x -> 0x%08x", allow ? "allowed" : "the GOP's",
+	      why, was, regReadDmu(2, kDramStateCntl));
 }
 
 // 3840x2160@144 needs DSC on four HBR3 lanes, a decoder that takes the table's 10 bpc RGB stream (relightBootPipe),
 // DISPCLK raised to DML's 1384.6 MHz (raiseDispclkFor, when switched to) and a console of that size for the plane
 // Linux's table shows, on the boot pipe the table is for (docs/dsc-plan.md).
+bool RDNA4Device::dscNeedsOdm2(const Edid::DetailedTiming &t) const {
+	return dispclkForKHz(t.pixelClockKHz) > kDispclkCeilingKHz;
+}
+
 bool RDNA4Device::dscModeFits(const Edid::DetailedTiming &t) {
-	return pipe.valid() && pipe.signal == Pipe::Signal::DpSst && !pipe.otg && !pipe.hubp && !pipe.dig && !pipe.link &&
-	       pipe.hpd == 1 && bootDpLinkKnown && bootDpSink.hasDsc && DpTrain::dscDecodesRgb(bootDpSink.dsc, 10) &&
-	       bootDpSink.maxRate >= DpTrain::kHbr3 && bootDpSink.maxLanes >= 4 && dispclkTargetKHz() &&
-	       dispclkForKHz(t.pixelClockKHz) <= kDispclkCeilingKHz && fbDepth == 32 &&
-	       fbWidth == t.hActive && fbHeight == t.vActive && fbRowBytes == t.hActive * 4u;
+	if (!pipe.valid() || pipe.signal != Pipe::Signal::DpSst || pipe.otg || pipe.hubp || pipe.dig || pipe.link ||
+	    pipe.hpd != 1 || !bootDpLinkKnown || !bootDpSink.hasDsc || !DpTrain::dscDecodesRgb(bootDpSink.dsc, 10) ||
+	    bootDpSink.maxRate < DpTrain::kHbr3 || bootDpSink.maxLanes < 4 || !dispclkTargetKHz() || fbDepth != 32 ||
+	    fbWidth != t.hActive || fbHeight != t.vActive || fbRowBytes != t.hActive * 4u)
+		return false;
+	if (!dscNeedsOdm2(t))
+		return true;
+	// ODM 2:1 combines pipe 0 + pipe 1 (dual HUBP/DPP/MPCC/OPP/DSC): requires even width, per-pipe DISPCLK within
+	// ceiling, and pipe 1 not lit by an extra display.
+	if ((t.hActive & 1u) || dispclkForKHz((t.pixelClockKHz + 1) / 2) > kDispclkCeilingKHz)
+		return false;
+	for (const ExtraPipe &x : extra)
+		if (x.pipe == 1 && x.lit)
+			return false;
+	return true;
+}
+
+bool RDNA4Device::uhbrUncompressedFits(const Edid::DetailedTiming &t) {
+	const uint8_t uhbrRate = bootUhbrRate();
+	if (!uhbrRate || !dispclkTargetKHz() || fbDepth != 32 || fbWidth != t.hActive || fbHeight != t.vActive ||
+	    fbRowBytes != t.hActive * 4u || dscNeedsOdm2(t))
+		return false;
+	Hpo::Payload pay {};
+	return Hpo::computePayload(t, 30 * 16, DpTrain::Link { 4, uhbrRate, false }, pay);
+}
+
+uint8_t RDNA4Device::bootUhbrRate() {
+	uint32_t on = 0;
+	if (!Trial::option("rdna4-uhbr", on) || !on)
+		return 0;
+	if (!pipe.valid() || pipe.signal != Pipe::Signal::DpSst || pipe.otg || pipe.hubp || pipe.dig || pipe.link ||
+	    pipe.hpd != 1 || !bootDpLinkKnown || !bootDpSink.coding128b132b || bootDpSink.maxLanes < 4 ||
+	    bootDpSink.lttprCount > 0)
+		return 0;
+	AtomBios::DisplayPath path {};
+	AtomBios::PathRecords rec {};
+	if (!pathForHpd(pipe.hpd, path) || !atomBios.getPathRecords(path, rec))
+		return 0;
+	if (rec.uhbr13_5() && (bootDpSink.uhbrRates & DpTrain::kUhbr13_5))
+		return DpTrain::kUhbr13_5;
+	if (rec.uhbr10() && (bootDpSink.uhbrRates & DpTrain::kUhbr10))
+		return DpTrain::kUhbr10;
+	return 0;
+}
+
+bool RDNA4Device::dscConfigFor(const Edid::DetailedTiming &t, Dsc::Config &cfg, Dsc::Pps &pps, bool *odm2,
+                               bool useUhbr) {
+	if (!dscModeFits(t))
+		return false;
+	const bool useOdm2 = dscNeedsOdm2(t);
+	if (odm2)
+		*odm2 = useOdm2;
+	const uint32_t perPipeKHz = useOdm2 ? (t.pixelClockKHz + 1) / 2 : t.pixelClockKHz;
+	const uint32_t dispclk = dispclkForKHz(perPipeKHz);
+	const Dsc::Timing dt { t.hActive, t.vActive, t.hTotal(), t.vTotal(), t.pixelClockKHz, 10 };
+	const uint8_t uhbrRate = useUhbr ? bootUhbrRate() : 0;
+	const uint32_t linkKbps = uhbrRate ? DpTrain::bandwidthKbps(DpTrain::Link { 4, uhbrRate, false })
+	                                   : Dsc::linkKbps(4, DpTrain::kHbr3, true);
+	if (!Dsc::choose(bootDpSink.dsc, dt, linkKbps, Dsc::Source { dispclk / 3, dispclk }, cfg))
+		return false;
+	if (useOdm2 && (cfg.slicesH < 2 || (cfg.slicesH & 1u) || cfg.slicesH > 8))
+		return false;
+	return Dsc::pps(cfg, dt, pps);
 }
 
 // Pipe 0 taken down from the table it runs (the DSC one, or the 3840x2160 one at the mode it was switched to) and lit
-// again from the other, its link trained for it: the switch into and out of 3840x2160@144 over DSC. Each is Linux's
-// own sequence (tools/gen/pipegen). The memory clock is held before the DSC stream starts (memoryClockFollowDisplays).
-// False if a part was not built or did not run; the pipe may be dark then.
+// again from the other, its link trained for it: the switch into, between, and out of high-refresh DSC modes. Each is
+// Linux's own sequence (tools/gen/pipegen) with timing, DSC engine and PPS registers computed for `targetTiming`. The
+// memory clock is held before the DSC stream starts (memoryClockFollowDisplays). False if a part was not built or did
+// not run; the pipe may be dark then.
 // ponytail: not across a hot-plug of the boot display (its link comes back trained for the GOP's stream).
-bool RDNA4Device::relightBootPipe(bool dsc) {
+bool RDNA4Device::relightBootPipe(bool dsc, const Edid::DetailedTiming *targetTiming) {
 	constexpr uint8_t kVariant = 4;   // 10 bpc, as Linux runs it
+	const Edid::DetailedTiming &wantDsc = targetTiming ? *targetTiming : Pipe2::dscTiming();
 	// The plane keeps what it shows now: the console, or the native desktop's frame it was last flipped to.
 	AtomBios::DisplayPath path {};
 	const uint64_t surface = bootScanout();
@@ -3828,75 +4044,208 @@ bool RDNA4Device::relightBootPipe(bool dsc) {
 	t.surface = surface;
 	t.depth = Pipe2::Depth::Plane;
 	const char *why = "";
-	if (dscLit)
+	if (dscLit || uhbrLit)
 		Pipe2::useDsc(dscVariant);
 	else
 		(void)Pipe2::use(1, false, 0, true);
 	t.part = Pipe2::Part::Sleep;
 	t.now = liveTiming;
-	// Blender MPCC0 out of OPP0's tree, as mpc1_remove_mpcc leaves it and the cold start's dcn401_init_hw does: the
-	// lighting requires it (and sets it up itself after).
+	if (uhbrLit) {
+		t.linkRate = uhbrLinkRate;
+		boot.link = DpTrain::Link { 4, uhbrLinkRate, false };
+	}
+	const bool wasOdm2 = odm2Lit;
+	// Blender MPCC0 (and MPCC1 + HUBP1 when tearing down ODM 2:1) out of OPP's tree, as mpc1_remove_mpcc leaves it and
+	// the cold start's dcn401_init_hw does: the lighting requires it (and sets it up itself after).
 	static constexpr ModeSet::Step kMpccOff[] = {
 		{ ModeSet::Op::Write, 3, false, 0x0000, 0, 0xf, 0, "MPCC0_MPCC_TOP_SEL: none" },
 		{ ModeSet::Op::Write, 3, false, 0x0001, 0, 0xf, 0, "MPCC0_MPCC_BOT_SEL: none" },
 		{ ModeSet::Op::Write, 3, false, 0x0002, 0, 0xf, 0, "MPCC0_MPCC_OPP_ID: none" },
 		{ ModeSet::Op::Update, 3, false, 0x02f2, 0xf, 0xf, 0, "MPC_OUT0_MUX: no blender" },
 	};
+	static constexpr ModeSet::Step kOdm2PeerOff[] = {
+		{ ModeSet::Op::Update, 2, false, 0x06d0, 0x00000001, 0x00000001, 0, "HUBP1_DCHUBP_CNTL: blank" },
+		{ ModeSet::Op::Write, 3, false, 0x0015, 0, 0xf, 0, "MPCC1_MPCC_TOP_SEL: none" },
+		{ ModeSet::Op::Write, 3, false, 0x0016, 0, 0xf, 0, "MPCC1_MPCC_BOT_SEL: none" },
+		{ ModeSet::Op::Write, 3, false, 0x0017, 0, 0xf, 0, "MPCC1_MPCC_OPP_ID: none" },
+		{ ModeSet::Op::Update, 3, false, 0x02f6, 0xf, 0xf, 0, "MPC_OUT1_MUX: no blender" },
+	};
 	// Down, then the timing generator stopped (the sleep part leaves it running; the lighting requires it stopped),
 	// as the cold start does.
 	static ModeSet::Step otgStop[16];
 	size_t notg = 0;
+	if (compute && wasOdm2)
+		compute->rtScanoutSetOdmPeer(0, -1);
 	const bool down = Pipe2::build(t, *plan, &why) &&
 	                  runSteps(plan->steps, plan->count, plan->cmds, plan->ncmds, "dsc: down", otgOff(), plan->aux) &&
 	                  DcnInit::steps(otgStop, 16, notg, DcnInit::Table::OtgOff) &&
 	                  runSteps(otgStop, notg, nullptr, 0, "dsc: otg off", otgOff()) &&
-	                  runSteps(kMpccOff, sizeof(kMpccOff) / sizeof(kMpccOff[0]), nullptr, 0, "dsc: blender off", 0);
+	                  runSteps(kMpccOff, sizeof(kMpccOff) / sizeof(kMpccOff[0]), nullptr, 0, "dsc: blender off", 0) &&
+	                  (!wasOdm2 || runSteps(kOdm2PeerOff, sizeof(kOdm2PeerOff) / sizeof(kOdm2PeerOff[0]), nullptr, 0, "dsc: odm2 peer off", 0));
 	dscLit = false;
-	auto light = [&](bool withDsc) {
-		if (withDsc)
-			Pipe2::useDsc(kVariant);
-		else
+	odm2Lit = false;
+	uhbrLit = false;
+	uhbrLinkRate = 0;
+	uint8_t litVariant = 0;
+	bool litOdm2 = false;
+	bool litUhbr = false;
+	bool litDsc = false;
+	uint8_t litUhbrRate = 0;
+	auto light = [&](bool withDsc, bool tryUhbr) {
+		t.dsc = {};
+		t.uhbr = {};
+		bool wantOdm2 = false;
+		litUhbr = false;
+		litDsc = false;
+		litUhbrRate = 0;
+		const uint8_t uhbrRate = (withDsc && tryUhbr) ? bootUhbrRate() : 0;
+		if (uhbrRate) {
+			const DpTrain::Link uhbrLink { 4, uhbrRate, false };
+			wantOdm2 = dscNeedsOdm2(wantDsc);
+			Hpo::Payload pay {};
+			if (!wantOdm2 && Hpo::computePayload(wantDsc, 30 * 16, uhbrLink, pay)) {
+				// DP 2.1 UHBR uncompressed 10 bpc (zero DSC!)
+				Pipe2::useDsc(6);
+				t.now = wantDsc;
+				t.uhbr = Pipe2::Target::UhbrStream { true, 10, pay };
+				boot.link = uhbrLink;
+				liveTiming = reqTiming = wantDsc;
+				litVariant = 6;
+				litOdm2 = false;
+				litUhbr = true;
+				litUhbrRate = uhbrRate;
+			} else if (wantOdm2) {
+				Dsc::Config cfg {};
+				Dsc::Pps pps {};
+				if (!dscConfigFor(wantDsc, cfg, pps, &wantOdm2, true) ||
+				    !Hpo::computePayload(wantDsc, cfg.bpp16, uhbrLink, pay, static_cast<uint8_t>(cfg.slicesH))) {
+					why = "no UHBR ODM 2:1 DSC configuration for timing";
+					return false;
+				}
+				Pipe2::useDsc(7);
+				t.now = wantDsc;
+				t.dsc = Pipe2::Target::DscStream { true, true, 10, cfg, pps };
+				t.uhbr = Pipe2::Target::UhbrStream { true, 10, pay };
+				boot.link = uhbrLink;
+				liveTiming = reqTiming = wantDsc;
+				litVariant = 7;
+				litOdm2 = true;
+				litDsc = true;
+				litUhbr = true;
+				litUhbrRate = uhbrRate;
+			} else {
+				why = "timing exceeds single-pipe UHBR payload";
+				return false;
+			}
+		} else if (withDsc) {
+			Dsc::Config cfg {};
+			Dsc::Pps pps {};
+			if (!dscConfigFor(wantDsc, cfg, pps, &wantOdm2, false)) {
+				why = "no DSC configuration for timing";
+				return false;
+			}
+			const uint8_t variant = wantOdm2 ? 5 : kVariant;
+			Pipe2::useDsc(variant);
+			t.now = wantDsc;
+			t.dsc = Pipe2::Target::DscStream { true, wantOdm2, 10, cfg, pps };
+			boot.link = DpTrain::Link { 4, DpTrain::kHbr3, true };
+			liveTiming = reqTiming = wantDsc;
+			litVariant = variant;
+			litOdm2 = wantOdm2;
+			litDsc = true;
+		} else {
 			(void)Pipe2::use(1, false, 0, true);
-		boot.link = withDsc ? DpTrain::Link { 4, DpTrain::kHbr3, true } : bootDpLink;
-		liveTiming = reqTiming = Pipe2::config().timing;
+			t.now = {};
+			boot.link = bootDpLink;
+			liveTiming = reqTiming = Pipe2::config().timing;
+			litVariant = 0;
+			litOdm2 = false;
+		}
 		liveTimingValid = reqTimingValid = true;
 		memoryClockFollowDisplays();
-		// The table gives pipe 0 DET segments for it alone (14 for the DSC stream): next to a lit second pipe it gets
-		// what is left, as a second pipe's lighting does (2026-11-26: both displays lost their picture without).
+		// The table gives pipe 0 DET segments for it alone (14 for single-pipe DSC, 10 each for ODM 2:1): next to a lit
+		// second pipe it gets what is left, as a second pipe's lighting does (2026-11-26: both displays lost their
+		// picture without).
 		const Pipe2::Config &c = Pipe2::config();
 		freeIdleDet(c);
 		uint32_t others = 0;
 		for (uint32_t i = 0; i < 4; i++)
-			if (i != c.pipe)
+			if (i != c.pipe && (!wantOdm2 || i != c.pipe + 1))
 				others += regReadDmu(c.detSeg, c.detCtrl[i]) & 0x1f;
-		others += shrinkCompbuf(c, others);
-		t.detSegments = static_cast<uint8_t>(detShare(c.detSegments, others));
-		FBLOG("dsc: DET segments: %u for pipe 0 (the table's %u), %u held by the others", t.detSegments, c.detSegments, others);
-		if (!t.detSegments) {
+		const uint32_t detWant = wantOdm2 ? c.detSegments * 2 : c.detSegments;
+		others += shrinkCompbuf(c, others, detWant);
+		const uint32_t share = detShare(detWant, others);
+		t.detSegments = static_cast<uint8_t>(wantOdm2 ? share / 2 : share);
+		FBLOG("dsc: DET segments: %u%s for pipe 0 (the table's %u), %u held by the others", t.detSegments,
+		      wantOdm2 ? "x2 (ODM 2:1)" : "", c.detSegments, others);
+		if (!t.detSegments || (wantOdm2 && t.detSegments < kMinDetSegments)) {
 			why = "no DET segments left for pipe 0";
 			return false;
 		}
 		t.part = Pipe2::Part::Light;
-		t.now = {};
 		t.linkRate = boot.link.rate;
 		return Pipe2::build(t, *plan, &why) &&
 		       runSteps(plan->steps, plan->count, plan->cmds, plan->ncmds, "dsc: light", otgOff(), plan->aux);
 	};
-	bool ok = down && light(dsc);
+	const bool wantUhbr = dsc && bootUhbrRate() != 0;
+	bool ok = down && light(dsc, wantUhbr);
+	if (down && !ok && wantUhbr) {
+		FBLOG("dp21: UHBR light failed (%s): tearing down HPO and falling back to 8b/10b HBR3 DSC", why);
+		ModeSet::Step hpoClean[Hpo::kMaxSteps] {};
+		(void)runSteps(hpoClean, Hpo::blankAndDisableSteps(0, hpoClean), nullptr, 0, "dp21: cleanup", 0);
+		Dmub::Cmd hpoOffCmd {};
+		DpPhy::buildHpoDisable(hpoOffCmd, pipe.link, pipe.hpd);
+		(void)dmubSubmit(&hpoOffCmd, 1, "dp21: cleanup");
+		(void)runSteps(hpoClean, DpPhy::hpoOffSteps(0, hpoClean), nullptr, 0, "dp21: cleanup", 0);
+		if (DcnInit::steps(otgStop, 16, notg, DcnInit::Table::OtgOff))
+			(void)runSteps(otgStop, notg, nullptr, 0, "dp21: otg off", otgOff());
+		(void)runSteps(kMpccOff, sizeof(kMpccOff) / sizeof(kMpccOff[0]), nullptr, 0, "dp21: blender off", 0);
+		(void)runSteps(kOdm2PeerOff, sizeof(kOdm2PeerOff) / sizeof(kOdm2PeerOff[0]), nullptr, 0, "dp21: peer off", 0);
+		ok = light(dsc, false);
+	}
 	// The DSC stream not lit: the 3840x2160 one again, so the display is not left dark.
-	const bool fellBack = down && !ok && dsc && light(false);
+	const bool fellBack = down && !ok && dsc && light(false, false);
 	if (fellBack)
 		FBLOG("dsc: the DSC stream did not light (%s): pipe 0 lit from the 3840x2160 table again", why);
-	dscLit = ok && dsc;
-	dscVariant = dscLit ? kVariant : 0;
+	dscLit = ok && litDsc;
+	uhbrLit = ok && litUhbr;
+	uhbrLinkRate = uhbrLit ? litUhbrRate : 0;
+	odm2Lit = ok && litOdm2;
+	dscVariant = (dscLit || uhbrLit) ? litVariant : 0;
+	if (wasOdm2 && !odm2Lit)
+		releaseOdm2Dcfclk();
+	if (compute)
+		compute->rtScanoutSetOdmPeer(0, odm2Lit ? 1 : -1);
+	if (ok)
+		applyPanelRotation();
+	if (ok && hwCursorReady && hwCursorSet) {
+		const uint8_t prevPipe = cursorPipe;
+		cursorPipe = 0xff;
+		cursorProgramPlane(cursorEnabledHw[0]);
+		cursorPipe = prevPipe;
+	}
 	xpOverride = nullptr;
 	IOFree(plan, sizeof(Pipe2::Plan));
 	useSlotTable();
 	const uint64_t periodNs = ok ? measureFramePeriodNs(otgOff()) : 0;
 	const uint32_t mHz = periodNs ? static_cast<uint32_t>(1000000000000ULL / periodNs) : 0;
-	FBLOG("dsc: pipe 0 %s %s%s%s; OTG0 measured %u.%03u Hz", ok ? "lit again from" : "FAILED to light from",
-	      dsc ? "the DSC table (3840x2160@144, 10 bpc, four HBR3 lanes)" : "the 3840x2160 table", *why ? ": " : "", why,
-	      mHz / 1000, mHz % 1000);
+	const char *modeDesc = uhbrLit
+	                       ? (odm2Lit ? "DP 2.1 UHBR ODM 2:1 DSC 10 bpc" : "DP 2.1 UHBR uncompressed 10 bpc")
+	                       : (odm2Lit ? "DSC 10 bpc ODM 2:1, four HBR3 lanes" : dsc ? "DSC 10 bpc, four HBR3 lanes" : "uncompressed");
+	FBLOG("dsc: pipe 0 %s %ux%u (%u kHz, %s)%s%s; OTG0 measured %u.%03u Hz",
+	      ok ? "lit again at" : "FAILED to light at", liveTiming.hActive, liveTiming.vActive, liveTiming.pixelClockKHz,
+	      modeDesc, *why ? ": " : "", why, mHz / 1000, mHz % 1000);
+	if (uhbrLit && rdna4TraceLevel > 0) {
+		uint8_t dp2c0 = 0, dp202[3] {};
+		(void)dpcdRead(sinkAuxInst, 0x2c0, &dp2c0, 1);
+		(void)dpcdRead(sinkAuxInst, 0x202, dp202, sizeof(dp202));
+		FBLOG("dp21: hpo state: slots=%u x=%u y=0x%x hblank=%u | gate5=0x%08x dpstream=0x%08x sym32se=0x%08x "
+		      "hpo_io=0x%08x linkclk=0x%08x dphy=0x%08x stat=0x%08x vid=0x%08x | dpcd 0x2c0=0x%02x 0x202=%02x%02x%02x",
+		      t.uhbr.payload.slots, t.uhbr.payload.rateX, t.uhbr.payload.rateY, t.uhbr.payload.hblankMinSymWidth,
+		      regReadDmu(1, 0x0069), regReadDmu(1, 0x004a), regReadDmu(1, 0x0065), regReadDmu(3, 0x0e44),
+		      regReadDmu(2, 0x369f), regReadDmu(2, 0x36b4), regReadDmu(2, 0x36b5), regReadDmu(2, 0x3685),
+		      dp2c0, dp202[0], dp202[1], dp202[2]);
+	}
 	return ok;
 }
 
@@ -4110,21 +4459,116 @@ bool RDNA4Device::dpPlaneReady() {
 	return !surfaceRecovery || (displayPowerOn && restoreDpPlane());
 }
 
+// Every mode set reprograms the HUBP (and clears the angle), so the turn is re-applied around it.
 IOReturn RDNA4Device::applyMode(const Modes::Mode &m) {
+	const IOReturn ret = applyModeRaw(m);
+
+	applyPanelRotation();
+	return ret;
+}
+
+// The device debug.rdna4_rot180 acts on.
+static RDNA4Device *gPanelRotDevice;
+
+// debug.rdna4_rot180: rdna4-rot180 at run time (the same one option: the screen and the cursor follow it, the next flip applies it).
+static int panelRotSysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	int value = gPanelRotDevice && gPanelRotDevice->panelRot180 ? 1 : 0;
+	int err = sysctl_handle_int(oidp, &value, 0, req);
+
+	if (err || !req->newptr)
+		return err;
+	if (value < 0 || value > 1)
+		return EINVAL;
+
+	if (gPanelRotDevice) {
+		gPanelRotDevice->panelRot180 = value != 0;
+		gPanelRotDevice->applyPanelRotation();
+	}
+	return 0;
+}
+
+SYSCTL_PROC(_debug, OID_AUTO, rdna4_rot180, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, panelRotSysctl, "I",
+            "AMDRadeonRDNA4: rdna4-rot180: a panel mounted inverted: 0 off (default), 1 the screen read turned 180 degrees and the cursor with it");
+
+// rdna4-rot180: the plane reads its scanout turned 180 degrees, and every flip keeps the angle (flip.cpp). The runtime does it
+// when it is up; without one (rdna4-compute=0: nothing flips on the card) the register alone.
+bool RDNA4Device::applyPanelRotation() {
+	gPanelRotDevice = this;
+	if (!panelRot180 && !panelRotLogged)
+		return false;
+	if (!rmmio || !ipDiscovery.isValid() || pipe.hubp >= Pipe::kMaxOtg)
+		return false;
+
+	const uint32_t degrees = panelRot180 ? 180u : 0u;
+
+	if (compute)
+		compute->rtScanoutSetRotation(pipe.hubp, degrees);
+	else {
+		// no runtime (rdna4-compute=0: nothing flips on the card then): the register alone
+		constexpr uint32_t kAngleMask = 3u << 8;
+		auto writeRot = [&](uint8_t h) {
+			const uint32_t reg = 0x05e5 + static_cast<uint32_t>(h) * Pipe::Reg::kHubpStride;
+			const uint32_t cfg = regReadDmu(2, reg);
+			if (cfg == 0xffffffffu) {
+				FBLOG("rot180: HUBP%u surface config unreadable (0x%08x)", h, cfg);
+				return false;
+			}
+			const uint32_t want = (cfg & ~kAngleMask) | (degrees == 180 ? 2u << 8 : 0u);
+			return want == cfg || regWriteDmu(2, reg, want);
+		};
+		if (!writeRot(pipe.hubp))
+			return false;
+		if (odm2Lit && pipe.hubp + 1 < Pipe::kMaxOtg)
+			(void)writeRot(static_cast<uint8_t>(pipe.hubp + 1));
+	}
+	// ODM 2:1 splits the scanout horizontally across HUBP0 (panel left) and HUBP1 (panel right).
+	// On a 180-degree inverted panel, panel left is screen right and panel right is screen left,
+	// so swap the two HUBPs' VIEWPORT_X_START (pipeW vs 0) when rotated 180 degrees.
+	if (odm2Lit && pipe.hubp + 1 < Pipe::kMaxOtg && liveTimingValid && liveTiming.hActive >= 2) {
+		const uint32_t pipeW = liveTiming.hActive / 2u;
+		const uint32_t x0 = degrees == 180 ? pipeW : 0u;
+		const uint32_t x1 = degrees == 180 ? 0u : pipeW;
+		static constexpr uint32_t kVpRegs[4] = { 0x05e9, 0x05ec, 0x05ee, 0x05f0 };
+		const uint32_t off0 = static_cast<uint32_t>(pipe.hubp) * Pipe::Reg::kHubpStride;
+		const uint32_t off1 = static_cast<uint32_t>(pipe.hubp + 1) * Pipe::Reg::kHubpStride;
+		for (uint32_t r : kVpRegs) {
+			const uint32_t v0 = regReadDmu(2, r + off0);
+			const uint32_t v1 = regReadDmu(2, r + off1);
+			if (v0 != 0xffffffffu)
+				(void)regWriteDmu(2, r + off0, (v0 & 0xffff0000u) | (x0 & 0xffffu));
+			if (v1 != 0xffffffffu)
+				(void)regWriteDmu(2, r + off1, (v1 & 0xffff0000u) | (x1 & 0xffffu));
+		}
+	}
+
+	if (owner)
+		owner->setProperty("AMDRadeonRDNA4,PanelRotation", static_cast<uint64_t>(degrees), 32);
+	if (!panelRotLogged || !panelRot180) {
+		panelRotLogged = panelRot180;
+		FBLOG("rot180: HUBP%u scanout %u deg: the cursor and every flip follow", pipe.hubp, degrees);
+	}
+	return true;
+}
+
+IOReturn RDNA4Device::applyModeRaw(const Modes::Mode &m) {
 	// Into or out of the DSC stream: pipe 0 lit again from the other table; a mode other than the 3840x2160 table's is
 	// then switched to from there as usual.
-	if (!raiseDispclkFor(m.t.pixelClockKHz)) {
-		FBLOG("modes: switch to id %u refused: DISPCLK %u kHz for it not held (held %u)", m.id,
-		      dispclkForKHz(m.t.pixelClockKHz), dispclkHeldKHz);
+	const bool toDsc = m.t.pixelClockKHz > bootDpMaxKHz() && (dscModeFits(m.t) || uhbrUncompressedFits(m.t));
+	const bool wantOdm2 = toDsc && dscNeedsOdm2(m.t);
+	if (!raiseDispclkFor(m.t.pixelClockKHz, wantOdm2)) {
+		const uint32_t perPipeKHz = wantOdm2 ? (m.t.pixelClockKHz + 1) / 2 : m.t.pixelClockKHz;
+		FBLOG("modes: switch to id %u refused: DISPCLK %u kHz%s for it not held (held %u)", m.id,
+		      dispclkForKHz(perPipeKHz), wantOdm2 ? " / DCFCLK 1000 MHz (ODM 2:1)" : "", dispclkHeldKHz);
 		return kIOReturnUnsupported;
 	}
-	const bool toDsc = Edid::sameTiming(m.t, Pipe2::dscTiming());
-	if (toDsc || dscLit) {
-		if (toDsc && dscLit)
+	if (toDsc || dscLit || uhbrLit) {
+		if (toDsc && (dscLit || uhbrLit) && Edid::sameTiming(m.t, liveTiming))
 			return kIOReturnSuccess;
-		const char *refused = toDsc && !dscModeFits(m.t) ? ": the boot display cannot run it now" :
+		const char *refused = toDsc && !dscModeFits(m.t) && !uhbrUncompressedFits(m.t) ? ": the boot display cannot run it now" :
 		                      bootReleased ? ": the boot pipe is released" : nullptr;
-		if (refused || !relightBootPipe(toDsc)) {
+		if (refused || !relightBootPipe(toDsc, toDsc ? &m.t : nullptr)) {
 			FBLOG("modes: switch to id %u %s the DSC stream FAILED%s", m.id, toDsc ? "into" : "out of",
 			      refused ? refused : "");
 			return kIOReturnIOError;
@@ -4534,6 +4978,10 @@ bool RDNA4Device::lightSecondPipe(uint32_t level, IOPhysicalAddress64 surfacePhy
 		return false;
 	}
 	const Pipe2::Config &c = Pipe2::config();
+	if (odm2Lit && c.pipe == 1) {
+		FBLOG("pipe2: not lit: pipe 1 is in use by the boot display's ODM 2:1 combine");
+		return false;
+	}
 	if (pipe.otg == c.pipe || pipe.opp == c.pipe || pipe.hubp == c.pipe || pipe.dig == c.dig ||
 	    pipe.link == c.link) {
 		FBLOG("pipe2: not lit: the firmware's pipe (OTG%u OPP%u HUBP%u DIG%u link %u) uses a block of the "
@@ -4738,6 +5186,7 @@ bool RDNA4Device::readSecondDpSink(uint8_t aux) {
 	      caps[0] & 0xf, xp().sink.maxLanes, xp().sink.maxRate, xp().sink.tps3 ? ", TPS3" : "",
 	      xp().sink.tps4 ? ", TPS4" : "");
 	readDscCaps(aux, xp().sink, "pipe2");
+	readUhbrCaps(aux, caps, xp().sink, "pipe2");
 	return true;
 }
 
@@ -4777,6 +5226,42 @@ void RDNA4Device::readDscCaps(uint8_t aux, DpTrain::Sink &sink, const char *who)
 	for (int i = 0; i < 16; i++)
 		snprintf(hex + 2 * i, 3, "%02x", dsc[i]);
 	FBLOG("%s: DSC caps (DPCD 0x060..0x06F) %s", who, hex);
+}
+
+// DP 2.0/2.1 128b/132b UHBR capabilities (DPCD 0x006/0x2206, 0x2215..0x2216) and LTTPR (0xF0000..0xF0007).
+void RDNA4Device::readUhbrCaps(uint8_t aux, const uint8_t caps[16], DpTrain::Sink &sink, const char *who) {
+	sink.coding128b132b = false;
+	sink.uhbrRates = 0;
+	sink.uhbrAuxRdInterval = 0;
+	sink.lttprRev = 0;
+	sink.lttprCount = 0;
+	sink.lttprUhbrRates = 0;
+
+	const uint8_t codingCap = caps[0x06];
+	if (codingCap & 0x02) {
+		uint8_t uhbr[2] {};
+		if (dpcdRead(aux, 0x2215, uhbr, sizeof(uhbr)))
+			DpTrain::parseUhbrCaps(codingCap, uhbr[0], uhbr[1], sink);
+		else
+			DpTrain::parseUhbrCaps(codingCap, 0, 0, sink);
+	}
+	if (sink.rev >= 0x14 || (codingCap & 0x02)) {
+		uint8_t lttpr[8] {};
+		if (dpcdRead(aux, 0xf0000, lttpr, sizeof(lttpr)))
+			DpTrain::parseLttprCaps(lttpr, sink);
+	}
+	if (sink.coding128b132b) {
+		FBLOG("%s: DP 2.x 128b/132b on AUX%u: rates=0x%02x [10G=%u 13.5G=%u 20G=%u] aux_rd_interval=0x%02x",
+		      who, aux, sink.uhbrRates,
+		      (sink.uhbrRates & DpTrain::kUhbr10) != 0,
+		      (sink.uhbrRates & DpTrain::kUhbr13_5) != 0,
+		      (sink.uhbrRates & DpTrain::kUhbr20) != 0,
+		      sink.uhbrAuxRdInterval);
+	}
+	if (sink.lttprCount > 0 || sink.lttprRev != 0) {
+		FBLOG("%s: LTTPR on AUX%u: rev=0x%02x count=%u uhbr_rates=0x%02x",
+		      who, aux, sink.lttprRev, sink.lttprCount, sink.lttprUhbrRates);
+	}
 }
 
 // The smallest link of the sink's that carries a mode at 8 bpc: what the next
@@ -4932,6 +5417,8 @@ bool RDNA4Device::pipeInUse(uint32_t p) const
 {
 	if (p == pipe.otg)   // released too, its timing generator runs on; its plane keeps its DET unless it could be freed
 		return !bootDetFreed;
+	if (p == 1 && odm2Lit)
+		return true;
 
 	for (const ExtraPipe &x : extra) {
 		if (x.pipe == p && x.lit)
@@ -4963,13 +5450,14 @@ void RDNA4Device::freeIdleDet(const Pipe2::Config &c)
  * here are linear, nothing uses it. With it overcommitted every plane
  * underflowed (two 4K pipes, card, 2026-11-04). Returns what it keeps.
  */
-uint32_t RDNA4Device::shrinkCompbuf(const Pipe2::Config &c, uint32_t others)
+uint32_t RDNA4Device::shrinkCompbuf(const Pipe2::Config &c, uint32_t others, uint32_t want)
 {
 	constexpr uint32_t kCompbufCtrl = 0x04ba;
 	const uint32_t v = regReadDmu(c.detSeg, kCompbufCtrl);
 	const uint32_t now = v >> 8 & 0x1f;
-	const uint32_t room = others + c.detSegments < Pipe2::kDetSegmentsTotal ?
-			      Pipe2::kDetSegmentsTotal - others - c.detSegments : 0;
+	const uint32_t need = want ? want : c.detSegments;
+	const uint32_t room = others + need < Pipe2::kDetSegmentsTotal ?
+			      Pipe2::kDetSegmentsTotal - others - need : 0;
 	uint32_t got = now;
 
 	if (now <= room)
@@ -5091,6 +5579,8 @@ void RDNA4Device::secondLinkBack() {
 }
 
 uint8_t RDNA4Device::secondSinkHpd(bool orAnother) {
+	if (odm2Lit && xp().pipe == 1)
+		return 0;
 	// DC_GPIO_HPD_Y: one byte per pin, HPD1 lowest (probeEDID).
 	const uint32_t raw = regReadDmu(2, 0x28f7);
 	if (raw == 0xFFFFFFFF)
@@ -5546,6 +6036,22 @@ IOReturn RDNA4Device::setBootHdr(bool on) {
 	if (!pipe.valid() || pipe.isTmds())
 		return kIOReturnUnsupported;
 	using namespace Hdr;
+	if (uhbrLit) {
+		uint8_t features = 0;
+		const bool vsc = on && dpcdRead(sinkAuxInst, kDpcdFeatureList, &features, 1) && (features & kVscColorimetrySupported);
+		ModeSet::Step steps[Hpo::kMaxSteps] {};
+		uint32_t sdp[9] {};
+		staticMetadataSdp(sdp);
+		(void)runSteps(steps, Hpo::vpgPacketSteps(0, kPacket, sdp, on, true, steps), nullptr, 0, "hdr: hpo meta", 0);
+		vscBt2020Sdp(sdp, 2);   // HPO UHBR streams run at 10 bpc
+		(void)runSteps(steps, Hpo::vpgPacketSteps(0, kVscPacket, sdp, vsc, true, steps), nullptr, 0, "hdr: hpo vsc", 0);
+		// HPO MSA7 (seg 2, 0x3669): byte 3 bit 6 (0x40000000) is MSA MISC1 VSC colorimetry flag.
+		const uint32_t msa7 = regReadDmu(2, 0x3669);
+		regWriteDmu(2, 0x3669, (msa7 & ~0x40000000u) | (vsc ? 0x40000000u : 0u));
+		FBLOG("hdr: boot display (HPO UHBR) metadata %s, BT.2020 %s (DPCD 0x2210 = 0x%02x), 10 bits a component%s",
+		      on ? "on (PQ)" : "off", vsc ? "in a VSC SDP" : "not signalled", features, dscLit ? " (DSC)" : "");
+		return kIOReturnSuccess;
+	}
 	const uint32_t o = digOff();
 	auto update = [&](uint32_t reg, uint32_t mask, uint32_t value) {
 		regWriteDmu(2, reg + o, (regReadDmu(2, reg + o) & ~mask) | value);
@@ -5562,18 +6068,20 @@ IOReturn RDNA4Device::setBootHdr(bool on) {
 	uint8_t features = 0;
 	const bool vsc = on && dpcdRead(sinkAuxInst, kDpcdFeatureList, &features, 1) && (features & kVscColorimetrySupported);
 	// HDR at 10 bits a component where the link carries 30 bits a pixel at the mode's clock, as Linux drives the Samsung (8 bits
-	// banded PQ's gradients); SDR, or a mode that does not fit, at 8. A DSC stream is lit at 10 already and left alone.
-	const bool compressed = regReadDmu(2, Hdr::kDpPixelFormat + o) & kCompressed;
+	// banded PQ's gradients); SDR, or a mode that does not fit, at 8. A DSC stream is lit at 10 already and left alone, but its
+	// VSC SDP must still announce the stream's actual component depth from DP_PIXEL_FORMAT (10 bpc), not 8.
+	const uint32_t dpFmt = regReadDmu(2, Hdr::kDpPixelFormat + o);
+	const bool compressed = dpFmt & kCompressed;
 	const uint64_t carried = static_cast<uint64_t>(bootDpLink.lanes) * DpTrain::symbolClockKHz(bootDpLink.rate) * 8;
 	const bool ten = on && !compressed && liveTimingValid && static_cast<uint64_t>(liveTiming.pixelClockKHz) * 30 <= carried;
-	const uint32_t depth = ten ? 2 : 1;
+	const uint32_t depth = compressed ? ((dpFmt & kPixelDepthMask) >> kPixelDepthShift) : (ten ? 2 : 1);
 	if (on) {
 		uint32_t sdp[9];
 		update(kVpgMemPwr, kMemLightSleepDis | kMemLightSleepForce, kMemLightSleepDis);   // vpg31_poweron
 		staticMetadataSdp(sdp);
 		writePacket(kPacket, sdp);
 		if (vsc) {
-			vscBt2020Sdp(sdp, depth);   // (the sink's format: it must say what the stream carries)
+			vscBt2020Sdp(sdp, depth ? depth : 2);   // (the sink's format: it must say what the stream carries)
 			writePacket(kVscPacket, sdp);
 		}
 	}
@@ -5655,6 +6163,10 @@ IOReturn RDNA4Device::enableExtraAudio() {
 IOReturn RDNA4Device::enableBootAudio() {
 	if (!pipe.valid() || pipe.isTmds()) {
 		FBLOG("audio: the boot display is %s: no audio for it now", pipe.valid() ? "on HDMI" : "not lit");
+		return kIOReturnUnsupported;
+	}
+	if (uhbrLit) {
+		FBLOG("audio: the boot display is on DP 2.1 HPO: DIO audio skipped");
 		return kIOReturnUnsupported;
 	}
 	return enableAudio(pipe.dig, edidAll, edidAllLen);

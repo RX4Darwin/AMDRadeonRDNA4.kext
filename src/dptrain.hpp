@@ -2,10 +2,10 @@
 //  dptrain.hpp
 //  AMDRadeonRDNA4
 //
-//  DisplayPort link training (8b/10b): what brings a link up before a stream
-//  can be sent over it. The firmware does this for the boot display and the
-//  driver has never had to; a second DisplayPort display, or the boot
-//  display after an unplug, needs it.
+//  DisplayPort link training (8b/10b and 128b/132b UHBR): what brings a link
+//  up before a stream can be sent over it. The firmware does this for the boot
+//  display and the driver has never had to; a second DisplayPort display, or
+//  the boot display after an unplug or mode switch to UHBR, needs it.
 //
 //  The procedure is amdgpu DC's (dp_enable_link_phy, dp_perform_link_training
 //  and perform_link_training_with_retries in dc/link/protocols): transmitter
@@ -17,10 +17,9 @@
 //  holds this one's sequence of DPCD transfers, patterns, drive settings and
 //  delays against Linux's, sink by sink (test/ref/dp_train_linux.inc).
 //
-//  Left out, unlike amdgpu: link training tunable PHY repeaters (LTTPR), FEC,
-//  128b/132b (UHBR) links, granting POST_LT_ADJ_REQ, and falling back to a
-//  lower rate or lane count: amdgpu does that while it detects the display,
-//  not here.
+//  Left out, unlike amdgpu: non-transparent LTTPR per-segment training, FEC,
+//  granting POST_LT_ADJ_REQ, and falling back to a lower rate or lane count:
+//  amdgpu does that while it detects the display, not here.
 //
 //  Freestanding: everything the hardware and the sink do comes through Io.
 //  Shared by the kext and the host test.
@@ -36,18 +35,42 @@ namespace DpTrain {
 
 // Rates as the sink's LINK_BW_SET takes them: the lane's bit rate / 0.27 Gbit/s.
 constexpr uint8_t kRbr = 0x06, kHbr = 0x0a, kHbr2 = 0x14, kHbr3 = 0x1e;
+constexpr uint8_t kUhbr10 = 0x01, kUhbr20 = 0x02, kUhbr13_5 = 0x04;
+
+constexpr bool isUhbr(uint8_t rate) {
+	return rate == kUhbr10 || rate == kUhbr20 || rate == kUhbr13_5;
+}
+
+constexpr uint32_t linkRateMbps(uint8_t rate) {
+	return rate == kRbr ? 1620 : rate == kHbr ? 2700 : rate == kHbr2 ? 5400 : rate == kHbr3 ? 8100 :
+	       rate == kUhbr10 ? 10000 : rate == kUhbr13_5 ? 13500 : rate == kUhbr20 ? 20000 : 0;
+}
 
 struct Link {
 	uint8_t lanes;   // 1, 2 or 4
-	uint8_t rate;    // kRbr .. kHbr3
+	uint8_t rate;    // kRbr .. kHbr3, or kUhbr10 / kUhbr13_5 / kUhbr20
 	bool    fec;     // forward error correction (a DSC stream needs it): made ready on both ends before training
 };
 
-// The symbol clock of a rate (what the transmitter is enabled with), and what
-// a link carries: 8 of every 10 bits on each lane.
+// Decode DPCD 0x2216 (128B132B_TRAINING_AUX_RD_INTERVAL) into microseconds.
+// Bit 7 (UNIT): 0 = 2 ms, 1 = 1 ms; bits [6:0] (VALUE): (VALUE + 1) * unit.
+constexpr uint32_t uhbrAuxRdIntervalUs(uint8_t raw) {
+	return (static_cast<uint32_t>(raw & 0x7fu) + 1u) * ((raw & 0x80u) ? 1000u : 2000u);
+}
+
+// The symbol clock of an 8b/10b rate (what the transmitter is enabled with), and what
+// a link carries: 8 of every 10 bits on each lane for 8b/10b, or 96.41% effective
+// efficiency (96.71% data efficiency x 99.7% downspread) for 128b/132b UHBR.
 constexpr uint32_t symbolClockKHz(uint8_t rate) { return rate * 27000u; }
-constexpr uint32_t bandwidthKbps(const Link &l) { return l.rate * 270000u / 10 * 8 * l.lanes; }
+constexpr uint32_t bandwidthKbps(const Link &l) {
+	return isUhbr(l.rate)
+		? static_cast<uint32_t>(static_cast<uint64_t>(linkRateMbps(l.rate)) * 1000ULL * l.lanes / 10000ULL * 9641ULL)
+		: l.rate * 270000u / 10 * 8 * l.lanes;
+}
 static_assert(symbolClockKHz(kHbr2) == 540000 && bandwidthKbps(Link { 4, kHbr2 }) == 17280000, "HBR2");
+static_assert(bandwidthKbps(Link { 4, kUhbr10 }) == 38564000, "UHBR10");
+static_assert(bandwidthKbps(Link { 4, kUhbr13_5 }) == 52061400, "UHBR13.5");
+static_assert(bandwidthKbps(Link { 4, kUhbr20 }) == 77128000, "UHBR20");
 
 // The training pattern on the main link; the numbers are the sink's
 // TRAINING_PATTERN_SELECT values.
@@ -80,9 +103,19 @@ struct Sink {
 	bool    tps3, tps4; // training patterns it supports beyond TPS2
 	bool    hasDsc;     // a DSC decoder (DPCD 1.4 and DP_DSC_SUPPORT), described by dsc
 	DscCaps dsc;
+	bool    coding128b132b { false };   // MAIN_LINK_CHANNEL_CODING (0x006) bit 1
+	uint8_t uhbrRates { 0 };            // 128B132B_SUPPORTED_LINK_RATES (0x2215)
+	uint8_t uhbrAuxRdInterval { 0 };    // 128B132B_TRAINING_AUX_RD_INTERVAL (0x2216)
+	uint8_t lttprRev { 0 };             // 0xF0000 LTTPR revision
+	uint8_t lttprCount { 0 };           // 0xF0002 decoded repeater count (0..8)
+	uint8_t lttprUhbrRates { 0 };       // 0xF0007 PHY_REPEATER_128B132B_RATES
 };
 // From DPCD 0x000 on (at least four bytes). False if they are not a sink's.
 bool parseCaps(const uint8_t *caps, size_t len, Sink &out);
+// Decode DP 2.0/2.1 128b/132b UHBR capabilities (DPCD 0x006, 0x2215, 0x2216).
+void parseUhbrCaps(uint8_t codingCap, uint8_t uhbrRates, uint8_t auxRdInterval, Sink &out);
+// Decode LTTPR capabilities from DPCD 0xF0000..0xF0007 (dp_parse_lttpr_repeater_count).
+void parseLttprCaps(const uint8_t lttpr[8], Sink &out);
 // From DPCD 0x060 on: false if the sink has no DSC decoder or a field holds a value Linux refuses.
 bool parseDscCaps(const uint8_t dsc[16], DscCaps &out);
 // Whether the decoder takes an RGB stream of that bit depth (8, 10 or 12), as setup_dsc_config asks.
@@ -113,6 +146,7 @@ struct Io {
 	bool (*drive)(void *ctx, uint8_t lane, uint8_t swing, uint8_t preEmphasis);   // one lane, levels 0..3
 	void (*delayUs)(void *ctx, uint32_t us);
 	bool (*fecReady)(void *ctx, bool ready);        // the link encoder's FEC ready (Link::fec only)
+	bool (*ffe)(void *ctx, uint8_t preset);         // 128b/132b TX FFE preset (0..15, single call for all lanes)
 };
 
 enum class Result : uint8_t {
@@ -120,9 +154,11 @@ enum class Result : uint8_t {
 	BadLink,         // not a link this sink has
 	Io,              // the hardware or the AUX channel failed
 	ClockRecovery,   // no lock on TPS1 at any drive the sink asked for
-	Equalisation,    // no equalisation, symbol lock or alignment in six tries
+	Equalisation,    // no equalisation, symbol lock or alignment in six tries (8b/10b) or EQ phase (128b/132b)
 	ClockLost,       // clock recovery went away during equalisation
 	LinkLost,        // trained, but the status afterwards said otherwise
+	Cds,             // 128b/132b CDS (symbol lock + CDS interlane align) timed out
+	LtFailed,        // 128b/132b sink asserted LT_FAILED_128b_132b (DPCD 0x204 bit 4)
 };
 const char *resultName(Result r);
 
@@ -130,7 +166,8 @@ struct Report {
 	Result  result;
 	uint8_t attempts;              // 1..kAttempts
 	Result  tries[4];              // what each attempt ended in
-	uint8_t swing, preEmphasis;    // the drive the lanes ended on
+	uint8_t swing, preEmphasis;    // the drive the lanes ended on (8b/10b)
+	uint8_t ffePreset;             // the TX FFE preset the lanes ended on (128b/132b)
 	uint8_t status[6];             // the last LANE0_1_STATUS .. ADJUST_REQUEST_LANE2_3 read
 };
 

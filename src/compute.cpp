@@ -1044,14 +1044,14 @@ uint32_t RDNA4Compute::smuPoll(uint32_t ms) {
 	}
 }
 
-uint32_t RDNA4Compute::smuSend(uint32_t msg, uint32_t param, uint32_t &ret, uint32_t timeoutMs) {
+uint32_t RDNA4Compute::smuSend(uint32_t msg, uint32_t param, uint32_t &ret, uint32_t timeoutMs, uint32_t busyMs) {
 	if (smuLock)
 		IOLockLock(smuLock);           // one message in the mailbox at a time (W27 gcWake can run on any thread)
 	// A message given up on earlier may still be in the SMU's hands: writing the next one over it loses one of
 	// the two (seen: AllowGfxOff timed out during a display mode switch, the DisallowGfxOff after it never
 	// answered and the GFXOFF wake failed). amdgpu waits for the previous answer first, for up to 2 s.
 	if (smuPendingMsg) {
-		const uint32_t late = smuPoll(kSmuBusyMs);
+		const uint32_t late = smuPoll(busyMs);
 		uint64_t ns = 0;
 		absolutetime_to_nanoseconds(mach_absolute_time() - smuPendingAt, &ns);
 		if (!late) {
@@ -1086,14 +1086,14 @@ struct TableHold {
 RDNA4Compute *gFanCompute;   // debug.rdna4_fan's (set once the OverDrive table was read)
 }
 
-bool RDNA4Compute::readSensors(RDNA4Sensors &out) {
+bool RDNA4Compute::readSensors(RDNA4Sensors &out, uint32_t timeoutMs, uint32_t busyMs) {
 	if (!poolCpu || kSmuTableOffset + 0x1000 > pool.size)
 		return false;
 	TableHold hold(smuTableLock);
 	uint32_t ret = 0;
 	// TABLE_SMU_METRICS is table 5 in smu14_driver_if_v14_0.h. Table 0 is
 	// PPTABLE and is not the telemetry transfer requested by this reader.
-	if (smuSend(kSmuMsgGetMetricsTable, 5, ret, 100) != kSmuRespOk)
+	if (smuSend(kSmuMsgGetMetricsTable, 5, ret, timeoutMs, busyMs) != kSmuRespOk)
 		return false;
 	/* smu14_driver_if_v14_0.h, SmuMetrics_t: CurrClock[11], the average
 	 * clocks, then MetricsCounter, voltage/current arrays, power, temperatures,
@@ -1126,7 +1126,7 @@ bool RDNA4Compute::readSensors(RDNA4Sensors &out) {
 // (kIOMapInhibitCache), which leaves only a stale table to rule out: poison
 // MetricsCounter first, so a table the SMU did not rewrite reads back as poison
 // instead of an old sample.
-bool RDNA4Compute::readSensorsEx(RDNA4SensorsEx &out) {
+bool RDNA4Compute::readSensorsEx(RDNA4SensorsEx &out, uint32_t timeoutMs, uint32_t busyMs) {
 	if (!poolCpu || kSmuTableOffset + 0x1000 > pool.size)
 		return false;
 	TableHold hold(smuTableLock);
@@ -1135,7 +1135,7 @@ bool RDNA4Compute::readSensorsEx(RDNA4SensorsEx &out) {
 	*reinterpret_cast<volatile uint32_t *>(table + RDNA4_SMU_METRICS_COUNTER) = kPoison;
 	flushHdp();
 	uint32_t ret = 0;
-	if (smuSend(kSmuMsgGetMetricsTable, 5, ret, 100) != kSmuRespOk)
+	if (smuSend(kSmuMsgGetMetricsTable, 5, ret, timeoutMs, busyMs) != kSmuRespOk)
 		return false;
 	flushHdp();
 	auto u8 = [table](uint32_t off) -> uint32_t {

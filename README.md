@@ -367,6 +367,7 @@ default).
 | `rdna4-audio=0` | No audio over DisplayPort (the card's audio function left to macOS). |
 | `rdna4-gfxoff=0` | The graphics block is not powered down when idle (GFXOFF, about 3 W less while the screen is still). |
 | `rdna4-nosleep=1` | Display sleep does nothing (the screen stays on). |
+| `rdna4-rot180=1` | Read the boot display's scanout turned 180 degrees (HUBP `DCSURF_SURFACE_CONFIG.ROTATION_ANGLE`) and mirror the hardware cursor with it, for a panel mounted inverted (off by default; `sysctl debug.rdna4_rot180=0/1` switches it live). |
 | `rdna4-noedid=1` | No EDID read (for a monitor that misbehaves on DDC). |
 | `rdna4-boot4k=0` | An HDMI boot display behind a passive DP++ adapter stays at what the firmware lit. |
 | `rdna4-accelbare=<0,1>` | Whether WindowServer is shown the driver's framebuffers without a monitor (`0`, the default before Tahoe: a monitor plugged in later appears) or not (`1`, the default on Tahoe). |

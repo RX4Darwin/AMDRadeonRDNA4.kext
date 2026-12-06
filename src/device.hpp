@@ -183,6 +183,13 @@ public:
 	// Program mode `m` on the lit HDMI pipe (modeset.hpp). On failure the
 	// previous timing is programmed back and an error returned.
 	IOReturn applyMode(const Modes::Mode &m);
+	IOReturn applyModeRaw(const Modes::Mode &m);
+	// rdna4-rot180 (=1, or debug.rdna4_rot180 at run time): the panel is mounted inverted and the pipe reads its scanout turned 180
+	// degrees (HUBP DCSURF_SURFACE_CONFIG.ROTATION_ANGLE), with the address every flip hands it kept for it (flip.cpp) and the
+	// cursor's image and place mirrored (cursor.cpp). Re-applied after every mode set, since that reprograms the plane.
+	bool panelRot180 { false };   // rdna4-rot180: the screen read turned 180 degrees and the cursor with it
+	bool panelRotLogged { false };
+	bool applyPanelRotation();
 	// rdna4-boot4k: the boot display behind a passive DP++ adapter, which the
 	// firmware lights at what the adapter carries (2560x1440), taken over by a
 	// head's pipe that lights its connector at 3840x2160 in YCbCr 4:2:0, as
@@ -230,7 +237,7 @@ public:
 	bool pipeInUse(uint32_t p) const;
 	void freeIdleDet(const Pipe2::Config &c);
 	uint32_t detShare(uint32_t plan, uint32_t others) const;
-	uint32_t shrinkCompbuf(const Pipe2::Config &c, uint32_t others);
+	uint32_t shrinkCompbuf(const Pipe2::Config &c, uint32_t others, uint32_t want = 0);
 	void logUnderflow(const char *when);
 	// rdna4-wakediff=1: snapshot after lighting, compared after each wake.
 	void snapAfterLight(const Pipe2::Plan &plan);
@@ -238,7 +245,11 @@ public:
 	static uint32_t snapRead(void *ctx, uint8_t seg, uint32_t dword);
 	static void snapDiff(void *ctx, const RegSnap::Reg &was, uint32_t now);
 	volatile bool uhdClocks { false };   // set by smuStarted, on the compute thread
+	// memoryClockFollowDisplays runs on the compute thread (smuStarted) and the display's: two at once interleaved their
+	// SMU messages, and one's level query got the other's answer (card, 2026-12-06)
+	IOLock *memoryLock { nullptr };
 	bool uclkHeld { false }, uclkKnown { false };   // memoryClockFollowDisplays: what UCLK's hard minimum is now
+	bool pstateAllowed { false }, pstateKnown { false };   // memoryPstateFollowDisplays: what DCHUBBUB's arbiter is set to
 	bool pipe2DpAllowed { false };
 	bool readSecondEdid(uint8_t hpd);
 	// Display sleep and wake of the pipe lightSecondPipe lit, as amdgpu does
@@ -296,12 +307,14 @@ public:
 	// the kext holds (dispclkTargetKHz); the boot pixel clock if either is not known. The link is not retrained.
 	uint32_t bootDpMaxKHz();
 	uint32_t bootDpLinkKHz { 0 };   // what the firmware's link carries at 8 bpc, read when the mode table is built
-	uint32_t dispclkTargetKHz();
+	uint32_t dispclkTargetKHz() const;
 	// DISPCLK raised for a mode (clk.cpp): what it needs, and up to what the kext raises it.
 	static constexpr uint32_t kDispclkCeilingKHz = 1400000;
 	uint32_t dispclkHeldKHz { 0 };
-	uint32_t dispclkForKHz(uint32_t pixelKHz);
-	bool raiseDispclkFor(uint32_t pixelKHz);
+	uint32_t dispclkForKHz(uint32_t pixelKHz) const;
+	bool raiseDispclkFor(uint32_t pixelKHz, bool odm2 = false);
+	void releaseOdm2Dcfclk();
+	bool dcfclkOdm2Held { false };
 	DpTrain::Result retrainBootLink(const char *why);
 	// rdna4-dcninit=1, a test of lighting the displays when nothing set them up, on a warm card, in a cold start's
 	// order: once the kext's DMUB firmware runs and the display clocks are raised (smuStarted). The lit extra pipes
@@ -440,6 +453,7 @@ private:
 	void saveRebar();
 	bool asicInit(const char *when);
 	void keepArbiter();
+	void allowMemoryPstate(bool allow, const char *why);
 	void restoreRebar();
 	// rdna4-syssleep=1: logPciState at the system's sleep and wake (roadmap item 5, stage 2).
 	IONotifier *sleepWakeNotifier { nullptr };
@@ -495,14 +509,25 @@ private:
 	bool smuHardMinMet(uint32_t clk);
 	bool smuSetHardMin(uint32_t clk, const char *name, uint32_t mhz);
 	uint8_t dscVariant { 0 };   // the useDsc table pipe 0 was lit from while dscLit
-	bool dscModeFits(const Edid::DetailedTiming &t);   // the boot display can run t (the DSC table's) over DSC
-	bool relightBootPipe(bool dsc);   // pipe 0 lit again from Linux's DSC table or its 3840x2160 one (applyMode)
+	bool dscNeedsOdm2(const Edid::DetailedTiming &t) const;
+	bool dscModeFits(const Edid::DetailedTiming &t);   // the boot display can run t over DSC
+	bool uhbrUncompressedFits(const Edid::DetailedTiming &t);   // the boot display can run t uncompressed over DP 2.1 UHBR
+	bool dscConfigFor(const Edid::DetailedTiming &t, Dsc::Config &cfg, Dsc::Pps &pps, bool *odm2 = nullptr,
+	                  bool useUhbr = false);
+	bool relightBootPipe(bool dsc, const Edid::DetailedTiming *targetTiming = nullptr);   // pipe 0 lit again from Linux's DSC table or its 3840x2160 one (applyMode)
 	bool dscLit { false };   // rdna4-dscboot: pipe 0 runs Linux's DSC test stream (coldStart); mode switches refused
+	bool odm2Lit { false };  // pipe 0 + pipe 1 combined (ODM 2:1, dual DSC) while dscLit
+	bool uhbrLit { false };  // rdna4-uhbr=1: pipe 0 runs DP 2.1 128b/132b UHBR over HPO
+	uint8_t uhbrLinkRate { 0 }; // active UHBR rate (kUhbr10 / kUhbr13_5) while uhbrLit
+	uint8_t bootUhbrRate();
 	bool readReceiverCaps(uint8_t aux, uint8_t (&caps)[16]);   // DPCD 0x000, or the extended block at 0x2200 (Linux's rule)
 	void readDscCaps(uint8_t aux, DpTrain::Sink &sink, const char *who);   // DPCD 1.4: the sink's DSC decoder, logged
+	void readUhbrCaps(uint8_t aux, const uint8_t caps[16], DpTrain::Sink &sink, const char *who);   // DP 2.x: 128b/132b UHBR & LTTPR caps, logged
 	void memoryClockFollowDisplays();   // UCLK held at its top level for a 4K-class extra display or a fast boot mode (clk.cpp)
 	bool raiseDisplayClocks();
 	uint32_t topDpmLevel(uint32_t clk);
+	void memoryClockFollowDisplaysLocked();
+	void memoryPstateFollowDisplays();   // memory clock changes allowed while the lit modes' blanks hide them (clk.cpp)
 	void logDisplayClocks();
 	uint32_t dpmLevelCount(const SmuMailbox &mb, uint32_t clk);
 	void logDpmLevels(const SmuMailbox &mb, uint32_t clk, const char *name);
@@ -608,6 +633,9 @@ private:
 	IOMemoryMap *cursorMap { nullptr };
 	uint64_t cursorMcAddr { 0 };
 	uint32_t cursorWidth { 0 }, cursorHeight { 0 };
+	uint64_t cursorImageKey[Pipe::kMaxOtg] {};      // loadCursorStage: a hash of the image each pipe's sprite holds (0: unknown)
+	uint16_t cursorImageArea[Pipe::kMaxOtg][2] {};  // the width and height of the sprite that image covers
+	uint32_t cursorImageLoads { 0 };                // images loaded into a sprite (the first few logged)
 	uint32_t cursorCtlBase { 0 };                // HUBP CURSOR_CONTROL without the enable bit
 	// The pipe the cursor calls program: the device's own (0xff), or an extra head's for the paravirtual display on it
 	// (PvScanout::cursorImage / cursorMove, under ExtraHold); the sprite is shared, the enable bits are each pipe's.
@@ -638,7 +666,7 @@ private:
 	uint32_t cursorLockDepth { 0 }, cursorLatchLogs { 0 };
 	bool cursorUseLock { true };   // rdna4-cursorlock=0 turns the lock handling off (A/B control)
 	bool cursorGopHeld { false };  // the lock was found held at arming; released at the end of the first bracket
-	void cursorProgramPlane(bool enable);
+	void cursorProgramPlane(bool enable, bool waitLatch = true);
 	void cursorSelfTest();
 	// W32: cursor request scheduling (DCN_CUR0_TTU_CNTL0/1). cursorRegProbe only reads and is callable from
 	// the compute thread (flip hook); cursorProgramTtu writes, only inside the rdna4-cursor=2 lock bracket.

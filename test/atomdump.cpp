@@ -30,6 +30,7 @@
 #include "../src/pipe2.hpp"
 #include "../src/dptrain.hpp"
 #include "../src/dpphy.hpp"
+#include "../src/hpo.hpp"
 #include "../src/dpdual.hpp"
 #include "../src/amdfw.hpp"
 #include "../src/fwset.hpp"
@@ -1761,6 +1762,51 @@ static int testDpTrain() {
 		failures += check(DpTrain::pickLink(sink, 25175, 24, l) && l.lanes == 1 && l.rate == DpTrain::kRbr &&
 		                  !DpTrain::pickLink(sink, 1066500, 30, l), "dptrain: smallest and too-large links");
 	}
+	// DP 2.1 128b/132b UHBR bandwidth, rate helpers, DPCD 0x2215..0x2216 & LTTPR 0xF0000..0xF0007 parsing.
+	{
+		failures += check(DpTrain::isUhbr(DpTrain::kUhbr10) && DpTrain::isUhbr(DpTrain::kUhbr13_5) &&
+		                  DpTrain::isUhbr(DpTrain::kUhbr20) && !DpTrain::isUhbr(DpTrain::kHbr3) &&
+		                  !DpTrain::isUhbr(0), "dptrain: isUhbr");
+		failures += check(DpTrain::linkRateMbps(DpTrain::kRbr) == 1620 &&
+		                  DpTrain::linkRateMbps(DpTrain::kHbr) == 2700 &&
+		                  DpTrain::linkRateMbps(DpTrain::kHbr2) == 5400 &&
+		                  DpTrain::linkRateMbps(DpTrain::kHbr3) == 8100 &&
+		                  DpTrain::linkRateMbps(DpTrain::kUhbr10) == 10000 &&
+		                  DpTrain::linkRateMbps(DpTrain::kUhbr13_5) == 13500 &&
+		                  DpTrain::linkRateMbps(DpTrain::kUhbr20) == 20000 &&
+		                  DpTrain::linkRateMbps(0) == 0, "dptrain: linkRateMbps");
+		failures += check(DpTrain::bandwidthKbps(DpTrain::Link { 4, DpTrain::kHbr2 }) == 17280000u &&
+		                  DpTrain::bandwidthKbps(DpTrain::Link { 4, DpTrain::kUhbr10 }) == 38564000u &&
+		                  DpTrain::bandwidthKbps(DpTrain::Link { 4, DpTrain::kUhbr13_5 }) == 52061400u &&
+		                  DpTrain::bandwidthKbps(DpTrain::Link { 4, DpTrain::kUhbr20 }) == 77128000u &&
+		                  DpTrain::bandwidthKbps(DpTrain::Link { 1, DpTrain::kUhbr13_5 }) == 13015350u,
+		                  "dptrain: UHBR bandwidthKbps");
+		DpTrain::Sink s {};
+		DpTrain::parseUhbrCaps(0x02, 0x05, 0x81, s);
+		failures += check(s.coding128b132b && s.uhbrRates == 0x05 && s.uhbrAuxRdInterval == 0x81,
+		                  "dptrain: parseUhbrCaps enabled");
+		DpTrain::parseUhbrCaps(0x01, 0x07, 0x02, s);
+		failures += check(!s.coding128b132b && s.uhbrRates == 0 && s.uhbrAuxRdInterval == 0,
+		                  "dptrain: parseUhbrCaps 8b/10b only");
+		DpTrain::parseUhbrCaps(0x03, 0xff, 0x04, s);
+		failures += check(s.coding128b132b && s.uhbrRates == 0x07 && s.uhbrAuxRdInterval == 0x04,
+		                  "dptrain: parseUhbrCaps masks reserved rate bits");
+
+		static const struct { uint8_t raw; uint8_t count; } lttprCases[] = {
+			{ 0x80, 1 }, { 0x40, 2 }, { 0x20, 3 }, { 0x10, 4 },
+			{ 0x08, 5 }, { 0x04, 6 }, { 0x02, 7 }, { 0x01, 8 },
+			{ 0x00, 0 }, { 0x03, 0 }, { 0xff, 0 },
+		};
+		for (auto &tc : lttprCases) {
+			uint8_t lttpr[8] = { 0x20, 0x1e, tc.raw, 0xaa, 0x04, 0x00, 0x01, 0x07 };
+			DpTrain::parseLttprCaps(lttpr, s);
+			failures += check(s.lttprRev == 0x20 && s.lttprCount == tc.count && s.lttprUhbrRates == 0x07,
+			                  "dptrain: parseLttprCaps raw=0x%02x got count=%u", tc.raw, s.lttprCount);
+		}
+		DpTrain::parseLttprCaps(nullptr, s);
+		failures += check(s.lttprRev == 0 && s.lttprCount == 0 && s.lttprUhbrRates == 0,
+		                  "dptrain: parseLttprCaps null");
+	}
 
 	printf("\ndptrain: %zu runs, %zu events and %zu register writes as Linux has them %s\n",
 	       sizeof(kTrainRuns) / sizeof(kTrainRuns[0]), events, regWrites, failures ? "MISMATCH" : "ok");
@@ -3017,6 +3063,161 @@ static int testPipe2() {
 			              !(dsc.steps[i].value & 1));
 		failures += check(down && off && Edid::sameTiming(Pipe2::config().timing, Pipe2::dscTiming()),
 		                  "pipe2: the DSC table's sleep part turns DSC off (%s)", why);
+
+		// Dynamic DSC substitution: feeding Samsung's 10 bpc 4K144 timing and DPCD caps through Dsc::choose +
+		// Pipe2::build must reproduce pipe2_linux_p0_dp1_dsc144_10.inc's Light plan step-for-step, and TCL 32X3B's
+		// 4K120 (1066.56 MHz) and 4K144 (1333.33 MHz) timings must build cleanly with updated DTO/OTG/OPTC/PPS.
+		Pipe2::useDsc(4);
+		t.part = Pipe2::Part::Light;
+		t.now = {};
+		t.dsc = {};
+		static Pipe2::Plan refPlan, dynPlan;
+		const bool refOk = Pipe2::build(t, refPlan, &why);
+		static constexpr uint8_t kSamsungDsc[16] = {
+			0x01, 0x21, 0x00, 0x76, 0x2b, 0x01, 0x01, 0x00, 0x00, 0x0f, 0x0e, 0x01, 0x08, 0x00, 0x00, 0x00
+		};
+		DpTrain::DscCaps samCaps {};
+		Dsc::Config samCfg {};
+		Dsc::Pps samPps {};
+		const Edid::DetailedTiming &samT = Pipe2::dscTiming();
+		const Dsc::Timing samDt { samT.hActive, samT.vActive, samT.hTotal(), samT.vTotal(), samT.pixelClockKHz, 10 };
+		const bool samChosen = DpTrain::parseDscCaps(kSamsungDsc, samCaps) &&
+		                       Dsc::choose(samCaps, samDt, Dsc::linkKbps(4, DpTrain::kHbr3, true),
+		                                   Dsc::Source { 1400000 / 3, 1400000 }, samCfg) &&
+		                       Dsc::pps(samCfg, samDt, samPps);
+		t.now = samT;
+		t.dsc = Pipe2::Target::DscStream { true, false, 10, samCfg, samPps };
+		const bool dynOk = samChosen && Pipe2::build(t, dynPlan, &why);
+		size_t diffs = 0;
+		if (refOk && dynOk && refPlan.count == dynPlan.count) {
+			for (size_t i = 0; i < refPlan.count; i++) {
+				const auto &a = refPlan.steps[i], &b = dynPlan.steps[i];
+				if (a.op != b.op || a.seg != b.seg || a.dword != b.dword || a.mask != b.mask || a.value != b.value) {
+					if (!diffs)
+						fprintf(stderr, "pipe2: dynamic DSC diff at step %zu (%u:0x%04x %s): got 0x%08x, ref 0x%08x\n",
+						        i, a.seg, a.dword, a.what, b.value, a.value);
+					diffs++;
+				}
+			}
+		}
+		failures += check(refOk && dynOk && refPlan.count == dynPlan.count && diffs == 0,
+		                  "pipe2: dynamic DSC 4K144 matches Linux table (%zu diff(s), %s)", diffs, why);
+
+		// TCL 32X3B DPCD 0x060..0x06F: 4K@120 (1066.56 MHz) and 4K@144.05 (1333.33 MHz) over 4x HBR3 10 bpc DSC.
+		static constexpr uint8_t kTclDsc[16] = {
+			0x01, 0x21, 0x03, 0x7f, 0x3b, 0x07, 0x01, 0x00, 0x00, 0x1f, 0x0e, 0x11, 0x08, 0x00, 0x00, 0x04
+		};
+		DpTrain::DscCaps tclCaps {};
+		const bool tclParsed = DpTrain::parseDscCaps(kTclDsc, tclCaps);
+		const Edid::DetailedTiming tclModes[2] = {
+			{ 1066560, 3840, 160, 32, 64, 2160, 62, 8, 10, true, false, false },
+			{ 1333330, 3840, 160, 8, 32, 2160, 154, 8, 10, true, false, false },
+		};
+		for (const Edid::DetailedTiming &tm : tclModes) {
+			Dsc::Config cfg {};
+			Dsc::Pps pps {};
+			const Dsc::Timing dt { tm.hActive, tm.vActive, tm.hTotal(), tm.vTotal(), tm.pixelClockKHz, 10 };
+			const uint32_t dispclk = tm.pixelClockKHz > 1100000 ? 1400000 : 1200000;
+			const bool ok = tclParsed &&
+			                Dsc::choose(tclCaps, dt, Dsc::linkKbps(4, DpTrain::kHbr3, true),
+			                            Dsc::Source { dispclk / 3, dispclk }, cfg) &&
+			                Dsc::pps(cfg, dt, pps);
+			t.now = tm;
+			t.dsc = Pipe2::Target::DscStream { true, false, 10, cfg, pps };
+			const bool builtDyn = ok && Pipe2::build(t, dynPlan, &why);
+			uint32_t dtoPhase = 0, vtotal = 0, optcBpp = 0, vstartup = 0, vtg = 0;
+			for (size_t i = 0; builtDyn && i < dynPlan.count; i++) {
+				const auto &s = dynPlan.steps[i];
+				if (s.seg == 1 && s.dword == 0x0081) dtoPhase = s.value;
+				if (s.seg == 2 && s.dword == 0x1b2f) vtotal = s.value;
+				if (s.seg == 2 && s.dword == 0x1acd) optcBpp = s.value;
+				if (s.seg == 2 && s.dword == 0x1b85) vstartup = s.value;
+				if (s.seg == 2 && s.dword == 0x0530 && s.mask == 0x7fff7fffu) vtg = s.value;
+			}
+			const uint32_t wantPhase = static_cast<uint32_t>((static_cast<uint64_t>(tm.pixelClockKHz) * 1000ULL) % 720000000ULL);
+			const uint32_t wantFp2 = (tm.vBlank - 1u) - ((tm.vBlank - tm.vSyncOffset) + 1u);
+			failures += check(builtDyn && dtoPhase == wantPhase && vtotal == tm.vTotal() - 1u &&
+			                  optcBpp == pps.bytesPerPixel && vstartup == tm.vBlank - 1u && (vtg & 0x7fffu) == wantFp2,
+			                  "pipe2: dynamic DSC %ux%u %u kHz (dto 0x%x/0x%x, vt %u, bpp 0x%x, vs %u, fp2 %u/%u)",
+			                  tm.hActive, tm.vActive, tm.pixelClockKHz, dtoPhase, wantPhase, vtotal, optcBpp, vstartup,
+			                  vtg & 0x7fffu, wantFp2);
+		}
+
+		// TCL 32X3B 4K@239.870 (2418.37 MHz) ODM 2:1 + Dual DSC (8 slices, 9.0 bpp, 10 bpc):
+		// dynamic substitution must reproduce pipe2_linux_p01_dp1_dsc240_10.inc's Light plan step-for-step.
+		Pipe2::useDsc(5);
+		t.part = Pipe2::Part::Light;
+		t.now = {};
+		t.dsc = {};
+		const bool ref240Ok = Pipe2::build(t, refPlan, &why);
+		const Edid::DetailedTiming tcl240 { 2418370, 3840, 414, 176, 88, 2160, 210, 127, 8, true, false, false };
+		Dsc::Config cfg240 {};
+		Dsc::Pps pps240 {};
+		const Dsc::Timing dt240 { tcl240.hActive, tcl240.vActive, tcl240.hTotal(), tcl240.vTotal(), tcl240.pixelClockKHz, 10 };
+		const bool chosen240 = tclParsed &&
+		                       Dsc::choose(tclCaps, dt240, Dsc::linkKbps(4, DpTrain::kHbr3, true),
+		                                   Dsc::Source { 1300000 / 3, 1300000 }, cfg240) &&
+		                       Dsc::pps(cfg240, dt240, pps240);
+		t.now = tcl240;
+		t.dsc = Pipe2::Target::DscStream { true, true, 10, cfg240, pps240 };
+		const bool dyn240Ok = chosen240 && Pipe2::build(t, dynPlan, &why);
+		size_t diffs240 = 0;
+		if (ref240Ok && dyn240Ok && refPlan.count == dynPlan.count) {
+			for (size_t i = 0; i < refPlan.count; i++) {
+				const auto &a = refPlan.steps[i], &b = dynPlan.steps[i];
+				if (a.op != b.op || a.seg != b.seg || a.dword != b.dword || a.mask != b.mask || a.value != b.value) {
+					if (diffs240 < 5)
+						fprintf(stderr, "pipe2: dynamic ODM2 DSC240 diff at step %zu (%u:0x%04x %s): got 0x%08x, ref 0x%08x\n",
+						        i, a.seg, a.dword, a.what, b.value, a.value);
+					diffs240++;
+				}
+			}
+		}
+		failures += check(ref240Ok && dyn240Ok && refPlan.count == dynPlan.count && diffs240 == 0,
+		                  "pipe2: dynamic ODM2 DSC 4K240 matches Linux table (%zu diff(s), ref=%zu dyn=%zu, %s)",
+		                  diffs240, refPlan.count, dynPlan.count, why);
+
+		// Arbitrary resolution dynamic DSC geometry: 1920x1080@480Hz on the single-pipe 10 bpc DSC table
+		// must overwrite all DPG/DSCL/HUBP/pitch/OPTC/MSA 3840x2160 geometry registers.
+		Pipe2::useDsc(4);
+		t.part = Pipe2::Part::Light;
+		const Edid::DetailedTiming fhd480 { 1185000, 1920, 80, 8, 32, 1080, 160, 3, 5, true, false, false };
+		Dsc::Config cfg480 {};
+		Dsc::Pps pps480 {};
+		const Dsc::Timing dt480 { fhd480.hActive, fhd480.vActive, fhd480.hTotal(), fhd480.vTotal(), fhd480.pixelClockKHz, 10 };
+		const bool chosen480 = tclParsed &&
+		                       Dsc::choose(tclCaps, dt480, Dsc::linkKbps(4, DpTrain::kHbr3, true),
+		                                   Dsc::Source { 1300000 / 3, 1300000 }, cfg480) &&
+		                       Dsc::pps(cfg480, dt480, pps480);
+		t.now = fhd480;
+		t.dsc = Pipe2::Target::DscStream { true, false, 10, cfg480, pps480 };
+		const bool dyn480Ok = chosen480 && Pipe2::build(t, dynPlan, &why);
+		uint32_t dpgDim = 0, dsclRec = 0, dsclMpc = 0, hubpDim = 0, hubpPitch = 0;
+		uint32_t optcBpp480 = 0, optcSlice480 = 0, msa480 = 0;
+		size_t stale4k = 0;
+		for (size_t i = 0; dyn480Ok && i < dynPlan.count; i++) {
+			const auto &s = dynPlan.steps[i];
+			if (s.seg == 2) {
+				if (s.dword == 0x1856) dpgDim = s.value;
+				if (s.dword == 0x0d1f) dsclRec = s.value;
+				if (s.dword == 0x0d20) dsclMpc = s.value;
+				if (s.dword == 0x05eb) hubpDim = s.value;
+				if (s.dword == 0x0607 && s.mask == 0xffffu) hubpPitch = s.value;
+				if (s.dword == 0x1acd) optcBpp480 = s.value;
+				if (s.dword == 0x1ace && s.mask == 0x1fff0000u) optcSlice480 = s.value;
+				if (s.dword == 0x2165) msa480 = s.value;
+			}
+			if (s.value == 0x08700f00u || s.value == 0x0f000870u || (s.mask == 0xffffu && s.value == 0x0effu))
+				stale4k++;
+		}
+		const uint32_t wantHV = (1920u << 16) | 1080u;
+		const uint32_t wantVH = (1080u << 16) | 1920u;
+		failures += check(chosen480 && dyn480Ok && dpgDim == wantHV && dsclRec == wantVH && dsclMpc == wantVH &&
+		                  hubpDim == wantVH && hubpPitch == 1919u && optcBpp480 == pps480.bytesPerPixel &&
+		                  optcSlice480 == ((cfg480.sliceWidth & 0x1fffu) << 16) && msa480 == wantHV && stale4k == 0,
+		                  "pipe2: dynamic DSC 1080p@480Hz geometry (dpg 0x%x, dscl 0x%x/0x%x, hubp 0x%x, pitch %u, "
+		                  "bpp 0x%x, slice 0x%x, msa 0x%x, stale4k %zu, %s)",
+		                  dpgDim, dsclRec, dsclMpc, hubpDim, hubpPitch, optcBpp480, optcSlice480, msa480, stale4k, why);
 	}
 	Pipe2::use(first);
 	return failures;
@@ -6380,6 +6581,577 @@ static int testDcnInit() {
 	return failures;
 }
 
+// Synthetic AtomBIOS image verifying DisplayObjectInfo record types 4 (connector max speed)
+// and 20 (encoder caps) and the PathRecords::uhbr*() helpers without needing a ROM dump.
+static int testAtomBiosPathRecords() {
+	int failures = 0;
+	uint8_t rom[512] {};
+	auto put16 = [&](size_t off, uint16_t v) {
+		rom[off] = static_cast<uint8_t>(v & 0xff);
+		rom[off + 1] = static_cast<uint8_t>(v >> 8);
+	};
+	auto put32 = [&](size_t off, uint32_t v) {
+		rom[off + 0] = static_cast<uint8_t>(v & 0xff);
+		rom[off + 1] = static_cast<uint8_t>((v >> 8) & 0xff);
+		rom[off + 2] = static_cast<uint8_t>((v >> 16) & 0xff);
+		rom[off + 3] = static_cast<uint8_t>((v >> 24) & 0xff);
+	};
+
+	rom[0] = 0x55;
+	rom[1] = 0xaa;
+	rom[2] = 1; // 512 bytes
+	put16(0x48, 0x0080);
+
+	// atom_rom_header_v2_2 at 0x80
+	put16(0x80, 40);
+	rom[0x82] = 2;
+	rom[0x83] = 3;
+	rom[0x84] = 'A'; rom[0x85] = 'T'; rom[0x86] = 'O'; rom[0x87] = 'M';
+	put16(0xa0, 0x00c0); // master data table
+
+	// atom_master_data_table_v2_1 at 0xc0 (35 entries)
+	put16(0xc0, 4 + 35 * 2);
+	rom[0xc2] = 2;
+	rom[0xc3] = 1;
+	put16(0xc0 + 4 + 2 * AtomBios::DisplayObjectInfo, 0x0120);
+
+	// display_object_info_table_v1_5 at 0x120: 3 paths + records
+	const size_t doi = 0x120;
+	rom[doi + 2] = 1; // formatRev
+	rom[doi + 3] = 5; // contentRev
+	rom[doi + 6] = 3; // number_of_path
+
+	// Path 0 (0x128): I2C + HPD + speed 20000 Mbps + encCaps 0xe8
+	put16(doi + 8 + 0 * 16 + 0, 0x3113);
+	put16(doi + 8 + 0 * 16 + 2, 0x0038);
+	put16(doi + 8 + 0 * 16 + 4, 0x2121);
+	put16(doi + 8 + 0 * 16 + 12, 0x0008);
+	// Path 1 (0x138): I2C + speed 13500 Mbps (6-byte record) + encCaps 0x20 (UHBR10 only)
+	put16(doi + 8 + 1 * 16 + 0, 0x3213);
+	put16(doi + 8 + 1 * 16 + 2, 0x0050);
+	put16(doi + 8 + 1 * 16 + 4, 0x2221);
+	put16(doi + 8 + 1 * 16 + 12, 0x0080);
+	// Path 2 (0x148): truncated speed (size=4) & encCaps (size=4) records -> ignored
+	put16(doi + 8 + 2 * 16 + 0, 0x3313);
+	put16(doi + 8 + 2 * 16 + 2, 0x0062);
+	put16(doi + 8 + 2 * 16 + 4, 0x2321);
+	put16(doi + 8 + 2 * 16 + 12, 0x0200);
+
+	// Path 0 records at 0x158 (doi + 0x38)
+	size_t p = doi + 0x38;
+	rom[p++] = 1; rom[p++] = 4; rom[p++] = 0x90; rom[p++] = 0x00;
+	rom[p++] = 2; rom[p++] = 4; rom[p++] = 1;    rom[p++] = 1;
+	rom[p++] = 4; rom[p++] = 8; put32(p, 20000u); p += 4; put16(p, 0); p += 2;
+	rom[p++] = 20; rom[p++] = 6; put32(p, 0xe8u); p += 4;
+	rom[p++] = 0xff; rom[p++] = 2;
+
+	// Path 1 records at 0x170 (doi + 0x50)
+	rom[p++] = 1; rom[p++] = 4; rom[p++] = 0x91; rom[p++] = 0x00;
+	rom[p++] = 4; rom[p++] = 6; put32(p, 13500u); p += 4;
+	rom[p++] = 20; rom[p++] = 6; put32(p, 0x20u); p += 4;
+	rom[p++] = 0xff; rom[p++] = 2;
+
+	// Path 2 records at 0x182 (doi + 0x62)
+	rom[p++] = 4;  rom[p++] = 4; rom[p++] = 0x20; rom[p++] = 0x4e;
+	rom[p++] = 20; rom[p++] = 4; rom[p++] = 0xe8; rom[p++] = 0x00;
+	rom[p++] = 0xff; rom[p++] = 2;
+
+	put16(doi, static_cast<uint16_t>(p - doi));
+
+	uint8_t sum = 0;
+	for (size_t i = 0; i < 511; i++)
+		sum = static_cast<uint8_t>(sum + rom[i]);
+	rom[511] = static_cast<uint8_t>(-sum);
+
+	AtomBios bios;
+	failures += check(bios.init(rom, sizeof(rom)), "atombios: synthetic ROM init failed");
+
+	AtomBios::DisplayPath paths[AtomBios::MaxDisplayPaths];
+	const size_t n = bios.getDisplayPaths(paths, AtomBios::MaxDisplayPaths);
+	failures += check(n == 3, "atombios: expected 3 synthetic paths, got %zu", n);
+	if (n == 3) {
+		AtomBios::PathRecords r0 {}, r1 {}, r2 {};
+		failures += check(bios.getPathRecords(paths[0], r0) && r0.hasMaxSpeed && r0.maxSpeedMbps == 20000 &&
+		                  r0.hasEncoderCaps && r0.encoderCaps == 0xe8 && r0.uhbr10() && r0.uhbr13_5() && r0.uhbr20(),
+		                  "atombios: path 0 speed/encCaps");
+		failures += check(bios.getPathRecords(paths[1], r1) && r1.hasMaxSpeed && r1.maxSpeedMbps == 13500 &&
+		                  r1.hasEncoderCaps && r1.encoderCaps == 0x20 && r1.uhbr10() && r1.uhbr13_5() && !r1.uhbr20(),
+		                  "atombios: path 1 13500Mbps + UHBR10 encCaps");
+		failures += check(!bios.getPathRecords(paths[2], r2) && !r2.hasMaxSpeed && !r2.hasEncoderCaps &&
+		                  !r2.uhbr10() && !r2.uhbr13_5() && !r2.uhbr20(),
+		                  "atombios: path 2 truncated records must be ignored");
+	}
+	printf("atombios: synthetic path records (speed & enc-caps) %s\n", failures ? "FAIL" : "ok");
+	return failures;
+}
+
+static int testDp21LinkTrainingAndHpo() {
+	int failures = 0;
+
+	// 1. DPCD 0x2216 (128B132B_TRAINING_AUX_RD_INTERVAL) decoding
+	failures += check(DpTrain::uhbrAuxRdIntervalUs(0x00) == 2000 &&
+	                  DpTrain::uhbrAuxRdIntervalUs(0x07) == 16000 &&
+	                  DpTrain::uhbrAuxRdIntervalUs(0x80) == 1000 &&
+	                  DpTrain::uhbrAuxRdIntervalUs(0x87) == 8000,
+	                  "dp21: uhbrAuxRdIntervalUs decoding");
+
+	// 2. Simulated 128b/132b sink matching tools/gen/pipegen dp21_4k144_ffe0 / ffe3 golden traces
+	struct Sim128b {
+		uint8_t wantFfe { 0 };
+		uint8_t eqRoundsBeforeLock { 1 };
+		bool    forceLtFailed { false };
+		uint8_t eqRounds { 0 };
+		uint8_t curPattern { 0 };
+		uint8_t ffeSent { 0xff };
+		uint32_t phyOnCount { 0 }, phyOffCount { 0 }, ffeCount { 0 };
+		char    log[4096] {};
+		size_t  logLen { 0 };
+
+		void append(const char *fmt, ...) __attribute__((format(printf, 2, 3))) {
+			va_list ap;
+			va_start(ap, fmt);
+			if (logLen < sizeof(log) - 1)
+				logLen += static_cast<size_t>(vsnprintf(log + logLen, sizeof(log) - logLen, fmt, ap));
+			va_end(ap);
+		}
+		static bool read(void *ctx, uint32_t addr, uint8_t *data, size_t len) {
+			auto *s = static_cast<Sim128b *>(ctx);
+			memset(data, 0, len);
+			if (addr == 0x205 && len == 1) {
+				data[0] = 0x00;
+			} else if (addr == 0x2216 && len == 1) {
+				data[0] = 0x00; // 2000 us
+			} else if (addr == 0x202 && len == 6) {
+				const uint8_t req = static_cast<uint8_t>((s->wantFfe & 0xfu) | ((s->wantFfe & 0xfu) << 4));
+				data[4] = req;
+				data[5] = req;
+				if (s->forceLtFailed && s->curPattern == 0x02) {
+					data[2] = 0x10; // LT_FAILED_128b_132b
+				} else if (s->curPattern == 0x02) {
+					s->eqRounds++;
+					if (s->eqRounds >= s->eqRoundsBeforeLock && s->ffeSent == s->wantFfe) {
+						data[0] = 0x33;
+						data[1] = 0x33;
+						data[2] = 0x04; // EQ_INTERLANE_ALIGN_DONE_128b_132b
+					} else {
+						data[0] = 0x11;
+						data[1] = 0x11;
+						data[2] = 0x00;
+					}
+				} else if (s->curPattern == 0x03) {
+					data[0] = 0x77;
+					data[1] = 0x77;
+					data[2] = 0x0d; // INTERLANE_ALIGN | EQ_ALIGN | CDS_ALIGN
+				}
+			} else if (addr == 0x200 && len == 6) {
+				data[2] = 0x77;
+				data[3] = 0x77;
+				data[4] = 0x0d;
+			}
+			s->append("R:%x:%zu;", addr, len);
+			return true;
+		}
+		static bool write(void *ctx, uint32_t addr, const uint8_t *data, size_t len) {
+			auto *s = static_cast<Sim128b *>(ctx);
+			if (addr == 0x102 && len >= 1)
+				s->curPattern = data[0];
+			s->append("W:%x:", addr);
+			for (size_t i = 0; i < len; i++)
+				s->append("%02x", data[i]);
+			s->append(";");
+			return true;
+		}
+		static bool phyOn(void *ctx, const DpTrain::Link &l) {
+			auto *s = static_cast<Sim128b *>(ctx);
+			s->phyOnCount++;
+			s->append("PHYON:%u:%02x;", l.lanes, l.rate);
+			return true;
+		}
+		static bool phyOff(void *ctx) {
+			auto *s = static_cast<Sim128b *>(ctx);
+			s->phyOffCount++;
+			s->append("PHYOFF;");
+			return true;
+		}
+		static bool pattern(void *ctx, DpTrain::Pattern p) {
+			auto *s = static_cast<Sim128b *>(ctx);
+			s->append("PAT:%u;", static_cast<unsigned>(p));
+			return true;
+		}
+		static bool drive(void *, uint8_t, uint8_t, uint8_t) { return false; } // never used for 128b/132b
+		static void delayUs(void *ctx, uint32_t us) {
+			auto *s = static_cast<Sim128b *>(ctx);
+			s->append("D:%u;", us);
+		}
+		static bool ffe(void *ctx, uint8_t preset) {
+			auto *s = static_cast<Sim128b *>(ctx);
+			s->ffeCount++;
+			s->ffeSent = preset;
+			s->append("FFE:%u;", preset);
+			return true;
+		}
+	};
+
+	DpTrain::Sink sink {};
+	sink.rev = 0x14;
+	sink.maxRate = DpTrain::kHbr3;
+	sink.maxLanes = 4;
+	DpTrain::parseUhbrCaps(0x03, 0x05, 0x00, sink); // 128b/132b + UHBR10 & UHBR13.5
+	const DpTrain::Link uhbr135 { 4, DpTrain::kUhbr13_5, false };
+
+	// Golden trace parity: FFE 0 (dp21_4k144_ffe0.txt) and FFE 3 (dp21_4k144_ffe3.txt)
+	for (uint8_t preset : { uint8_t(0), uint8_t(3) }) {
+		Sim128b sim {};
+		sim.wantFfe = preset;
+		DpTrain::Io io { &sim, Sim128b::read, Sim128b::write, Sim128b::phyOn, Sim128b::phyOff,
+		                 Sim128b::pattern, Sim128b::drive, Sim128b::delayUs, nullptr, Sim128b::ffe };
+		DpTrain::Report rep {};
+		const DpTrain::Result r = DpTrain::bringUp(io, sink, uhbr135, &rep);
+		char expected[512];
+		snprintf(expected, sizeof(expected),
+		         "PHYON:4:04;W:600:01;W:102:00;R:205:1;W:108:02;W:107:10;W:101:04;W:100:04;"
+		         "PAT:1;W:102:01;R:2216:1;R:202:6;FFE:%u;PAT:2;W:102:02%02x%02x%02x%02x;"
+		         "D:2000;R:202:6;R:2216:1;W:102:03;D:2500;R:202:6;"
+		         "W:102:00;R:205:1;PAT:0;D:5000;R:200:6;",
+		         preset, preset, preset, preset, preset);
+		failures += check(r == DpTrain::Result::Ok && rep.attempts == 1 && rep.ffePreset == preset &&
+		                  strcmp(sim.log, expected) == 0,
+		                  "dp21: 128b/132b LT FFE=%u matches Linux golden sequence (got: %s)", preset, sim.log);
+	}
+
+	// Multi-round EQ adjustment (round 1 not locked -> writes 4-byte 0x103..0x106 + FFE -> round 2 locks)
+	{
+		Sim128b sim {};
+		sim.wantFfe = 2;
+		sim.eqRoundsBeforeLock = 2;
+		DpTrain::Io io { &sim, Sim128b::read, Sim128b::write, Sim128b::phyOn, Sim128b::phyOff,
+		                 Sim128b::pattern, Sim128b::drive, Sim128b::delayUs, nullptr, Sim128b::ffe };
+		DpTrain::Report rep {};
+		const DpTrain::Result r = DpTrain::bringUp(io, sink, uhbr135, &rep);
+		failures += check(r == DpTrain::Result::Ok && rep.attempts == 1 && rep.ffePreset == 2 &&
+		                  sim.ffeCount == 2 && strstr(sim.log, "W:103:02020202;") != nullptr,
+		                  "dp21: 128b/132b multi-round EQ FFE update");
+	}
+
+	// LT_FAILED triggers 4 attempts with D3 + phyOff between attempts
+	{
+		Sim128b sim {};
+		sim.forceLtFailed = true;
+		DpTrain::Io io { &sim, Sim128b::read, Sim128b::write, Sim128b::phyOn, Sim128b::phyOff,
+		                 Sim128b::pattern, Sim128b::drive, Sim128b::delayUs, nullptr, Sim128b::ffe };
+		DpTrain::Report rep {};
+		const DpTrain::Result r = DpTrain::bringUp(io, sink, uhbr135, &rep);
+		failures += check(r == DpTrain::Result::LtFailed && rep.attempts == 4 &&
+		                  sim.phyOnCount == 4 && sim.phyOffCount == 3 &&
+		                  strstr(sim.log, "W:600:02;PHYOFF;") != nullptr,
+		                  "dp21: 128b/132b LT_FAILED retry + D3/phyOff");
+	}
+
+	// BadLink when sink lacks UHBR20 or 128b/132b coding
+	{
+		Sim128b sim {};
+		DpTrain::Io io { &sim, Sim128b::read, Sim128b::write, Sim128b::phyOn, Sim128b::phyOff,
+		                 Sim128b::pattern, Sim128b::drive, Sim128b::delayUs, nullptr, Sim128b::ffe };
+		const DpTrain::Link uhbr20 { 4, DpTrain::kUhbr20, false };
+		failures += check(DpTrain::bringUp(io, sink, uhbr20) == DpTrain::Result::BadLink,
+		                  "dp21: reject unsupported UHBR20");
+		DpTrain::Sink noUhbr = sink;
+		noUhbr.coding128b132b = false;
+		failures += check(DpTrain::bringUp(io, noUhbr, uhbr135) == DpTrain::Result::BadLink,
+		                  "dp21: reject UHBR when coding128b132b=false");
+	}
+
+	// 3. HPO register step builders and DMUB transmitter commands (match dp21_4k144_ffe0/ffe3 golden traces)
+	{
+		ModeSet::Step steps[DpPhy::kMaxSteps] {};
+		size_t n = DpPhy::hpoPatternSteps(0, DpTrain::Tps1, steps);
+		failures += check(n == 1 && steps[0].seg == 2 && steps[0].dword == 0x36b4 &&
+		                  steps[0].mask == 0x30u && steps[0].value == 0x00u,
+		                  "dp21: hpoPatternSteps inst0 TPS1");
+		n = DpPhy::hpoPatternSteps(1, DpTrain::Tps2, steps);
+		failures += check(n == 1 && steps[0].dword == 0x3788 && steps[0].value == 0x10u,
+		                  "dp21: hpoPatternSteps inst1 TPS2 (stride 0xd4)");
+		n = DpPhy::hpoPatternSteps(0, DpTrain::Video, steps);
+		failures += check(n == 1 && steps[0].dword == 0x36b4 && steps[0].value == 0x20u,
+		                  "dp21: hpoPatternSteps inst0 Video");
+
+		n = DpPhy::hpoOffSteps(0, steps);
+		failures += check(n == 2 && steps[0].dword == 0x36b4 && steps[0].mask == 1u && steps[0].value == 0 &&
+		                  steps[1].dword == 0x369f && steps[1].mask == 1u && steps[1].value == 0,
+		                  "dp21: hpoOffSteps inst0");
+
+		n = DpPhy::hpoSatSteps(0, 0, 0x32, steps);
+		failures += check(n == 6 && steps[0].dword == 0x36bf && steps[0].mask == 0x7f07u && steps[0].value == 0x3200u &&
+		                  steps[3].dword == 0x36c2 && steps[3].value == 0 &&
+		                  steps[4].dword == 0x36b8 && steps[4].mask == 3u && steps[4].value == 1u &&
+		                  steps[5].op == ModeSet::Op::WaitClear && steps[5].dword == 0x36b5 && steps[5].mask == 0x30000u,
+		                  "dp21: hpoSatSteps 50 slots matches Linux");
+
+		// 4K@144 10 bpc: 64 * (1332750 * 30) / 52061400 = 49.15120... -> X=49 (0x31), Y=ceil(frac * 2^25)
+		uint32_t x = 0, y = 0;
+		DpPhy::computeHpoVcRate(64ULL * 1332750ULL * 30ULL, DpTrain::bandwidthKbps(uhbr135), x, y);
+		failures += check(x == 49 && y >= 0x4d6900u && y <= 0x4d6a00u,
+		                  "dp21: computeHpoVcRate 4K@144 10bpc (x=%u y=0x%07x)", x, y);
+		n = DpPhy::hpoVcRateSteps(0, 0, x, y, steps);
+		failures += check(n == 2 && steps[0].op == ModeSet::Op::Write && steps[0].dword == 0x36b9 &&
+		                  (steps[0].value >> 25) == 49u &&
+		                  steps[1].op == ModeSet::Op::WaitClear && steps[1].dword == 0x36b5 && steps[1].mask == 0x1000u,
+		                  "dp21: hpoVcRateSteps matches Linux");
+
+		Dmub::Cmd cmd {};
+		DpPhy::buildHpoEnable(cmd, 0, 1, 0, uhbr135);
+		failures += check((cmd[1] & 0xffu) == 0 && ((cmd[1] >> 8) & 0xffu) == Dmub::TransmitterActionEnable &&
+		                  ((cmd[1] >> 16) & 0xffu) == Dmub::EncoderModeDpMst && ((cmd[1] >> 24) & 0xffu) == 4 &&
+		                  cmd[2] == 135000u && (cmd[3] & 0xffu) == 1 && ((cmd[3] >> 24) & 0xffu) == 0,
+		                  "dp21: buildHpoEnable DMUB payload");
+
+		DpPhy::buildHpoFfe(cmd, 0, 1, uhbr135, 3);
+		failures += check((cmd[1] & 0xffu) == 0 && ((cmd[1] >> 8) & 0xffu) == DpPhy::kActionSetDrive &&
+		                  ((cmd[1] >> 16) & 0xffu) == 3 && ((cmd[1] >> 24) & 0xffu) == 4 &&
+		                  cmd[2] == 135000u && (cmd[3] & 0xffu) == 1 &&
+		                  ((cmd[3] >> 24) & 0xffu) == DpPhy::kHpoInstanceNone,
+		                  "dp21: buildHpoFfe DMUB payload");
+
+		DpPhy::buildHpoDisable(cmd, 0, 1);
+		failures += check((cmd[1] & 0xffu) == 0 && ((cmd[1] >> 8) & 0xffu) == Dmub::TransmitterActionDisable &&
+		                  (cmd[3] & 0xffu) == 1 && ((cmd[3] >> 24) & 0xffu) == DpPhy::kHpoInstanceNone,
+		                  "dp21: buildHpoDisable DMUB payload");
+	}
+
+	printf("dp21: 128b/132b LT and HPO PHY/DMUB checks %s\n", failures ? "FAIL" : "ok");
+	return failures;
+}
+
+static int testDp21HpoStreamAndPayload() {
+	int failures = 0;
+
+	// 1. 4K@144 10 bpc uncompressed over UHBR13.5 x 4 (matches dp21_4k144_ffe0.txt)
+	const Edid::DetailedTiming t4k144 { 1332750, 3840, 160, 48, 32, 2160, 154, 3, 5, true, false, false };
+	const DpTrain::Link uhbr135 { 4, DpTrain::kUhbr13_5, false };
+	Hpo::Payload pay {};
+	failures += check(Hpo::computePayload(t4k144, 30 * 16, uhbr135, pay) &&
+	                  pay.slots == 0x32 && pay.rateX == 49 &&
+	                  pay.rateY >= 0x4d6900u && pay.rateY <= 0x4d6a00u &&
+	                  pay.hblankMinSymWidth == 0x25,
+	                  "dp21-hpo: 4K@144 10bpc payload (slots=0x%02x x=%u y=0x%07x hblank=0x%x)",
+	                  pay.slots, pay.rateX, pay.rateY, pay.hblankMinSymWidth);
+
+	// 4K@240 16 bpp DSC over UHBR13.5 x 4 fits under 63 slots; 4K@240 uncompressed 30 bpp exceeds 63 slots
+	const Edid::DetailedTiming t4k240 { 2418370, 3840, 414, 176, 88, 2160, 210, 127, 8, true, false, false };
+	Hpo::Payload pay240 {};
+	failures += check(Hpo::computePayload(t4k240, 16 * 16, uhbr135, pay240, 8) &&
+	                  pay240.slots == 49 && pay240.rateX == 48 && pay240.hblankMinSymWidth == 0x35u,
+	                  "dp21-hpo: 4K@240 16bpp 8-slice DSC payload matches Linux (slots=%u x=%u y=0x%x hblank=0x%x)",
+	                  pay240.slots, pay240.rateX, pay240.rateY, pay240.hblankMinSymWidth);
+	failures += check(!Hpo::computePayload(t4k240, 30 * 16, uhbr135, pay240),
+	                  "dp21-hpo: 4K@240 uncompressed 30bpp exceeds 63 slots");
+
+	// 2. HPO stream attributes (MSA0..8 exact bit-for-bit parity with dp21_4k144_ffe0.txt lines 80-89)
+	ModeSet::Step steps[Hpo::kMaxSteps] {};
+	const Hpo::StreamAttr attr { t4k144, 10, false, false };
+	size_t n = Hpo::streamAttributeSteps(0, attr, steps);
+	const uint32_t wantMsa[9] = {
+		0x00000000u, 0x00000000u, 0x4f000000u, 0x700f000fu, 0x260070a0u,
+		0xb0080009u, 0x4070970au, 0x00008000u, 0x00000520u,
+	};
+	bool msaOk = (n == 12 && steps[2].dword == 0x3661 && steps[2].mask == 0x331u && steps[2].value == 0x200u);
+	for (size_t i = 0; msaOk && i < 9; i++)
+		msaOk = (steps[3 + i].dword == 0x3662u + i && steps[3 + i].value == wantMsa[i]);
+	failures += check(msaOk, "dp21-hpo: 4K@144 MSA0..8 matches dp21_4k144_ffe0.txt bit-for-bit");
+
+	// 3. DCCG stream clocks, OPTC mux, enableStream, unblank, blankAndDisable, DSC PPS
+	n = Hpo::dccgStreamClkSteps(0, 0, 0, true, steps);
+	failures += check(n == 4 && steps[1].seg == 1 && steps[1].dword == 0x004a && steps[1].value == 0x8u &&
+	                  steps[2].seg == 2 && steps[2].dword == 0x005a &&
+	                  steps[3].seg == 1 && steps[3].dword == 0x0065 && steps[3].value == 0x8u,
+	                  "dp21-hpo: dccgStreamClkSteps enable se0/otg0/phy0");
+
+	n = Hpo::optcOutMuxSteps(0, true, steps);
+	failures += check(n == 1 && steps[0].seg == 2 && steps[0].dword == 0x1b43 &&
+	                  steps[0].mask == 0x300000u && steps[0].value == 0x200000u,
+	                  "dp21-hpo: optcOutMuxSteps HPO");
+
+	n = Hpo::enableStreamSteps(0, 0, steps);
+	failures += check(n == 7 && steps[0].dword == 0x3623 && steps[5].dword == 0x365d &&
+	                  steps[6].seg == 3 && steps[6].dword == 0x0e56 && steps[6].value == 0,
+	                  "dp21-hpo: enableStreamSteps se0 -> link0");
+
+	n = Hpo::unblankSteps(0, 0, pay.hblankMinSymWidth, steps);
+	failures += check(n == 14 && steps[0].dword == 0x366b && steps[0].value == 0x25u &&
+	                  steps[1].dword == 0x3624 && steps[13].dword == 0x3626 && steps[13].value == 1u,
+	                  "dp21-hpo: unblankSteps se0/otg0");
+
+	n = Hpo::blankAndDisableSteps(0, steps);
+	failures += check(n == 14 && steps[0].dword == 0x3685 && steps[1].op == ModeSet::Op::WaitClear &&
+	                  steps[12].dword == 0x365d && steps[13].dword == 0x3623,
+	                  "dp21-hpo: blankAndDisableSteps se0");
+
+	uint32_t dummyPps[4][9] {};
+	dummyPps[0][0] = 0x007f1000u;
+	n = Hpo::dscPpsSteps(0, dummyPps, true, steps);
+	failures += check(n == 57 && steps[0].dword == 0x3677 && steps[0].value == 0x60u &&
+	                  steps[3].dword == 0x3651 && steps[3].value == 99u &&
+	                  steps[54].dword == 0x3684 && steps[54].value == 0x00030000u &&
+	                  steps[56].dword == 0x367b && steps[56].value == 1u,
+	                  "dp21-hpo: dscPpsSteps VPG5 slots 11..14 + GSP11 + VBID");
+
+	// 4. DPCD SST payload allocation sequence matches dp21_4k144_ffe0.txt
+	struct PaySim {
+		char log[256] {};
+		size_t len { 0 };
+		bool satCalled { false };
+		void add(const char *fmt, ...) __attribute__((format(printf, 2, 3))) {
+			va_list ap;
+			va_start(ap, fmt);
+			if (len < sizeof(log) - 1)
+				len += static_cast<size_t>(vsnprintf(log + len, sizeof(log) - len, fmt, ap));
+			va_end(ap);
+		}
+		static bool read(void *ctx, uint32_t addr, uint8_t *data, size_t n) {
+			auto *s = static_cast<PaySim *>(ctx);
+			if (addr == 0x2c0 && n == 1)
+				data[0] = 0x03;
+			else if (addr == 0x202 && n == 3) {
+				data[0] = 0x77; data[1] = 0x77; data[2] = 0x0d;
+			}
+			s->add("R:%x:%zu;", addr, n);
+			return true;
+		}
+		static bool write(void *ctx, uint32_t addr, const uint8_t *data, size_t n) {
+			auto *s = static_cast<PaySim *>(ctx);
+			s->add("W:%x:%02x;", addr, data[0]);
+			return true;
+		}
+		static void delayUs(void *, uint32_t) {}
+		static bool sat(void *ctx) {
+			auto *s = static_cast<PaySim *>(ctx);
+			s->satCalled = true;
+			s->add("SAT;");
+			return true;
+		}
+	} psim {};
+	DpTrain::Io pio { &psim, PaySim::read, PaySim::write, nullptr, nullptr, nullptr, nullptr, PaySim::delayUs, nullptr, nullptr };
+	const bool allocOk = Hpo::allocatePayload(pio, 4, 0x32, PaySim::sat, &psim);
+	failures += check(allocOk && psim.satCalled &&
+	                  strcmp(psim.log, "W:2c0:01;W:1c0:01;W:1c1:00;W:1c2:32;R:2c0:1;SAT;R:202:3;R:2c0:1;") == 0,
+	                  "dp21-hpo: DPCD payload allocation matches Linux (got: %s)", psim.log);
+
+	// 5. Pipe2::build() on Linux dp21 tables: useDsc(6) 4K@144 uncompressed & useDsc(7) 4K@240 ODM 2:1 DSC
+	{
+		Pipe2::Plan plan {};
+		const char *why = "";
+		Pipe2::useDsc(6);
+		Pipe2::Target t {};
+		t.part = Pipe2::Part::Light;
+		t.depth = Pipe2::Depth::Plane;
+		t.surface = 0xc60000000ULL;
+		t.alone = true;
+		t.linkRate = DpTrain::kUhbr13_5;
+		t.now = t4k144;
+		t.uhbr = Pipe2::Target::UhbrStream { true, 10, pay };
+		const bool ok144 = Pipe2::build(t, plan, &why);
+		// Parity check: dynamic build on the table's own timing must match raw table step-for-step!
+		Pipe2::Plan raw144 {};
+		Pipe2::Target traw = t;
+		traw.now = {};
+		traw.uhbr = {};
+		const bool raw144Ok = Pipe2::build(traw, raw144, &why);
+		size_t diffs144 = 0;
+		for (size_t i = 0; ok144 && raw144Ok && i < plan.count && i < raw144.count; i++) {
+			const auto &a = plan.steps[i];
+			const auto &b = raw144.steps[i];
+			if (a.op != b.op || a.seg != b.seg || a.dword != b.dword || a.mask != b.mask || a.value != b.value) {
+				if (diffs144 < 10)
+					printf("  dp21-144 diff step %zu (%s): %u:0x%04x got 0x%08x want 0x%08x\n",
+					       i, b.what ? b.what : "?", b.seg, b.dword, a.value, b.value);
+				diffs144++;
+			}
+		}
+		failures += check(ok144 && raw144Ok && plan.count == raw144.count && diffs144 == 0,
+		                  "dp21-pipe2: useDsc(6) dynamic 4K@144 parity with raw Linux table (%zu diffs)", diffs144);
+		bool hasTrain = false, hasAux1c2 = false, hasSat = false, hasVcRate = false, hasHblank = false;
+		for (size_t i = 0; ok144 && i < plan.count; i++) {
+			const auto &s = plan.steps[i];
+			if (s.op == ModeSet::Op::Train) hasTrain = true;
+			if (s.op == ModeSet::Op::Aux && plan.aux[s.arg].address == 0x1c2 && plan.aux[s.arg].data[0] == 0x32) hasAux1c2 = true;
+			if (s.seg == 2 && s.dword == 0x36bf && s.value == 0x3200u) hasSat = true;
+			if (s.seg == 2 && s.dword == 0x36b9 && (s.value >> 25) == 49u) hasVcRate = true;
+			if (s.seg == 2 && s.dword == 0x366b && s.value == 0x25u) hasHblank = true;
+		}
+		failures += check(ok144 && hasTrain && hasAux1c2 && hasSat && hasVcRate && hasHblank,
+		                  "dp21-pipe2: useDsc(6) 4K@144 uncompressed builds cleanly (%s, %zu steps)", why, plan.count);
+
+		// Dynamic timing on useDsc(6): 4K@120 (1066560 kHz) patches 0x1c2 slots, SAT, VC rate, and MSA
+		const Edid::DetailedTiming t4k120 { 1066560, 3840, 160, 48, 32, 2160, 62, 3, 5, true, false, false };
+		Hpo::Payload pay120 {};
+		const bool p120Ok = Hpo::computePayload(t4k120, 30 * 16, uhbr135, pay120);
+		t.now = t4k120;
+		t.uhbr = Pipe2::Target::UhbrStream { true, 10, pay120 };
+		const bool ok120 = p120Ok && Pipe2::build(t, plan, &why);
+		bool slots120Ok = false;
+		for (size_t i = 0; ok120 && i < plan.count; i++)
+			if (plan.steps[i].op == ModeSet::Op::Aux && plan.aux[plan.steps[i].arg].address == 0x1c2 &&
+			    plan.aux[plan.steps[i].arg].data[0] == pay120.slots)
+				slots120Ok = true;
+		failures += check(ok120 && slots120Ok && pay120.slots == 40,
+		                  "dp21-pipe2: useDsc(6) dynamic 4K@120 uncompressed patches 0x1c2=%u slots", pay120.slots);
+
+		// Sleep on useDsc(6) emits HPO DMUB disable (hpoInstance=0xf4)
+		t.part = Pipe2::Part::Sleep;
+		const bool okSleep = Pipe2::build(t, plan, &why);
+		failures += check(okSleep && plan.ncmds == 1 && ((plan.cmds[0][1] >> 8) & 0xffu) == Dmub::TransmitterActionDisable &&
+		                  ((plan.cmds[0][3] >> 24) & 0xffu) == DpPhy::kHpoInstanceNone,
+		                  "dp21-pipe2: useDsc(6) sleep emits HPO DMUB disable");
+
+		// useDsc(7) 4K@240 ODM 2:1 16 bpp DSC over UHBR13.5
+		Pipe2::useDsc(7);
+		t.part = Pipe2::Part::Light;
+		t.now = t4k240;
+		Dsc::Config cfg240 {};
+		Dsc::Pps pps240 {};
+		DpTrain::DscCaps tclCaps {};
+		// Synthetic DPCD 0x60..0x6f matching pipegen's sink (dpcd[5]=0x00: 9-bit linebuf, dpcd[6]=0x01: block_pred=1)
+		static constexpr uint8_t kPipegenDsc[16] = {
+			0x01, 0x21, 0x03, 0x7f, 0x3b, 0x00, 0x01, 0x00, 0x00, 0x1f, 0x0e, 0x11, 0x08, 0x00, 0x00, 0x04
+		};
+		const Dsc::Timing dt240 { t4k240.hActive, t4k240.vActive, t4k240.hTotal(), t4k240.vTotal(), t4k240.pixelClockKHz, 10 };
+		const bool dsc240Ok = DpTrain::parseDscCaps(kPipegenDsc, tclCaps) &&
+		                      Dsc::choose(tclCaps, dt240, DpTrain::bandwidthKbps(uhbr135), Dsc::Source { 1300000 / 3, 1300000 }, cfg240) &&
+		                      Dsc::pps(cfg240, dt240, pps240) &&
+		                      Hpo::computePayload(t4k240, cfg240.bpp16, uhbr135, pay240, static_cast<uint8_t>(cfg240.slicesH));
+		t.dsc = Pipe2::Target::DscStream { true, true, 10, cfg240, pps240 };
+		t.uhbr = Pipe2::Target::UhbrStream { true, 10, pay240 };
+		const bool ok240 = dsc240Ok && Pipe2::build(t, plan, &why);
+		Pipe2::Plan raw240 {};
+		Pipe2::Target traw240 = t;
+		traw240.now = {};
+		traw240.dsc = {};
+		traw240.uhbr = {};
+		const bool raw240Ok = Pipe2::build(traw240, raw240, &why);
+		size_t diffs240 = 0;
+		for (size_t i = 0; ok240 && raw240Ok && i < plan.count && i < raw240.count; i++) {
+			const auto &a = plan.steps[i];
+			const auto &b = raw240.steps[i];
+			if (a.op != b.op || a.seg != b.seg || a.dword != b.dword || a.mask != b.mask || a.value != b.value) {
+				// Allow 0x36b9 VC rate Y fractional rounding within 0x2000 (0.0002 slots/MTP vs dc_fixpt).
+				if (a.seg == 2 && a.dword == 0x36b9 && (a.value >> 25) == (b.value >> 25) &&
+				    (a.value > b.value ? a.value - b.value : b.value - a.value) < 0x2000u)
+					continue;
+				if (diffs240 < 20)
+					printf("  dp21-240 diff step %zu (%s): %u:0x%04x got 0x%08x want 0x%08x\n",
+					       i, b.what ? b.what : "?", b.seg, b.dword, a.value, b.value);
+				diffs240++;
+			}
+		}
+		failures += check(ok240 && raw240Ok && plan.count == raw240.count && diffs240 == 0 && cfg240.bpp16 == 16 * 16,
+		                  "dp21-pipe2: useDsc(7) dynamic 4K@240 ODM 2:1 16bpp DSC parity with raw Linux table (%zu diffs, %zu steps)",
+		                  diffs240, plan.count);
+	}
+
+	printf("dp21: HPO stream encoder, DCCG, VPG PPS and payload checks %s\n", failures ? "FAIL" : "ok");
+	return failures;
+}
+
 int main(int argc, char **argv) {
 	if (argc > 2) {
 		fprintf(stderr, "usage: %s [vbios.rom]\n", argv[0]);
@@ -6428,6 +7200,9 @@ int main(int argc, char **argv) {
 	failures += testDense4GiB();
 	failures += testLinuxRefFormat();
 	failures += testTrial();
+	failures += testAtomBiosPathRecords();
+	failures += testDp21LinkTrainingAndHpo();
+	failures += testDp21HpoStreamAndPayload();
 
 	if (failures) {
 		fprintf(stderr, "\n%d check(s) failed\n", failures);

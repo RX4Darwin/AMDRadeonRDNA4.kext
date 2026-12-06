@@ -119,3 +119,7 @@ dc/dsc/rc_calc_dpi.c
 dc/dsc/dcn20/dcn20_dsc.c
 dc/dml/dsc/rc_calc_fpu.c
 dc/link/link_validation.c
+dc/hpo/dcn31/dcn31_hpo_dp_stream_encoder.c
+dc/hpo/dcn31/dcn31_hpo_dp_link_encoder.c
+dc/hpo/dcn32/dcn32_hpo_dp_link_encoder.c
+dc/link/protocols/link_dp_training_128b_132b.c

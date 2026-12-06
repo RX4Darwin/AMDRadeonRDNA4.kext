@@ -202,6 +202,7 @@ IOReturn RDNA4Device::setCursorImage(void *cursorImage) {
 
 	// Staging buffer is tightly packed (w*4); the VRAM slot has a fixed
 	// 128-pixel pitch. Clear the slot so stale pixels never show at edges.
+	memset(cursorImageKey, 0, sizeof(cursorImageKey));   // (the sprites written here: loadCursorStage knows none of them)
 	for (uint32_t i = 0; i < kCursorPixels * kCursorPixels; i++)
 		cursorVram[i] = 0;
 	for (uint32_t row = 0; row < h; row++)
@@ -337,6 +338,7 @@ void RDNA4Device::dmubCursorTest() {
 	}
 
 	// Opaque white 64x64 sprite in the (128-pixel-pitch) slot.
+	memset(cursorImageKey, 0, sizeof(cursorImageKey));   // (the sprites written here: loadCursorStage knows none of them)
 	for (uint32_t i = 0; i < 128 * 128; i++)
 		cursorVram[i] = 0;
 	for (uint32_t r = 0; r < 64; r++)
@@ -591,38 +593,44 @@ void RDNA4Device::latchNote(const char *fmt, ...) {
 
 // Program the cursor plane's attributes (everything except the position) the
 // way amdgpu's set_cursor_attributes does, enabled or not.
-void RDNA4Device::cursorProgramPlane(bool enable) {
+void RDNA4Device::cursorProgramPlane(bool enable, bool waitLatch) {
 	ensureUpdateLatch();
 	cursorMpcLock(true);   // dcn10_cursor_lock: the writes below latch together at the unlock
-	const uint32_t hubp = cursorHubpOff();
-	const uint32_t dpp = cursorDppOff();
-	regWriteDmu(2, kCursorAddressHigh + hubp, static_cast<uint32_t>(cursorSlotMc() >> 32) & 0xffff);
-	regWriteDmu(2, kCursorAddress + hubp, static_cast<uint32_t>(cursorSlotMc()));
-	// hubp32_cursor_set_attributes: SIZE is the buffer, not the image inside it.
-	regWriteDmu(2, kCursorSize + hubp, kCursorHeight | (kCursorWidth << 16));
-	// The hardware hot spot stays 0: IOFramebuffer hands cscDrawHardwareCursor the
-	// hot-spot-adjusted top-left corner (the parked cursor.cpp said so as well), and
-	// the hot spot register subtracts a second time (hubp401_cursor_set_position).
-	// drawHardwareCursor uses it only to represent a corner above/left of the screen.
-	regWriteDmu(2, kCursorHotSpot + hubp, 0);
-	regWriteDmu(2, kCursorSettings + hubp, 3u << 8); // CURSOR0_CHUNK_HDL_ADJUST=3, DST_Y_OFFSET=0
-	if (cursorPipeFixesOn) {   // W38: REG_UPDATE(DCHUBP_MALL_CONFIG, USE_MALL_FOR_CURSOR, cursor_size > 16384) (dcn32_hubp.c:133,165)
-		const uint32_t mall = regReadDmu(2, kMallConfig + hubp);
-		if (mall != 0xffffffffu && (mall & 4u))
-			regWriteDmu(2, kMallConfig + hubp, mall & ~4u);   // off: the kext does not set the MALL up (amdgpu: on above 16384 bytes)
-	}
-	cursorCtlBase = kCursorReqModePrefetch | (kCursorModePremultipliedArgb << kCursorModeShift) |
-	                (kCursorPitch128 << kCursorPitchShift) | (kCursorLinesPer4 << kCursorLinesPerChunkShift);
-	regWriteDmu(2, kCursorControl + hubp, cursorCtlBase | (enable ? 1u : 0u));
-	regWriteDmu(2, kCursorCmScaleGY + dpp, kCursorFp16One);
-	regWriteDmu(2, kCursorCmScaleRB + dpp, kCursorFp16One);
-	regWriteDmu(2, kCursorCmMatrix + dpp, 0);
-	regWriteDmu(2, kCursorCmControl + dpp,
-	            kCursorCmWorkingBits | (kCursorModePremultipliedArgb << kCursorCmModeShift) |
-	            (enable ? 1u : 0u));
+	auto programOne = [&](uint32_t hubp, uint32_t dpp, bool en) {
+		regWriteDmu(2, kCursorAddressHigh + hubp, static_cast<uint32_t>(cursorSlotMc() >> 32) & 0xffff);
+		regWriteDmu(2, kCursorAddress + hubp, static_cast<uint32_t>(cursorSlotMc()));
+		// hubp32_cursor_set_attributes: SIZE is the buffer, not the image inside it.
+		regWriteDmu(2, kCursorSize + hubp, kCursorHeight | (kCursorWidth << 16));
+		// The hardware hot spot stays 0: IOFramebuffer hands cscDrawHardwareCursor the
+		// hot-spot-adjusted top-left corner (the parked cursor.cpp said so as well), and
+		// the hot spot register subtracts a second time (hubp401_cursor_set_position).
+		// drawHardwareCursor uses it only to represent a corner above/left of the screen.
+		regWriteDmu(2, kCursorHotSpot + hubp, 0);
+		regWriteDmu(2, kCursorSettings + hubp, 3u << 8); // CURSOR0_CHUNK_HDL_ADJUST=3, DST_Y_OFFSET=0
+		if (cursorPipeFixesOn) {   // W38: REG_UPDATE(DCHUBP_MALL_CONFIG, USE_MALL_FOR_CURSOR, cursor_size > 16384) (dcn32_hubp.c:133,165)
+			const uint32_t mall = regReadDmu(2, kMallConfig + hubp);
+			if (mall != 0xffffffffu && (mall & 4u))
+				regWriteDmu(2, kMallConfig + hubp, mall & ~4u);   // off: the kext does not set the MALL up (amdgpu: on above 16384 bytes)
+		}
+		cursorCtlBase = kCursorReqModePrefetch | (kCursorModePremultipliedArgb << kCursorModeShift) |
+		                (kCursorPitch128 << kCursorPitchShift) | (kCursorLinesPer4 << kCursorLinesPerChunkShift);
+		regWriteDmu(2, kCursorControl + hubp, cursorCtlBase | (en ? 1u : 0u));
+		regWriteDmu(2, kCursorCmScaleGY + dpp, kCursorFp16One);
+		regWriteDmu(2, kCursorCmScaleRB + dpp, kCursorFp16One);
+		regWriteDmu(2, kCursorCmMatrix + dpp, 0);
+		regWriteDmu(2, kCursorCmControl + dpp,
+		            kCursorCmWorkingBits | (kCursorModePremultipliedArgb << kCursorCmModeShift) |
+		            (en ? 1u : 0u));
+	};
+	programOne(cursorHubpOff(), cursorDppOff(), enable);
 	cursorEnabledHw[cursorIndex()] = enable;
+	if (odm2Lit && cursorIndex() == 0) {
+		programOne(Pipe::Reg::kHubpStride, 0x16bu, enable && cursorEnabledHw[1]);
+		if (!enable)
+			cursorEnabledHw[1] = false;
+	}
 	cursorMpcLock(false);
-	if (!cursorLockDepth)   // outermost bracket closed: does the update latch?
+	if (!cursorLockDepth && waitLatch)   // outermost bracket closed: does the update latch?
 		cursorWaitLatched(enable ? "attributes+enable" : "attributes", 40);
 }
 
@@ -1236,6 +1244,7 @@ const char *RDNA4Device::cursorCrcCheck(const char *label) {
 // be blank early on) or its calls. macOS's first cscSetHardwareCursor replaces it.
 void RDNA4Device::cursorSelfTest() {
 	volatile uint32_t *slot = cursorSlot();
+	memset(cursorImageKey, 0, sizeof(cursorImageKey));   // (the sprites written here: loadCursorStage knows none of them)
 	for (uint32_t i = 0; i < kCursorWidth * kCursorHeight; i++)
 		slot[i] = 0xffff00ffu;   // premultiplied ARGB: opaque magenta
 	const uint32_t hubp = hubpOff();
@@ -1330,12 +1339,19 @@ void RDNA4Device::cursorDumpState(const char *why) {
 void RDNA4Device::cursorMpcLock(bool lock) {
 	if (!cursorUseLock)
 		return;
-	const uint32_t reg = kMpcLockBase + kMpcLockStride * cursorOpp() + kMpcCurLock;
+	const uint32_t opp = cursorOpp();
+	const uint32_t reg = kMpcLockBase + kMpcLockStride * opp + kMpcCurLock;
+	const bool dual = odm2Lit && opp == 0;
 	if (lock) {
-		if (cursorLockDepth++ == 0)
+		if (cursorLockDepth++ == 0) {
 			regWriteDmu(3, reg, 1);
+			if (dual)
+				regWriteDmu(3, reg + kMpcLockStride, 1);
+		}
 	} else if (cursorLockDepth > 0 && --cursorLockDepth == 0) {
 		regWriteDmu(3, reg, 0);
+		if (dual)
+			regWriteDmu(3, reg + kMpcLockStride, 0);
 		if (cursorGopHeld) {   // the lock the GOP left held ends here, after the first programming
 			cursorGopHeld = false;
 			cursorNote("released the GOP-held CUR_VUPDATE_LOCK_SET at the end of the first bracket "
@@ -1428,6 +1444,7 @@ bool RDNA4Device::initHardwareCursor() {
 		return false;
 	}
 	memset(cursorStage, 0, kCursorBytes);
+	memset(cursorImageKey, 0, sizeof(cursorImageKey));   // (the sprites written here: loadCursorStage knows none of them)
 	for (uint32_t i = 0; i < kCursorSlotsBytes / 4; i++)
 		cursorVram[i] = 0;
 	ensureUpdateLatch();
@@ -1495,6 +1512,7 @@ bool RDNA4Device::initHardwareCursor() {
 void RDNA4Device::freeHardwareCursor() {
 	hwCursorReady = false;
 	hwCursorSet = false;
+	memset(cursorImageKey, 0, sizeof(cursorImageKey));   // (the sprites written here: loadCursorStage knows none of them)
 	hwCursorVisible = false;
 	cursorVram = nullptr;
 	if (cursorMap) {
@@ -1567,37 +1585,68 @@ IOReturn RDNA4Device::loadCursorStage(uint32_t w, uint32_t h, uint32_t hotX, uin
 	cursorHeight = h;
 	hwCursorHot[cursorIndex()][0] = static_cast<uint16_t>(hotX);
 	hwCursorHot[cursorIndex()][1] = static_cast<uint16_t>(hotY);
+	const uint32_t idx = cursorIndex();
 	volatile uint32_t *slot = cursorSlot();
 	// The image is tightly packed (cursorWidth per row) in the staging buffer;
-	// the VRAM slot has a fixed 64-pixel pitch and everything outside the image
+	// the VRAM slot has a fixed 128-pixel pitch and everything outside the image
 	// stays transparent.
 	uint32_t maxAlpha = 0, opaqueIdx = 0;
+	uint64_t key = 0xcbf29ce484222325ull;   // FNV-1a over the size, the hot spot and the pixels
+	auto mix = [&key](uint32_t v) { key = (key ^ v) * 0x100000001b3ull; };
+	mix(w), mix(h), mix(hotX), mix(hotY);
 	for (uint32_t i = 0; i < cursorWidth * cursorHeight; i++) {
 		cursorStage[i] = premultiplyArgb(cursorStage[i]);
+		mix(cursorStage[i]);
 		if ((cursorStage[i] >> 24) > maxAlpha) {
 			maxAlpha = cursorStage[i] >> 24;
 			opaqueIdx = i;
 		}
 	}
-	for (uint32_t i = 0; i < kCursorWidth * kCursorHeight; i++)
-		slot[i] = 0;
+	// A scanout read turned 180 degrees (rdna4-rot180) mirrors the picture; the sprite plane is not turned with it, so its image is
+	// turned here and its corner is mirrored where it is drawn (drawHardwareCursor). (In the key: a turn toggled reloads the image.)
+	const bool turned = panelRot180;
+	mix(turned);
+	key |= 1;   // (never 0: unknown)
+	// The same image again: nothing to do. macOS hands a game's cursor to the framebuffer each time the game sets it, the same
+	// one several times a frame while it aims or attacks; each load cost WindowServer, which makes the call, a sprite write over
+	// the BAR, five log lines and the wait for the latch below (up to a frame): WindowServer skipped frames, and the game's frames
+	// waited for drawables behind it (40-110 ms, 27 of 30 such stalls with a cursor image set in them, 2026-12-04).
+	if (hwCursorSet && cursorImageKey[idx] == key)
+		return kIOReturnSuccess;
+	// what the image before covered and this one does not: cleared (all of it the first time; a turned image covers the same box)
+	const uint32_t oldW = cursorImageKey[idx] ? cursorImageArea[idx][0] : kCursorWidth;
+	const uint32_t oldH = cursorImageKey[idx] ? cursorImageArea[idx][1] : kCursorHeight;
+	for (uint32_t y = 0; y < oldH; y++)
+		for (uint32_t x = y < cursorHeight ? cursorWidth : 0; x < oldW; x++)
+			slot[y * kCursorPitch + x] = 0;
 	for (uint32_t y = 0; y < cursorHeight; y++)
-		for (uint32_t x = 0; x < cursorWidth; x++)
-			slot[y * kCursorPitch + x] = cursorStage[y * cursorWidth + x];
+		for (uint32_t x = 0; x < cursorWidth; x++) {
+			const uint32_t dy = turned ? cursorHeight - 1 - y : y, dx = turned ? cursorWidth - 1 - x : x;
+
+			slot[dy * kCursorPitch + dx] = cursorStage[y * cursorWidth + x];
+		}
+	cursorImageKey[idx] = key;
+	cursorImageArea[idx][0] = static_cast<uint16_t>(cursorWidth);
+	cursorImageArea[idx][1] = static_cast<uint16_t>(cursorHeight);
+	const bool logged = cursorImageLoads++ < 20;
 	// Data path check: the most opaque pixel must read back from VRAM. A
 	// fully transparent conversion (max alpha 0) or a mismatch explains an
 	// invisible sprite without any register being wrong.
-	const uint32_t rbIdx = (opaqueIdx / cursorWidth) * kCursorPitch + (opaqueIdx % cursorWidth);
-	cursorNote("image %ux%u hot %u,%u: max alpha 0x%02x stage[%u]=0x%08x vram=0x%08x %s",
-	           cursorWidth, cursorHeight, hotX, hotY, maxAlpha, opaqueIdx,
-	           cursorStage[opaqueIdx], slot[rbIdx],
-	           cursorStage[opaqueIdx] == slot[rbIdx] ? "(match)" : "(MISMATCH)");
+	const uint32_t rbIdx = (turned ? (cursorHeight - 1 - opaqueIdx / cursorWidth) : (opaqueIdx / cursorWidth)) * kCursorPitch +
+	                       (turned ? cursorWidth - 1 - opaqueIdx % cursorWidth : opaqueIdx % cursorWidth);
+	const bool match = cursorStage[opaqueIdx] == slot[rbIdx];
+	if (logged || !match)   // (the first images, and any that did not read back)
+		cursorNote("image %ux%u hot %u,%u: max alpha 0x%02x stage[%u]=0x%08x vram=0x%08x %s",
+		           cursorWidth, cursorHeight, hotX, hotY, maxAlpha, opaqueIdx,
+		           cursorStage[opaqueIdx], slot[rbIdx], match ? "(match)" : "(MISMATCH)");
 
 	// the pipe's own enable as it stands: hwCursorVisible is the last move's, whichever head that was (our accelerator's framebuffers
 	// give each head its images: one for the head without the pointer showed a stale sprite there)
-	cursorProgramPlane(cursorEnabledHw[cursorIndex()]);
+	// (the latch waited for and the registers dumped for the first images only: evidence for the card, not for every image)
+	cursorProgramPlane(cursorEnabledHw[idx], logged);
 	hwCursorSet = true;
-	cursorDumpState("set");
+	if (logged)
+		cursorDumpState("set");
 	return kIOReturnSuccess;
 }
 
@@ -1616,6 +1665,20 @@ IOReturn RDNA4Device::drawHardwareCursor(int32_t x, int32_t y, uint32_t visible)
 			cursorNote("self-test: cscDrawHardwareCursor #%u (%d,%d visible %u) ignored", cursorHeldCalls, x, y, visible);
 		return kIOReturnSuccess;
 	}
+	// A scanout read turned 180 degrees: the picture is mirrored, and so is the sprite's place on it (its image was turned at
+	// upload, and the hot spot kept is the original one, so cursorMove's hot-spot to corner step is unchanged).
+	if (panelRot180 && cursorWidth && cursorHeight) {
+		uint32_t wide = 0, high = 0;
+
+		if (!liveSize(wide, high)) {
+			wide = fbWidth;
+			high = fbHeight;
+		}
+		if (wide && high) {
+			x = static_cast<int32_t>(wide) - x - static_cast<int32_t>(cursorWidth);
+			y = static_cast<int32_t>(high) - y - static_cast<int32_t>(cursorHeight);
+		}
+	}
 	hwCursorX = x;
 	hwCursorY = y;
 	hwCursorVisible = visible != 0;
@@ -1626,27 +1689,36 @@ IOReturn RDNA4Device::drawHardwareCursor(int32_t x, int32_t y, uint32_t visible)
 	// x,y is the image's top-left corner. Where it lies above or left of the
 	// screen, position pins at 0 and the hot spot register carries the excess
 	// (hubp401_cursor_set_position: the plane starts at position - hot spot).
-	const uint32_t px = x > 0 ? static_cast<uint32_t>(x) & 0x7fff : 0;
-	const uint32_t py = y > 0 ? static_cast<uint32_t>(y) & 0x7fff : 0;
-	const uint32_t hx = x < 0 ? static_cast<uint32_t>(-x < 255 ? -x : 255) : 0;
-	const uint32_t hy = y < 0 ? static_cast<uint32_t>(-y < 255 ? -y : 255) : 0;
-	regWriteDmu(2, kCursorPosition + hubp, py | (px << 15));
-	regWriteDmu(2, kCursorHotSpot + hubp, hy | (hx << 16));
-	// CURSOR_DST_X_OFFSET is the fetch deadline in refclk time: x scaled from
-	// pixel clock to refclk (hubp401_cursor_set_position).
-	regWriteDmu(2, kCursorDstOffset + hubp, cursorDstXOffset(px));
+	auto writePos = [&](uint32_t hOff, uint32_t dOff, uint32_t idx, int32_t lx, int32_t ly, bool vis, bool &didChange) {
+		const uint32_t px = lx > 0 ? static_cast<uint32_t>(lx) & 0x7fff : 0;
+		const uint32_t py = ly > 0 ? static_cast<uint32_t>(ly) & 0x7fff : 0;
+		const uint32_t hx = lx < 0 ? static_cast<uint32_t>(-lx < 255 ? -lx : 255) : 0;
+		const uint32_t hy = ly < 0 ? static_cast<uint32_t>(-ly < 255 ? -ly : 255) : 0;
+		regWriteDmu(2, kCursorPosition + hOff, py | (px << 15));
+		regWriteDmu(2, kCursorHotSpot + hOff, hy | (hx << 16));
+		// CURSOR_DST_X_OFFSET is the fetch deadline in refclk time: x scaled from
+		// pixel clock to refclk (hubp401_cursor_set_position).
+		regWriteDmu(2, kCursorDstOffset + hOff, cursorDstXOffset(px));
+		if (vis != cursorEnabledHw[idx]) {
+			regWriteDmu(2, kCursorControl + hOff, cursorCtlBase | (vis ? 1u : 0u));
+			regWriteDmu(2, kCursorCmControl + dOff,
+			            kCursorCmWorkingBits | (kCursorModePremultipliedArgb << kCursorCmModeShift) |
+			            (vis ? 1u : 0u));
+			cursorEnabledHw[idx] = vis;
+			didChange = true;
+		}
+	};
 
-	// Like amdgpu, touch the enables only when the visibility changes:
-	// rewriting the double-buffered control registers on every move re-arms
-	// CUR0_UPDATE_PENDING each time (hubp401: if cur_enable != cur_en).
 	bool changed = false;
-	if (hwCursorVisible != cursorEnabledHw[cursorIndex()]) {
-		regWriteDmu(2, kCursorControl + hubp, cursorCtlBase | (hwCursorVisible ? 1u : 0u));
-		regWriteDmu(2, kCursorCmControl + dpp,
-		            kCursorCmWorkingBits | (kCursorModePremultipliedArgb << kCursorCmModeShift) |
-		            (hwCursorVisible ? 1u : 0u));
-		cursorEnabledHw[cursorIndex()] = hwCursorVisible;
-		changed = true;
+	if (odm2Lit && cursorIndex() == 0) {
+		const int32_t split = static_cast<int32_t>(liveTiming.hActive / 2);
+		const int32_t cw = static_cast<int32_t>(cursorWidth ? cursorWidth : kCursorWidth);
+		const bool vis0 = hwCursorVisible && x < split && x + cw > 0;
+		const bool vis1 = hwCursorVisible && x + cw > split && x < split * 2;
+		writePos(hubp, dpp, 0, x, y, vis0, changed);
+		writePos(Pipe::Reg::kHubpStride, 0x16bu, 1, x - split, y, vis1, changed);
+	} else {
+		writePos(hubp, dpp, cursorIndex(), x, y, hwCursorVisible, changed);
 	}
 	cursorMpcLock(false);   // program_cursor_position: unlock; the update latches at the next VUPDATE
 	// Variable refresh: the move ends the stretched blank, so the pointer is not held to the slowest rate on a still

@@ -21,8 +21,10 @@ constexpr uint32_t kDownspreadCtrl        = 0x107;
 constexpr uint32_t kChannelCodingSet      = 0x108;
 constexpr uint32_t kSinkCount             = 0x200;
 constexpr uint32_t kLane01Status          = 0x202;   // .. 0x207: status, alignment, sink status, adjust requests
+constexpr uint32_t kSinkStatus            = 0x205;   // [3] INTRA_HOP_AUX_REPLY_INDICATION
 constexpr uint32_t kSetPower              = 0x600;
 constexpr uint32_t kFecConfiguration      = 0x120;   // [0] FEC_READY
+constexpr uint32_t kUhbrAuxRdInterval     = 0x2216;  // 128B132B_TRAINING_AUX_RD_INTERVAL
 
 constexpr uint8_t kMaxLevel = 3;
 // A lane's pre-emphasis is limited by its voltage swing (voltage_swing_to_pre_emphasis).
@@ -34,6 +36,7 @@ struct Status {
 	uint8_t lane(uint8_t l) const { return (b[l / 2] >> (4 * (l & 1))) & 0xf; }        // [0] CR, [1] EQ, [2] symbol lock
 	uint8_t swing(uint8_t l) const { return (b[4 + l / 2] >> (4 * (l & 1))) & 0x3; }
 	uint8_t pre(uint8_t l) const { return (b[4 + l / 2] >> (4 * (l & 1) + 2)) & 0x3; }
+	uint8_t ffe(uint8_t l) const { return (b[4 + l / 2] >> (4 * (l & 1))) & 0xf; }
 	bool all(uint8_t lanes, uint8_t bits) const {
 		for (uint8_t l = 0; l < lanes; l++)
 			if ((lane(l) & bits) != bits)
@@ -41,6 +44,9 @@ struct Status {
 		return true;
 	}
 	bool aligned() const { return b[2] & 1; }
+	bool eqAligned128b() const { return (b[2] & 0x04) != 0; }
+	bool cdsAligned128b() const { return (b[2] & 0x08) != 0; }
+	bool ltFailed128b() const { return (b[2] & 0x10) != 0; }
 };
 
 struct Trainer {
@@ -48,6 +54,7 @@ struct Trainer {
 	const Sink &sink;
 	const Link &link;
 	uint8_t  swing { 0 }, pre { 0 };       // every lane is driven alike (disallow_per_lane_settings)
+	uint8_t  ffePreset { 0 };              // 128b/132b maximized TX FFE preset (0..15)
 	uint32_t crUs { 100 }, eqUs { 400 };   // what the sink wants between a change and a status read
 	Status   st {};
 
@@ -94,6 +101,8 @@ struct Trainer {
 
 	// dp_enable_link_phy and dp_perform_link_training: one attempt.
 	Result attempt() {
+		if (isUhbr(link.rate))
+			return attempt128b132b();
 		swing = pre = 0;
 		if (!io.phyOn(io.ctx, link))
 			return Result::Io;
@@ -182,6 +191,152 @@ struct Trainer {
 		}
 		return Result::Equalisation;
 	}
+
+	// dpcd_exit_training_mode (128b/132b): write 0 to DP_TRAINING_PATTERN_SET, then poll
+	// DP_SINK_STATUS[3] (INTRA_HOP_AUX_REPLY_INDICATION) until clear.
+	bool exitTraining128b() {
+		if (!write1(kTrainingPatternSet, 0))
+			return false;
+		const uint32_t maxMs = sink.lttprCount ? static_cast<uint32_t>(sink.lttprCount) * 300u : 10u;
+		for (uint32_t ms = 0; ms <= maxMs; ms++) {
+			uint8_t sinkSt = 0;
+			if (!read(kSinkStatus, &sinkSt, 1))
+				return false;
+			if (!(sinkSt & 0x08))
+				return true;
+			if (ms < maxMs)
+				io.delayUs(io.ctx, 1000);
+		}
+		return true;
+	}
+
+	// Extract per-lane TX FFE presets (0..15) and maximize across active lanes so both DPCD 0x103..0x106
+	// and the hardware DMUB call agree (disallow_per_lane_settings = true in amdgpu).
+	void decideFfe(uint8_t dpcdLanes[4]) {
+		uint8_t maxP = 0;
+		for (uint8_t l = 0; l < link.lanes && l < 4; l++) {
+			const uint8_t p = st.ffe(l);
+			if (p > maxP)
+				maxP = p;
+		}
+		for (uint8_t l = 0; l < 4; l++)
+			dpcdLanes[l] = l < link.lanes ? maxP : 0;
+		ffePreset = maxP;
+	}
+
+	// dp_perform_128b_132b_link_training (dc/link/protocols/link_dp_training_128b_132b.c)
+	Result attempt128b132b() {
+		ffePreset = 0;
+		if (!io.phyOn(io.ctx, link))
+			return Result::Io;
+		if (!write1(kSetPower, 0x01) || !exitTraining128b())
+			return Result::Io;
+		// 128b/132b has mandatory built-in FEC (no 0x120 FEC_READY write); enhanced framing bit is 0.
+		if (!write1(kChannelCodingSet, 0x02) ||
+		    !write1(kDownspreadCtrl, 0x10) ||
+		    !write1(kLaneCountSet, link.lanes) ||
+		    !write1(kLinkBwSet, link.rate))
+			return Result::Io;
+
+		// Channel EQ done sequence: TPS1 -> read 0x2216 & 0x202..0x207 -> FFE + TPS2 + 5-byte write.
+		if (!io.pattern(io.ctx, Tps1) || !write1(kTrainingPatternSet, 0x01))
+			return Result::Io;
+		uint8_t auxRdRaw = 0;
+		if (!read(kUhbrAuxRdInterval, &auxRdRaw, 1) || !read(kLane01Status, st.b, sizeof(st.b)))
+			return Result::Io;
+		uint32_t auxRdUs = uhbrAuxRdIntervalUs(auxRdRaw);
+		uint8_t dpcdFfe[4] {};
+		decideFfe(dpcdFfe);
+		if (io.ffe && !io.ffe(io.ctx, ffePreset))
+			return Result::Io;
+		if (!io.pattern(io.ctx, Tps2))
+			return Result::Io;
+		const uint8_t tps2Buf[5] = { 0x02, dpcdFfe[0], dpcdFfe[1], dpcdFfe[2], dpcdFfe[3] };
+		if (!write(kTrainingPatternSet, tps2Buf, sizeof(tps2Buf)))
+			return Result::Io;
+
+		// Loop 1: poll for CHANNEL_EQ_DONE across all active lanes (max 20 iterations).
+		uint32_t eqWaitUs = 0;
+		Result r = Result::Ok;
+		for (uint32_t loop = 1;; loop++) {
+			io.delayUs(io.ctx, auxRdUs);
+			eqWaitUs += auxRdUs;
+			if (!read(kLane01Status, st.b, sizeof(st.b)) || !read(kUhbrAuxRdInterval, &auxRdRaw, 1))
+				return Result::Io;
+			auxRdUs = uhbrAuxRdIntervalUs(auxRdRaw);
+			if (st.all(link.lanes, 0x02))
+				break;
+			if (loop >= 20) {
+				r = Result::Equalisation;
+				break;
+			}
+			if (st.ltFailed128b()) {
+				r = Result::LtFailed;
+				break;
+			}
+			decideFfe(dpcdFfe);
+			if (io.ffe && !io.ffe(io.ctx, ffePreset))
+				return Result::Io;
+			if (!write(kTrainingLane0Set, dpcdFfe, sizeof(dpcdFfe)))
+				return Result::Io;
+		}
+
+		// Loop 2: poll for EQ_INTERLANE_ALIGN_DONE_128b_132b (400 ms total with Loop 1, 2500 us step).
+		while (r == Result::Ok && !st.eqAligned128b()) {
+			if (eqWaitUs >= 400000u) {
+				r = Result::Equalisation;
+				break;
+			}
+			if (st.ltFailed128b()) {
+				r = Result::LtFailed;
+				break;
+			}
+			io.delayUs(io.ctx, 2500);
+			eqWaitUs += 2500;
+			if (!read(kLane01Status, st.b, sizeof(st.b)))
+				return Result::Io;
+		}
+
+		// CDS done sequence: DPCD TPS2_CDS (0x03), poll SYMBOL_LOCKED + CDS_INTERLANE_ALIGN_DONE.
+		if (r == Result::Ok) {
+			if (!write1(kTrainingPatternSet, 0x03))
+				return Result::Io;
+			const uint32_t cdsLimitUs = (static_cast<uint32_t>(sink.lttprCount) + 1u) * 20000u;
+			uint32_t cdsWaitUs = 0;
+			for (;;) {
+				io.delayUs(io.ctx, 2500);
+				cdsWaitUs += 2500;
+				if (!read(kLane01Status, st.b, sizeof(st.b)))
+					return Result::Io;
+				if (st.all(link.lanes, 0x04) && st.cdsAligned128b())
+					break;
+				if (st.ltFailed128b()) {
+					r = Result::LtFailed;
+					break;
+				}
+				if (cdsWaitUs >= cdsLimitUs) {
+					r = Result::Cds;
+					break;
+				}
+			}
+		}
+
+		if (!exitTraining128b())
+			return Result::Io;
+		if (r != Result::Ok)
+			return r;
+
+		// dp_transition_to_video_idle, dp_check_link_loss_status
+		if (!io.pattern(io.ctx, Video))
+			return Result::Io;
+		io.delayUs(io.ctx, 5000);
+		uint8_t after[6];
+		if (!read(kSinkCount, after, sizeof(after)))
+			return Result::Io;
+		for (uint8_t i = 0; i < 4; i++)
+			st.b[i] = after[2 + i];
+		return linkUp(st.b, link.lanes) ? Result::Ok : Result::LinkLost;
+	}
 };
 
 } // namespace
@@ -202,6 +357,8 @@ const char *resultName(Result r) {
 	case Result::Equalisation:  return "no channel equalisation";
 	case Result::ClockLost:     return "clock recovery lost during equalisation";
 	case Result::LinkLost:      return "link lost after training";
+	case Result::Cds:           return "128b/132b CDS timed out";
+	case Result::LtFailed:      return "128b/132b sink reported LT_FAILED";
 	}
 	return "?";
 }
@@ -217,6 +374,38 @@ bool parseCaps(const uint8_t *caps, size_t len, Sink &out) {
 	const bool rate = out.maxRate == kRbr || out.maxRate == kHbr || out.maxRate == kHbr2 || out.maxRate == kHbr3;
 	const bool lanes = out.maxLanes == 1 || out.maxLanes == 2 || out.maxLanes == 4;
 	return out.rev >= 0x10 && rate && lanes;
+}
+
+void parseUhbrCaps(uint8_t codingCap, uint8_t uhbrRates, uint8_t auxRdInterval, Sink &out) {
+	out.coding128b132b = (codingCap & 0x02) != 0;
+	out.uhbrRates = out.coding128b132b ? static_cast<uint8_t>(uhbrRates & 0x07) : 0;
+	out.uhbrAuxRdInterval = out.coding128b132b ? auxRdInterval : 0;
+}
+
+// dp_parse_lttpr_repeater_count (link_dp_capability.c): 0x80->1 .. 0x01->8, else 0.
+static uint8_t parseLttprRepeaterCount(uint8_t raw) {
+	switch (raw) {
+	case 0x80: return 1;
+	case 0x40: return 2;
+	case 0x20: return 3;
+	case 0x10: return 4;
+	case 0x08: return 5;
+	case 0x04: return 6;
+	case 0x02: return 7;
+	case 0x01: return 8;
+	default:   return 0;
+	}
+}
+
+void parseLttprCaps(const uint8_t lttpr[8], Sink &out) {
+	out.lttprRev = 0;
+	out.lttprCount = 0;
+	out.lttprUhbrRates = 0;
+	if (!lttpr)
+		return;
+	out.lttprRev = lttpr[0];
+	out.lttprCount = parseLttprRepeaterCount(lttpr[2]);
+	out.lttprUhbrRates = static_cast<uint8_t>(lttpr[7] & 0x07);
 }
 
 // dc_dsc_parse_dsc_dpcd and its helpers (dsc_buff_block_size_from_dpcd, dsc_line_buff_depth_from_dpcd,
@@ -288,7 +477,10 @@ Result bringUp(const Io &io, const Sink &sink, const Link &link, Report *report)
 	Report &rep = report ? *report : dummy;
 	rep = Report {};
 	const bool lanes = link.lanes == 1 || link.lanes == 2 || link.lanes == 4;
-	if (!lanes || link.lanes > sink.maxLanes || link.rate < kRbr || link.rate > sink.maxRate)
+	const bool rateOk = isUhbr(link.rate)
+		? (sink.coding128b132b && (sink.uhbrRates & link.rate) != 0)
+		: (link.rate >= kRbr && link.rate <= sink.maxRate);
+	if (!lanes || link.lanes > sink.maxLanes || !rateOk)
 		return rep.result = Result::BadLink;
 
 	Trainer t { io, sink, link };
@@ -297,6 +489,7 @@ Result bringUp(const Io &io, const Sink &sink, const Link &link, Report *report)
 		rep.result = rep.tries[rep.attempts - 1] = t.attempt();
 		rep.swing = t.swing;
 		rep.preEmphasis = t.pre;
+		rep.ffePreset = t.ffePreset;
 		for (size_t i = 0; i < sizeof(rep.status); i++)
 			rep.status[i] = t.st.b[i];
 		// A sink that stopped answering will not start again by itself.
