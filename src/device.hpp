@@ -440,6 +440,7 @@ private:
 	void saveRebar();
 	bool asicInit(const char *when);
 	void keepArbiter();
+	void allowMemoryPstate(const char *why);
 	void restoreRebar();
 	// rdna4-syssleep=1: logPciState at the system's sleep and wake (roadmap item 5, stage 2).
 	IONotifier *sleepWakeNotifier { nullptr };

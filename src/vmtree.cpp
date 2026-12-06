@@ -10,9 +10,6 @@
 
 namespace VmTree {
 
-namespace {
-
-// The last-level table of `va`, made on the way if `make`; null if it is not there or could not be made.
 uint64_t *leafTable(const Pages &p, uint64_t root, uint64_t va, bool make) {
 	uint64_t *table = p.entries(p.context, root);
 	for (uint32_t level = 0; table && level + 1 < GpuVm::kLevels; level++) {
@@ -28,6 +25,8 @@ uint64_t *leafTable(const Pages &p, uint64_t root, uint64_t va, bool make) {
 	return table;
 }
 
+namespace {
+
 void destroyLevel(const Pages &p, uint64_t page, uint32_t level) {
 	if (level + 1 < GpuVm::kLevels)
 		if (const uint64_t *table = p.entries(p.context, page))
@@ -40,21 +39,21 @@ void destroyLevel(const Pages &p, uint64_t page, uint32_t level) {
 } // namespace
 
 bool map(const Pages &p, uint64_t root, uint64_t va, uint64_t physical, uint64_t pages, uint64_t leafFlags) {
-	for (uint64_t i = 0; i < pages; i++, va += GpuVm::kPageBytes, physical += GpuVm::kPageBytes) {
-		uint64_t *table = leafTable(p, root, va, true);
-		if (!table)
-			return false;
-		// Not GpuVm::encodePte: that one drops the memory type, which a caller of this interface chooses.
-		table[GpuVm::index(va, GpuVm::kLevels - 1)] =
-			(physical & GpuVm::kPhysicalMask) | (leafFlags & ~GpuVm::kPhysicalMask) | GpuVm::kIsPte;
-	}
-	return true;
+	return mapWith(p, root, va, pages, leafFlags, [physical](uint64_t i) { return physical + i * GpuVm::kPageBytes; });
 }
 
 void unmap(const Pages &p, uint64_t root, uint64_t va, uint64_t pages) {
-	for (uint64_t i = 0; i < pages; i++, va += GpuVm::kPageBytes)
-		if (uint64_t *table = leafTable(p, root, va, false))
-			table[GpuVm::index(va, GpuVm::kLevels - 1)] = 0;
+	uint64_t *table = nullptr;
+
+	for (uint64_t i = 0; i < pages; i++, va += GpuVm::kPageBytes) {
+		const uint32_t at = GpuVm::index(va, GpuVm::kLevels - 1);
+
+		if (!i || !at)   // (a leaf table a 2 MiB: walked again only past one)
+			table = leafTable(p, root, va, false);
+
+		if (table)
+			table[at] = 0;
+	}
 }
 
 void destroy(const Pages &p, uint64_t root) { destroyLevel(p, root, 0); }

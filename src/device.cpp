@@ -2844,6 +2844,8 @@ bool RDNA4Device::init(IOPCIDevice *pci, IOService *ownerService) {
 		      sleepWakeNotifier ? "registered" : "NOT registered", pciPowerNotifier ? "watched" : "NOT watched");
 		logPciState("boot");
 	}
+	if (rmmio && !coldBoot)
+		allowMemoryPstate("at the boot");
 	FBLOG("init: device ready (%ux%u console, %lu mode(s))", fbWidth, fbHeight,
 	      static_cast<unsigned long>(modeCount));
 	return true;
@@ -3778,6 +3780,29 @@ void RDNA4Device::keepArbiter() {
 		regWriteDmu(2, kGopArbFirst + kChangeCntl, coldGopArb[kChangeCntl]);
 	FBLOG("dcninit: DCHUBBUB arbiter: %u of %u registers differed from the boot's, set again (first 0x%04x: 0x%08x, the boot's 0x%08x)",
 	      differ, kGopArbCount, kGopArbFirst + first, was, coldGopArb[first]);
+	allowMemoryPstate("after the cold start");
+}
+
+// The memory and fabric clocks allowed to change at any time (DCHUBBUB_ARB_DRAM_STATE_CNTL ALLOW_PSTATE_CHANGE_FORCE_VALUE and
+// _ENABLE). The GOP's arbiter never allows it and the kext does not schedule the changes as amdgpu's DC does (FAMS2 through the
+// DMCUB), so every UCLK or FCLK switch the SMU began waited out its 2.7 s timeout: the SMU's answers took seconds, and the video
+// engine, whose work starts with such a switch, ran one job in about 50 ms out of every 2.7 s (card, 2026-12-02: HEVC decode 6 to
+// 315 frames/s; no flicker seen at 2560x1440). rdna4-pstateallow=0 keeps the GOP's setting.
+void RDNA4Device::allowMemoryPstate(const char *why) {
+	constexpr uint32_t kDramStateCntl = 0x04fc, kPstateForce = 0x30;   // segment 2; FORCE_VALUE [4], FORCE_ENABLE [5]
+	uint32_t on = 1;
+
+	if (PE_parse_boot_argn("rdna4-pstateallow", &on, sizeof(on)) && !on)
+		return;
+
+	const uint32_t was = regReadDmu(2, kDramStateCntl);
+
+	if (was == 0xffffffff)
+		return;
+
+	regWriteDmu(2, kDramStateCntl, was | kPstateForce);
+	FBLOG("dcninit: memory clock changes allowed (%s): DCHUBBUB_ARB_DRAM_STATE_CNTL 0x%08x -> 0x%08x", why, was,
+	      regReadDmu(2, kDramStateCntl));
 }
 
 // 3840x2160@144 needs DSC on four HBR3 lanes, a decoder that takes the table's 10 bpc RGB stream (relightBootPipe),
@@ -4403,7 +4428,7 @@ bool RDNA4Device::releaseBootPipe()
 
 bool RDNA4Device::scanPosition(uint8_t otg, uint32_t &line, uint32_t &lines, uint32_t &blankStart) const
 {
-	constexpr uint32_t kOtgStatusPosition = 0x1b4a;   // OTG_VERT_COUNT [30:16]
+	constexpr uint32_t kOtgStatusPosition = 0x1b4a;   // OTG_VERT_COUNT [14:0], OTG_HORZ_COUNT [30:16]
 
 	if (otg >= Pipe::kMaxOtg)
 		return false;
@@ -4416,7 +4441,7 @@ bool RDNA4Device::scanPosition(uint8_t otg, uint32_t &line, uint32_t &lines, uin
 	if (position == 0xffffffff || total == 0xffffffff || blank == 0xffffffff)
 		return false;
 
-	line = position >> 16 & 0x7fff;
+	line = position & 0x7fff;
 	lines = (total & 0x7fff) + 1;
 	blankStart = blank & 0x7fff;
 

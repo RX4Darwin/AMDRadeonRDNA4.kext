@@ -306,7 +306,9 @@ void RDNA4Compute::stageVcn() {
 
 	trail("vcn: power up");
 	uint32_t ret = 0;
-	const uint32_t sr = smuSend(kSmuPowerUpVcn, 0 << 16, ret, 1000);
+	// up to 3 s: a display coming up at the same time keeps the SMU busy, and in 3 of 8 boots its answer (ok) came 1.1-1.4 s
+	// after the message, past the 1 s waited before: the boot went on without the video engine (2026-12-01). amdgpu waits 2 s.
+	const uint32_t sr = smuSend(kSmuPowerUpVcn, 0 << 16, ret, 3000);
 	CLOG("SMU PowerUpVcn: 0x%02x; STATUS 0x%08x POWER_STATUS 0x%08x DLDO_STATUS 0x%08x VCPU_CNTL 0x%08x", sr,
 	     r(Status), r(PowerStatus), r(DldoStatus), r(VcpuCntl));
 	if (sr != 1 || r(Status) == kBad)
