@@ -4899,10 +4899,12 @@ struct DrawStep { RDNA4Draw d; DrawReads reads; };
 			uint64_t ranges[kWrittenRanges][2];
 			// The rows it covers only, and a few around them (a sample a little outside them): it writes there only, and Core Animation's
 			// backdrops are a window's or a menu's rectangle of a 4K target (all of it copied, 10 GB/s on the card while windows moved,
-			// 2026-11-20). ponytail: a draw sampling further outside what it covers reads those rows as last copied.
+			// 2026-11-20). WindowServer only: elsewhere a draw may sample anywhere in its target (the iOS Simulator's GPU host read rows
+			// far from those it drew, issue 51), so all that was written since the last copy is copied.
 			enum { kReadMargin = 16 };
-			const uint64_t row = fresh.rowBytes, y0 = dd.covered[1] > kReadMargin ? dd.covered[1] - kReadMargin : 0,
-			               y1 = MIN((uint64_t)dd.covered[1] + dd.covered[3] + kReadMargin, (uint64_t)fresh.height);
+			static const BOOL nearOnly = !strcmp(getprogname(), "WindowServer");
+			const uint64_t row = fresh.rowBytes, y0 = nearOnly && dd.covered[1] > kReadMargin ? dd.covered[1] - kReadMargin : 0,
+			               y1 = nearOnly ? MIN((uint64_t)dd.covered[1] + dd.covered[3] + kReadMargin, (uint64_t)fresh.height) : fresh.height;
 			const uint32_t n = fresh ? [fresh takeWritten:ranges from:fresh.identity + y0 * row to:fresh.identity + y1 * row] : 0;   // 0: copied
 			RDNA4Copy copies[kWrittenRanges];
 			for (uint32_t i = 0; i < n; i++)
