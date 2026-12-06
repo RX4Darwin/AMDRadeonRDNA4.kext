@@ -188,8 +188,8 @@ void RDNA4Device::publishVBIOSInfo() {
 		// e.g. "DisplayPort/ddc0/hpd1,DisplayPort/ddc1/hpd2,..."
 		char list[192] {};
 		for (size_t i = 0; i < n; i++) {
-			const char *conn =
-			    AtomBios::connectorName(AtomBios::connectorType(paths[i].connectorObjId));
+			const AtomBios::ConnectorType type = AtomBios::connectorType(paths[i].connectorObjId);
+			const char *conn = AtomBios::connectorName(type);
 
 			AtomBios::PathRecords rec {};
 			atomBios.getPathRecords(paths[i], rec);
@@ -207,7 +207,8 @@ void RDNA4Device::publishVBIOSInfo() {
 			if (rec.hasEncoderCaps && clen < sizeof(cap))
 				clen += static_cast<size_t>(snprintf(cap + clen, sizeof(cap) - clen,
 				                                     " enc-caps=0x%x", rec.encoderCaps));
-			if ((rec.uhbr10() || rec.uhbr13_5() || rec.uhbr20()) && clen < sizeof(cap))
+			if ((type == AtomBios::ConnectorDP || type == AtomBios::ConnectorUSBC) &&
+			    (rec.uhbr10() || rec.uhbr13_5() || rec.uhbr20()) && clen < sizeof(cap))
 				snprintf(cap + clen, sizeof(cap) - clen, " uhbr=[%s%s%s]",
 				         rec.uhbr10() ? "10" : "",
 				         rec.uhbr13_5() ? (rec.uhbr10() ? ",13.5" : "13.5") : "",
