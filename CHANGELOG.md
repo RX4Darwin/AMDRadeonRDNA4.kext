@@ -11,6 +11,24 @@ otherwise). The newest version is on top. How versions and branches work is in `
   each flip keeps `DCSURF_SURFACE_CONFIG.ROTATION_ANGLE` at 180 degrees on the boot display's HUBP and the hardware cursor's image
   and position are mirrored with it. Tested on an RX 9070 XT under macOS Tahoe 26.6.2 (4K DisplayPort).
 
+These ran on a **Radeon AI PRO R9700** (Navi 48, `1002:7551`) passed through to macOS Sequoia 15.8.1 in a Proxmox
+VE 9.2 VM, with an LG ULTRAGEAR (3440x1440, up to 100 Hz) over DisplayPort as the boot display:
+
+- **The boot display runs at its refresh rate, not 60 Hz**: it now has a VBL interrupt (a timer at its timing generator's
+  vertical blank, as the extra heads have), so the display links pace it at the mode's rate. At 3440x1440@100 a
+  `CVDisplayLink` calls back 100 times a second (it was 60), and 60 at 60 Hz, across mode switches.
+- **The boot display can switch back to its boot mode** when the GOP lit it in a mode Linux's request-timing table lacks:
+  the plane's request timing the GOP set is kept and written back. 3440x1440@60 -> 1600x900 -> 3440x1440 measured 60.002 Hz
+  (it was refused for good before).
+- **The LG ULTRAGEAR's 3440x1440 at 60 and 100 Hz** in the boot DisplayPort table, with the request timing Linux's DML 2.1
+  gives them (`tools/gen/pipegen/run.sh bootdp` regenerates only that table). 99.990 Hz measured 99.979 Hz, no underflow.
+- **IOSurface found without Lilu's notice**: on boots where Lilu missed IOSurface's load, every pipe transaction lacked a
+  surface and the displays stayed black but for the cursor. Its functions are now solved from the kernel's kext list when
+  first needed. `debug.rdna4_accelpipes` counts transactions per pipe.
+- **Passing the card through to a Proxmox VM**: `docs/passthrough-proxmox.md` and `tools/vm/proxmox/rdna4-passthrough.sh`
+  (the VM's settings, a small VRAM BAR, a cold card, and the host freeze on the second VM start that a cycle through the
+  host's amdgpu prevents).
+
 ## 0.5.0 (2026-12-03)
 
 **In short** (all on the RX 9070 XT, macOS Tahoe 26.6.2; the sections below and the commits have the details)

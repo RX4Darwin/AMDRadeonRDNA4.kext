@@ -202,6 +202,7 @@ public:
 	bool releaseBootPipe();
 	// Where pipe `otg`'s timing generator is in its frame: the line, the lines of a frame and the line the vertical blank starts on.
 	bool scanPosition(uint8_t otg, uint32_t &line, uint32_t &lines, uint32_t &blankStart) const;
+	uint8_t bootOtg() const { return pipe.otg; }   // the timing generator of the pipe the GOP lit
 	bool bootReleased { false };
 	bool bootDetFreed { false };   // the released boot plane's DET segments are back in the pool (freeBootDet)
 	void freeBootDet();
@@ -563,6 +564,10 @@ private:
 	// The mode whose request timing (HUBP DLG/TTU) the boot plane has: the GOP's, until a switch with Linux's values.
 	Edid::DetailedTiming reqTiming {};
 	bool reqTimingValid { false };
+	// The boot plane's request timing as the GOP left it (the registers a switch with Linux's values writes), read before the
+	// first such switch replaces it: written back on a switch to the boot timing, which has no Linux values of its own.
+	ModeSet::Step bootReqSteps[Pipe2::kMaxModeSteps] {};
+	size_t bootReqCount { 0 };
 	ModeSet::Plan modePlan {}, surfaceReturn {};
 	uint64_t dpPlaneMc {}, dpConsoleMc {};
 	uint32_t dpActiveId {};
