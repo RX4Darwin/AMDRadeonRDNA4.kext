@@ -2997,6 +2997,7 @@ enum { kRgfxMagic = 0x58464752u, kHead = 8, kTxrd = 0x44525854u, kTxwr = 0x52575
 @property (readonly) uint32_t outs, ins;        // values the vertex function writes, the fragment function reads
 @property (readonly) const uint32_t *inputCntl; // SPI_PS_INPUT_CNTL_0 .. ins - 1
 @property (readonly) BOOL sprite;               // a fragment input is the point's coordinate
+@property (readonly) BOOL openGLClip;           // openGLModeEnabled (Apple's OpenGL renderer): clip space depth -w..w, not Metal's 0..w
 @property (readonly) BOOL exportsNothing;       // the fragment code has no export instruction (drawn as a shader without a colour)
 @property (readonly) BOOL alphaToCoverage;      // alphaToCoverageEnabled: fragments of alpha below 0.5 discarded (RDNA4_MTLC_TABLE_ALPHA_TO_COVERAGE)
 @property (readonly) uint64_t code;             // GPU address: VS at +0, PS at +RDNA4_TRI_PS_OFFSET
@@ -3018,6 +3019,8 @@ typedef struct {
 	uint32_t type, start, count, instances, baseInstance;
 	float viewport[4];                  // x, y, width, height in pixels
 	float depthRange[2];                // the viewport's znear and zfar (Quake II's view weapon: 0 to 0.3)
+	uint32_t openGLClip;                // the pipeline's: OpenGL's clip space depth, -w..w
+	uint32_t faceCull;                  // an OpenGL draw's PA_SU_SC_MODE_CNTL bits: CULL_FRONT 1, CULL_BACK 2, FACE 4 (clockwise is the front)
 	uint32_t scissor[4];                // x, y, width, height in pixels (the whole target when none was set)
 	uint32_t covered[4];                // what of it the draw can write: its vertices' bounds where those are known (bound:), else the scissor
 	uint32_t attachment;                // the colour attachment the draw goes into (RDNA4_MTLC_TABLE_ATTACHMENT)
@@ -3644,6 +3647,7 @@ static BOOL integerFormat(MTLPixelFormat f)
 	MTLRenderPipelineColorAttachmentDescriptor *a = desc.colorAttachments[0];
 	_format = a.pixelFormat;
 	_alphaToCoverage = desc.alphaToCoverageEnabled;
+	_openGLClip = [desc respondsToSelector:@selector(openGLModeEnabled)] && ((BOOL (*)(id, SEL))objc_msgSend)(desc, @selector(openGLModeEnabled));
 	const MTLPixelFormat zf = desc.depthAttachmentPixelFormat, sf = desc.stencilAttachmentPixelFormat;
 	if ((zf != MTLPixelFormatInvalid && zf != MTLPixelFormatDepth32Float && zf != MTLPixelFormatDepth16Unorm && zf != MTLPixelFormatDepth32Float_Stencil8) ||
 	    (sf != MTLPixelFormatInvalid && sf != MTLPixelFormatStencil8 && sf != MTLPixelFormatDepth32Float_Stencil8))
@@ -4359,6 +4363,8 @@ struct DrawStep { RDNA4Draw d; DrawReads reads; };
 	MTLViewport _viewport;
 	MTLScissorRect _scissor;
 	BOOL _provokingLast;   // (setProvokingVertexMode:)
+	MTLCullMode _cull;
+	MTLWinding _winding;   // (0: clockwise, Metal's default)
 	float _blendColour[4];
 }
 @synthesize label;
@@ -4706,8 +4712,8 @@ struct DrawStep { RDNA4Draw d; DrawReads reads; };
 	for (NSUInteger i = 0; i < r.length; i++)
 		[self bind:1 buffer:b[i] offset:o[i] index:r.location + i];
 }
-- (void)setCullMode:(MTLCullMode)mode { }                    // ponytail: nothing culled (CA's quads face the viewer)
-- (void)setFrontFacingWinding:(MTLWinding)winding { }
+- (void)setCullMode:(MTLCullMode)mode { _cull = mode; }      // ponytail: of OpenGL's draws only; Metal's cull nothing (CA's quads face the viewer)
+- (void)setFrontFacingWinding:(MTLWinding)winding { _winding = winding; }
 - (void)setTriangleFillMode:(MTLTriangleFillMode)mode { }
 // AMD's Metal driver's private call, which Apple's GL-on-Metal renderer makes on AMD's device (see the device's className): GL's provoking
 // vertex, 1 the last (GL_LAST_VERTEX_CONVENTION, GL's default), 0 the first (Metal's).
@@ -4748,6 +4754,8 @@ struct DrawStep { RDNA4Draw d; DrawReads reads; };
 		d.viewport[0] = (float)_viewport.originX, d.viewport[1] = (float)_viewport.originY;
 		d.viewport[2] = (float)_viewport.width, d.viewport[3] = (float)_viewport.height;
 		d.depthRange[0] = (float)_viewport.znear, d.depthRange[1] = (float)_viewport.zfar;
+		d.openGLClip = _pipeline && _pipeline.openGLClip;
+		d.faceCull = (_cull == MTLCullModeFront ? 1 : _cull == MTLCullModeBack ? 2 : 0) | (_winding == MTLWindingClockwise ? 4 : 0);
 		d.scissor[0] = (uint32_t)_scissor.x, d.scissor[1] = (uint32_t)_scissor.y;
 		d.scissor[2] = (uint32_t)_scissor.width, d.scissor[3] = (uint32_t)_scissor.height;
 		memcpy(d.blendColour, _blendColour, sizeof d.blendColour);
@@ -7593,7 +7601,7 @@ static void padSlot(uint32_t *page, uint32_t n)
 		{ 0x69, 0x111, floatBits(-v[3] / 2) }, { 0x69, 0x112, floatBits(v[1] + v[3] / 2) },   // YSCALE (Metal's y up), YOFFSET
 		{ 0x79, 0x242, kPrimitive[d->type][0] }, { 0x79, 0x266, kPrimitive[d->type][1] },     // VGT_PRIMITIVE_TYPE, VGT_GS_OUT_PRIM_TYPE
 		{ 0x76, 0x31, outs ? (outs - 1) | ins << 11 : 0x400u },          // SPI_SHADER_GS_OUT_CONFIG_PS
-		{ 0x69, 0x207, 0x00000244u | (d->provokingLast ? 1u << 19 : 0) },   // PA_SU_SC_MODE_CNTL: clockwise front; PROVOKING_VTX_LAST
+		{ 0x69, 0x207, 0x00000240u | (d->openGLClip ? d->faceCull : 4u) | (d->provokingLast ? 1u << 19 : 0) },   // PA_SU_SC_MODE_CNTL: clockwise front, or an OpenGL draw's winding and culled faces; PROVOKING_VTX_LAST
 		{ 0x69, 0x1e0, blend[2] ? first.control : 0 },                   // CB_BLEND0_CONTROL
 		{ 0x69, 0x1d8, dualSource ? 0u : blend[2] ? first.opt : 0x06000600u },   // SX_MRT0_BLEND_OPT: else BLEND_DISABLED; NONE for dual source
 		{ 0x69, 0x216, dualSource ? 0x00cc0011u : 0x00cc0010u },         // CB_COLOR_CONTROL: ROP3 copy, MODE normal; DISABLE_DUAL_QUAD
@@ -7678,10 +7686,14 @@ static void padSlot(uint32_t *page, uint32_t n)
 			PUT(0xc0046900u), PUT(0x022), PUT(d->stencilRef), PUT(0x101), PUT(d->stencilReadMask), PUT(d->stencilWriteMask);
 	}
 	if (d->depthGpu) {   // the viewport's depth range: z = znear + ndc z (Metal's 0..1) * (zfar - znear), kept between the two
-		const float zn = d->depthRange[0], zf = d->depthRange[1];
+		// OpenGL's ndc z is -1..1 (DX_CLIP_SPACE_DEF off). Its renderer hands over the middle of its depth range as znear and the far end as
+		// zfar, so scale and offset are Metal's, and the depths kept start as far before the middle as zfar is past it. Clipped as Metal's,
+		// everything in the near half was gone (Minecraft 26.3 showed sky and no terrain, 2026-12-04)
+		const bool gl = d->openGLClip;
+		const float zn = d->depthRange[0], zf = d->depthRange[1], from = gl ? 2 * zn - zf : zn;
 		PUT(0xc0026900u), PUT(0x113), PUT(floatBits(zf - zn)), PUT(floatBits(zn));   // PA_CL_VPORT_ZSCALE, ZOFFSET
-		PUT(0xc0026900u), PUT(0x115), PUT(floatBits(fminf(zn, zf))), PUT(floatBits(fmaxf(zn, zf)));   // PA_SC_VPORT_ZMIN_0, ZMAX_0
-		PUT(0xc0016900u), PUT(0x204), PUT(1u << 24 | 1u << 19);   // PA_CL_CLIP_CNTL: DX_LINEAR_ATTR_CLIP_ENA, DX_CLIP_SPACE_DEF
+		PUT(0xc0026900u), PUT(0x115), PUT(floatBits(fminf(from, zf))), PUT(floatBits(fmaxf(from, zf)));   // PA_SC_VPORT_ZMIN_0, ZMAX_0
+		PUT(0xc0016900u), PUT(0x204), PUT(1u << 24 | (gl ? 0 : 1u << 19));   // PA_CL_CLIP_CNTL: DX_LINEAR_ATTR_CLIP_ENA, DX_CLIP_SPACE_DEF
 	}
 	PUT(0xc0046900u), PUT(0x105);   // CB_BLEND_RED .. ALPHA
 	for (int i = 0; i < 4; i++)
