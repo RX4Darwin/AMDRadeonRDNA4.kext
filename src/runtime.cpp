@@ -2410,6 +2410,18 @@ void RDNA4Compute::checkPresentationTimeoutLocked() {
 		(void)restorePresentationLocked("timeout");
 }
 
+// The Metal driver's held-surface settings for the info call (RDNA4_FLAG_HELD): each on unless its boot-arg is 0.
+static uint64_t heldFlags() {
+	uint32_t v = 1;
+	uint64_t flags = RDNA4_FLAG_HELD;
+	if (!PE_parse_boot_argn("rdna4-appheld", &v, sizeof(v)) || v)
+		flags |= RDNA4_FLAG_APPHELD;
+	v = 1;
+	if (!PE_parse_boot_argn("rdna4-nativeheld", &v, sizeof(v)) || v)
+		flags |= RDNA4_FLAG_NATIVEHELD;
+	return flags;
+}
+
 IOReturn RDNA4Compute::rtInfo(const void *owner, uint64_t out[9]) {
 	rdna4Step("rtInfo");
 	Locked g(rtLock);
@@ -2420,7 +2432,7 @@ IOReturn RDNA4Compute::rtInfo(const void *owner, uint64_t out[9]) {
 	out[0] = RDNA4_COMPUTE_ABI;
 	out[1] = rtStage;
 	out[2] = (rtReady ? RDNA4_FLAG_READY : 0) | (rtWedged ? RDNA4_FLAG_WEDGED : 0) |
-	         (dmaReady ? RDNA4_FLAG_DMA : 0);
+	         (dmaReady ? RDNA4_FLAG_DMA : 0) | heldFlags();
 	const bool dev = dmaReady && devHeap.size();          // where buffers come from
 	const GpuHeap::Heap &h = dev ? devHeap : heap;
 	out[3] = h.size();

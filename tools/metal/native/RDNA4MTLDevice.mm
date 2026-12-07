@@ -4075,6 +4075,21 @@ static RDNA4Shared *sharedFor(IOSurfaceRef surface, RDNA4MTLDevice *device, uint
 	}
 }
 
+// The kext's answer to the info call (RDNA4_FLAG_HELD, RDNA4_FLAG_APPHELD, RDNA4_FLAG_NATIVEHELD), 0 until the device has asked and from a
+// kext that gives none.
+static uint64_t gKextHeld;
+
+// A held setting (`flag`: its bit): as the kext says if it gave an answer, a sandboxed app (an Electron app's GPU process) cannot read
+// kern.bootargs. Else on unless the boot arguments have `off` ("rdna4-appheld=0"); if they cannot be read either, `unreadable`.
+static BOOL heldSetting(uint64_t flag, const char *off, BOOL unreadable)
+{
+	if (gKextHeld & RDNA4_FLAG_HELD)
+		return (gKextHeld & flag) != 0;
+	char args[1024] = {};
+	size_t n = sizeof args - 1;
+	return sysctlbyname("kern.bootargs", args, &n, NULL, 0) ? unreadable : strstr(args, off) == NULL;
+}
+
 // rdna4-nativeheld: on unless the boot arguments say rdna4-nativeheld=0 (the driver's default since 2026-11-21, src/trial.cpp), and in
 // WindowServer only: the kext presents its frames from VRAM, while an app's drawables are read by WindowServer from the surfaces'
 // memory. Held in iTerm2, its frames reached the surface only at the idle or once-a-second write-back: the end of the text vanished
@@ -4082,12 +4097,8 @@ static RDNA4Shared *sharedFor(IOSurfaceRef surface, RDNA4MTLDevice *device, uint
 static BOOL heldOn(void)
 {
 	static int on = -1;
-	if (on < 0) {
-		char args[1024] = {};
-		size_t n = sizeof args - 1;
-		on = !strcmp(getprogname(), "WindowServer") &&
-		     (sysctlbyname("kern.bootargs", args, &n, NULL, 0) || strstr(args, "rdna4-nativeheld=0") == NULL);
-	}
+	if (on < 0)
+		on = !strcmp(getprogname(), "WindowServer") && heldSetting(RDNA4_FLAG_NATIVEHELD, "rdna4-nativeheld=0", YES);
 	return on;
 }
 
@@ -4099,16 +4110,16 @@ static uint64_t gHeldKeptBytes;                                 // (@synchronize
 
 // An app's CAMetalLayer drawables kept in VRAM (holdAsDrawable): drawn there and read there by WindowServer (RDNA4Shared), written back into
 // the surfaces' memory at the idle write-back and each second for anyone reading that. On unless the boot arguments say rdna4-appheld=0
-// or the environment RDNA4_APPHELD=0. Not in WindowServer (heldOn: its own frames).
+// or rdna4-nativeheld=0 (WindowServer then reads only the surfaces' memory, which the write-back reaches late: flicker, late text), or
+// the environment RDNA4_APPHELD=0. Not in WindowServer (heldOn: its own frames). If neither the kext nor the boot arguments can be had
+// (an older kext in a sandboxed app), off: a wrong "on" shows as flicker, a wrong "off" only costs the faster path.
 static BOOL appHeld(void)
 {
 	static int on = -1;
 	if (on < 0) {
-		char args[1024] = {};
-		size_t n = sizeof args - 1;
 		const char *env = getenv("RDNA4_APPHELD");
 		on = strcmp(getprogname(), "WindowServer") && !(env && !strcmp(env, "0")) &&
-		     (sysctlbyname("kern.bootargs", args, &n, NULL, 0) || strstr(args, "rdna4-appheld=0") == NULL);
+		     heldSetting(RDNA4_FLAG_APPHELD, "rdna4-appheld=0", NO) && heldSetting(RDNA4_FLAG_NATIVEHELD, "rdna4-nativeheld=0", NO);
 	}
 	return on;
 }
@@ -7721,12 +7732,15 @@ static void abortStack(int sig)
 	// through the accelerator first (a sandboxed app, WebKit's GPU process, may open only an IOAccelerator's clients), else our service
 	// (the native spike's own service, debug.rdna4_nativemtl=1, makes a client of type RDNA4_NATIVE_UC_TYPE that is not the runtime's:
 	// mtlprobe's native checks then had no gfx, 2026-11-20)
-	rdna4_info_t info;
+	rdna4_info_t info = {};
 	kern_return_t viaAccel = rdna4_open_accelerator(&_gpu, service);
 	if (!viaAccel && (viaAccel = rdna4_info(&_gpu, &info)))
 		rdna4_close(&_gpu);
 	const kern_return_t kr = viaAccel ? rdna4_open(&_gpu) : KERN_SUCCESS;
 	_open = kr == KERN_SUCCESS;
+	if (_open && viaAccel)
+		rdna4_info(&_gpu, &info);   // (the runtime's own client: not asked above)
+	gKextHeld = info.flags & (RDNA4_FLAG_HELD | RDNA4_FLAG_APPHELD | RDNA4_FLAG_NATIVEHELD);   // (appHeld, heldOn; 0: no answer)
 	if (viaAccel)
 		RTRACE(4, @"RDNA4MTLDevice: the runtime client through the accelerator: %s", rdna4_error(viaAccel));
 	// user-interactive: WindowServer's main thread waits for its submits (commitAndWaitUntilSubmitted); at the default QoS it ran at 31

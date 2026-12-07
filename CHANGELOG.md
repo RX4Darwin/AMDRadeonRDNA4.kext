@@ -5,6 +5,18 @@ otherwise). The newest version is on top. How versions and branches work is in `
 
 ## After 0.5.2 (on `next`, no number yet)
 
+- **Sandboxed apps follow `rdna4-appheld=0` and `rdna4-nativeheld=0`.** The Metal driver read `kern.bootargs` with `sysctlbyname` and took
+  a failed read as "on". An Electron app's GPU process (the Claude app, Cursor) is not allowed that sysctl, so it kept its drawables in
+  VRAM although the boot-args said not to; with `rdna4-nativeheld=0` WindowServer then read only the surface's memory, which the app writes
+  back after 100 ms without a command buffer: flicker and late text. The kext now reports both settings in the info call's flags
+  (`RDNA4_FLAG_HELD`, `_APPHELD`, `_NATIVEHELD`; ABI unchanged) and the driver uses them, so a sandboxed app on default settings keeps
+  the held path. `rdna4-nativeheld=0` also turns apps' held drawables off. With a kext that reports nothing the driver reads the
+  boot-args as before, and holds nothing if it cannot. #58 (rndllb). On an RX 9070 XT, macOS Tahoe 26.7.3, with the installed kext
+  (which reports nothing): `surfstale` (from #58) under `sandbox-exec` denying `kern.bootargs` had 20 of 20 frames stale with the
+  `next` 0.6.0 driver, 0 of 20 with this one; unsandboxed 0 of 20 in both. The kext's answer was a stand-in there. The maintainer has since
+  booted the kext's half on default settings, in a combined build (flags `0x3ed`, RX 9070 XT, Tahoe 26.6.2); neither setting at 0,
+  and no sandboxed `surfstale`, has run with the kext answering.
+
 ## 0.5.2 (2026-12-08)
 
 **In short** (on the RX 9070 XT, macOS Tahoe 26.6.2, Samsung 4K144 over DSC and Lenovo 1080p144 over DisplayPort, unless a line
