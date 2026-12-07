@@ -667,7 +667,10 @@ static std::string legalize(Function &k) {
 		if (const size_t i16 = texName.find("_2d.i16."); i16 != std::string::npos)
 			texName.erase(i16 + 3, 4);
 		const StringRef tex = texName;
-		const bool readInt = tex.starts_with("read_texture_2d.u.v4i") || tex.starts_with("read_texture_2d.s.v4i");
+		// (an integer texture's sample too: the hardware gives the stored integers as they are, filtering off; Geekbench 7's path tracer
+		// samples a uint sky)
+		const bool readInt = tex.starts_with("read_texture_2d.u.v4i") || tex.starts_with("read_texture_2d.s.v4i") ||
+		                     tex.starts_with("sample_texture_2d.u.v4i") || tex.starts_with("sample_texture_2d.s.v4i");
 		if (tex.starts_with("sample_texture_2d.v4f") || tex.starts_with("sample_texture_3d.v4f") || tex.starts_with("read_texture_2d.v4f") || readInt) {
 			// sample (texture, sampler, float2 coord, i1, int2 offset, i1 level, float bias or LOD, float min LOD, i32) / read (texture,
 			// sampler, uint2, int2, lod, i32), or without the sampler and the offset (texture, uint2, lod, i32: WindowServer's). A sample's
@@ -775,7 +778,8 @@ static std::string legalize(Function &k) {
 			// an integer texture's uint4 / int4 (or ushort4 / short4): the loaded float4's bits, as integer texels are stored
 			if (readInt)
 				texel = b.CreateIntCast(b.CreateBitCast(texel, FixedVectorType::get(b.getInt32Ty(), 4)),
-				                        cast<StructType>(c->getType())->getElementType(0), tex.starts_with("read_texture_2d.s"));
+				                        cast<StructType>(c->getType())->getElementType(0),
+				                        tex.starts_with("read_texture_2d.s") || tex.starts_with("sample_texture_2d.s"));
 			// {texel, i8 0}, or older AIR's texel alone
 			r = c->getType()->isStructTy() ? b.CreateInsertValue(b.CreateInsertValue(PoisonValue::get(c->getType()), texel, 0), b.getInt8(0), 1) : texel;
 		} else if (tex.starts_with("sample_texture_2d_grad.v4f")) {
@@ -1013,7 +1017,8 @@ static std::string legalize(Function &k) {
 			Value *old = b.CreateIntrinsic(op, {b.getInt32Ty(), b.getInt32Ty(), t->getType()},
 			                               {value, x, y, t, b.getInt32(0), b.getInt32(0)});
 			r = b.CreateInsertElement(PoisonValue::get(vt), old, uint64_t(0));
-		} else if (tex.starts_with("read_texture_buffer_1d.v4f")) {
+		} else if (tex.starts_with("read_texture_buffer_1d.v4f") || tex.starts_with("read_texture_buffer_1d.u.v4i") ||
+		           tex.starts_with("read_texture_buffer_1d.s.v4i")) {
 			// (texture, uint coord, i32): a texture made from a buffer (vkQuake's palette, Sublime Text's GL buffer textures), which the host
 			// gives as one linear row, or as rows of 16384 texels when longer (a T# holds at most 16384): texel x at (x % 16384, x / 16384)
 			const bool half = tex.starts_with("read_texture_buffer_1d.v4f16");
@@ -1023,6 +1028,10 @@ static std::string legalize(Function &k) {
 			                                 {b.getInt32(15), b.CreateAnd(x, 16383), b.CreateLShr(x, 14), t, b.getInt32(0), b.getInt32(0)});
 			if (half)
 				texel = b.CreateFPTrunc(texel, FixedVectorType::get(b.getHalfTy(), 4));
+			// an integer buffer's (GL's isamplerBuffer and usamplerBuffer): the loaded float4's bits, as read_texture_2d's above
+			if (!tex.starts_with("read_texture_buffer_1d.v4f"))
+				texel = b.CreateIntCast(b.CreateBitCast(texel, FixedVectorType::get(b.getInt32Ty(), 4)),
+				                        cast<StructType>(c->getType())->getElementType(0), tex.starts_with("read_texture_buffer_1d.s"));
 			r = b.CreateInsertValue(b.CreateInsertValue(PoisonValue::get(c->getType()), texel, 0), b.getInt8(0), 1);   // {texel, i8 0}
 		} else if (tex.starts_with("sample_texture_1d_array.v4f")) {
 			// (texture, sampler, float x, uint slice, i1, int offset, i1 level, float bias or LOD, float min LOD, i32): WindowServer's colour
