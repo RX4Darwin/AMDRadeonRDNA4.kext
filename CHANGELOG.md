@@ -5,6 +5,13 @@ otherwise). The newest version is on top. How versions and branches work is in `
 
 ## After 0.5.1 (on `next`, no number yet)
 
+- **Depth textures are copied.** `copyFromTexture:toTexture:` between two depth textures failed the command buffer, and the slice-and-level
+  range form left them out. Both now copy single-sampled `Depth32Float` and `Depth16Unorm` textures of one format (2D, arrays and cubes,
+  every level), each image whole on the card. Stencil (`Stencil8`, `Depth32Float_Stencil8`) and multisampled depth textures, and the copy
+  with an origin and size, are as before.
+- Run on the card (RX 9070 XT, macOS Tahoe 26.7.3): `test/blit-view-probe.mm`, with the driver executable loaded by path, passes all 230
+  cases (16 of them fail without the change). Only that one card and system were tried.
+
 ## 0.5.1 (2026-12-06)
 
 **In short** (on the RX 9070 XT, macOS Tahoe 26.6.2, Samsung 4K144 over DSC and Lenovo 1080p144 over DisplayPort, unless a line
