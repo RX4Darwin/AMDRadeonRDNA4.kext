@@ -1186,6 +1186,7 @@ private:
 	uint64_t vaTake(RtClient &c, uint64_t bytes);
 	uint64_t *vaBitsOf(RtClient &c);
 	void vaGive(RtClient &c, uint64_t va, uint64_t bytes);
+	uint32_t scratchEngines() const;
 	bool scratchFor(RtClient &c, const void *owner, const CodeObj::Kernel &k, Launch &l);
         IOLock        *rtLock { nullptr };
         IONotifier   *shutdownInterest { nullptr };

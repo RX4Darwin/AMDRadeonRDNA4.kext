@@ -5,6 +5,17 @@ otherwise). The newest version is on top. How versions and branches work is in `
 
 ## After 0.5.1 (on `next`, no number yet)
 
+- **Compute scratch is sized per shader engine.** `COMPUTE_TMPRING_SIZE.WAVES` counts the waves of one shader engine (AMD's PAL, gfx12
+  `ScratchRing::CalculateWaves`). The kext wrote 1024 there with a buffer for 1024 waves in all, so on a four-engine card the slots of three
+  engines lay past its end: a VM fault, and the compute queues dead until a restart (2026-12-05). It now uses 256 waves in each engine, takes
+  the engine count from IP discovery (no count, no scratch) and reports `RDNA4_FLAG_SCRATCH`. Metal kernels that need scratch (a local array
+  not kept in registers, or spilled registers) are translated only on a kext with the flag; until now one that only spilled was translated on
+  any kext. `RDNA4_SCRATCH=0` refuses them all, and so does the kext's translator helper, on any kext. This is the compute side; draws have
+  their own ring.
+- Run on the card (RX 9070 XT, macOS Tahoe 26.7.3): the kext built from this change has not been booted. The same sizing code ran in a local
+  kext with other changes: there the new `test/compute-scratch-probe.mm`, with this change's driver and translator, passes all 15 cases.
+  Other cards and engine counts are untested.
+
 ## 0.5.1 (2026-12-06)
 
 **In short** (on the RX 9070 XT, macOS Tahoe 26.6.2, Samsung 4K144 over DSC and Lenovo 1080p144 over DisplayPort, unless a line

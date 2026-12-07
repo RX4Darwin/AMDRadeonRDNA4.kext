@@ -2804,6 +2804,25 @@ static NSError *translateFunction(id<MTLFunction> function, NSArray<id<MTLFuncti
 	return why;
 }
 
+// Whether the kext runs kernels that need scratch memory (RDNA4_FLAG_SCRATCH). A kext without it faulted on the first one and the compute
+// queues stayed dead until a restart (2026-12-05), so the translator refuses such a kernel unless told (RDNA4_ALLOW_SCRATCH). RDNA4_SCRATCH=0:
+// never told.
+static bool kextRunsScratch(rdna4_t *gpu)
+{
+	static std::atomic<int> known { -1 };
+	static const char *const off = getenv("RDNA4_SCRATCH");
+	if (off && !atoi(off))
+		return false;
+	int k = known.load();
+	if (k < 0) {
+		rdna4_info_t info;
+		if (!gpu || rdna4_info(gpu, &info))
+			return false;
+		known = k = (info.flags & RDNA4_FLAG_SCRATCH) ? 1 : 0;
+	}
+	return k == 1;
+}
+
 static NSError *translateFunctionNow(id<MTLFunction> function, NSArray<id<MTLFunction>> *linked, NSData *stage, NSData **blob, uint32_t *buffers)
 {
 	// the bundle's own (Contents/Helpers: the translator these functions need, ray queries say), else the paravirtual GPU's helper
@@ -2877,7 +2896,17 @@ static NSError *translateFunctionNow(id<MTLFunction> function, NSArray<id<MTLFun
 		posix_spawn_file_actions_adddup2(&actions, fds[1], 1);
 		posix_spawn_file_actions_adddup2(&actions, fds[1], 2);
 		posix_spawn_file_actions_addclose(&actions, fds[0]);
-		started = !posix_spawn(&pid, argv[0], &actions, NULL, (char *const *)argv, *_NSGetEnviron());
+		// a kernel may need scratch memory: the translator is told when the kext runs those (it reads this for kernels only; draws have
+		// their own scratch ring, gfxScratch)
+		static char scratchOk[] = "RDNA4_ALLOW_SCRATCH=1";
+		std::vector<char *> environment;
+		if (!stage && kextRunsScratch(device.gpu)) {
+			for (char **e = *_NSGetEnviron(); *e; e++)
+				environment.push_back(*e);
+			environment.push_back(scratchOk);
+			environment.push_back(NULL);
+		}
+		started = !posix_spawn(&pid, argv[0], &actions, NULL, (char *const *)argv, environment.empty() ? *_NSGetEnviron() : environment.data());
 		posix_spawn_file_actions_destroy(&actions);
 		close(fds[1]);
 		if (!started)
