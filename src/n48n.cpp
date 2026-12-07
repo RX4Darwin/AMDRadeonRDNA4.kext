@@ -181,10 +181,61 @@ uint32_t Client::release(uint32_t handle) {
 	if (mapped)
 		be.flush(be.context);
 	Buffer &b = buffers[handle];
-	if (b.memory.system)
+	if (b.memory.imported)
+		importedBytes -= b.bytes;
+	else if (b.memory.system)
 		systemUsed -= b.bytes;
 	be.free(be.context, b.memory, b.bytes);
 	b = Buffer {};
+	return kSuccess;
+}
+
+// BoImportHost: the caller's pages at in[0] (in[1] bytes) as a buffer, mapped at in[3] with the GemVa flags in[2] if in[3] is not 0.
+// A system buffer as any other to the address space; the CPU reaches it through the caller's own mapping only.
+uint32_t Client::import(const uint64_t *in, uint64_t *out) {
+	const uint64_t address = in[0], bytes = in[1], flags = in[2], va = in[3];
+
+	if (!bytes || bytes > kImportMaxBuffer || ((address | bytes) & (kPage - 1)) || address + bytes < address || (!va && flags))
+		return kBadArgument;
+
+	if (!be.importSystem)
+		return kUnsupported;
+
+	if (importedBytes + bytes > kImportCap)
+		return kNoMemory;
+
+	uint32_t handle = 1;
+	while (handle < N48N_MAX_BOS && buffers[handle].bytes)
+		handle++;
+	if (handle >= N48N_MAX_BOS)
+		return kNoResources;
+
+	Buffer b {};
+	if (!be.importSystem(be.context, address, bytes, b.memory))
+		return kNoMemory;
+
+	b.bytes = bytes;
+	buffers[handle] = b;
+	importedBytes += bytes;
+
+	if (va) {
+		n48n_gem_va v {};
+		v.handle = handle;
+		v.operation = N48N_VA_OP_MAP;
+		v.flags = static_cast<uint32_t>(flags);
+		v.va_address = va;
+		v.map_size = bytes;
+		const uint32_t r = mapping(v);
+		if (r != kSuccess) {
+			(void)release(handle);
+			return r;
+		}
+	}
+
+	out[0] = handle;
+	out[1] = bytes;
+	out[2] = va;
+	out[3] = N48N_PLACED_HOST_IMPORT;
 	return kSuccess;
 }
 
@@ -245,8 +296,8 @@ uint32_t Client::mapping(const n48n_gem_va &v) {
 	if (!b->memory.system) {
 		ok = VmTree::map(be.tables, rootPage, va, b->memory.physical + v.offset_in_bo, pages, leaf);
 	} else {
-		for (uint64_t i = 0; ok && i < pages; i++)
-			ok = VmTree::map(be.tables, rootPage, va + i * kPage, be.systemPage(be.context, b->memory, first + i), 1, leaf);
+		ok = VmTree::mapWith(be.tables, rootPage, va, pages, leaf,
+		                     [&](uint64_t i) { return be.systemPage(be.context, b->memory, first + i); });
 	}
 	if (!ok) {
 		unmapTable(m);
@@ -650,6 +701,8 @@ uint32_t Client::call(uint32_t selector, const uint64_t *in, uint32_t nIn, const
 		return create(read<n48n_gem_create_in>(structIn), out);
 	case N48N_SEL_BOFREE:
 		return shape(1, 0, 0, 0) ? release(static_cast<uint32_t>(in[0])) : kBadArgument;
+	case N48N_SEL_BO_IMPORT_HOST:
+		return shape(4, 4, 0, 0) ? import(in, out) : kBadArgument;
 	case N48N_SEL_GEMVA:
 		return shape(0, 0, sizeof(n48n_gem_va), 0) ? mapping(read<n48n_gem_va>(structIn)) : kBadArgument;
 	case N48N_SEL_CTX: {

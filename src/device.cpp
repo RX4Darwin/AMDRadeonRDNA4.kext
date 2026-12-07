@@ -4847,7 +4847,7 @@ bool RDNA4Device::releaseBootPipe()
 
 bool RDNA4Device::scanPosition(uint8_t otg, uint32_t &line, uint32_t &lines, uint32_t &blankStart) const
 {
-	constexpr uint32_t kOtgStatusPosition = 0x1b4a;   // OTG_VERT_COUNT [30:16]
+	constexpr uint32_t kOtgStatusPosition = 0x1b4a;   // OTG_VERT_COUNT [14:0], OTG_HORZ_COUNT [30:16]
 
 	if (otg >= Pipe::kMaxOtg)
 		return false;
@@ -4860,7 +4860,7 @@ bool RDNA4Device::scanPosition(uint8_t otg, uint32_t &line, uint32_t &lines, uin
 	if (position == 0xffffffff || total == 0xffffffff || blank == 0xffffffff)
 		return false;
 
-	line = position >> 16 & 0x7fff;
+	line = position & 0x7fff;
 	lines = (total & 0x7fff) + 1;
 	blankStart = blank & 0x7fff;
 

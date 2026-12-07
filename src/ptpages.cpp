@@ -186,8 +186,8 @@ bool Sparse::get(const Host &h, uint32_t level, uint64_t key, bool create, Page 
 	return true;
 }
 
-bool Sparse::nextDirty(uint32_t &id, uint64_t *&shadowPage, uint64_t &heapOffset) const {
-	for (uint32_t i = 0; i < nextId; i++) {
+bool Sparse::nextDirty(uint32_t &id, uint64_t *&shadowPage, uint64_t &heapOffset, uint32_t from) const {
+	for (uint32_t i = from; i < nextId; i++) {
 		if (dirtyBits[i >> 3] & (1u << (i & 7))) {
 			id = i;
 			shadowPage = shadow[i];

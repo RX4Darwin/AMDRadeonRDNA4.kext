@@ -44,7 +44,7 @@ for l in AMDRadeonRDNA4 Headers Resources; do
 done
 clang++ -std=c++17 -arch x86_64 -mmacosx-version-min=13.0 -fobjc-arc -O2 -Wall -Wno-protocol -Wno-objc-protocol-property-synthesis -Wno-objc-protocol-method-implementation -bundle \
 	-Iinclude -Iuserspace/rdna4-run -Isrc -Ilib/Mesa/include tools/metal/native/RDNA4MTLDevice.mm tools/metal/native/RDNA4FXTemporal.mm tools/metal/native/RDNA4VA.mm tools/metal/native/RDNA4VAHevc.mm tools/metal/native/RDNA4VAH264.mm tools/metal/native/RDNA4H264Decoder.mm tools/metal/native/RDNA4H264.cpp tools/metal/native/RDNA4VP9.cpp tools/metal/native/RDNA4VP9Decoder.mm tools/metal/native/RDNA4Encoder.mm tools/metal/native/RDNA4VkVideo.mm tools/metal/native/RDNA4JPEG.cpp tools/metal/native/RDNA4JpegDecoder.mm -F"$c/Frameworks" -framework AMDRadeonRDNA4 -Wl,-rpath,@loader_path/../Frameworks \
-	-framework Foundation -framework Metal -framework IOKit -framework IOSurface -framework QuartzCore -o "$c/MacOS/$name"
+	-framework Foundation -framework Metal -framework IOKit -framework IOSurface -framework QuartzCore -framework CoreVideo -o "$c/MacOS/$name"
 
 # The VideoToolbox decoder plug-in (route 4, docs/vcn-plan.md): H.264, VP9 and AV1 on the card's VCN through RADV, motion JPEG
 # on its JPEG decoder (docs/jpeg-plan.md). VideoToolbox looks for it in
