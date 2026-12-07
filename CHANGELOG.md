@@ -5,6 +5,23 @@ otherwise). The newest version is on top. How versions and branches work is in `
 
 ## After 0.5.1 (on `next`, no number yet)
 
+- **Metal Performance Shaders' and MPSGraph's kernels translate.** Geekbench 7's GPU benchmark quit in its Background Blur workload: MPS runs
+  its own AMD convolution kernels, and others for softmax, reductions and the like, through the driver, `air2amdgpu` refused them one
+  construct after another, and MPS aborted with `unable to load function`. The translator now takes `air.quad_broadcast`; `air.is_uniform`
+  when only `llvm.assume` uses it (dropped as true); a constant-address-space global the compiler did not mark constant, when the module
+  only loads it (`__metal_implicit_attr_int_expr`, an attribute's value from function constants); `get_null_texture_*` (what MPS fills
+  unused texture-array slots with); linked functions (a call with more arguments than the stitched function takes keeps the leading ones,
+  linked functions call each other in rounds, and the ones nothing calls and the linked modules' `llvm.used` helpers are dropped, not
+  compiled); and AIR's tanh, exp10, log10, tan, sinpi, cospi, sinh, cosh, asinh, acosh and atanh, built from the instructions the card
+  has (a few ulp, as fast math; a half is widened to float). The driver now passes a compute pipeline descriptor's private linked functions
+  to the translator (it passed none).
+- Run on the card (RX 9070 XT, macOS Tahoe 26.7.3): the new `test/mps-conv-probe.m` (17 MPSGraph convolutions against the CPU, with fused
+  activations), `test/mps-ops-probe.m` (21 MPSGraph operations in float and half) and `test/mps-math-probe.m` (66 cases of the math above),
+  with the driver executable loaded by path, pass 17 of 17, 42 of 42 and 66 of 66. On `next` every convolution case aborts in MPS, 34 of 42
+  operation cases do, and all 66 math cases fail to translate. Of 1765 functions of the system's MPS, Core Image, QuartzCore and OpenGL
+  renderer metallibs that `next`'s translator translates, 1762 give the same bytes now (the other 3 give one of two outputs run to run on
+  `next` as well); so do the 195 captured Firefox shaders and the 26 captured Geekbench kernels that it translates. Geekbench 7 itself was run only on a local build that has these changes and others.
+
 ## 0.5.1 (2026-12-06)
 
 **In short** (on the RX 9070 XT, macOS Tahoe 26.6.2, Samsung 4K144 over DSC and Lenovo 1080p144 over DisplayPort, unless a line

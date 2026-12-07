@@ -140,6 +140,64 @@ static Value *asType(IRBuilder<> &b, Type *t, Value *const xyz[3]) {
 	return r;
 }
 
+// The AIR math functions the AMD backend has neither an instruction nor an expansion for, built from the ones it has; computed in float (a
+// half is widened). A series near zero, where the closed form cancels; a few ulp, as fast math. (MPS's AMD convolution with a tanh after
+// it: Geekbench 7.) nullptr, nothing made, for any other function.
+static Value *derivedMath(IRBuilder<> &b, StringRef op, CallInst *c) {
+	static const StringRef known[] = {"exp10", "log10", "tan", "sinpi", "cospi", "sinh", "cosh", "tanh", "asinh", "acosh", "atanh"};
+	if (!is_contained(known, op) || c->arg_size() != 1 || !c->getType()->isFPOrFPVectorTy() || c->getArgOperand(0)->getType() != c->getType())
+		return nullptr;
+	Type *t = c->getType(), *ft = b.getFloatTy();
+	if (auto *v = dyn_cast<FixedVectorType>(t))
+		ft = FixedVectorType::get(ft, v->getNumElements());
+	Value *x = t == ft ? c->getArgOperand(0) : b.CreateFPExt(c->getArgOperand(0), ft);
+	auto k = [&](double v) -> Value * { return ConstantFP::get(ft, v); };
+	auto of = [&](Intrinsic::ID id, Value *v) -> Value * { return b.CreateIntrinsic(id, {ft}, {v}); };
+	auto signOfX = [&](Value *v) -> Value * { return b.CreateIntrinsic(Intrinsic::copysign, {ft}, {v, x}); };
+	auto poly = [&](Value *z, std::initializer_list<double> highestFirst) {
+		Value *p = nullptr;
+		for (double a : highestFirst)
+			p = p ? b.CreateFAdd(b.CreateFMul(p, z), k(a)) : k(a);
+		return p;
+	};
+	Value *ax = of(Intrinsic::fabs, x), *xx = b.CreateFMul(x, x), *r;
+	// log(v + sqrt(w)), and for a v whose square overflows log(2 v)
+	auto logSum = [&](Value *v, Value *w) {
+		return b.CreateSelect(b.CreateFCmpOGT(v, k(1e18)), b.CreateFAdd(of(Intrinsic::log, v), k(0.69314718055994531)),
+		                      of(Intrinsic::log, b.CreateFAdd(v, of(Intrinsic::sqrt, w))));
+	};
+	if (op == "exp10") {
+		r = of(Intrinsic::exp2, b.CreateFMul(x, k(3.3219280948873622)));
+	} else if (op == "log10") {
+		r = b.CreateFMul(of(Intrinsic::log2, x), k(0.30102999566398120));
+	} else if (op == "tan") {
+		r = b.CreateFDiv(of(Intrinsic::sin, x), of(Intrinsic::cos, x));
+	} else if (op == "sinpi" || op == "cospi") {   // of x less the even number nearest it
+		Value *near = b.CreateFMul(of(Intrinsic::floor, b.CreateFAdd(b.CreateFMul(x, k(0.5)), k(0.5))), k(2.0));
+		r = of(op == "sinpi" ? Intrinsic::sin : Intrinsic::cos, b.CreateFMul(b.CreateFSub(x, near), k(3.141592653589793)));
+	} else if (op == "cosh") {
+		r = b.CreateFMul(b.CreateFAdd(of(Intrinsic::exp, x), of(Intrinsic::exp, b.CreateFNeg(x))), k(0.5));
+	} else if (op == "sinh") {
+		Value *series = b.CreateFMul(x, poly(xx, {1.0 / 362880, 1.0 / 5040, 1.0 / 120, 1.0 / 6, 1.0}));
+		Value *large = signOfX(b.CreateFMul(b.CreateFSub(of(Intrinsic::exp, ax), of(Intrinsic::exp, b.CreateFNeg(ax))), k(0.5)));
+		r = b.CreateSelect(b.CreateFCmpOLT(ax, k(1.0)), series, large);
+	} else if (op == "tanh") {
+		Value *series = b.CreateFMul(x, poly(xx, {-1382.0 / 155925, 62.0 / 2835, -17.0 / 315, 2.0 / 15, -1.0 / 3, 1.0}));
+		Value *e = of(Intrinsic::exp, b.CreateFMul(ax, k(-2.0)));
+		r = b.CreateSelect(b.CreateFCmpOLT(ax, k(0.35)), series, signOfX(b.CreateFDiv(b.CreateFSub(k(1.0), e), b.CreateFAdd(k(1.0), e))));
+	} else if (op == "asinh") {
+		Value *series = b.CreateFMul(x, poly(xx, {-63.0 / 2816, 35.0 / 1152, -5.0 / 112, 3.0 / 40, -1.0 / 6, 1.0}));
+		r = b.CreateSelect(b.CreateFCmpOLT(ax, k(0.35)), series, signOfX(logSum(ax, b.CreateFAdd(xx, k(1.0)))));
+	} else if (op == "acosh") {
+		r = logSum(x, b.CreateFMul(b.CreateFSub(x, k(1.0)), b.CreateFAdd(x, k(1.0))));
+	} else {   // atanh
+		Value *series = b.CreateFMul(x, poly(xx, {1.0 / 13, 1.0 / 11, 1.0 / 9, 1.0 / 7, 1.0 / 5, 1.0 / 3, 1.0}));
+		Value *whole = b.CreateFMul(of(Intrinsic::log, b.CreateFDiv(b.CreateFAdd(k(1.0), x), b.CreateFSub(k(1.0), x))), k(0.5));
+		r = b.CreateSelect(b.CreateFCmpOLT(ax, k(0.35)), series, whole);
+	}
+	return t == ft ? r : b.CreateFPTrunc(r, t);
+}
+
 // Metal's unpack_<unorm|snorm><4x8|2x16>_to_float (a u32 into float4 or float2, or half) and pack_float_to_<...> (back, rounded to
 // nearest); null for the others.
 static Value *packOp(IRBuilder<> &b, StringRef op, CallInst *c) {
@@ -177,6 +235,21 @@ static Value *packOp(IRBuilder<> &b, StringRef op, CallInst *c) {
 	return b.CreateBitCast(v, c->getType());
 }
 
+// Whether every use of `v` ends in an llvm.assume, directly or through phis (the compiler merges two promises into one).
+static bool onlyAssumed(Value *v) {
+	SmallPtrSet<Value *, 8> seen;
+	SmallVector<Value *, 8> next{v};
+	while (!next.empty())
+		for (User *u : next.pop_back_val()->users())
+			if (isa<PHINode>(u)) {
+				if (seen.insert(u).second)
+					next.push_back(u);
+			} else if (!isa<AssumeInst>(u)) {
+				return false;
+			}
+	return true;
+}
+
 // A Metal SIMD-group function (simd_<op>[.u|.s], quad_shuffle_xor) on a wave of 32, Metal's SIMD-group width; null if not supported. Measured on Apple's
 // GPU: a shuffle up or down past the group's edge keeps the lane's own value; reductions, ballots and any/all see the active lanes only.
 // Prefix sums shuffle upwards, so they are right when the inactive lanes are the top ones (a group cut by the grid's edge).
@@ -210,6 +283,8 @@ static Value *simdOp(IRBuilder<> &b, StringRef op, CallInst *c) {
 	auto ballot = [&](Value *cond) { return b.CreateIntrinsic(Intrinsic::amdgcn_ballot, {b.getInt32Ty()}, {cond}); };
 	const auto [what, sign] = op.drop_front(5).split('.');   // "sum" and "u", "max" and "", ...
 	const bool fp = t->isFloatingPointTy();
+	if (op == "quad_broadcast")   // lane `index` (0-3) of the caller's quad, lanes 4n .. 4n + 3 (MPS's AMD convolution kernels)
+		return shuffle(x, b.CreateOr(b.CreateAnd(lane, ~3u), b.CreateAnd(index(), 3)));
 	if (what == "shuffle" || what == "broadcast")
 		return shuffle(x, index());
 	if (what == "shuffle_xor")
@@ -327,6 +402,11 @@ static Type *globalType(Type *t, std::map<Type *, Type *> &done) {
 	return r;
 }
 
+// Whether nothing does anything with the global at `v` but read it, directly or at an offset.
+static bool onlyLoaded(const Value &v) {
+	return all_of(v.users(), [](const User *u) { return isa<LoadInst>(u) || (isa<GEPOperator>(u) && onlyLoaded(*u)); });
+}
+
 // Constant tables (an initialized global in AIR's constant address space: kitty's quad corners through AppleMetalOpenGLRenderer,
 // 2026-11-12): each load from one becomes the value, chosen by the index with selects when one index is not constant. A graphics
 // shader's code is copied out of its object without data or relocations, so a table cannot stay in memory. Up to 64 entries; any other
@@ -336,8 +416,14 @@ static void lowerTables(Function &k) {
 	SmallVector<GlobalVariable *, 4> tables;
 
 	for (GlobalVariable &g : k.getParent()->globals())
-		if (g.getAddressSpace() == 2 && g.isConstant() && g.hasInitializer())
-			tables.push_back(&g);
+		if (g.getAddressSpace() == 2 && g.hasInitializer()) {
+			// one the compiler did not mark constant is one all the same when this module alone sees it and only loads it: Metal's
+			// __metal_implicit_attr_int_expr, an attribute's value from function constants (MPS's depthwise convolution, Geekbench)
+			if (!g.isConstant() && g.hasLocalLinkage() && !g.isExternallyInitialized() && onlyLoaded(g))
+				g.setConstant(true);
+			if (g.isConstant())
+				tables.push_back(&g);
+		}
 	for (GlobalVariable *g : tables) {
 		convertUsersOfConstantsToInstructions({g}, &k);
 
@@ -623,7 +709,9 @@ static std::string legalize(Function &k) {
 		IRBuilder<> b(c);
 		Value *r = nullptr;
 		const auto [op, type] = name.rsplit('.');   // e.g. "min.s" and "i32", "sqrt" and "f32", "wg" and "barrier"
-		if (name == "get_null_intersection_function_table") {   // no intersection functions: rtlib.c's traversal takes none
+		// no intersection functions: rtlib.c's traversal takes none. A null texture: what MPS's depthwise convolution fills the slots of
+		// a texture array it does not use with.
+		if (name == "get_null_intersection_function_table" || name.starts_with("get_null_texture")) {
 			c->replaceAllUsesWith(ConstantPointerNull::get(cast<PointerType>(c->getType())));
 			gone.push_back(c);
 			continue;
@@ -1127,10 +1215,14 @@ static std::string legalize(Function &k) {
 			r = packOp(b, op, c);
 			if (!r)
 				return f->getName().str() + " is not supported yet";
-		} else if (op.starts_with("simd_") || op == "quad_shuffle_xor") {   // (a quad's xor: index 0-3 keeps the lane in its quad)
+		} else if (op.starts_with("simd_") || op == "quad_shuffle_xor" || op == "quad_broadcast") {   // (a quad's xor: index 0-3 keeps the lane in its quad)
 			r = simdOp(b, op, c);
 			if (!r)
 				return f->getName().str() + " is not supported yet";
+		} else if (op == "is_uniform" && onlyAssumed(c)) {
+			// a promise to the compiler that a value is the same across the SIMD group (MPS's AMD convolution kernels): dropped, as
+			// assume(true). Any other use of the answer is still refused below.
+			r = b.getTrue();
 		} else if (name == "wg.barrier") {
 			// (memory flags: 1 device, 2 threadgroup, 4 texture; scope): fence, the hardware barrier, fence.
 			const SyncScope::ID scope = ctx.getOrInsertSyncScopeID(cast<ConstantInt>(c->getArgOperand(0))->getZExtValue() & 1 ? "agent" : "workgroup");
@@ -1365,6 +1457,8 @@ static std::string legalize(Function &k) {
 			r = b.CreateSelect(b.CreateFCmpOLT(y, zero), b.CreateFNeg(r), r);
 		} else if (op == "abs.s") {
 			r = b.CreateIntrinsic(Intrinsic::abs, {c->getType()}, {c->getArgOperand(0), b.getFalse()});
+		} else if (Value *derived = derivedMath(b, op, c)) {
+			r = derived;
 		} else {
 			return f->getName().str() + " is not supported yet";
 		}
@@ -2482,8 +2576,11 @@ static std::vector<LinkEntry> linkEntries(StringRef in) {
 }
 
 // The linked functions of `linked` (after the first, the translated one) linked into `m`, and each call through `X.MTL_VISIBLE_FN_REF` made
-// a call of X and inlined: the module as plain AIR again, which is what the rest of the translation knows.
-static std::string linkFunctions(Module &m, const std::vector<LinkEntry> &linked) {
+// a call of X and inlined: the module as plain AIR again, which is what the rest of the translation knows. `kept`: the translated one.
+static std::string linkFunctions(Module &m, const std::vector<LinkEntry> &linked, StringRef kept) {
+	if (linked.size() < 2)
+		return "";
+	SmallVector<Function *, 16> defs;
 	for (size_t i = 1; i < linked.size(); i++) {
 		std::string fn = linked[i].name.str();
 		const StringRef bitcode = linked[i].data.starts_with("MTLB") ? functionBitcode(linked[i].data, linked[i].name, fn) : linked[i].data;
@@ -2498,24 +2595,60 @@ static std::string linkFunctions(Module &m, const std::vector<LinkEntry> &linked
 		if (Linker::linkModules(m, std::move(other)))
 			return "the linked function " + fn + " does not link";
 		Function *ref = m.getFunction(fn + ".MTL_VISIBLE_FN_REF"), *def = m.getFunction(fn);
-		if (!ref || !def || def->isDeclaration())
+		if (!def || def->isDeclaration())
 			continue;
-		SmallVector<CallInst *, 4> calls;
-		for (User *u : ref->users())
-			if (auto *c = dyn_cast<CallInst>(u))
-				calls.push_back(c);
-		for (CallInst *c : calls) {
-			if (c->getFunctionType() != def->getFunctionType())
-				return "a call of the linked function " + fn + " with another signature";
-			c->setCalledFunction(def);
-			InlineFunctionInfo ifi;
-			if (!InlineFunction(*c, ifi).isSuccess())
-				return "the linked function " + fn + " cannot be inlined";
-		}
+		defs.push_back(def);
+		if (!ref)
+			continue;
+		for (User *u : make_early_inc_range(ref->users()))
+			if (auto *c = dyn_cast<CallInst>(u); c && c->getCalledFunction() == ref) {
+				if (c->getFunctionType() == def->getFunctionType()) {
+					c->setCalledFunction(def);
+					continue;
+				}
+				// A stitched function takes the inputs its graph names, and the kernel may pass more after them, which go unused: MPS's
+				// stitched reduction hands write_fn the element count, and a softmax's write_fn takes none (Geekbench).
+				FunctionType *takes = def->getFunctionType();
+				bool leading = c->getType() == takes->getReturnType() && !takes->isVarArg() && takes->getNumParams() < c->arg_size();
+				for (unsigned a = 0; leading && a < takes->getNumParams(); a++)
+					leading = c->getArgOperand(a)->getType() == takes->getParamType(a);
+				if (!leading)
+					return "a call of the linked function " + fn + " with another signature";
+				const SmallVector<Value *, 8> args(c->arg_begin(), c->arg_begin() + takes->getNumParams());
+				CallInst *shorter = IRBuilder<>(c).CreateCall(def, args);
+				c->replaceAllUsesWith(shorter);
+				c->eraseFromParent();
+			}
 		if (ref->use_empty())
 			ref->eraseFromParent();
-		if (def->use_empty())
-			def->eraseFromParent();
+	}
+	// Inlined once all are in: one linked function may call another (a few rounds; Metal's visible functions here do not recurse).
+	bool more = true;
+	for (int round = 0; more && round < 16; round++) {
+		more = false;
+		for (Function *def : defs)
+			for (User *u : make_early_inc_range(def->users()))
+				if (auto *c = dyn_cast<CallInst>(u); c && c->getCalledFunction() == def) {
+					InlineFunctionInfo ifi;
+					if (!InlineFunction(*c, ifi).isSuccess())
+						return "the linked function " + def->getName().str() + " cannot be inlined";
+					more = true;
+				}
+	}
+	// Whatever nothing calls goes: functions a kernel does not use (MPS links the same set into all its convolutions) and the linked
+	// modules' own helpers, which their llvm.compiler.used lists keep, would be compiled too, with loads the translation leaves as AIR's.
+	for (const char *list : {"llvm.used", "llvm.compiler.used"})
+		if (GlobalVariable *g = m.getNamedGlobal(list))
+			g->eraseFromParent();
+	for (more = true; more;) {
+		more = false;
+		for (Function &f : make_early_inc_range(m)) {
+			f.removeDeadConstantUsers();
+			if (!f.isDeclaration() && f.getName() != kept && f.use_empty()) {
+				f.eraseFromParent();
+				more = true;
+			}
+		}
 	}
 	return "";
 }
@@ -2540,7 +2673,7 @@ static std::string translate(StringRef input, StringRef requested, Kernel &out) 
 	std::unique_ptr<Module> m = parseIR(MemoryBufferRef(bitcode, "air"), diag, ctx);
 	if (!m)
 		return "cannot read the AIR: " + diag.getMessage().str();
-	if (const std::string why = linkFunctions(*m, linkedFns); !why.empty())
+	if (const std::string why = linkFunctions(*m, linkedFns, fname); !why.empty())
 		return why;
 	Function *air = m->getFunction(fname);
 	for (const char *list : {"air.vertex", "air.fragment"})
