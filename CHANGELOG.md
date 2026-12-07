@@ -5,6 +5,17 @@ otherwise). The newest version is on top. How versions and branches work is in `
 
 ## After 0.5.1 (on `next`, no number yet)
 
+- **2D textures of every signed-integer format** (R8, R16, RG8, RG16, RGBA8, RGBA16 and RGBA32 sint; R32 and RG32 were there) are built.
+  Without a row in the format table the texture failed to build, Apple's OpenGL logged `unit 0 GLD_TEXTURE_INDEX_2D is unloadable and
+  bound to sampler type (SignedInteger)`, and the process died with a null dereference (address 0x48) in
+  `GLRTextureResource::getGLViewResource`. Firefox's WebRender (OpenGL) keeps its primitive headers in an RGBA32 sint 2D texture, and its
+  GPU process crashed on it. Each new row has the selector bits and size of the uint row of the same width and the image format after it
+  (6, 12, 19, 28, 47, 56, 62), the numbers of Mesa's `GFX11_FORMAT` (`src/amd/registers/gfx11-rsrc.json`), the table Mesa uses for gfx12
+  too.
+- Run on the card (RX 9070 XT, macOS Tahoe 26.7.3): the new `test/gl-int-texture-probe.c`, with the driver executable loaded by path, passes
+  all 45 cases (15 formats, 9 of them signed, each filled 3 ways); without the change each of the 7 added formats stops the process with
+  a segmentation fault (exit 139), and R32 and RG32 pass. Only that one card and system were tried.
+
 ## 0.5.1 (2026-12-06)
 
 **In short** (on the RX 9070 XT, macOS Tahoe 26.6.2, Samsung 4K144 over DSC and Lenovo 1080p144 over DisplayPort, unless a line
