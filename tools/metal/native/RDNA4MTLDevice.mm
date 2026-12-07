@@ -99,6 +99,7 @@ static std::atomic<uint64_t> gStats[kStatCount], gLatencyMaxUs, gEncodeMaxUs, gS
 static std::atomic<int64_t> gHostLive, gHostCount, gOrderWaiting, gShadowLive, gShadowCount, gTexturesLive, gBuffersLive;   // gauges: host memory allocated (bytes, buffers), command buffers held back
 static std::atomic<uint64_t> gLargeMipBytes, gLargeMipCount;
 static std::atomic<uint64_t> gLargeMipHostPeak, gMipTailBytes, gMipTailCount;
+static std::atomic<int64_t> gHeapBytes, gHeapTaken;   // heaps' memory, and their buffers' pieces of it
 static uint64_t nowUs(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000; }
 static void statAdd(RDNA4Stat s, uint64_t v) { gStats[s] += v; }
 static void statMax(std::atomic<uint64_t> &m, uint64_t v)
@@ -158,6 +159,8 @@ static void statReport(void)
 	if (gMipTailCount.load())
 		RLOG(@"RDNA4MTL stats: VRAM mip tails %llu bytes in %llu textures, large mip host peak %llu bytes",
 		     gMipTailBytes.load(), gMipTailCount.load(), gLargeMipHostPeak.load());
+	if (gHeapBytes.load())
+		RLOG(@"RDNA4MTL stats: heaps %.1f MB, %.1f MB of it in buffers", gHeapBytes / 1e6, gHeapTaken / 1e6);
 }
 
 #include "pvdraw.hpp"
@@ -264,8 +267,17 @@ static void antiLagPace(id<MTLCommandBuffer> presenting);   // (Anti-Lag, at the
 
 // ---- buffers
 
+// A piece of a heap's memory: its buffer's, until that is made aliasable or goes. (offset: from the heap's start; chunk, at: where it lies)
+struct HeapPiece { rdna4_buffer_t buf; void *cpu; size_t chunk; uint64_t at, offset; };
+@interface RDNA4MTLHeap : NSObject <MTLHeap>
+- (instancetype)initWithDevice:(RDNA4MTLDevice *)device descriptor:(MTLHeapDescriptor *)descriptor;
+- (void)giveBack:(const HeapPiece *)piece;
+@end
+
 @interface RDNA4MTLBuffer : NSObject <MTLBuffer>
 - (instancetype)initWithDevice:(RDNA4MTLDevice *)device length:(NSUInteger)length options:(MTLResourceOptions)options;
+- (instancetype)initWithDevice:(RDNA4MTLDevice *)device heap:(RDNA4MTLHeap *)heap piece:(const HeapPiece *)piece length:(NSUInteger)length
+                       options:(MTLResourceOptions)options;
 // (memory the caller writes before the card reads any of it: not zeroed first)
 - (instancetype)initWithDevice:(RDNA4MTLDevice *)device length:(NSUInteger)length options:(MTLResourceOptions)options zeroed:(BOOL)zeroed;
 // The caller's own page-aligned memory (newBufferWithBytesNoCopy:, an IOSurface's), mapped into the GPU (rdna4_import_host), not copied.
@@ -518,9 +530,34 @@ static bool outOfMemory(kern_return_t kr)
 	void (^_owner)(void);
 	uint64_t _allocated;   // host memory it allocated (the gauge)
 	BOOL _shadow;
+	RDNA4MTLHeap *_heap;   // a heap's buffer: its memory is _piece of the heap's, until it is made aliasable
+	HeapPiece _piece;
+	std::atomic<bool> _aliasable;
 }
 - (BOOL)isComplete { deviceIdle(_device); return YES; }
 - (void)waitUntilComplete { deviceIdle(_device); }   // (Sublime Text's GL)
+- (id<MTLHeap>)heap { return _heap; }
+- (NSUInteger)heapOffset { return _heap ? (NSUInteger)_piece.offset : 0; }
+- (void)makeAliasable
+{
+	if (_heap && !_aliasable.exchange(true))
+		[_heap giveBack:&_piece];
+}
+- (BOOL)isAliasable { return _aliasable; }
+- (instancetype)initWithDevice:(RDNA4MTLDevice *)device heap:(RDNA4MTLHeap *)heap piece:(const HeapPiece *)piece length:(NSUInteger)length
+                       options:(MTLResourceOptions)options
+{
+	if (!(self = [super init]))
+		return nil;
+	_device = device;
+	_heap = heap;
+	_piece = *piece;
+	_buf = piece->buf;
+	_cpu = piece->cpu;
+	_length = length;
+	_options = options;
+	return self;
+}
 
 - (void)keepOwner:(void (^)(void))release { _owner = release; }
 - (void)countAsShadow
@@ -595,6 +632,12 @@ static bool outOfMemory(kern_return_t kr)
 
 - (void)dealloc
 {
+	if (_heap) {   // the memory is the heap's, which goes with its last buffer
+		[self makeAliasable];
+		if (_owner)
+			_owner();
+		return;
+	}
 	if (_cpu) {
 		const StatTime timed { kStatFreeUs };
 		if (_allocated && !_buf.handle)
@@ -8335,16 +8378,24 @@ RDNA4_ANSWER_MISSING
 
 // ---- heaps
 
-// A heap whose resources are allocated each on its own from the device (no placement, no aliasing): what Core Animation asks of one, so
-// that it does not go without (newHeapWithDescriptor: answered nil before). ponytail: size is a budget only, used size counted roughly.
-@interface RDNA4MTLHeap : NSObject <MTLHeap>
-- (instancetype)initWithDevice:(RDNA4MTLDevice *)device descriptor:(MTLHeapDescriptor *)descriptor;
-@end
+// A heap's buffers are pieces of its own memory, given back to it when made aliasable or gone, as Metal's: MPS takes its temporaries from
+// heaps and makes each aliasable once it is done with it, while the object lives on (in an autorelease pool Geekbench 7 does not drain).
+// With memory of its own for each, they added up to the kext's 4 GiB of host memory per process within one workload (2026-12-05). Its
+// memory is taken when its first buffer is, all at once; a heap larger than the kext's largest buffer a chunk at a time. A piece is handed
+// out as it was left, not zeroed: work encoded before it was given back may still be to run. A buffer for which it has no room gets memory
+// of its own, and so do its textures. In WindowServer every buffer still has its own (it keeps no temporaries by the thousand, and its
+// heaps' reuse is untried). RDNA4_HEAPS=0: so everywhere.
+constexpr uint64_t kHeapChunk = 64ull << 20, kHeapLargest = 256ull << 20;   // a large heap's chunk of small buffers; the kext's largest
+// base: where it lies in the heap; free: its free ranges, offset -> length
+struct HeapChunk { rdna4_buffer_t buf; void *cpu; uint64_t base; std::map<uint64_t, uint64_t> free; };
 
 @implementation RDNA4MTLHeap {
 	RDNA4MTLDevice *_device;
-	NSUInteger _size, _used;
+	NSUInteger _size;
 	MTLStorageMode _storage;
+	std::mutex _lock;
+	std::vector<HeapChunk> _chunks;
+	uint64_t _committed, _taken;   // the bytes of its chunks, and of its buffers' pieces of them
 }
 @synthesize label;
 
@@ -8358,6 +8409,73 @@ RDNA4_ANSWER_MISSING
 	return self;
 }
 
+- (void)dealloc
+{
+	for (HeapChunk &c : _chunks) {
+		if (c.buf.handle)
+			poolPut(_device.gpu, c.buf, c.cpu, c.buf.bytes);
+		else
+			slabPut(_device.gpu, c.buf, c.cpu);
+		gHostLive -= c.buf.bytes, gHostCount -= 1, gHeapBytes -= c.buf.bytes;
+	}
+	gHeapTaken -= _taken;
+}
+
+- (uint64_t)room { return ((_size + 4095) & ~(uint64_t)4095) - _committed; }   // (locked) bytes of its size it has no chunk for yet
+
+// The smallest free range that holds `bytes` (whole pages), of a new chunk when none does and its size allows one.
+- (BOOL)take:(uint64_t)bytes piece:(HeapPiece *)piece
+{
+	std::lock_guard<std::mutex> hold(_lock);
+	size_t chunk = SIZE_MAX;
+	uint64_t at = 0, length = UINT64_MAX;
+	for (size_t i = 0; i < _chunks.size(); i++)
+		for (auto &range : _chunks[i].free)
+			if (range.second >= bytes && range.second < length)
+				chunk = i, at = range.first, length = range.second;
+	if (chunk == SIZE_MAX) {
+		if (self.room < bytes)
+			return NO;
+		HeapChunk c;
+		// (a large buffer of a large heap's: a chunk of just its size)
+		length = (_size <= kHeapLargest) ? self.room : bytes >= kHeapChunk / 2 ? bytes : MIN(self.room, MAX(bytes, kHeapChunk));
+		if (allocHostBuffer(_device.gpu, length, &c.buf, &c.cpu))
+			return NO;
+		gHostLive += c.buf.bytes, gHostCount += 1, gHeapBytes += c.buf.bytes;
+		c.base = _committed;
+		_committed += c.buf.bytes;
+		chunk = _chunks.size(), at = 0, length = c.buf.bytes;
+		c.free[0] = length;
+		_chunks.push_back(std::move(c));
+	}
+	HeapChunk &c = _chunks[chunk];
+	c.free.erase(at);
+	if (length > bytes)
+		c.free[at + bytes] = length - bytes;
+	*piece = { { 0, c.buf.gpu + at, bytes }, static_cast<uint8_t *>(c.cpu) + at, chunk, at, c.base + at };
+	_taken += bytes, gHeapTaken += bytes;
+	return YES;
+}
+
+- (void)giveBack:(const HeapPiece *)piece
+{
+	std::lock_guard<std::mutex> hold(_lock);
+	std::map<uint64_t, uint64_t> &free = _chunks[piece->chunk].free;
+	uint64_t at = piece->at, length = piece->buf.bytes;
+	_taken -= length, gHeapTaken -= length;
+	auto next = free.lower_bound(at);
+	if (next != free.end() && at + length == next->first)
+		length += next->second, next = free.erase(next);
+	if (next != free.begin()) {
+		auto before = std::prev(next);
+		if (before->first + before->second == at) {
+			before->second += length;
+			return;
+		}
+	}
+	free[at] = length;
+}
+
 - (id<MTLDevice>)device { return _device; }
 - (MTLStorageMode)storageMode { return _storage; }
 - (MTLCPUCacheMode)cpuCacheMode { return MTLCPUCacheModeDefaultCache; }
@@ -8365,20 +8483,35 @@ RDNA4_ANSWER_MISSING
 - (MTLResourceOptions)resourceOptions { return (MTLResourceOptions)_storage << MTLResourceStorageModeShift; }
 - (MTLHeapType)type { return MTLHeapTypeAutomatic; }
 - (NSUInteger)size { return _size; }
-- (NSUInteger)usedSize { return MIN(_used, _size); }
+- (NSUInteger)usedSize
+{
+	std::lock_guard<std::mutex> hold(_lock);
+	return (NSUInteger)MIN(_taken, (uint64_t)_size);
+}
 - (NSUInteger)currentAllocatedSize { return _size; }
-- (NSUInteger)maxAvailableSizeWithAlignment:(NSUInteger)alignment { return _size > _used ? _size - _used : 0; }
+- (NSUInteger)protectionOptions { return 0; }
+- (NSUInteger)maxAvailableSizeWithAlignment:(NSUInteger)alignment   // (every piece starts on a page)
+{
+	std::lock_guard<std::mutex> hold(_lock);
+	uint64_t most = MIN(self.room, kHeapLargest);
+	for (HeapChunk &c : _chunks)
+		for (auto &range : c.free)
+			most = MAX(most, range.second);
+	return (NSUInteger)most;
+}
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state { return MTLPurgeableStateNonVolatile; }
 
 - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options
 {
-	_used += length;
+	static const bool pieces = strcmp(getprogname(), "WindowServer") && (!getenv("RDNA4_HEAPS") || atoi(getenv("RDNA4_HEAPS")));
+	HeapPiece piece;
+	if (pieces && _device.gpu && length <= kHeapLargest && [self take:((length ?: 1) + 4095) & ~4095ull piece:&piece])
+		return [[RDNA4MTLBuffer alloc] initWithDevice:_device heap:self piece:&piece length:length options:options];
 	return [_device newBufferWithLength:length options:options];
 }
 
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
 {
-	_used += descriptor.width * descriptor.height * 4;
 	return [_device newTextureWithDescriptor:descriptor];
 }
 
