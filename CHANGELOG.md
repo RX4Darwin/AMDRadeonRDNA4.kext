@@ -5,6 +5,17 @@ otherwise). The newest version is on top. How versions and branches work is in `
 
 ## After 0.5.1 (on `next`, no number yet)
 
+- **Blits into and out of a managed texture that a render pass moved to the card's memory** no longer fail the command buffer. A managed
+  2D texture of 4 MiB or more moves there when a pass first draws into it and has no host memory after that; a blit recorded before the
+  pass ran after it, was refused (`a blit of a texture that is not a colour texture of this device in the CPU's memory`), and a command
+  buffer stops at its first refused step and drops all the steps after it. Firefox's WebRender (OpenGL) keeps its glyph and icon atlases
+  (2048x2048 BGRA8 and R8) as such textures: the uploads recorded before the first pass were lost when that frame was drawn while the
+  app was active, so tab titles and the URL bar lost letters and toolbar icons were missing. Such a texture is now read and written
+  through the kext by buffer and texture blits, as `replaceRegion` and `getBytes` already did.
+- Run on the card (RX 9070 XT, macOS Tahoe 26.7.3): the new `test/blit-vram-probe.mm`, with the driver executable loaded by path, passes
+  all 16 checks (8 fail without the change); `test/blit-view-probe.mm` still passes all 203 cases, and `test/mip-vram-probe.mm` still
+  passes.
+
 ## 0.5.1 (2026-12-06)
 
 **In short** (on the RX 9070 XT, macOS Tahoe 26.6.2, Samsung 4K144 over DSC and Lenovo 1080p144 over DisplayPort, unless a line
