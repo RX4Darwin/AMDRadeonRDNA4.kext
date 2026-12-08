@@ -9,6 +9,15 @@ otherwise). The newest version is on top. How versions and branches work is in `
   source on macOS Tahoe 26.7 (AIR 2.8) passes a sampler before the coordinate. The translator took the sampler as the coordinate, so
   reads past the first texel came back wrong, mostly zero: float, half, uint and int buffer textures alike. (rndllb). On an RX 9070 XT, macOS Tahoe 26.7.3:
   `test/texture-buffer-probe.m` fails 9 of 9 cases with `next`'s translator and passes 9 of 9 with this one.
+
+- **Sparse resources in Vulkan.** The kext's mapping call takes PRT ranges (pages that read zero and drop writes instead of
+  faulting), REPLACE and CLEAR, as amdgpu's does (ABI 1.12), and RADV turns on sparse binding and residency when the kext reports
+  it (Mesa patch 0015). An empty submission with semaphores to wait for, which sparse binding sends, no longer loses the device:
+  RADV waits for them on the CPU (patch 0016). Through Wine and vkd3d-proton, D3D12 now reports tiled resources tier 4 and
+  feature level 12_1 (was 11_1, the level FSR 4's path stopped at). On the RX 9070 XT, Tahoe 26.6.2: `d3d12probe` copies
+  through a reserved buffer with two of four tiles backed, and the backed tiles hold the data, the others read zero; coopprobe
+  unchanged; the new RADV on the old kext keeps sparse off. The installed driver bundle still carries the old RADV.
+
 - **Sandboxed apps follow `rdna4-appheld=0` and `rdna4-nativeheld=0`.** The Metal driver read `kern.bootargs` with `sysctlbyname` and took
   a failed read as "on". An Electron app's GPU process (the Claude app, Cursor) is not allowed that sysctl, so it kept its drawables in
   VRAM although the boot-args said not to; with `rdna4-nativeheld=0` WindowServer then read only the surface's memory, which the app writes
