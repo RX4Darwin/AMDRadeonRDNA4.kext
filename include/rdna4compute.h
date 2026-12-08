@@ -137,6 +137,12 @@ enum {
 #define RDNA4_FLAG_SCRATCH (1u << 6)   /* kernels that need scratch memory (a private segment) can run: its size follows the card's shader
                                         * engines (COMPUTE_TMPRING_SIZE.WAVES is per engine). A kext without it faults on the first one and
                                         * the compute queues stay dead until a restart (2026-12-05), so the translator refuses them without. */
+/* The Metal driver's held-surface settings (the boot-args rdna4-appheld and rdna4-nativeheld; both on unless a boot-arg says 0), for an app
+ * that cannot read kern.bootargs: a sandboxed one (an Electron app's GPU process). HELD: this kext reports them in the next two bits; a
+ * kext without it leaves all three clear, and the caller reads the boot-args itself. Additive, as RDNA4_FLAG_GFX: the ABI stays 4. */
+#define RDNA4_FLAG_HELD       (1u << 7)
+#define RDNA4_FLAG_APPHELD    (1u << 8)   /* apps keep their window frames (CAMetalLayer drawables) in VRAM */
+#define RDNA4_FLAG_NATIVEHELD (1u << 9)   /* WindowServer's frames are held in VRAM, so it reads the apps' VRAM copies */
 
 /* A compact view of the SMU 14.0.2/14.0.3 metrics table. */
 typedef struct {
