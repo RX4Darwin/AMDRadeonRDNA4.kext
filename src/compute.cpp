@@ -822,6 +822,18 @@ void RDNA4Compute::runStages() {
 	};
 	auto stop = [&](const char *what) {
 		CLOG("%s failed; stopping, the display is not affected", what);
+		// Stage 3 already started SMU/RLC and sent DisallowGfxOff while leaving clock gating off.
+		// Apply clock gating and allow GFXOFF before stopping so the card does not idle at full power.
+		if (done >= StageGfx && featureAllowed("pm")) {
+			CLOG("pm: applying low-power fallback after %s failure", what);
+			uint32_t cgMask = 0;
+			if (requestedGfxCg(cgMask) && bringupStepAllowed("stop: clock gating"))
+				gfxCgApply(cgMask);
+			if (requestedGfxOff() && bringupStepAllowed("stop: gfxoff")) {
+				gfxOffProbe();
+				gfxOffArm();
+			}
+		}
 		snprintf(note, sizeof(note), "stopped: %s failed (no hang)", what);
 		trail(note);
 		env.owner->setProperty("Compute,Stage", static_cast<uint64_t>(done), 32);
@@ -3513,6 +3525,11 @@ bool RDNA4Compute::sdmaQueueInit() {
 	   (rdGc(sdma(0, SdmaUtcl1Cntl)) & ~(kSdmaUtcl1RespMask | kSdmaUtcl1RedoMask)) | (3u << 9) | 9);
 	wr(IpDiscovery::HwGc, sdma(0, SdmaUtcl1Page),
 	   (rdGc(sdma(0, SdmaUtcl1Page)) & kSdmaUtcl1PagePolicyKeep) | kSdmaUtcl1PagePolicy);
+	// Clear NOPTE DCC compression bits so VMID0 physical-address writes/reads stay uncompressed
+	// and visible to CPU BAR0 reads (prevents warm-boot DCC state from corrupting WRITE_LINEAR).
+	const uint32_t dccBefore = rdGc(sdma(0, SdmaDccCntl));
+	wr(IpDiscovery::HwGc, sdma(0, SdmaDccCntl), dccBefore & ~kSdmaDccCompEn);
+	CLOG("sdma: SDMA0_DCC_CNTL 0x%08x -> 0x%08x", dccBefore, rdGc(sdma(0, SdmaDccCntl)));
 	wr(IpDiscovery::HwGc, sdma(0, SdmaMcuCntl),
 	   rdGc(sdma(0, SdmaMcuCntl)) & ~(kSdmaMcuHalt | kSdmaMcuReset));
 
@@ -3598,11 +3615,18 @@ bool RDNA4Compute::stageSdma() {
 	*poolDw(kSdmaWptrOffset) = static_cast<uint32_t>(startPtr);           // the MCU polls this from enable on
 	*poolDw(kSdmaWptrOffset + 4) = static_cast<uint32_t>(startPtr >> 32);
 	flushHdp();
+	const uint32_t preTest = *poolDw(kSdmaTestOffset);
+	if (preTest != 0xCAFEDEAD)
+		CLOG("sdma: pre-kick test dword read back 0x%08x (expected 0xCAFEDEAD)", preTest);
 	trail("s4: SDMA MCU unhalt");
 	sdmaStartMcus();
 	sdmaDoorbell = doorbellMapBar();
 	sdmaQueueInit();
 	status();
+	auto stopQueue = [this]() {
+		wr(IpDiscovery::HwGc, sdma(0, SdmaQ0RbCntl), rdGc(sdma(0, SdmaQ0RbCntl)) & ~kSdmaRbEnable);
+		wr(IpDiscovery::HwGc, sdma(0, SdmaQ0IbCntl), rdGc(sdma(0, SdmaQ0IbCntl)) & ~kSdmaIbEnable);
+	};
 
 	// 3. First packet: one dword written by the engine (amdgpu's ring test),
 	//    kicked through the doorbell as amdgpu does; if it does not land,
@@ -3624,18 +3648,46 @@ bool RDNA4Compute::stageSdma() {
 	     wrote ? "landed" : "did NOT land");
 	if (!wrote && sdmaDoorbell) {
 		status();
-		sdmaDoorbell = false;
-		wr(IpDiscovery::HwGc, sdma(0, SdmaQ0Doorbell),
-		   rdGc(sdma(0, SdmaQ0Doorbell)) & ~kSdmaDoorbellEnable);
-		sdmaKick(ring.wptr());
-		wrote = landed();
-		CLOG("sdma: WRITE_LINEAR through the RB_WPTR registers: %s", wrote ? "landed" : "did NOT land");
+		const uint64_t rptr = (static_cast<uint64_t>(rdGc(sdma(0, SdmaQ0RbRptrHi))) << 32) |
+		                      rdGc(sdma(0, SdmaQ0RbRptr));
+		if (rptr < ring.wptr()) {
+			sdmaDoorbell = false;
+			wr(IpDiscovery::HwGc, sdma(0, SdmaQ0Doorbell),
+			   rdGc(sdma(0, SdmaQ0Doorbell)) & ~kSdmaDoorbellEnable);
+			sdmaKick(ring.wptr());
+			wrote = landed();
+			CLOG("sdma: WRITE_LINEAR through the RB_WPTR registers: %s", wrote ? "landed" : "did NOT land");
+		} else {
+			CLOG("sdma: doorbell already delivered packet (rptr 0x%llx >= wptr 0x%llx); skipping no-op RB_WPTR retry",
+			     static_cast<unsigned long long>(rptr), static_cast<unsigned long long>(ring.wptr()));
+		}
 	}
 	put("WriteTest", wrote);
 	put("Doorbell", sdmaDoorbell);
 	if (!wrote) {
-		CLOG("sdma: WRITE_LINEAR did not land (test dword 0x%08x)", *poolDw(kSdmaTestOffset));
+		const uint32_t baseDw = static_cast<uint32_t>((startPtr & (kSdmaRingSize - 1)) / 4);
+		volatile uint32_t *ringCpu = poolDw(kSdmaRingOffset);
+		const uint32_t mask = kSdmaRingSize / 4 - 1;
+		CLOG("sdma: WRITE_LINEAR did not land (test dword 0x%08x); ring[0..4] 0x%08x 0x%08x 0x%08x 0x%08x 0x%08x, "
+		     "dcc 0x%08x utcl1_page 0x%08x utcl1_cntl 0x%08x",
+		     *poolDw(kSdmaTestOffset), ringCpu[baseDw & mask], ringCpu[(baseDw + 1) & mask],
+		     ringCpu[(baseDw + 2) & mask], ringCpu[(baseDw + 3) & mask], ringCpu[(baseDw + 4) & mask],
+		     rdGc(sdma(0, SdmaDccCntl)), rdGc(sdma(0, SdmaUtcl1Page)), rdGc(sdma(0, SdmaUtcl1Cntl)));
+		// Probe whether an explicit MTYPE_UC fence lands when WRITE_LINEAR did not.
+		*poolDw(kSdmaFenceOffset) = 0;
+		flushHdp();
+		ring.emit(pkt, Sdma::fence(pkt, poolMc(kSdmaFenceOffset), 0x12345678));
+		sdmaKick(ring.wptr());
+		bool probeFenced = false;
+		for (uint32_t ms = 0; ms < 50 && !probeFenced; ms++) {
+			probeFenced = *poolDw(kSdmaFenceOffset) == 0x12345678;
+			if (!probeFenced)
+				IOSleep(1);
+		}
+		CLOG("sdma: diagnostic UC fence: %s (0x%08x)", probeFenced ? "landed" : "did NOT land",
+		     *poolDw(kSdmaFenceOffset));
 		status();
+		stopQueue();
 		publish();
 		return false;
 	}
@@ -3665,6 +3717,7 @@ bool RDNA4Compute::stageSdma() {
 	if (!fenced) {
 		CLOG("sdma: fill fence never came (0x%08x)", *poolDw(kSdmaFenceOffset));
 		status();
+		stopQueue();
 		publish();
 		return false;
 	}
@@ -3766,6 +3819,9 @@ void RDNA4Compute::sdma1QueueInit(uint64_t startPtr) {
 	wr(IpDiscovery::HwGc, sdma(1, SdmaUtcl1Cntl),
 	   (rdGc(sdma(1, SdmaUtcl1Cntl)) & ~(kSdmaUtcl1RespMask | kSdmaUtcl1RedoMask)) | (3u << 9) | 9);
 	wr(IpDiscovery::HwGc, sdma(1, SdmaUtcl1Page), (rdGc(sdma(1, SdmaUtcl1Page)) & kSdmaUtcl1PagePolicyKeep) | kSdmaUtcl1PagePolicy);
+	const uint32_t dccBefore = rdGc(sdma(1, SdmaDccCntl));
+	wr(IpDiscovery::HwGc, sdma(1, SdmaDccCntl), dccBefore & ~kSdmaDccCompEn);
+	CLOG("sdma1: SDMA1_DCC_CNTL 0x%08x -> 0x%08x", dccBefore, rdGc(sdma(1, SdmaDccCntl)));
 	wr(IpDiscovery::HwGc, sdma(1, SdmaMcuCntl), rdGc(sdma(1, SdmaMcuCntl)) & ~(kSdmaMcuHalt | kSdmaMcuReset));
 
 	wr(IpDiscovery::HwGc, sdma(1, SdmaQ0RbCntl), rb | kSdmaRbEnable);
