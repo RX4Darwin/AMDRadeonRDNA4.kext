@@ -3556,13 +3556,19 @@ static NSError *translateFunctionNow(id<MTLFunction> function, NSArray<id<MTLFun
 		posix_spawn_file_actions_adddup2(&actions, fds[1], 2);
 		posix_spawn_file_actions_addclose(&actions, fds[0]);
 		// a kernel may need scratch memory: the translator is told when the kext runs those (it reads this for kernels only; draws have
-		// their own scratch ring, gfxScratch)
-		static char scratchOk[] = "RDNA4_ALLOW_SCRATCH=1";
+		// their own scratch ring, gfxScratch). An OpenGL pipeline's shader (`stage`) may export all its colour targets at once
+		// (air2amdgpu.cpp, record "MRTS"); RDNA4_MRT=0: none does, each target a draw of its own
+		static char together[] = "RDNA4_AIR2AMDGPU_MRT=1", scratchOk[] = "RDNA4_ALLOW_SCRATCH=1";
+		static const char *const mrt = getenv("RDNA4_MRT");
+		const bool withMrt = stage && !(mrt && !atoi(mrt)), withScratch = !stage && kextRunsScratch(device.gpu);
 		std::vector<char *> environment;
-		if (!stage && kextRunsScratch(device.gpu)) {
+		if (withMrt || withScratch) {
 			for (char **e = *_NSGetEnviron(); *e; e++)
 				environment.push_back(*e);
-			environment.push_back(scratchOk);
+			if (withMrt)
+				environment.push_back(together);
+			if (withScratch)
+				environment.push_back(scratchOk);
 			environment.push_back(NULL);
 		}
 		started = !posix_spawn(&pid, argv[0], &actions, NULL, (char *const *)argv, environment.empty() ? *_NSGetEnviron() : environment.data());
@@ -3669,9 +3675,10 @@ enum { kMaxBufferIndex = 31, kTableBuffers = 31 };   // a stage's table holds bu
 // The RGFX header (air2amdgpu.cpp): {"RGFX", stage, code bytes, RSRC1, RSRC2, SPI_PS_INPUT_ENA, SPI_PS_INPUT_ADDR, attributes}, the code,
 // then per value between the stages {u32 name hash, u32 flags: bit 0 flat, bit 1 the point's coordinate}, then {"TXRD", u32 bit n: texture n
 // is used} (older translations have none: all used), and {"POSM", u32 attribute, u32 buffer} for a vertex shader whose position is that buffer's
-// float4x4 times that attribute, and last {"SCRT", u32 its bytes of scratch a lane} for a shader that uses scratch (older translations
-// have none: drawn as if it fits the ring).
-enum { kRgfxMagic = 0x58464752u, kHead = 8, kTxrd = 0x44525854u, kTxwr = 0x52575854u, kPosm = 0x4d534f50u, kScrt = 0x54524353u };
+// float4x4 times that attribute, {"MRTS", u32 attachment bits} for a fragment shader that exports each to its own target, and last
+// {"SCRT", u32 its bytes of scratch a lane} for a shader that uses scratch (older translations have none: drawn as if it fits the ring).
+enum { kRgfxMagic = 0x58464752u, kHead = 8, kTxrd = 0x44525854u, kTxwr = 0x52575854u, kPosm = 0x4d534f50u, kScrt = 0x54524353u,
+       kMrts = 0x5354524du };
 
 @interface RDNA4MTLRenderPipeline : NSObject <MTLRenderPipelineState>
 - (instancetype)initWithDevice:(RDNA4MTLDevice *)device descriptor:(MTLRenderPipelineDescriptor *)descriptor error:(NSError **)error;
@@ -3689,6 +3696,8 @@ enum { kRgfxMagic = 0x58464752u, kHead = 8, kTxrd = 0x44525854u, kTxwr = 0x52575
 @property (readonly) BOOL sprite;               // a fragment input is the point's coordinate
 @property (readonly) BOOL openGLClip;           // openGLModeEnabled (Apple's OpenGL renderer): clip space depth -w..w, not Metal's 0..w
 @property (readonly) BOOL exportsNothing;       // the fragment code has no export instruction (drawn as a shader without a colour)
+// the colour attachments (0..n-1, as bits) the fragment code exports to their own targets (its blob's MRTS record); 0: to target 0 only
+@property (readonly) uint32_t mrtExports;
 @property (readonly) BOOL alphaToCoverage;      // alphaToCoverageEnabled: fragments of alpha below 0.5 discarded (RDNA4_MTLC_TABLE_ALPHA_TO_COVERAGE)
 @property (readonly) uint64_t code;             // GPU address: VS at +0, PS at +RDNA4_TRI_PS_OFFSET
 @property (readonly) MTLPixelFormat format;     // colour attachment 0's
@@ -3727,6 +3736,11 @@ typedef struct {
 	uint32_t depthOnly;                 // the pass has no colour attachment: drawn into a stand-in (standInFor:), colour not written
 	uint32_t provokingLast;             // flat inputs from a primitive's last vertex, not its first (setProvokingVertexMode:)
 } RDNA4Draw;
+
+// The other targets of a draw into several colour attachments at once (a pipeline with mrtExports), by attachment 1-7; nil: none there.
+typedef struct {
+	__unsafe_unretained RDNA4MTLTexture *at[8];
+} RDNA4Beside;
 
 typedef struct {
 	uint64_t in, inBytes, out, outBytes;   // what a fixIndexBuffer dispatch reads and writes (outBytes 0: not one)
@@ -3816,7 +3830,8 @@ typedef struct { uint64_t src, dst, bytes; uint32_t pattern; } RDNA4Copy;   // G
 @interface RDNA4MTLDevice ()
 - (BOOL)gfx;   // the client may submit gfx IBs and the device's gfx buffers exist
 - (uint64_t)gfxRings;
-- (NSError *)draw:(const RDNA4Draw *)draw pipeline:(RDNA4MTLRenderPipeline *)pipeline target:(RDNA4MTLTexture *)target;
+- (NSError *)draw:(const RDNA4Draw *)draw pipeline:(RDNA4MTLRenderPipeline *)pipeline target:(RDNA4MTLTexture *)target
+           beside:(const RDNA4Beside *)beside;   // (nil: one colour target)
 - (RDNA4MTLTexture *)standInFor:(RDNA4MTLTexture *)depth;   // a BGRA8 target of the depth's size and samples, kept, never written
 - (NSError *)drainGfx;
 - (NSError *)flushBatch;   // the draws and barriers written so far onto the gfx ring (one submit)
@@ -4585,6 +4600,12 @@ static BOOL integerFormat(MTLPixelFormat f)
 			_fragmentWrites = rec + 3;
 		if (!k && txrd && (const uint8_t *)(rec + 5) <= end && rec[2] == kPosm && rec[3] < 16 && rec[4] < kTableBuffers)
 			_posm[0] = rec[3] + 1, _posm[1] = rec[4];
+		// (a fragment shader's MRTS comes after its TXWR, when it has one)
+		const uint32_t *mrts = rec + 2;
+		if (k && txrd && (const uint8_t *)(mrts + 1) <= end && mrts[0] == kTxwr)
+			mrts += 1 + kMaxTextures / 32;
+		if (k && txrd && (const uint8_t *)(mrts + 2) <= end && mrts[0] == kMrts && mrts[1] > 1 && mrts[1] < 256 && !(mrts[1] & (mrts[1] + 1)))
+			_mrtExports = mrts[1];
 
 		const uint32_t *scrt = (const uint32_t *)end - 2;   // (the last record)
 
@@ -5712,8 +5733,9 @@ struct DrawStep { RDNA4Draw d; DrawReads reads; };
 		__unsafe_unretained RDNA4MTLTexture *target = _targets[d.attachment];   // (the stand-in below kept by the device)
 		__unsafe_unretained RDNA4MTLDevice *device = (RDNA4MTLDevice *)self.device;
 		__unsafe_unretained RDNA4MTLTexture *depthTarget = _depth;   // (trackDrawWrite: once the draw ran)
-		// The other attachments it writes (Unity's deferred G-buffer: four), each a draw of its own after it into that attachment
-		// (RDNA4_MTLC_TABLE_ATTACHMENT picks the value the shader exports). ponytail: a draw a target instead of the colour block's MRTs.
+		// The other attachments it writes (Unity's deferred G-buffer: four): drawn with it by the colour block where the shader exports them
+		// all (mrtExports, below), else each a draw of its own after it into that attachment (RDNA4_MTLC_TABLE_ATTACHMENT picks the value
+		// the shader exports).
 		NSMutableArray<NSNumber *> *more = nil;
 		NSMutableArray<RDNA4MTLTexture *> *moreTargets = nil;
 		// (a layered draw: once a layer, into that layer of each attachment; ponytail: the depth attachment's layer 0 for all)
@@ -5866,6 +5888,25 @@ struct DrawStep { RDNA4Draw d; DrawReads reads; };
 				return rdna4Error(@"a draw without a render pipeline or a colour attachment of this device", 0);
 			if (pipeline.broken)
 				return nil;
+			// Into all of them in one draw where the shader exports each (mrtExports), they are of the first's size and samples and the draw
+			// reads none of them; else (layered and depth-only passes too) a draw a target, below. A draw a target ran the shaders once
+			// for each and waited between them: an OpenGL shader pack's two to five attachments (Minecraft) took 7 to 10 times one's time.
+			RDNA4Beside beside = {};
+			bool together = pipeline.mrtExports && dd.attachment == 0 && more.count && !layers && !dd.depthOnly &&
+			                [pipeline formatOf:0] == target.pixelFormat;
+			for (NSUInteger i = 0; i < more.count && together; i++) {
+				const uint32_t k = more[i].unsignedIntValue;
+				RDNA4MTLTexture *t = moreTargets[i];
+				together = (pipeline.mrtExports >> k & 1) && t.width == target.width && t.height == target.height && t.samples == target.samples &&
+				           [pipeline formatOf:k] == t.pixelFormat && t.root != target.root;
+				for (size_t j = 0; j < step->reads.size() && together; j++)
+					together = step->reads[j].texture.root != t.root;
+				beside.at[k] = t;
+			}
+			for (NSUInteger i = 0; i < more.count && together && !why; i++)
+				why = [moreTargets[i].held sync];
+			if (why)
+				return why;
 
 			const uint64_t t0 = nowUs();
 			// attachment k's texture for layer l of a layered draw, else `plain`
@@ -5876,9 +5917,11 @@ struct DrawStep { RDNA4Draw d; DrawReads reads; };
 			for (NSUInteger l = 0; l < MAX(layers, (NSUInteger)1) && !why; l++) {
 				dd.layer = layers ? (uint32_t)l + 1 : 0;
 				RDNA4MTLTexture *into = layerTarget(dd.attachment, l, target);
-				why = into ? [device draw:&dd pipeline:pipeline target:into] : nil;
+				why = into ? [device draw:&dd pipeline:pipeline target:into beside:together ? &beside : NULL] : nil;
 				if (!why && into) {
 					[cb drewInto:into];
+					for (NSUInteger i = 0; i < more.count && together; i++)
+						[cb drewInto:moreTargets[i]];
 					for (RDNA4MTLTexture *t in writtenSurfaces) {
 						[t wroteAll];
 						[t heldRows:0 to:(uint32_t)t.height width:(uint32_t)t.width];
@@ -5889,14 +5932,14 @@ struct DrawStep { RDNA4Draw d; DrawReads reads; };
 				// the others: the same pixels (depth equal to what the first wrote, not written again; or, when it wrote none, the same test
 				// against the same depth: Quake II's view weapon, drawn without depth writes, was left out of its motion pass's colour; stencil
 				// tested, not written)
-				for (NSUInteger i = 0; i < more.count && !why; i++) {
+				for (NSUInteger i = 0; i < more.count && !why && !together; i++) {
 					RDNA4Draw again = dd;
 					again.attachment = more[i].unsignedIntValue;
 					if (again.depthGpu && again.depthWrite)
 						again.depthCompare = MTLCompareFunctionEqual, again.depthWrite = 0;
 					again.stencilWriteMask = 0;
 					RDNA4MTLTexture *t = layerTarget(again.attachment, l, moreTargets[i]);
-					why = t ? [device draw:&again pipeline:pipeline target:t] : nil;
+					why = t ? [device draw:&again pipeline:pipeline target:t beside:NULL] : nil;
 					if (!why)
 						[cb drewInto:t];
 				}
@@ -7639,7 +7682,7 @@ RDNA4_ANSWER_MISSING
 	uint32_t _batchFirst, _batchCount;   // the slots written and not yet submitted (queueSlot, flushBatch): consecutive, from _batchFirst
 	uint32_t _batchTail;                 // dwords in the batch's last slot, before its padding
 	BOOL _overlapRun;                    // draws of a GL app overlapping on the card since the last barrier, in this batch: their caches unflushed
-	uint64_t _runColour, _runDepth;      // what the run draws into
+	uint64_t _runColour[8], _runDepth;   // what the run draws into: colour by attachment, the depth
 	uint64_t _runRange[kSlots][2];       // the index memory its draws read and its index jobs wrote, [start, end)
 	uint32_t _runRanges;
 	// What each slot's work may touch of memory the CPU's index jobs use, until the slot is taken again or a drain: [start, end) of what it
@@ -8497,7 +8540,7 @@ static void padSlot(uint32_t *page, uint32_t n)
 }
 
 // One draw, submitted (not waited for: drainGfx): the PV host's runDraw for a single-sampled target of a colourInfo format, blended or not.
-- (NSError *)draw:(const RDNA4Draw *)d pipeline:(RDNA4MTLRenderPipeline *)p target:(RDNA4MTLTexture *)t
+- (NSError *)draw:(const RDNA4Draw *)d pipeline:(RDNA4MTLRenderPipeline *)p target:(RDNA4MTLTexture *)t beside:(const RDNA4Beside *)beside
 {
 	if (d->type > 4 || !d->count || !d->instances || d->count > (1u << 24))
 		return rdna4Error([NSString stringWithFormat:@"a draw of %u vertices, type %u, %u instances: not run", d->count, d->type, d->instances], 0);
@@ -8508,6 +8551,12 @@ static void padSlot(uint32_t *page, uint32_t n)
 	if (!d->depthOnly && !unformatted && format != t.pixelFormat)
 		return rdna4Error([NSString stringWithFormat:@"the pipeline's colour attachment %u format %lu is not the target's %lu", d->attachment,
 		                                             (unsigned long)format, (unsigned long)t.pixelFormat], 0);
+	// How many targets the fragment code exports (mrtExports), and those of attachments 1 on drawn here (beside); the rest masked off
+	const uint32_t exports = p.mrtExports && !p.exportsNothing ? (uint32_t)__builtin_popcount(p.mrtExports) : 1;
+	__unsafe_unretained RDNA4MTLTexture *other[8] = {};
+	for (uint32_t k = 1; beside && k < exports; k++)
+		if ((other[k] = beside->at[k]) && ([p formatOf:k] != other[k].pixelFormat || other[k].gpuBase & 0xff))
+			return rdna4Error([NSString stringWithFormat:@"the pipeline's colour attachment %u cannot be drawn beside the first", k], 0);
 	// (RDNA4_NODRAW, a measurement) the draw dropped before it is built: what the app makes of a frame without this path's CPU and card time
 	static const BOOL noDraw = getenv("RDNA4_NODRAW") != nullptr;
 	if (noDraw)
@@ -8519,7 +8568,10 @@ static void padSlot(uint32_t *page, uint32_t n)
 	static const char *const overlapEnv = getenv("RDNA4_OVERLAP");
 	// (A shader that writes memory or reads colour attachment 0 via framebuffer fetch is not in a run: draws after it need its output flushed.)
 	const BOOL overlap = (overlapEnv ? atoi(overlapEnv) == 1 : (gGlPrograms.load() || heldOn())) && !((p.vs[7] | p.ps[7]) >> 17 & 1);
-	if (_overlapRun && (!overlap || t.gpuBase != _runColour || d->depthGpu != _runDepth || (d->indexGpu && _runRanges >= kSlots)))
+	bool moved = t.gpuBase != _runColour[0];
+	for (uint32_t k = 1; k < exports; k++)
+		moved |= other[k] && other[k].gpuBase != _runColour[k];
+	if (_overlapRun && (!overlap || moved || d->depthGpu != _runDepth || (d->indexGpu && _runRanges >= kSlots)))
 		if (NSError *why = [self gpuBarrier:NULL count:0])
 			return why;
 	uint32_t slot = 0;
@@ -8555,6 +8607,23 @@ static void padSlot(uint32_t *page, uint32_t n)
 	const BlendPass rgbPass(blend[3], blend[4], blend[5]), alphaPass(blend[6], blend[7], blend[8]);
 	const bool split = blend[2] && rgbPass.control != alphaPass.control && (mask & 7) && (mask & 8);
 	const BlendPass &first = mask & 7 ? rgbPass : alphaPass;
+	// The other targets' write masks (CB_TARGET_MASK's bits, of both passes) and blending, each as the first's
+	uint32_t besideMask = 0, besideAlpha = 0, control[8] = {}, opt[8] = {}, alphaControl[8] = {}, alphaOpt[8] = {};
+	for (uint32_t k = 1; k < exports; k++) {
+		opt[k] = 0x06000600u;
+		if (!other[k])
+			continue;
+		const uint32_t *b = [p blendOf:k];
+		const uint32_t m = (b[9] >> 3 & 1) | (b[9] >> 1 & 2) | (b[9] << 1 & 4) | (b[9] << 3 & 8);
+		const BlendPass rgb(b[3], b[4], b[5]), alpha(b[6], b[7], b[8]);
+		const bool two = b[2] && rgb.control != alpha.control && (m & 7) && (m & 8);
+		const BlendPass &one = m & 7 ? rgb : alpha;
+		besideMask |= (two ? m & 7 : m) << 4 * k;
+		if (b[2])
+			control[k] = one.control, opt[k] = one.opt;
+		if (two)
+			besideAlpha |= (m & 8) << 4 * k, alphaControl[k] = alpha.control, alphaOpt[k] = alpha.opt;
+	}
 	const uint32_t sx = d->scissor[0], sy = d->scissor[1], sx2 = MIN(sx + d->scissor[2], (uint32_t)t.width), sy2 = MIN(sy + d->scissor[3], (uint32_t)t.height);
 	if (sx >= sx2 || sy >= sy2)
 		return nil;   // nothing inside the scissor rectangle
@@ -8589,9 +8658,10 @@ static void padSlot(uint32_t *page, uint32_t n)
 		{ 0x69, 0x1e0, blend[2] ? first.control : 0 },                   // CB_BLEND0_CONTROL
 		{ 0x69, 0x1d8, dualSource ? 0u : blend[2] ? first.opt : 0x06000600u },   // SX_MRT0_BLEND_OPT: else BLEND_DISABLED; NONE for dual source
 		{ 0x69, 0x216, dualSource ? 0x00cc0011u : 0x00cc0010u },         // CB_COLOR_CONTROL: ROP3 copy, MODE normal; DISABLE_DUAL_QUAD
-		{ 0x69, 0x214, noColour ? 0u : split ? mask & 7 : mask },         // CB_TARGET_MASK
-		{ 0x69, 0x195, noColour ? 0u : dualSource ? 0x99u : 9u },        // SPI_SHADER_COL_FORMAT: 32_ABGR (both sources)
-		{ 0x69, 0x215, dualSource ? 0xffu : 0xfu },                      // CB_SHADER_MASK: the exports' channels
+		{ 0x69, 0x214, noColour ? 0u : (split ? mask & 7 : mask) | besideMask },   // CB_TARGET_MASK
+		// SPI_SHADER_COL_FORMAT: 32_ABGR (both sources, or every target the code exports to)
+		{ 0x69, 0x195, exports > 1 ? 0x99999999u >> (32 - 4 * exports) : noColour ? 0u : dualSource ? 0x99u : 9u },
+		{ 0x69, 0x215, exports > 1 ? 0xffffffffu >> (32 - 4 * exports) : dualSource ? 0xffu : 0xfu },   // CB_SHADER_MASK: the exports' channels
 		// DB_SHADER_CONTROL; with the shader's depth Z_EXPORT_ENABLE and LATE_Z (Z_ORDER 0); SPI_SHADER_Z_FORMAT 32_R for it, else ZERO
 		{ 0x69, 0x1b, depthOut ? (dbShader & ~0x30u) | 1u : dbShader },
 		{ 0x69, 0x194, depthOut ? 1u : 0u },
@@ -8652,7 +8722,7 @@ static void padSlot(uint32_t *page, uint32_t n)
 	}
 	// The draw in place of the template's DRAW_INDEX_AUTO: blend colour, the fragment inputs, the stages' tables (USER_DATA_GS_0/1, _PS_0/1),
 	// the first vertex and base instance (USER_DATA_GS_2/3), NUM_INSTANCES, DRAW_INDEX_AUTO.
-	uint32_t seq[256], m = 0;
+	uint32_t seq[512], m = 0;
 #define PUT(x) (seq[m++] = (x))
 	if (d->depthGpu || d->stencilGpu) {   // the depth and stencil tests, as the PV host's (src/pvgpu.cpp runDraw)
 		PUT(0xc0026900u), PUT(0x001), PUT(0), PUT(0);   // DB_DEPTH_VIEW, DB_DEPTH_VIEW1: slice 0, mip 0
@@ -8699,11 +8769,35 @@ static void padSlot(uint32_t *page, uint32_t n)
 			PUT(0xc0016900u), PUT(0x103), PUT(d->indexBytes == 4 ? 0xffffffffu : 0xffffu);
 		}
 	}
-	for (uint32_t pass = 0; pass < (split ? 2u : 1u); pass++) {
+	// CB_COLOR1 .. 7 of the other targets, as the patches above set CB_COLOR0's: BASE, VIEW, VIEW2, ATTRIB, FDCC_CONTROL and ATTRIB2,
+	// ATTRIB3 nine registers apart a target; BASE_EXT, INFO and the blending's one apart. The stream's own writes leave their INFO invalid
+	for (uint32_t k = 1; k < exports; k++) {
+		__unsafe_unretained RDNA4MTLTexture *o = other[k];
+		if (!o)
+			continue;
+		PUT(0xc0056900u), PUT(0x318 + 9 * k), PUT((uint32_t)(o.gpuBase >> 8)), PUT(0), PUT(0), PUT(logSamples), PUT(0);
+		PUT(0xc0026900u), PUT(0x31e + 9 * k), PUT(((uint32_t)(o.rowBytes / o.bpp) - 1) << 16 | ((uint32_t)o.height - 1));
+		PUT(0x01000000u | (logSamples ? 3u << 15 : 0u));
+		PUT(0xc0016900u), PUT(0x390 + k), PUT((uint32_t)(o.gpuBase >> 40) & 0xff);
+		PUT(0xc0016900u), PUT(0x3b0 + k), PUT(colourInfo((uint32_t)o.pixelFormat, isBgra(o.pixelFormat)));
+		PUT(0xc0016900u), PUT(0x1e0 + k), PUT(control[k]);
+		PUT(0xc0016900u), PUT(0x1d8 + k), PUT(opt[k]);
+	}
+	for (uint32_t pass = 0; pass < (split || besideAlpha ? 2u : 1u); pass++) {
 		if (pass) {   // the alpha pass
-			const uint32_t regs[3][2] = { { 0x1e0, alphaPass.control }, { 0x1d8, alphaPass.opt }, { 0x214, mask & 8 } };
+			const uint32_t regs[3][2] = { { 0x1e0, alphaPass.control }, { 0x1d8, alphaPass.opt }, { 0x214, (split ? mask & 8 : 0) | besideAlpha } };
 			for (int r = 0; r < 3; r++)
 				PUT(0xc0016900u), PUT(regs[r][0]), PUT(regs[r][1]);
+			for (uint32_t k = 1; k < exports; k++)
+				if (besideAlpha >> 4 * k & 8)
+					PUT(0xc0016900u), PUT(0x1e0 + k), PUT(alphaControl[k]), PUT(0xc0016900u), PUT(0x1d8 + k), PUT(alphaOpt[k]);
+			// into several: the depth the first pass wrote tested equal and not written again, the stencil not written again
+			if (beside && d->depthGpu && d->depthWrite) {
+				PUT(0xc0016900u), PUT(0x01c);
+				PUT((d->stencilGpu ? d->stencilDepthControl : 0) | 2u | (uint32_t)MTLCompareFunctionEqual << 4);
+			}
+			if (beside && d->stencilGpu)
+				PUT(0xc0016900u), PUT(0x025), PUT(0);
 		}
 		PUT(0xc0027600u), PUT(0x8e), PUT(d->start), PUT(d->baseInstance);
 		PUT(0xc0002f00u), PUT(d->instances);
@@ -8799,7 +8893,13 @@ static void padSlot(uint32_t *page, uint32_t n)
 		_slotUse[slot][1][0] = 0, _slotUse[slot][1][1] = UINT64_MAX;   // a shader that writes memory
 	if (overlap) {
 		_runRanges = _overlapRun ? _runRanges : 0;
-		_overlapRun = YES, _runColour = t.gpuBase, _runDepth = d->depthGpu;
+		if (!_overlapRun) {   // what the run draws into, attachment by attachment: a draw into other memory in one of them ends it
+			_runColour[0] = t.gpuBase;
+			for (uint32_t k = 1; k < 8; k++)
+				_runColour[k] = other[k] ? other[k].gpuBase : 0;
+			_runDepth = d->depthGpu;
+		}
+		_overlapRun = YES;
 		if (d->indexGpu)
 			_runRange[_runRanges][0] = d->indexGpu, _runRange[_runRanges][1] = d->indexGpu + (uint64_t)d->count * d->indexBytes, _runRanges++;
 	}
@@ -8812,6 +8912,15 @@ static void padSlot(uint32_t *page, uint32_t n)
 	if (!_drawnInFlight)
 		_drawnInFlight = [NSHashTable weakObjectsHashTable];
 	[_drawnInFlight addObject:t.root];
+	for (uint32_t k = 1; k < exports; k++)   // the others drawn with it: written and in flight as the first
+		if (__unsafe_unretained RDNA4MTLTexture *o = other[k]) {
+			if (cx < cx2 && cy < cy2)
+				statAdd(o.onSurface ? kStatDrawnSurface : kStatDrawnOwn, (uint64_t)(cx2 - cx) * (cy2 - cy) * o.bpp);
+			[o heldRows:cy to:cy2 width:cx2];
+			if (cx < cx2 && cy < cy2)
+				wroteRect(o.identity, cx, cy, cx2, cy2);
+			[_drawnInFlight addObject:o.root];
+		}
 	_slotPipe[slot] = p;
 	const uint32_t what[5] = { d->count, d->instances, (uint32_t)t.width, (uint32_t)t.height, (uint32_t)t.pixelFormat };
 	memcpy(_slotWhat[slot], what, sizeof what);
