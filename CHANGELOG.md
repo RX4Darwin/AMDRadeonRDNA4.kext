@@ -3,7 +3,25 @@
 What each version adds, and what of it has run on the card (RX 9070 XT, macOS Big Sur 11.6.6 unless a line says
 otherwise). The newest version is on top. How versions and branches work is in `CONTRIBUTING.md`.
 
-## After 0.5.1 (on `next`, no number yet)
+## 0.5.2 (2026-12-08)
+
+**In short** (on the RX 9070 XT, macOS Tahoe 26.6.2, Samsung 4K144 over DSC and Lenovo 1080p144 over DisplayPort, unless a line
+says otherwise; the entries below and the commits have the details). All of it ran on the card installed, kext on the EFI and the
+package's bundle in `/Library/GPUBundles`, against 0.5.1: Metal probes, vkQuake, vkQuake2, MetalQuake, Quake 2 (Metal), OpenMW,
+OpenMW RTX, Daggerfall Unity, Safari, Chrome, kitty, Sublime Text and a WindowServer drag, with no hangs or crashes.
+- **Metal for more apps** (rndllb): Firefox's GPU process no longer crashes at launch and its OpenGL windows draw (clip space, culling,
+  managed textures in VRAM); Metal Performance Shaders and MPSGraph kernels translate (Geekbench 7's GPU benchmark runs); integer
+  textures, heaps, depth texture copies, buffers over 256 MiB, command buffers that give up their resources, and compute scratch sized
+  per shader engine.
+- **A faster desktop** (AizawaHikaru233): WindowServer no longer writes its CoreDisplay staging surfaces back after every command
+  buffer (about 15 times less memory traffic in a window drag), its draws overlap, read copies and surface copies are cached, and
+  the kext's runtime lock is no longer held while host memory is wired or a freed buffer waits for the GPU.
+- **Chromium and Electron**: bounded VRAM caches end their GPU process crashes, and stencil views work.
+- **Video**: hardware HEVC encoding with temporal layers no longer smears, and its frame statistics kernel runs.
+- **Display and power**: the memory P-state force survives the cold display init (SMU hangs at 4K 240 Hz), SMU metrics reads are
+  cached and no longer hold the runtime lock, MES clients' frames are finished before they are copied to the screen, ODM 2:1 flips
+  update both halves at once, SDMA compression without page tables is off, and a bring-up that stops early still saves power.
+
 
 - **Firefox's GPU process no longer crashes in `objc_retain` on its first OpenGL program.** `glProgram` scanned the compiler
   service's reply for objects and retained every malloc block it found there; Firefox's WebRender shaders get a reply with a plain
@@ -119,6 +137,42 @@ otherwise). The newest version is on top. How versions and branches work is in `
 - Run on the card (RX 9070 XT, macOS Tahoe 26.7.3): the kext built from this change has not been booted. The same sizing code ran in a local
   kext with other changes: there the new `test/compute-scratch-probe.mm`, with this change's driver and translator, passes all 15 cases.
   Other cards and engine counts are untested.
+- Run on the card installed, with the rest of 0.5.2 (RX 9070 XT, macOS Tahoe 26.6.2): the kext logs `256 waves in each of 4 shader
+  engines`, its info call reports `RDNA4_FLAG_SCRATCH`, and `test/compute-scratch-probe.mm` passes all 15 cases.
+- **The paravirtual host's translator runs kernels that need scratch, too.** `air2amdgpu --serve`, the daemon that translates for the
+  paravirtual host (the system's video services among others), was never told the kext runs them, so it refused every kernel with a
+  private segment, AppleGVAHEVCEncoder's `frameStats16x16Tex` among them. The compute service now carries `Scratch` (the info call's
+  test without a client), and the daemon allows them when it is true and `RDNA4_SCRATCH` is not 0; an older kext has no property.
+  On the card a 20 s HEVC 1080p export translates the kernel, gets its scratch, and decodes cleanly.
+- **SMU hangs at 4K 240 Hz** (AizawaHikaru233, #78): the cold display init (`dcn401_init_hw`) cleared the memory P-state force
+  (`DCHUBBUB_ARB_DRAM_STATE_CNTL` bits 5:4) that the kext had set, and the kext still believed it set, so later mode switches left it
+  off; with ODM 2:1 at 4K 240 Hz the SMU then stopped answering. The cold-boot path now forgets the state and sets it again, the force
+  stays on while the memory clock is held at its top level, and `rdna4-dcfclk` is honoured on the ODM 2:1 path. SMU metrics reads are
+  one cached table read (1 s), back off when idle, stop on a link that reads all ones, and no longer hold the runtime lock while the SMU
+  works; a message that was never sent is told apart from one that timed out, so GFXOFF is not entered on an unsent message. Verified
+  by the author at 4K 240 Hz over DP 2.1 UHBR13.5 (20 minutes with VRR, Metal and GFXOFF, no SMU errors).
+- **Hardware HEVC encoding with temporal layers** (AizawaHikaru233, #79): AppleGVAHEVCEncoder's real-time mode references only the
+  even frames; the encoder had two DPB slots and made every P-frame reference the one before, so dropped odd frames smeared the picture.
+  It now tracks the encoder's reference and reconstruction surfaces. The frame statistics shader translates (`air.abs_diff`, and an
+  NV12 plane viewed as a padded RGBA8 texture is allowed when its rows fit the IOSurface).
+- **SDMA compression without page tables off, and power saved after a failed bring-up** (AizawaHikaru233, #80): `SDMA*_DCC_CNTL` boots
+  with compression on for VMID 0 accesses (`0xaabe`), a likely cause of the stage 4 `WRITE_LINEAR` that never lands after a warm restart
+  (issue #40); the kext clears it (`0xaaaa`). Stage 4 logs more when it fails and re-kicks only an unread packet. A bring-up that
+  stops at stage 4 or later now applies clock gating and allows GFXOFF instead of idling at full power.
+- **Chromium and Electron GPU processes** (AizawaHikaru233, #81): held VRAM copies and kept imports are bounded by count, bytes and age,
+  and out of VRAM the driver gives them up and tries again; Dawn's depth and MSAA attachments failed and its error handling crashed the
+  process. Stencil views and views of single levels and slices of depth textures are made; `maxBufferLength` says 256 MiB (was 64).
+- **MES clients' frames finished before they are shown** (AizawaHikaru233, #82): WindowServer draws on its own MES queue while the
+  copy to the screen runs on another; the kext now waits for the client's submitted work (up to 2 ms polled, then a wait) before the
+  copy, which ended double images in window drags. ODM 2:1 flips write both halves' addresses under the update lock and count a buffer
+  free only when neither half scans it out.
+- **WindowServer compositing** (AizawaHikaru233, #83): CoreDisplay's 4K `CoreDisplay Scanout` staging surfaces are no longer written
+  back after every command buffer (up to 30 GB in 5 s before), shadowed surfaces' copies and draws' read copies are cached (read copies
+  with 2D dirty rectangles), and WindowServer's draws overlap with barriers kept where a draw reads its own target. On the card a window
+  drag test wrote back 15 GB instead of 226 GB, with 60 moves a second and clean frames.
+- **The runtime lock held for less** (AizawaHikaru233, #84): wiring host memory, setting up its DMA mapping and waiting for the GPU before
+  a buffer is freed now happen without `rtLock`, which WindowServer's command submission needs; state is checked again once it is
+  taken back.
 
 ## 0.5.1 (2026-12-06)
 
