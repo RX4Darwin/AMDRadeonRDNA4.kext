@@ -1,0 +1,49 @@
+From e8f1833cd0ef061382ca3aac372e7333f2f1d981 Mon Sep 17 00:00:00 2001
+From: "Sunneva N. Mariu" <sunnevanattsol@gmail.com>
+Date: Tue, 8 Dec 2026 20:37:04 +0000
+Subject: [PATCH] darwin: an empty submission waits for its semaphores on the
+ CPU
+
+RADV merges an empty submission's waits into the queue's syncobj through sync files, which the Darwin sync provider does not have: every such submission (vkd3d-proton's sparse binding, for one) came back as a lost device. Wait on the CPU instead, as radv_queue_sparse_submit does; the signals then follow the queue's last submission as before.
+
+Generated-by: LLM
+---
+ src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c | 15 +++++++++++++++
+ 1 file changed, 15 insertions(+)
+
+diff --git a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c
+index 430ad0a..c548260 100644
+--- a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c
++++ b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c
+@@ -1216,6 +1216,20 @@ radv_amdgpu_cs_submit_zero(struct radv_amdgpu_ctx *ctx, enum amd_ip_type ip_type
+    if (!queue_syncobj)
+       return VK_ERROR_OUT_OF_HOST_MEMORY;
+ 
++#ifdef HAVE_AMDGPU_DARWIN
++   /* No sync files to merge the waits into the queue's syncobj: wait for them on the CPU, as
++    * radv_queue_sparse_submit does; the signals below then follow the queue's last submission. */
++   const unsigned wait_flags = DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL | DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT;
++   if (sem_info->wait.syncobj_count &&
++       ac_drm_cs_syncobj_wait(ctx->ws->dev, sem_info->wait.syncobj, sem_info->wait.syncobj_count, INT64_MAX,
++                              wait_flags, NULL))
++      return VK_ERROR_DEVICE_LOST;
++   if (sem_info->wait.timeline_syncobj_count &&
++       ac_drm_cs_syncobj_timeline_wait(ctx->ws->dev, sem_info->wait.syncobj + sem_info->wait.syncobj_count,
++                                       sem_info->wait.points, sem_info->wait.timeline_syncobj_count, INT64_MAX,
++                                       wait_flags, NULL))
++      return VK_ERROR_DEVICE_LOST;
++#else
+    if (sem_info->wait.syncobj_count || sem_info->wait.timeline_syncobj_count) {
+       int fd;
+       ret = ac_drm_cs_syncobj_export_sync_file(ctx->ws->dev, queue_syncobj, &fd);
+@@ -1262,6 +1276,7 @@ radv_amdgpu_cs_submit_zero(struct radv_amdgpu_ctx *ctx, enum amd_ip_type ip_type
+ 
+       ctx->queue_syncobj_wait[hw_ip][queue_idx] = true;
+    }
++#endif
+ 
+    for (unsigned i = 0; i < sem_info->signal.syncobj_count; ++i) {
+       uint32_t dst_handle = sem_info->signal.syncobj[i];
+-- 
+2.55.0
+
