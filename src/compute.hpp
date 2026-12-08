@@ -1312,6 +1312,7 @@ private:
 	static bool treePageThunk(void *ctx, uint32_t level, uint64_t key, bool create, uint64_t *&entries, uint64_t &phys, uint32_t &id);
 	static void treeDirtyThunk(void *ctx, uint32_t id);
 	bool sparseSync(RtClient &c);      // every page whose shadow changed goes to its VRAM page
+	void reportNotMapped(RtClient &c, uint64_t bytes, uint64_t va);   // a buffer that got no place in its VM, logged
 	uint64_t *ptEntry(RtClient &c, uint64_t off);
 	struct PtCtx { RDNA4Compute *self; RtClient *c; };
 	static uint64_t *ptEntryThunk(void *ctx, uint64_t off);

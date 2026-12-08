@@ -2617,6 +2617,18 @@ void RDNA4Compute::vaGive(RtClient &c, uint64_t va, uint64_t bytes)
 		bits[g / 64] &= ~(1ull << (g % 64));
 }
 
+// The caller gets kIOReturnNoMemory, which says nothing of why: with no line here, an app that had used up its page-table quota looked like
+// any other failed allocation.
+void RDNA4Compute::reportNotMapped(RtClient &c, uint64_t bytes, uint64_t va)
+{
+	uint64_t repeats;
+
+	if (reportHostRefusal(c.hostRefusals.gpuMapping, repeats))
+		RLOG("buffer not mapped: unix_us=%llu pid %d (%s) %llu bytes at VA 0x%llx (0: no free addresses), table pages %u of %u, "
+		     "%u shadow pages of %u in all, repeats=%llu", hostFailureTimeUs(), c.pid, c.proc, bytes, va, c.sp ? c.sp->s.pages() : 0,
+		     c.sp ? c.sp->s.quota() : 0, sparseShadowPages, kSparseShadowMax, repeats);
+}
+
 // rtAlloc under rtLock: a buffer of the owner's, mapped into its VM.
 IOReturn RDNA4Compute::allocLocked(const void *owner, uint64_t bytes, uint64_t &handle, uint64_t &gpu) {
 	RtClient *c = vmClientFor(owner);
@@ -2661,6 +2673,7 @@ IOReturn RDNA4Compute::allocLocked(const void *owner, uint64_t bytes, uint64_t &
 	if (c) {
 		b.va = vaTake(*c, bytes);
 		if (!b.va || !vmMap(*c, b.va, b.mc, bytes, true)) {   /* IBs live in user buffers: R|W|X like Mesa (ac_linux_drm.c:235) */
+			reportNotMapped(*c, bytes, b.va);
 			if (b.va)
 				vaGive(*c, b.va, bytes);
 			h.free(b.offset); b.owner = nullptr;
@@ -2877,6 +2890,7 @@ IOReturn RDNA4Compute::mapHostUnlocked(const void *owner, IOMemoryDescriptor *me
 			    b.va + rounded < b.va || b.va + rounded > GpuVm::kVaEnd ||
 			    !vmMapHost(*c, b.va, pageBuses, rounded,
 			               (flags & RDNA4_HOST_EXECUTABLE) != 0, (flags & RDNA4_HOST_READ_ONLY) != 0)) {
+				reportNotMapped(*c, rounded, b.va);
 				if (b.va) {
 					vmUnmap(*c, b.va, rounded);
 					vaGive(*c, b.va, rounded);

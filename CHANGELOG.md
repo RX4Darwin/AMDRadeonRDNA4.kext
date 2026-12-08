@@ -5,6 +5,11 @@ otherwise). The newest version is on top. How versions and branches work is in `
 
 ## After 0.5.2 (on `next`, no number yet)
 
+- **A buffer that cannot be mapped into its program's GPU addresses is logged** (`buffer not mapped: ...`, with the program, the size,
+  the address and the page table counts), for video memory buffers and mapped host memory. The caller only got `kIOReturnNoMemory`.
+  Rate limited as the other refusals. (rndllb). A 0.5.1 version of this runs in a local kext on an RX 9070 XT; the line has not been
+  seen printed there, and this branch's kext has not been booted.
+
 - **Sparse resources in Vulkan.** The kext's mapping call takes PRT ranges (pages that read zero and drop writes instead of
   faulting), REPLACE and CLEAR, as amdgpu's does (ABI 1.12), and RADV turns on sparse binding and residency when the kext reports
   it (Mesa patch 0015). An empty submission with semaphores to wait for, which sparse binding sends, no longer loses the device:
