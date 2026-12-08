@@ -62,7 +62,7 @@ if [ "${1:-}" = helper ]; then
 	clang++ -arch x86_64 -mmacosx-version-min=11.0 -std=c++17 -Os $("$cfg" --cxxflags | sed 's/-arch [^ ]*//g') \
 		-Itools/metal/m3 -I"$lld/include" -I"$LLVM_X86/tools/lld/include" tools/metal/m3/air2amdgpu.cpp \
 		-L"$LLVM_X86/lib" -llldELF -llldCommon $("$cfg" --link-static --libs $libs) \
-		$("$cfg" --link-static --system-libs $libs) -framework IOKit -o "$B/x86_64/air2amdgpu"
+		$("$cfg" --link-static --system-libs $libs) -framework IOKit -framework CoreFoundation -o "$B/x86_64/air2amdgpu"
 	strip "$B/x86_64/air2amdgpu"
 	ls -l "$B/x86_64/air2amdgpu"
 	exit 0
@@ -70,7 +70,7 @@ fi
 
 # shellcheck disable=SC2046
 clang++ -std=c++17 $("$LLVM/bin/llvm-config" --cxxflags) -Itools/metal/m3 -I"$LLD/include" tools/metal/m3/air2amdgpu.cpp $("$LLVM/bin/llvm-config" --ldflags) -lLLVM \
-	-L"$LLD/lib" -llldELF -llldCommon -framework IOKit -Wl,-rpath,"$LLVM/lib" -Wl,-rpath,"$LLD/lib" -o "$B/air2amdgpu"
+	-L"$LLD/lib" -llldELF -llldCommon -framework IOKit -framework CoreFoundation -Wl,-rpath,"$LLVM/lib" -Wl,-rpath,"$LLD/lib" -o "$B/air2amdgpu"
 xcrun -sdk macosx metal -c tools/metal/m3/kernels.metal -o "$B/kernels.air"
 : > "$B/table"
 for k in $(sed -n 's/^kernel void \([A-Za-z0-9_]*\).*/\1/p' tools/metal/m3/kernels.metal); do

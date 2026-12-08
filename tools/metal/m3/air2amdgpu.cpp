@@ -53,6 +53,7 @@
 #include "llvm/Transforms/Scalar/InferAddressSpaces.h"
 #include "llvm/Transforms/Scalar/SROA.h"
 #include "llvm/Transforms/Utils/Cloning.h"
+#include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
 #include "rtlib.h"   // kRtlib: rtlib.c as gfx1201 bitcode (build.sh)
 #include <array>
@@ -3043,6 +3044,16 @@ static int serve() {
 	for (bool said = false;; said = true) {
 		const io_service_t svc = IOServiceGetMatchingService(MACH_PORT_NULL, IOServiceMatching("RDNA4ComputeService"));
 		const kern_return_t kr = svc ? IOServiceOpen(svc, mach_task_self(), RDNA4_MTLC_TYPE, &conn) : KERN_FAILURE;
+		// Kernels that need scratch are translated only for a kext that runs them (its "Scratch", RDNA4_FLAG_SCRATCH; translate()), as the
+		// Metal driver tells the translator it starts. RDNA4_SCRATCH=0 in the daemon's environment: never.
+		if (kr == KERN_SUCCESS) {
+			const CFTypeRef scratch = IORegistryEntryCreateCFProperty(svc, CFSTR("Scratch"), kCFAllocatorDefault, 0);
+			const char *off = getenv("RDNA4_SCRATCH");
+			if (scratch == kCFBooleanTrue && !(off && !atoi(off)))
+				setenv("RDNA4_ALLOW_SCRATCH", "1", 1);
+			if (scratch)
+				CFRelease(scratch);
+		}
 		if (svc)
 			IOObjectRelease(svc);
 		if (kr == KERN_SUCCESS)
@@ -3051,7 +3062,7 @@ static int serve() {
 			errs() << "air2amdgpu: waiting for the kext's translator door (0x" << Twine::utohexstr(kr) << ")\n";
 		sleep(1);   // the host holds WindowServer's first draws until the helper is there
 	}
-	errs() << "air2amdgpu: connected\n";
+	errs() << "air2amdgpu: connected" << (getenv("RDNA4_ALLOW_SCRATCH") ? ", kernels with scratch allowed" : "") << "\n";
 
 	// Root only opens the door (the kext lets no one else): the metallibs any app sends are parsed and compiled as nobody, who may write
 	// the cache and nothing else of the system's.
