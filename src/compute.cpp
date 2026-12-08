@@ -1032,11 +1032,13 @@ void RDNA4Compute::pspFlush(void *ctx) {
 	static_cast<RDNA4Compute *>(ctx)->flushHdp();
 }
 
-// The SMU's answer register, polled for up to `ms` milliseconds: 0 while it has not answered.
+// The SMU's answer register, polled for up to `ms` milliseconds: 0 while it has not answered, kSmuRespBad on 0xffffffff.
 uint32_t RDNA4Compute::smuPoll(uint32_t ms) {
 	for (uint32_t waited = 0;; waited++) {
 		const uint32_t resp = rd(IpDiscovery::HwMp1, SmuResp);
-		if (resp != 0 && resp != kBad)
+		if (resp == kBad)
+			return kSmuRespBad;
+		if (resp != 0)
 			return resp;
 		if (waited >= ms)
 			return 0;
@@ -1054,23 +1056,25 @@ uint32_t RDNA4Compute::smuSend(uint32_t msg, uint32_t param, uint32_t &ret, uint
 		const uint32_t late = smuPoll(busyMs);
 		uint64_t ns = 0;
 		absolutetime_to_nanoseconds(mach_absolute_time() - smuPendingAt, &ns);
-		if (!late) {
-			CLOG("smu: message 0x%x still unanswered after %llu ms: 0x%x not sent", smuPendingMsg, ns / 1000000, msg);
+		if (!late || late == kSmuRespBad) {
+			CLOG("smu: message 0x%x still unanswered after %llu ms%s: 0x%x not sent", smuPendingMsg, ns / 1000000,
+			     late == kSmuRespBad ? " (0xffffffff)" : "", msg);
 			if (smuLock)
 				IOLockUnlock(smuLock);
 			ret = 0;
-			return 0;
+			return late == kSmuRespBad ? kSmuRespBad : kSmuRespNotSent;
 		}
 		CLOG("smu: message 0x%x answered 0x%02x after %llu ms", smuPendingMsg, late, ns / 1000000);
 		smuPendingMsg = 0;
 	}
 	wr(IpDiscovery::HwMp1, SmuResp, 0);
+	(void)rd(IpDiscovery::HwMp1, SmuResp);   // post the clear before writing Arg/Msg (smu_cmn_clear_response)
 	wr(IpDiscovery::HwMp1, SmuArg, param);
 	wr(IpDiscovery::HwMp1, SmuMsg, msg);
 	const uint32_t resp = smuPoll(timeoutMs);
 	if (!resp)
 		smuPendingMsg = msg, smuPendingAt = mach_absolute_time();
-	ret = rd(IpDiscovery::HwMp1, SmuArg);
+	ret = resp == kSmuRespBad ? 0 : rd(IpDiscovery::HwMp1, SmuArg);
 	if (smuLock)
 		IOLockUnlock(smuLock);
 	return resp;
@@ -1086,87 +1090,145 @@ struct TableHold {
 RDNA4Compute *gFanCompute;   // debug.rdna4_fan's (set once the OverDrive table was read)
 }
 
-bool RDNA4Compute::readSensors(RDNA4Sensors &out, uint32_t timeoutMs, uint32_t busyMs) {
+bool RDNA4Compute::readMetricsTable(RDNA4Sensors *basic, RDNA4SensorsEx *ex, uint32_t timeoutMs, uint32_t busyMs,
+                                    bool allowCached) {
 	if (!poolCpu || kSmuTableOffset + 0x1000 > pool.size)
 		return false;
-	TableHold hold(smuTableLock);
-	uint32_t ret = 0;
-	// TABLE_SMU_METRICS is table 5 in smu14_driver_if_v14_0.h. Table 0 is
-	// PPTABLE and is not the telemetry transfer requested by this reader.
-	if (smuSend(kSmuMsgGetMetricsTable, 5, ret, timeoutMs, busyMs) != kSmuRespOk)
-		return false;
-	/* smu14_driver_if_v14_0.h, SmuMetrics_t: CurrClock[11], the average
-	 * clocks, then MetricsCounter, voltage/current arrays, power, temperatures,
-	 * and fan tach. Keep this compact reader in sync with that public table
-	 * layout instead of copying the whole firmware ABI into our user ABI. */
-	const uint8_t *table = poolCpu + kSmuTableOffset;
-	auto u16 = [table](uint32_t off) -> uint32_t {
-		return *reinterpret_cast<const volatile uint16_t *>(table + off);
+	auto serveCachedLocked = [&]() -> int {
+		// 1 = served from cache, -1 = blocked by disable/backoff, 0 = proceed with transfer
+		const uint64_t now = mach_absolute_time();
+		if (smuMetricsValid) {
+			uint64_t ageNs = 0;
+			absolutetime_to_nanoseconds(now - smuMetricsAt, &ageNs);
+			if (ageNs < kSmuMetricsCacheNs) {
+				if (basic)
+					*basic = smuMetricsBasic;
+				if (ex)
+					*ex = smuMetricsEx;
+				return 1;
+			}
+		}
+		if (smuTelemetryDisabled)
+			return -1;
+		if (smuTelemetryBackoffAt) {
+			uint64_t backoffNs = 0;
+			absolutetime_to_nanoseconds(now - smuTelemetryBackoffAt, &backoffNs);
+			if (backoffNs < kSmuTelemetryBackoffNs)
+				return -1;
+		}
+		return 0;
 	};
-	constexpr uint32_t kAverageGfxPost = RDNA4_SMU_METRICS_AVG_GFXCLK_POST_DS;
-	constexpr uint32_t kAverageMemPost = RDNA4_SMU_METRICS_AVG_MEMCLK_POST_DS;
-	constexpr uint32_t kSocketPower = RDNA4_SMU_METRICS_AVG_SOCKET_POWER;
-	constexpr uint32_t kTemperatures = RDNA4_SMU_METRICS_AVG_TEMPERATURE;
-	constexpr uint32_t kFanRpm = RDNA4_SMU_METRICS_AVG_FAN_RPM;
-	out.edgeTempC = u16(kTemperatures + 0 * 2);
-	out.hotspotTempC = u16(kTemperatures + 1 * 2);
-	out.gfxClockMHz = u16(kAverageGfxPost);
-	out.memoryClockMHz = u16(kAverageMemPost);
-	out.socketPowerW = u16(kSocketPower);
-	out.fanRpm = u16(kFanRpm);
-	return true;
+	if (allowCached) {
+		TableHold hold(smuTableLock);
+		const int cached = serveCachedLocked();
+		if (cached != 0)
+			return cached > 0;
+	}
+	auto transferAndParse = [&]() -> bool {
+		TableHold hold(smuTableLock);
+		if (allowCached) {
+			const int cached = serveCachedLocked();
+			if (cached != 0)
+				return cached > 0;
+		}
+		uint8_t *table = poolCpu + kSmuTableOffset;
+		constexpr uint32_t kPoison = 0xFFFFFFFFu;
+		*reinterpret_cast<volatile uint32_t *>(table + RDNA4_SMU_METRICS_COUNTER) = kPoison;
+		flushHdp();
+		uint32_t ret = 0;
+		// TABLE_SMU_METRICS is table 5 in smu14_driver_if_v14_0.h. Table 0 is
+		// PPTABLE and is not the telemetry transfer requested by this reader.
+		const uint32_t resp = smuSend(kSmuMsgGetMetricsTable, 5, ret, timeoutMs, busyMs);
+		if (resp != kSmuRespOk) {
+			if (allowCached) {
+				if (resp == kSmuRespBad) {
+					if (!smuTelemetryDisabled) {
+						smuTelemetryDisabled = true;
+						CLOG("smu: metrics transfer saw 0xffffffff; periodic telemetry disabled until SMU reinit");
+					}
+				} else {
+					if (!smuTelemetryBackoffAt)
+						CLOG("smu: metrics transfer failed (resp 0x%x); backing off periodic telemetry for 30 s", resp);
+					smuTelemetryBackoffAt = mach_absolute_time();
+				}
+			}
+			return false;
+		}
+		if (allowCached && (smuTelemetryBackoffAt || smuTelemetryDisabled)) {
+			CLOG("smu: metrics transfer recovered; periodic telemetry resumed");
+			smuTelemetryBackoffAt = 0;
+			smuTelemetryDisabled = false;
+		}
+		flushHdp();
+		auto u8 = [table](uint32_t off) -> uint32_t {
+			return *reinterpret_cast<const volatile uint8_t *>(table + off);
+		};
+		auto u16 = [table](uint32_t off) -> uint32_t {
+			return *reinterpret_cast<const volatile uint16_t *>(table + off);
+		};
+		auto u32 = [table](uint32_t off) -> uint32_t {
+			return *reinterpret_cast<const volatile uint32_t *>(table + off);
+		};
+		/* smu14_driver_if_v14_0.h, SmuMetrics_t: CurrClock[11], the average
+		 * clocks, then MetricsCounter, voltage/current arrays, power, temperatures,
+		 * and fan tach. Keep this compact reader in sync with that public table
+		 * layout instead of copying the whole firmware ABI into our user ABI. */
+		RDNA4Sensors s {};
+		s.edgeTempC = u16(RDNA4_SMU_METRICS_AVG_TEMPERATURE + 0 * 2);
+		s.hotspotTempC = u16(RDNA4_SMU_METRICS_AVG_TEMPERATURE + 1 * 2);
+		s.gfxClockMHz = u16(RDNA4_SMU_METRICS_AVG_GFXCLK_POST_DS);
+		s.memoryClockMHz = u16(RDNA4_SMU_METRICS_AVG_MEMCLK_POST_DS);
+		s.socketPowerW = u16(RDNA4_SMU_METRICS_AVG_SOCKET_POWER);
+		s.fanRpm = u16(RDNA4_SMU_METRICS_AVG_FAN_RPM);
+
+		RDNA4SensorsEx sx {};
+		sx.metricsCounter = u32(RDNA4_SMU_METRICS_COUNTER);
+		if (sx.metricsCounter != kPoison)
+			sx.flags |= RDNA4_SENSORS_EX_LIVE;
+		sx.currGfxclkMHz = u32(RDNA4_SMU_METRICS_CURR_CLOCK + RDNA4_SMU_METRICS_PPCLK_GFXCLK * 4);
+		sx.avgGfxclkPreDsMHz = u16(RDNA4_SMU_METRICS_AVG_GFXCLK_PRE_DS);
+		sx.avgGfxclkPostDsMHz = s.gfxClockMHz;
+		sx.gfxActivity = u16(RDNA4_SMU_METRICS_AVG_GFX_ACTIVITY);
+		sx.uclkActivity = u16(RDNA4_SMU_METRICS_AVG_UCLK_ACTIVITY);
+		sx.vddGfxMv = u16(RDNA4_SMU_METRICS_AVG_VOLTAGE + RDNA4_SMU_METRICS_SVI_VDD_GFX * 2);
+		sx.vddGfxCurrentA = u16(RDNA4_SMU_METRICS_AVG_CURRENT + RDNA4_SMU_METRICS_SVI_VDD_GFX * 2);
+		sx.socketPowerW = s.socketPowerW;
+		sx.hotspotTempC = s.hotspotTempC;
+		for (uint32_t i = 0; i < RDNA4_SMU_METRICS_THROTTLER_COUNT; i++) {
+			const uint32_t pct = u8(RDNA4_SMU_METRICS_THROTTLING_PCT + i);
+			sx.throttlingPercent[i] = static_cast<uint8_t>(pct);
+			if (pct)
+				sx.throttlingMask |= 1u << i;
+		}
+
+		smuMetricsBasic = s;
+		smuMetricsEx = sx;
+		smuMetricsAt = mach_absolute_time();
+		smuMetricsValid = true;
+		if (basic)
+			*basic = s;
+		if (ex)
+			*ex = sx;
+		return true;
+	};
+	// For runtime/periodic telemetry (allowCached), keep GC awake across TransferTableSmu2Dram
+	// so GFXOFF entry/exit cannot race with the SMU->VRAM DMA; diagnostic callers (e.g. gfxOffProbe)
+	// pass allowCached=false and intentionally sample without waking GC.
+	if (allowCached) {
+		GcAccess gc(*this, 0x00000012u);
+		if (!gc.ok)
+			return false;
+		return transferAndParse();
+	}
+	return transferAndParse();
 }
 
-// The power-management view of the same table: instantaneous GFX clock, the
-// activity counters and the VDD_GFX rail, plus MetricsCounter to prove the
-// table is live. amdgpu invalidates the HDP read path after
-// TransferTableSmu2Dram (smu_cmn_update_table_read_arg, smu_cmn.c:1147-1150),
-// but hdp_v7_0_funcs (hdp_v7_0.c:128-132) has no invalidate_hdp and soc24 sets
-// none, so on this ASIC that call is a no-op. Our mapping is uncached
-// (kIOMapInhibitCache), which leaves only a stale table to rule out: poison
-// MetricsCounter first, so a table the SMU did not rewrite reads back as poison
-// instead of an old sample.
+bool RDNA4Compute::readSensors(RDNA4Sensors &out, uint32_t timeoutMs, uint32_t busyMs) {
+	return readMetricsTable(&out, nullptr, timeoutMs, busyMs, false);
+}
+
 bool RDNA4Compute::readSensorsEx(RDNA4SensorsEx &out, uint32_t timeoutMs, uint32_t busyMs) {
-	if (!poolCpu || kSmuTableOffset + 0x1000 > pool.size)
-		return false;
-	TableHold hold(smuTableLock);
-	uint8_t *table = poolCpu + kSmuTableOffset;
-	constexpr uint32_t kPoison = 0xFFFFFFFFu;
-	*reinterpret_cast<volatile uint32_t *>(table + RDNA4_SMU_METRICS_COUNTER) = kPoison;
-	flushHdp();
-	uint32_t ret = 0;
-	if (smuSend(kSmuMsgGetMetricsTable, 5, ret, timeoutMs, busyMs) != kSmuRespOk)
-		return false;
-	flushHdp();
-	auto u8 = [table](uint32_t off) -> uint32_t {
-		return *reinterpret_cast<const volatile uint8_t *>(table + off);
-	};
-	auto u16 = [table](uint32_t off) -> uint32_t {
-		return *reinterpret_cast<const volatile uint16_t *>(table + off);
-	};
-	auto u32 = [table](uint32_t off) -> uint32_t {
-		return *reinterpret_cast<const volatile uint32_t *>(table + off);
-	};
-	memset(&out, 0, sizeof(out));
-	out.metricsCounter = u32(RDNA4_SMU_METRICS_COUNTER);
-	if (out.metricsCounter != kPoison)
-		out.flags |= RDNA4_SENSORS_EX_LIVE;
-	out.currGfxclkMHz = u32(RDNA4_SMU_METRICS_CURR_CLOCK + RDNA4_SMU_METRICS_PPCLK_GFXCLK * 4);
-	out.avgGfxclkPreDsMHz = u16(RDNA4_SMU_METRICS_AVG_GFXCLK_PRE_DS);
-	out.avgGfxclkPostDsMHz = u16(RDNA4_SMU_METRICS_AVG_GFXCLK_POST_DS);
-	out.gfxActivity = u16(RDNA4_SMU_METRICS_AVG_GFX_ACTIVITY);
-	out.uclkActivity = u16(RDNA4_SMU_METRICS_AVG_UCLK_ACTIVITY);
-	out.vddGfxMv = u16(RDNA4_SMU_METRICS_AVG_VOLTAGE + RDNA4_SMU_METRICS_SVI_VDD_GFX * 2);
-	out.vddGfxCurrentA = u16(RDNA4_SMU_METRICS_AVG_CURRENT + RDNA4_SMU_METRICS_SVI_VDD_GFX * 2);
-	out.socketPowerW = u16(RDNA4_SMU_METRICS_AVG_SOCKET_POWER);
-	out.hotspotTempC = u16(RDNA4_SMU_METRICS_AVG_TEMPERATURE + 1 * 2);
-	for (uint32_t i = 0; i < RDNA4_SMU_METRICS_THROTTLER_COUNT; i++) {
-		const uint32_t pct = u8(RDNA4_SMU_METRICS_THROTTLING_PCT + i);
-		out.throttlingPercent[i] = static_cast<uint8_t>(pct);
-		if (pct)
-			out.throttlingMask |= 1u << i;
-	}
-	return true;
+	return readMetricsTable(nullptr, &out, timeoutMs, busyMs, false);
 }
 
 // ---------------------------------------------------------------------------
@@ -2661,6 +2723,13 @@ uint64_t RDNA4Compute::smuEnableFeatures(uint64_t allowed, uint32_t domain) {
 	CLOG("smu: driver interface version 0x%x (resp 0x%02x; amdgpu expects 0x2e)", ret, resp);
 	CLOG("smu: running features before: 0x%016llx", running());
 
+	{
+		TableHold hold(smuTableLock);
+		smuMetricsValid = false;
+		smuMetricsAt = 0;
+		smuTelemetryBackoffAt = 0;
+		smuTelemetryDisabled = false;
+	}
 	const uint64_t table = poolMc(kSmuTableOffset);
 	for (uint32_t off = 0; off < 0x10000; off += 4)
 		*poolDw(kSmuTableOffset + off) = 0;

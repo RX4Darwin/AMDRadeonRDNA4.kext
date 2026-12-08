@@ -2419,29 +2419,35 @@ IOReturn RDNA4Compute::rtInfo(const void *owner, uint64_t out[9]) {
 }
 
 IOReturn RDNA4Compute::rtSensors(const void *owner, RDNA4Sensors &out) {
-	Locked g(rtLock);
-	const IOReturn state = ownerStateLocked(owner);
-	if (state != kIOReturnSuccess)
-		return state;
-	return readSensors(out, kSensorSmuMs, kSensorBusyMs) ? kIOReturnSuccess : kIOReturnNotResponding;
+	{
+		Locked g(rtLock);
+		const IOReturn state = ownerStateLocked(owner);
+		if (state != kIOReturnSuccess)
+			return state;
+	}
+	return readMetricsTable(&out, nullptr, kSmuBusyMs, kSmuBusyMs, true) ? kIOReturnSuccess : kIOReturnNotResponding;
 }
 
 IOReturn RDNA4Compute::rtSensorsEx(const void *owner, RDNA4SensorsEx &out) {
-	Locked g(rtLock);
-	const IOReturn state = ownerStateLocked(owner);
-	if (state != kIOReturnSuccess)
-		return state;
-	return readSensorsEx(out, kSensorSmuMs, kSensorBusyMs) ? kIOReturnSuccess : kIOReturnNotResponding;
+	{
+		Locked g(rtLock);
+		const IOReturn state = ownerStateLocked(owner);
+		if (state != kIOReturnSuccess)
+			return state;
+	}
+	return readMetricsTable(nullptr, &out, kSmuBusyMs, kSmuBusyMs, true) ? kIOReturnSuccess : kIOReturnNotResponding;
 }
 
 bool RDNA4Compute::statisticsSample(RDNA4Sensors &s, RDNA4SensorsEx &ex, uint64_t &heapBytes, uint64_t &heapFree) {
-	Locked g(rtLock);
-	if (!rtReady)
-		return false;
-	const GpuHeap::Heap &h = dmaReady && devHeap.size() ? devHeap : heap;   // (where buffers come from, as rtInfo)
-	heapBytes = h.size();
-	heapFree = h.freeBytes();
-	return readSensors(s, kSensorSmuMs, kSensorBusyMs) && readSensorsEx(ex, kSensorSmuMs, kSensorBusyMs);
+	{
+		Locked g(rtLock);
+		if (!rtReady)
+			return false;
+		const GpuHeap::Heap &h = dmaReady && devHeap.size() ? devHeap : heap;   // (where buffers come from, as rtInfo)
+		heapBytes = h.size();
+		heapFree = h.freeBytes();
+	}
+	return readMetricsTable(&s, &ex, kSmuBusyMs, kSmuBusyMs, true);
 }
 
 IOReturn RDNA4Compute::rtSleepTest(const void *owner, uint32_t phase) {
