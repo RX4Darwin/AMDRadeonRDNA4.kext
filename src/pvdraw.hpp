@@ -236,7 +236,12 @@ static inline const TextureFormat *textureFormat(uint32_t metal) {
 	                                     {63, 27, 4 | 5 << 3 | 1 << 9, 4}, {73, 46, 4 | 5 << 3 | 6 << 6 | 7 << 9, 4},              // RG16, RGBA8 uint
 	                                     {103, 48, 4 | 5 << 3 | 1 << 9, 8}, {113, 55, 4 | 5 << 3 | 6 << 6 | 7 << 9, 8},            // RG32, RGBA16 uint
 	                                     {104, 49, 4 | 5 << 3 | 1 << 9, 8}, {54, 21, 4 | 1 << 9, 4},                                // RG32, R32 sint
-	                                     {123, 61, 4 | 5 << 3 | 6 << 6 | 7 << 9, 16}};                                           // RGBA32 uint
+	                                     {123, 61, 4 | 5 << 3 | 6 << 6 | 7 << 9, 16},                                             // RGBA32 uint
+	                                     // the rest of the signed ones, IMG_FORMAT the uint's + 1 (WebRender's primitive headers are RGBA32 sint 2D textures)
+	                                     {14, 6, 4 | 1 << 9, 1}, {24, 12, 4 | 1 << 9, 2},                                         // R8, R16 sint
+	                                     {34, 19, 4 | 5 << 3 | 1 << 9, 2},                                                         // RG8 sint
+	                                     {64, 28, 4 | 5 << 3 | 1 << 9, 4}, {74, 47, 4 | 5 << 3 | 6 << 6 | 7 << 9, 4},              // RG16, RGBA8 sint
+	                                     {114, 56, 4 | 5 << 3 | 6 << 6 | 7 << 9, 8}, {124, 62, 4 | 5 << 3 | 6 << 6 | 7 << 9, 16}};  // RGBA16, RGBA32 sint
 	for (const TextureFormat &e : fmts)
 		if (e.metal == metal)
 			return &e;
