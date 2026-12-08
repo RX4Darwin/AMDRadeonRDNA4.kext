@@ -5,6 +5,21 @@ otherwise). The newest version is on top. How versions and branches work is in `
 
 ## After 0.5.2 (on `next`, no number yet)
 
+- **A load through a null pointer in a vertex or fragment shader no longer hangs the card.** A load through an address below 4 GiB (a
+  null pointer or a small offset from one; Apple's GPUs read zeros there) did not come back on this card: the wave waited for ever and
+  the gfx ring could not be reset before a power cycle. A vertex shader of Firefox's WebRender did that on Home Assistant's settings page:
+  the registers in the hang dump show a float4x4 read through a null pointer. The translator now gives such a load zeros. Every vertex stage is guarded, fragment stages
+  up to 20000 IR instructions; kernels, stores and atomics are not. `RDNA4_AIR2AMDGPU_NOGUARD=1` turns the guard off,
+  `RDNA4_AIR2AMDGPU_FRAGCAP` moves the fragment limit, `RDNA4_AIR2AMDGPU_GUARDLOG=1` says what was done.
+- **A shader too long for its slot leaves its pipeline's draws out instead of failing the pipeline**, which Core Animation answers by
+  aborting WindowServer: with the guard on every stage its Xgc fragment shader grew from 489944 to 546520 bytes, past the slot's 523264,
+  and WindowServer died at every start. A guarded shader that comes out near its slot's size is also compiled again without the guard.
+- Run on the card (RX 9070 XT, macOS Tahoe 26.7.3), driver loaded by path: `test/null-load-probe.m draw` passes (the vertex and fragment
+  null loads finish and read zeros, valid pointers draw as before), and a vertex shader over its slot gives a pipeline whose draw is left
+  out (`next`: `not a vertex shader that fits its slot`). Offline: the 167 render functions of QuartzCore's, SkyLight's and CoreDisplay's
+  libraries that translate, and 29 shaders Core Animation built in an offscreen render, all fit their slots; Xgc is 489856 bytes, as on
+  `next`. Not run: the null loads without the guard, Home Assistant or WindowServer on this branch.
+
 - **Sandboxed apps follow `rdna4-appheld=0` and `rdna4-nativeheld=0`.** The Metal driver read `kern.bootargs` with `sysctlbyname` and took
   a failed read as "on". An Electron app's GPU process (the Claude app, Cursor) is not allowed that sysctl, so it kept its drawables in
   VRAM although the boot-args said not to; with `rdna4-nativeheld=0` WindowServer then read only the surface's memory, which the app writes

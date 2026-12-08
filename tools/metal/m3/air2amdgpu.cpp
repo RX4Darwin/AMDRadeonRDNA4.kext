@@ -1571,7 +1571,35 @@ static void constantIndices(Function &f) {
 	}
 }
 
-static std::string compile(Module &m, Function *entry, Function *air, bool pal, SmallVectorImpl<char> &object, bool *localArrays = nullptr) {
+// A load through a global address below 4 GiB, where no client's address space holds anything (a null pointer, or a small offset from
+// one: an argument buffer's slot that was never bound; Apple's GPUs read such a load as zeros), stalled the gfx queue for good on this
+// card: the wave waited for a load that never came back, the dummy page for faulting accesses did not answer it, and the ring could not
+// be reset (2026-12-06: a vertex shader of Firefox's WebRender read a float4x4 through a null pointer on Home Assistant's settings page).
+// Such a load reads the stage's table instead and gives zero. Vertex and fragment stages (see the call in translateShader), not kernels,
+// and loads only, not stores or atomics. RDNA4_AIR2AMDGPU_NOGUARD=1: no guard.
+static void guardNullLoads(Function &k, unsigned tableArg) {
+	LLVMContext &ctx = k.getContext();
+	Type *i64 = Type::getInt64Ty(ctx);
+	IRBuilder<> eb(&*k.getEntryBlock().getFirstInsertionPt());
+	Value *table = eb.CreateIntToPtr(eb.CreateOr(eb.CreateZExt(k.getArg(tableArg), i64), eb.CreateShl(eb.CreateZExt(k.getArg(tableArg + 1), i64), 32)),
+	                                 PointerType::get(ctx, 1));
+	SmallVector<LoadInst *, 64> loads;
+	for (Instruction &i : instructions(k))
+		if (auto *l = dyn_cast<LoadInst>(&i); l && l->isSimple() && l->getPointerAddressSpace() == 1 && !l->getType()->isAggregateType())
+			loads.push_back(l);
+	for (LoadInst *l : loads) {
+		IRBuilder<> b(l);
+		Value *null = b.CreateICmpEQ(b.CreateLShr(b.CreatePtrToInt(l->getPointerOperand(), i64), 32), ConstantInt::get(i64, 0));
+		l->setOperand(l->getPointerOperandIndex(), b.CreateSelect(null, table, l->getPointerOperand()));
+		b.SetInsertPoint(l->getNextNode());
+		auto *r = cast<Instruction>(b.CreateSelect(null, Constant::getNullValue(l->getType()), l));
+		l->replaceAllUsesWith(r);
+		r->setOperand(2, l);   // (replaceAllUsesWith took the select's own use too)
+	}
+}
+
+static std::string compile(Module &m, Function *entry, Function *air, bool pal, SmallVectorImpl<char> &object, bool *localArrays = nullptr,
+                           unsigned guardTable = ~0u, unsigned guardMaxInstrs = ~0u, bool *guarded = nullptr) {
 	// The AIR function and whatever it calls inlined into the entry; the module's other entry points go (they need not translate).
 	for (const char *list : {"air.kernel", "air.vertex", "air.fragment"})
 		for (unsigned i = 0; m.getNamedMetadata(list) && i < m.getNamedMetadata(list)->getNumOperands(); i++)
@@ -1627,6 +1655,16 @@ static std::string compile(Module &m, Function *entry, Function *air, bool pal, 
 		m.eraseNamedMetadata(n);
 	if (verifyModule(m, &errs()))
 		return "the retargeted module does not verify";
+	if (guardTable != ~0u && !getenv("RDNA4_AIR2AMDGPU_NOGUARD")) {
+		const unsigned n = entry->getInstructionCount();
+		if (getenv("RDNA4_AIR2AMDGPU_GUARDLOG"))
+			errs() << "guard: " << n << " IR instructions, cap " << guardMaxInstrs << (n <= guardMaxInstrs ? ": guarded\n" : ": left alone\n");
+		if (n <= guardMaxInstrs) {
+			guardNullLoads(*entry, guardTable);
+			if (guarded)
+				*guarded = true;
+		}
+	}
 
 	// Only the new kernel stays visible: the module's other AIR kernels and functions go unless it uses them.
 	for (Function &f : m)
@@ -2507,8 +2545,33 @@ static std::string translateShader(Module &m, Function *air, const MDNode *md, b
 
 	SmallVector<char, 0> object;
 	bool localArrays = false;
-	if (std::string why = compile(m, f, air, true, object, &localArrays); !why.empty())
+	// The null-load guard on every vertex stage, and on fragment stages up to a size: it adds instructions to each load, and a fragment shader
+	// of WindowServer's (Xgc) grew from 489944 to 546520 bytes with it, past the 523264 the pixel shader's slot holds
+	// (RDNA4_TRI_CODE_BYTES - RDNA4_TRI_PS_OFFSET - the padding); the driver failed the pipeline and Core Animation aborted WindowServer at
+	// every start (2026-12-06). Small fragment shaders keep it: a build that guarded vertex stages only hung on Home Assistant's map page.
+	unsigned fragmentCap = 20000;   // IR instructions after inlining; Xgc has 30120
+	if (const char *e = getenv("RDNA4_AIR2AMDGPU_FRAGCAP"))
+		fragmentCap = static_cast<unsigned>(strtoul(e, nullptr, 10));
+	// A guarded shader that comes out near its slot's size (130048 bytes of vertex code, 523264 of fragment code) is compiled again without
+	// the guard, from a copy made before the first compile: the guard must never be what overflows a slot.
+	const std::string entryName = f->getName().str(), airName = air->getName().str();
+	std::unique_ptr<Module> pristine;
+	if (!getenv("RDNA4_AIR2AMDGPU_NOGUARD"))
+		pristine = CloneModule(m);
+	bool guarded = false;
+	if (std::string why = compile(m, f, air, true, object, &localArrays, kTable, vertex ? ~0u : fragmentCap, &guarded); !why.empty())
 		return why;
+	if (guarded && object.size() > (vertex ? 100000u : 480000u)) {
+		if (getenv("RDNA4_AIR2AMDGPU_GUARDLOG"))
+			errs() << "guard: " << object.size() << " bytes with it, too near the slot: compiled again without\n";
+		Function *pf = pristine->getFunction(entryName), *pa = pristine->getFunction(airName);
+		if (!pf || !pa)
+			return "the unguarded copy of the shader has lost its functions";
+		object.clear();
+		localArrays = false;
+		if (std::string why = compile(*pristine, pf, pa, true, object, &localArrays); !why.empty())
+			return why;
+	}
 	// The code and the registers LLVM chose (PAL metadata: amdpal.pipelines[0].registers, register number -> value).
 	auto obj = object::ObjectFile::createObjectFile(MemoryBufferRef(StringRef(object.data(), object.size()), "shader"));
 	auto *elf = obj ? dyn_cast<object::ELF64LEObjectFile>(obj->get()) : nullptr;
