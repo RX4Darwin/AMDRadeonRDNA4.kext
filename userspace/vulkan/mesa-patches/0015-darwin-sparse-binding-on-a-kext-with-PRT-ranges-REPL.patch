@@ -1,0 +1,80 @@
+From a446933f7d425d0eda1d203fe151cec138ed6335 Mon Sep 17 00:00:00 2001
+From: "Sunneva N. Mariu" <sunnevanattsol@gmail.com>
+Date: Tue, 8 Dec 2026 20:30:41 +0000
+Subject: [PATCH] darwin: sparse binding on a kext with PRT ranges, REPLACE and
+ CLEAR
+
+The kext maps PRT ranges and does GEM_VA REPLACE and CLEAR from ABI 1.12 on; RADV turns sparse binding on when it reports that minor (not with the mock, which has no kext).
+
+Generated-by: LLM
+---
+ include/darwin/navi48_native_abi.h                | 6 +++---
+ src/amd/common/darwin/ac_darwin_kext.h            | 3 +++
+ src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.c | 8 +++++++-
+ 3 files changed, 13 insertions(+), 4 deletions(-)
+
+diff --git a/include/darwin/navi48_native_abi.h b/include/darwin/navi48_native_abi.h
+index 327ee60..a63dbd6 100644
+--- a/include/darwin/navi48_native_abi.h
++++ b/include/darwin/navi48_native_abi.h
+@@ -100,14 +100,14 @@ enum {
+ 
+ #define N48N_VA_OP_MAP        1u
+ #define N48N_VA_OP_UNMAP      2u
+-#define N48N_VA_OP_CLEAR      3u    /* Unsupported */
+-#define N48N_VA_OP_REPLACE    4u    /* Unsupported */
++#define N48N_VA_OP_CLEAR      3u    /* ABI 1.12: handle 0, flags 0 */
++#define N48N_VA_OP_REPLACE    4u    /* ABI 1.12 */
+ 
+ #define N48N_VM_DELAY_UPDATE  (1u << 0)
+ #define N48N_VM_PAGE_READABLE (1u << 1)
+ #define N48N_VM_PAGE_WRITEABLE (1u << 2)
+ #define N48N_VM_PAGE_EXECUTABLE (1u << 3)
+-#define N48N_VM_PAGE_PRT      (1u << 4)     /* Unsupported */
++#define N48N_VM_PAGE_PRT      (1u << 4)     /* ABI 1.12: handle 0, offset 0, MAP or REPLACE */
+ #define N48N_VM_MTYPE_MASK    (0xfu << 5)
+ #define N48N_VM_MTYPE_DEFAULT (0u << 5)
+ #define N48N_VM_MTYPE_NC      (1u << 5)
+diff --git a/src/amd/common/darwin/ac_darwin_kext.h b/src/amd/common/darwin/ac_darwin_kext.h
+index b65ea41..29ccc99 100644
+--- a/src/amd/common/darwin/ac_darwin_kext.h
++++ b/src/amd/common/darwin/ac_darwin_kext.h
+@@ -47,6 +47,9 @@ enum acd_sel {
+ /* The first ABI minor with BoImportHost (selector 21): RADV's VK_EXT_external_memory_host needs it. */
+ #define ACD_ABI_MINOR_IMPORT_HOST 9
+ 
++/* The first ABI minor with PRT ranges, GemVa REPLACE and CLEAR: RADV's sparse binding needs them. */
++#define ACD_ABI_MINOR_SPARSE 12
++
+ /* IOReturn values, contract section 1.1 (numeric, so this file needs no IOKit). */
+ #define ACD_KR_SUCCESS          0x00000000u
+ #define ACD_KR_BAD_ARGUMENT     0xe00002c2u
+diff --git a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.c b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.c
+index 59e8e90..5483413 100644
+--- a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.c
++++ b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.c
+@@ -21,6 +21,10 @@
+ #include "radv_amdgpu_cs.h"
+ #include "radv_amdgpu_winsys_public.h"
+ #include "vk_drm_syncobj.h"
++#ifdef HAVE_AMDGPU_DARWIN
++#include "common/darwin/ac_darwin_kext.h"
++struct acd_kext *ac_drm_darwin_kext(ac_drm_device *dev, uint32_t *abi_minor);
++#endif
+ 
+ static uint64_t
+ radv_amdgpu_winsys_query_value(struct radeon_winsys *rws, enum radeon_value_id value)
+@@ -362,7 +366,9 @@ radv_amdgpu_winsys_query_info(int fd, const BITSET_WORD *debug_flags, bool is_vi
+ #ifdef HAVE_AMDGPU_DARWIN
+    /* No DRM fd: syncobjs come from the device's userspace sync provider. */
+    info->syncobj_sync_type = vk_drm_syncobj_get_type_from_provider(ac_drm_device_get_sync_provider(dev));
+-   info->base.has_sparse = false;
++   /* Sparse binding: a kext that maps PRT ranges and does REPLACE and CLEAR (not the mock). */
++   uint32_t abi_minor = 0;
++   info->base.has_sparse = ac_drm_darwin_kext(dev, &abi_minor) && abi_minor >= ACD_ABI_MINOR_SPARSE;
+ #else
+    info->syncobj_sync_type = vk_drm_syncobj_get_type(fd);
+ #endif
+-- 
+2.55.0
+

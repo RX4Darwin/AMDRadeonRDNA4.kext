@@ -174,6 +174,8 @@ private:
 	uint32_t scan(uint32_t selector, const uint64_t *in, const void *structIn, uint64_t *out, void *structOut);
 	bool     scanGiveBack();
 	void     unmapTable(const Map &m);
+	bool     carve(uint64_t va, uint64_t bytes, bool room);
+	void     record(const Map &m, bool join);
 	void     reset();
 };
 
