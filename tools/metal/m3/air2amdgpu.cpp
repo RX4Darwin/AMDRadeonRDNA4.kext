@@ -1700,7 +1700,7 @@ static void returnAfterDiscards(Module &m) {
 // A vertex or fragment function as a gfx12 shader with the hardware ABI of the kext's hand-written triangle shaders, for the host's draws
 // (src/pvgpu.cpp), as an RGFX blob: {char[4] "RGFX", u32 stage (1 vertex, 2 fragment), u32 code bytes, u32 SPI_SHADER_PGM_RSRC1, u32 RSRC2,
 // u32 SPI_PS_INPUT_ENA, u32 SPI_PS_INPUT_ADDR, u32 attributes (bits 0-15 the values between the stages; bit 16 its textures' levels read
-// (RDNA4_MTLC_LEVEL_FIRST); bit 17 it writes a buffer or a texture; bit 18 dual-source blending (the colour and [[color(0), index(1)]] to the dual-source targets); bit 19 the depth
+// (RDNA4_MTLC_LEVEL_FIRST); bit 17 it writes a buffer/texture or reads colour attachment 0 (framebuffer fetch); bit 18 dual-source blending (the colour and [[color(0), index(1)]] to the dual-source targets); bit 19 the depth
 // exported (MRTZ, 32_R); bits 20-27 the colour attachments
 // written when several, chosen by the host; bits 28-30 the one attachment other than 0 written; bit 31: a fragment shader without a colour)}, then the code
 // (relocation-free, the entry at its start), then per attribute
@@ -1740,7 +1740,7 @@ static std::string translateShader(Module &m, Function *air, const MDNode *md, b
 	struct Var { unsigned index; uint32_t hash; bool flat; unsigned bary; bool sprite = false; };
 	std::vector<Var> vars;
 	uint32_t written = 0;   // bit n: buffer n is device memory the shader may write (the host maps it for writing)
-	bool writesTexture = false;
+	bool writesTexture = false, readsFramebuffer = false;
 	uint32_t fragmentWrites[RDNA4_MTLC_MAX_TEXTURES / 32] = {};
 	uint32_t texturesRead = 0;   // bit n: texture n is an argument the shader uses (the blob's "TXRD" record)
 	auto fnv = [](const std::string &name) {
@@ -1803,8 +1803,10 @@ static std::string translateShader(Module &m, Function *air, const MDNode *md, b
 		// sample (vkQuake's transparency resolve); PS_ITER_SAMPLES and the ancillary VGPR's sample when that shows
 		else if (!vertex && kind == "air.sample_id" && !unused)
 			from[index] = 6;
-		else if (!vertex && kind == "air.render_target" && !unused && mdInt(a, 2) == 0)
+		else if (!vertex && kind == "air.render_target" && !unused && mdInt(a, 2) == 0) {
 			from[index] = 4;   // colour attachment 0 as it is (programmable blending): read at the pixel from the host's staged target
+			readsFramebuffer = true;
+		}
 		// An argument buffer (air.indirect_buffer; MoltenVK's descriptor sets) is a buffer of 8-byte handles: a buffer's address, a texture's or
 		// sampler's gpuResourceID = the address of its T# or S# (RDNA4MTLDevice), which the shader loads and passes on as handles.
 		// An acceleration structure (ray queries in a fragment shader: MetalQuake's shadow rays) by its address, as a buffer.
@@ -2428,7 +2430,7 @@ static std::string translateShader(Module &m, Function *air, const MDNode *md, b
 	const uint32_t head[8] = {0x58464752 /* "RGFX" */, vertex ? 1u : 2u, static_cast<uint32_t>(code.size()), regs[0], regs[1], regs[2], regs[3],
 	                          static_cast<uint32_t>(vars.size()) | writes << 20 | (attachment > 0 ? static_cast<uint32_t>(attachment) << 28 : 0) |
 	                          (noColour ? 1u << 31 : 0) | (f->hasFnAttribute("rdna4-levels") ? 1u << 16 : 0) | (dualMember >= 0 || layerMember >= 0 ? 1u << 18 : 0) | (depthMember >= 0 ? 1u << 19 : 0) |
-	                          (written || writesTexture ? 1u << 17 : 0)};
+	                          (written || writesTexture || readsFramebuffer ? 1u << 17 : 0)};
 	out.hsaco.assign(reinterpret_cast<const char *>(head), sizeof(head));
 	out.hsaco += code.str();
 	for (const Var &v : vars) {

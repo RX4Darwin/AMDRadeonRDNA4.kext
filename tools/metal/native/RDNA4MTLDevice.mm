@@ -756,7 +756,7 @@ static void bcBlock(const uint8_t *b, uint32_t bytes, bool explicitAlpha, uint8_
                     slices:(NSRange)slices;   // a Depth32Float texture: every pixel (the tiling does not matter for one value)
 - (void)descriptor:(uint32_t[8])t;          // its T# for shaders (level 0)
 - (void)descriptor:(uint32_t[8])t level:(NSUInteger)level;   // level `level` as an image of its own (explicit-LOD sampling)
-- (void)refresh;                            // an IOSurface's copy for the GPU made current (rows not 128-byte multiples)
+- (BOOL)refresh;                            // an IOSurface's copy for the GPU made current (rows not 128-byte multiples); YES if copied
 // The GPU drew into its copy (a shadowed render target): refresh leaves the copy alone until writeBack puts it into the surface (after the
 // command buffer's draws). Before, the draws stayed in the copy and the next refresh put the surface's old pixels over them: WindowServer's
 // menu titles strip on the 4K display (3752x60, 15040 bytes a row) read all zeros, its app menus never showed (2026-11-20).
@@ -1233,17 +1233,17 @@ static char gCopyKey;
 		memcpy((uint8_t *)r->_surfaceRows + y * r->_surfaceRowBytes, r.bytes + y * r->_rowBytes, r->_width * r.bpp);
 }
 
-- (void)refresh
+- (BOOL)refresh
 {
 	if (!_surfaceRows || self.root->_shadowAhead)
-		return;
+		return NO;
 	// A planar surface (video: the wallpaper's 4K 10-bit frame, 25 MB, copied for every command buffer while nothing changed it,
 	// 2026-11-20) again only when its seed moved: its writers are decoders, through the CPU (lock and unlock move the seed).
 	// ponytail: planar only; a surface drawn by the GPU (an app's, through the paravirtual GPU) need not move its seed.
 	if (_surface && IOSurfaceGetPlaneCount(_surface) > 0) {
 		const uint32_t seed = IOSurfaceGetSeed(_surface);
 		if (_shadowSeeded && seed == _shadowSeed)
-			return;
+			return NO;
 		_shadowSeed = seed, _shadowSeeded = YES;
 	}
 	const uint64_t t0 = nowUs();
@@ -1251,6 +1251,7 @@ static char gCopyKey;
 		memcpy(self.bytes + y * _rowBytes, _surfaceRows + y * _surfaceRowBytes, _width * self.bpp);
 	statAdd(kStatShadowBytes, _height * _width * self.bpp);
 	statAdd(kStatShadowUs, nowUs() - t0);
+	return YES;
 }
 
 - (BOOL)sampleable { return !_isDepth || _depthBytes; }
@@ -4092,7 +4093,7 @@ struct DispatchStep { uint8_t args[8 * kMaxBufferIndex + 32]; uint32_t argsLengt
 // 2026-11-20). Returns those over IOSurfaces, to be made current when the step runs, as before: the surface is retained, and refreshed at
 // encoding, a client's pixels came out transparent (Safari's page showed the desktop through, 2026-11-20).
 - (NSArray<RDNA4MTLTexture *> *)refreshShadows:(NSArray<RDNA4MTLTexture *> *)shadowed;
-- (void)refreshLate:(NSArray<RDNA4MTLTexture *> *)late;   // those, when the step runs (work queue), once a command buffer each
+- (BOOL)refreshLate:(NSArray<RDNA4MTLTexture *> *)late;   // those, when the step runs (work queue), once a command buffer each; YES if any copied
 - (void)writesTo:(id<MTLTexture>)texture;   // (encoding) it may write `texture`: commitAndWaitUntilSubmitted waits if an IOSurface's
 - (void)drewInto:(RDNA4MTLTexture *)target;   // (work queue) a shadowed IOSurface's copy drawn: written back to it at the end
 @end
@@ -4331,7 +4332,7 @@ struct DispatchStep { uint8_t args[8 * kMaxBufferIndex + 32]; uint32_t argsLengt
 			rdna4_program_t prog = pipeline.program;
 			const uint32_t g[3] = { (uint32_t)groups.width, (uint32_t)groups.height, (uint32_t)groups.depth };
 			const uint32_t s[3] = { (uint32_t)groupSize.width, (uint32_t)groupSize.height, (uint32_t)groupSize.depth };
-			[cb refreshLate:late];
+			(void)[cb refreshLate:late];
 			BOOL synced = NO;
 			for (RDNA4MTLTexture *t in kernelTextures) {
 				NSError *why = t.held ? [t.held sync] : nil;
@@ -4998,7 +4999,7 @@ struct DrawStep { RDNA4Draw d; DrawReads reads; };
 		[_commandBuffer recordDraw:^NSError * {
 			(void)levelT;
 			(void)handles;
-			[cb refreshLate:late];
+			const BOOL refreshedShadow = [cb refreshLate:late];
 			// As the PV host: a texture an earlier draw still in flight draws into is read after those draws (a barrier on the card), and the
 			// draw's own target, read as a texture (Core Animation's backdrops), is read from a copy the card makes (the PV host's staged copy);
 			// read in place while drawn, WindowServer's first native frames hung the gfx ring (2026-11-20).
@@ -5030,7 +5031,7 @@ struct DrawStep { RDNA4Draw d; DrawReads reads; };
 			}
 			if (why)
 				return why;
-			BOOL barrier = NO;
+			BOOL barrier = refreshedShadow;
 			RDNA4MTLTexture *fresh = nil;   // the target, copied before this draw
 			for (size_t i = 0; i < step->reads.size(); i++) {
 				const DrawRead &r = step->reads[i];
@@ -5771,15 +5772,17 @@ static void eventWait(id event, uint64_t value)
 	_drawnShadows = _drawnShadows ?: [NSMutableSet set];
 	[_drawnShadows addObject:target];
 }
-- (void)refreshLate:(NSArray<RDNA4MTLTexture *> *)late
+- (BOOL)refreshLate:(NSArray<RDNA4MTLTexture *> *)late
 {
+	BOOL any = NO;
 	for (RDNA4MTLTexture *t in late) {
 		if ([_refreshedLate containsObject:t])
 			continue;
 		_refreshedLate = _refreshedLate ?: [NSMutableSet set];
 		[_refreshedLate addObject:t];
-		[t refresh];
+		any |= [t refresh];
 	}
+	return any;
 }
 - (NSArray<RDNA4MTLTexture *> *)refreshShadows:(NSArray<RDNA4MTLTexture *> *)shadowed
 {
@@ -7391,7 +7394,7 @@ static void padSlot(uint32_t *page, uint32_t n)
 				return false;
 		return true;
 	};
-	const BOOL inRun = job.outBytes && _overlapRun && untouched(job.out, job.outBytes) && (!job.inBytes || untouched(job.in, job.inBytes));
+	const BOOL inRun = job.outBytes && _overlapRun && _runRanges < kSlots && untouched(job.out, job.outBytes) && (!job.inBytes || untouched(job.in, job.inBytes));
 	if (inRun)
 		_runRange[_runRanges][0] = job.out, _runRange[_runRanges][1] = job.out + job.outBytes, _runRanges++;
 	uint32_t ib[96], n = inRun ? 0 : [self idleBarrier:ib];
@@ -7608,9 +7611,9 @@ static void padSlot(uint32_t *page, uint32_t n)
 	// A GL app's draws into the same targets overlap on the card: each used to wait for everything before it and flush the caches behind
 	// it, and OpenMW's 2200 draws a frame ran one at a time (2026-11-23). Another target ends the run with a barrier, as does the batch's end. RDNA4_OVERLAP=0 or 1 decides for a process.
 	static const char *const overlapEnv = getenv("RDNA4_OVERLAP");
-	// (A shader that writes memory is not in a run: what the draws after it read of that memory needs it finished.)
-	const BOOL overlap = (overlapEnv ? atoi(overlapEnv) == 1 : gGlPrograms.load()) && !((p.vs[7] | p.ps[7]) >> 17 & 1);
-	if (_overlapRun && (!overlap || t.gpuBase != _runColour || d->depthGpu != _runDepth))
+	// (A shader that writes memory or reads colour attachment 0 via framebuffer fetch is not in a run: draws after it need its output flushed.)
+	const BOOL overlap = (overlapEnv ? atoi(overlapEnv) == 1 : (gGlPrograms.load() || heldOn())) && !((p.vs[7] | p.ps[7]) >> 17 & 1);
+	if (_overlapRun && (!overlap || t.gpuBase != _runColour || d->depthGpu != _runDepth || (d->indexGpu && _runRanges >= kSlots)))
 		if (NSError *why = [self gpuBarrier:NULL count:0])
 			return why;
 	uint32_t slot = 0;
