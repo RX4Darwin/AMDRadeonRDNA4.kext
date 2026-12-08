@@ -83,6 +83,18 @@ otherwise). The newest version is on top. How versions and branches work is in `
   checks (6 fail without the change). `test/blit-view-probe.mm` still passes all 203 cases and `test/mip-vram-probe.mm` still passes. On a
   scratch merge with the MPS translation fix, its 17 convolution and 42 operation cases pass. Geekbench 7 was run only on a local build that
   has this change and others.
+- **Command buffers give up what they bound once they have run** (buffers, textures, pipeline states, `set*Bytes` data), after their
+  completion handlers, as Metal does. It was kept until the command buffer object itself went, so a loop that keeps its command buffers
+  (Geekbench 7 keeps hundreds) reached the kext's 4 GiB of host memory per process, and MPS then retried the refused allocation without
+  end.
+- **A command queue allows 64 uncompleted command buffers**, or the count it was made with
+  (`newCommandQueueWithMaxCommandBufferCount:`, the queue descriptor): `commandBuffer` waits for one to complete. A loop that never
+  waits made them faster than the card ran them. If none completes within 5 s the queue drops its limit rather than hang.
+  `RDNA4_CB_LIMIT=0` turns the limit off.
+- Run on the card (RX 9070 XT, macOS Tahoe 26.7.3) with the new `test/command-buffer-memory-probe.mm`: `limit` and `kept` pass, `kept`
+  ending at 17 to 34 MB where `next` holds 2.5 GB after 149 command buffers. `graph` and `tiles` need the MPS translation of pull request
+  #70 and ran with it merged in: 50 MB and at most 743 MB, where without this change both reach 2.5 GB (after 147 and 75 runs). Only that
+  one card and system were tried.
 
 ## 0.5.1 (2026-12-06)
 

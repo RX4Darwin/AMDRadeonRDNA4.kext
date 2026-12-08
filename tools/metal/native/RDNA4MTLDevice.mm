@@ -4076,6 +4076,7 @@ typedef NSError * (^RDNA4Op)(void);   // a recorded step: the work queue runs th
 @property (readonly) dispatch_queue_t handlers;   // where its command buffers' handlers run: the app's (setCompletionQueue:) or its own
 @property (readonly) dispatch_queue_t gate;       // its command buffers on their way to the work queue, in order (events waited for there)
 - (void)reserve:(id)commandBuffer;     // enqueue: its place in the queue's order
+- (void)releaseSlot;                   // a command buffer that had one of the queue's limited places completed, or went uncommitted
 - (void)committed:(id)commandBuffer;   // commit: it and the committed ones after it go to the work queue, in enqueue order
 @end
 
@@ -4089,7 +4090,8 @@ struct DispatchStep { uint8_t args[8 * kMaxBufferIndex + 32]; uint32_t argsLengt
 // (WindowServer ran the kext's runtime out of buffers); returns the chunk, the data at *offset in it
 - (void)stage:(const void *)bytes length:(NSUInteger)length into:(id<MTLBuffer> __unsafe_unretained *)buffer offset:(NSUInteger *)offset;
 - (void)recordDraw:(RDNA4Op)op;   // a draw: submitted behind the draws before it, not waited for
-- (void)hold:(__unsafe_unretained id)object;        // `object` kept until the command buffer is gone (a draw's buffers and textures)
+- (void)hold:(__unsafe_unretained id)object;        // `object` kept until the command buffer has run (a draw's buffers and textures)
+- (void)keepSlot;                 // it holds one of its queue's places for uncompleted command buffers
 // Shadowed textures over buffers made current now, once a command buffer (a window's many draws: one copy): Core Animation unmaps that
 // memory once the frame is committed (the GPU's wired pages stay; a CPU copy read from the unmapped range afterwards crashed WindowServer,
 // 2026-11-20). Returns those over IOSurfaces, to be made current when the step runs, as before: the surface is retained, and refreshed at
@@ -5624,10 +5626,11 @@ static void eventWait(id event, uint64_t value)
 	dispatch_group_t _scheduledGroup, _done;
 	BOOL _writesSurface;   // a pass, copy or kernel of it may write an IOSurface's texture (writesTo:)
 	BOOL _waitsScheduled;  // its commit will wait until it is scheduled (commitAndWaitUntilSubmitted): submit runs it in place
+	std::atomic<bool> _hasSlot;   // one of its queue's places (takeSlot), until it completes
 	NSMutableSet<RDNA4Held *> *_writtenHeld;   // the held surfaces among them (WindowServer)
 	BOOL _writesUnheld;                       // one of them is not held
 	NSMutableDictionary *_userDictionary;
-	CFMutableSetRef _holds;   // (hold:) what its encoders bound, kept until it is gone, as each draw's block kept it before
+	CFMutableSetRef _holds;   // (hold:) what its encoders bound, kept until it has run (letGo)
 	os_unfair_lock _holdsLock;   // (encoders of it on several threads)
 	__unsafe_unretained id _holdRecent[64];   // (hold:) what it took last, by pointer: set once taken, so a match is in _holds
 	id<MTLBuffer> _chunk;   // set*Bytes data (stage:)
@@ -5646,11 +5649,18 @@ static void eventWait(id event, uint64_t value)
 - (void)dealloc
 {
 	gBuffersLive--;
+	[self dropSlot];
 	if (_holds)
 		CFRelease(_holds);
 }
+- (void)keepSlot { _hasSlot = true; }
+- (void)dropSlot
+{
+	if (_hasSlot.exchange(false))
+		[_queue releaseSlot];
+}
 
-// What a draw recorded into it uses, kept as long as its recorded steps are (all its life): once each, by pointer. Each draw kept the
+// What a draw recorded into it uses, kept until it has run (letGo): once each, by pointer. Each draw kept the
 // buffers and textures it bound in arrays of its own, 92000 draws a second in OpenMW: half its render thread's time in our encoder,
 // most of that those arrays (2026-12-02).
 - (void)hold:(__unsafe_unretained id)object
@@ -5670,6 +5680,22 @@ static void eventWait(id event, uint64_t value)
 	CFSetAddValue(_holds, (__bridge const void *)object);
 	_holdRecent[recent] = object;
 	os_unfair_lock_unlock(&_holdsLock);
+}
+
+// What its encoders bound and its set*Bytes data, given up once it has run and its handlers have, as Metal's do: kept until the command
+// buffer itself went, a loop that kept its command buffers (MPSGraph in Geekbench 7, 401 alive) reached the kext's 4 GiB of host memory
+// per process in 15 s, and MPS then retried the refused allocation without end (2026-12-05).
+- (void)letGo
+{
+	os_unfair_lock_lock(&_holdsLock);
+	CFMutableSetRef holds = _holds;
+	_holds = NULL;
+	memset(_holdRecent, 0, sizeof _holdRecent);
+	os_unfair_lock_unlock(&_holdsLock);
+	if (holds)
+		CFRelease(holds);
+	_chunk = nil, _chunkCpu = NULL, _chunkUsed = 0;
+	_refreshed = nil, _refreshedLate = nil;
 }
 @synthesize label;
 
@@ -6190,9 +6216,11 @@ static int64_t earlyBacklog(void)
 			// it), then waitUntilCompleted returns, as Metal's does
 			NSArray<MTLCommandBufferHandler> *completed = [self->_completed copy];
 			[self->_completed removeAllObjects];
+			[self dropSlot];   // (before the handlers: one of them may take a new command buffer)
 			dispatch_async(handlers, ^{
 				for (MTLCommandBufferHandler h in completed)
 					h(self);
+				[self letGo];
 				dispatch_group_leave(self->_done);
 			});
 			// (on the work queue: an overlapped command buffer ends on the finishing queue, and the write-back writes the gfx ring)
@@ -6235,7 +6263,25 @@ RDNA4_ANSWER_MISSING
 	RDNA4MTLDevice *_device;
 	dispatch_queue_t _own, _app, _gate;
 	NSMutableArray *_order;   // enqueued, not yet submitted, in enqueue order
+	dispatch_semaphore_t _slots;   // Metal's places for uncompleted command buffers (nil: no limit)
+	std::atomic<bool> _unlimited;  // a wait for one gave up
 }
+
+// Metal limits a queue's uncompleted command buffers, 64 unless asked otherwise: commandBuffer waits for one to complete. Without that a
+// loop that never waits (an MPSGraph run without waiting, tile after tile) made them faster than the card ran them, each holding its
+// buffers, towards the kext's 4 GiB of host memory per process. RDNA4_CB_LIMIT=0: no limit.
+- (BOOL)takeSlot
+{
+	if (!_slots || _unlimited)
+		return NO;
+	if (!dispatch_semaphore_wait(_slots, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)))
+		return YES;
+	// (none completed in 5 s: all of them kept uncommitted, or waiting on something: rather past the limit than hung)
+	if (!_unlimited.exchange(true))
+		RLOG(@"RDNA4MTL: none of a command queue's command buffers completed in 5 s with all its places taken: its limit is given up");
+	return NO;
+}
+- (void)releaseSlot { dispatch_semaphore_signal(_slots); }
 
 - (void)reserve:(id)commandBuffer
 {
@@ -6261,10 +6307,13 @@ RDNA4_ANSWER_MISSING
 }
 @synthesize label;
 
-- (instancetype)initWithDevice:(RDNA4MTLDevice *)device
+- (instancetype)initWithDevice:(RDNA4MTLDevice *)device limit:(NSUInteger)limit
 {
 	if ((self = [super init])) {
 		_device = device;
+		static const bool limited = !getenv("RDNA4_CB_LIMIT") || atoi(getenv("RDNA4_CB_LIMIT"));
+		if (limited)
+			_slots = dispatch_semaphore_create((intptr_t)MIN(limit ?: 64, (NSUInteger)65536));
 		_own = dispatch_queue_create("RDNA4MTL handlers", DISPATCH_QUEUE_SERIAL);
 		_gate = dispatch_queue_create("RDNA4MTL gate", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
 	}
@@ -6278,7 +6327,14 @@ RDNA4_ANSWER_MISSING
 - (void)setGPUPriority:(NSUInteger)priority { }
 
 - (id<MTLDevice>)device { return _device; }
-- (id<MTLCommandBuffer>)commandBuffer { return [[RDNA4MTLCommandBuffer alloc] initWithQueue:self]; }
+- (id<MTLCommandBuffer>)commandBuffer
+{
+	const BOOL slot = [self takeSlot];
+	RDNA4MTLCommandBuffer *commandBuffer = [[RDNA4MTLCommandBuffer alloc] initWithQueue:self];
+	if (slot)
+		[commandBuffer keepSlot];
+	return commandBuffer;
+}
 - (id<MTLCommandBuffer>)commandBufferWithUnretainedReferences { return [self commandBuffer]; }
 - (id<MTLCommandBuffer>)commandBufferWithDescriptor:(MTLCommandBufferDescriptor *)d { return [self commandBuffer]; }   // (its options: none apply)
 
@@ -8426,17 +8482,19 @@ static dispatch_queue_t pipelineQueue(void) { return dispatch_get_global_queue(Q
 
 - (id<MTLCommandQueue>)newCommandQueue
 {
-	return [[RDNA4MTLCommandQueue alloc] initWithDevice:self];
+	return [[RDNA4MTLCommandQueue alloc] initWithDevice:self limit:0];
 }
 
 - (id<MTLCommandQueue>)newCommandQueueWithMaxCommandBufferCount:(NSUInteger)count
 {
-	return [self newCommandQueue];
+	return [[RDNA4MTLCommandQueue alloc] initWithDevice:self limit:count];
 }
 // (Apple's GL-on-Metal renderer makes its queue so: _MTLDevice's answer was nil and the GL context failed, 2026-11-21)
 - (id<MTLCommandQueue>)newCommandQueueWithDescriptor:(id)descriptor   // (MTLCommandQueueDescriptor: macOS 15)
 {
-	return [self newCommandQueue];
+	return [[RDNA4MTLCommandQueue alloc]
+		initWithDevice:self
+		         limit:[descriptor respondsToSelector:@selector(maxCommandBufferCount)] ? [[descriptor valueForKey:@"maxCommandBufferCount"] unsignedIntegerValue] : 0];
 }
 
 RDNA4_ANSWER_MISSING
