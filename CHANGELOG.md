@@ -21,6 +21,18 @@ otherwise). The newest version is on top. How versions and branches work is in `
 - Run on the card (RX 9070 XT, macOS Tahoe 26.7.3): the new `test/blit-vram-probe.mm`, with the driver executable loaded by path, passes
   all 16 checks (8 fail without the change); `test/blit-view-probe.mm` still passes all 203 cases, and `test/mip-vram-probe.mm` still
   passes.
+- **OpenGL apps get OpenGL's clip space and face culling.** Apple's OpenGL renderer (on Metal) marks its pipelines `openGLModeEnabled`,
+  clips depth -w..w, hands over the middle of its depth range as the viewport's znear and the far end as zfar, and relies on the cull
+  mode and the front-face winding. Every pipeline was drawn as Metal's (clip depth 0..w, no culling), so everything in the near half of
+  the depth range was clipped and culling was ignored: Minecraft 26.3 (Sodium) showed sky and no terrain, and Firefox's WebRender window
+  stayed blank. A draw whose pipeline has `openGLModeEnabled` now clips -w..w (`DX_CLIP_SPACE_DEF` off, the viewport's depth range
+  starting as far before znear as zfar is past it) and culls as `setCullMode:` and `setFrontFacingWinding:` say. Metal's own draws are
+  as before: clockwise is the front, nothing is culled.
+- Run on the card (RX 9070 XT, macOS Tahoe 26.7.3): the new `test/cull-clip-probe.m`, with the driver executable loaded by path, gets
+  0 of 48 cases wrong (12 wrong without the change, all of them OpenGL's; the 24 Metal cases pass both ways); `test/blit-view-probe.mm`
+  still passes all 203 cases and `test/mip-vram-probe.mm` still passes. On a scratch merge of this change with the glProgram retain
+  fix, the managed-texture blit fix and the signed-integer texture formats fix, Firefox with an empty profile painted its welcome
+  dialog and toolbar and its GPU helper stayed up; without this change its window stayed blank.
 
 ## 0.5.1 (2026-12-06)
 
