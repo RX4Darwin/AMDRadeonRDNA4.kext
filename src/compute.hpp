@@ -1095,7 +1095,9 @@ private:
 #endif
 	bool clientOverQuota(const void *owner, bool program) const;   // rdna4-vmshared=2: per-client buffer/program counts
 	static constexpr uint32_t kMaxClients = 8;              // the per-client-HQD path and rdna4-vmshared=1 (static VMIDs 8-15)
-	static constexpr uint32_t kClientSlots = 64;            // rdna4-vmshared=2 (VMIDs from the pool): the array size, bounded by memory not hardware
+	// rdna4-vmshared=2 (VMIDs from the pool): the array size, bounded by memory not hardware. 256 is what the compact areas below fit under
+	// the gfx region. With 64 a desktop had them all taken after a day, and every program started after that got no Metal device.
+	static constexpr uint32_t kClientSlots = 256;
 	uint32_t clientCap() const { return vmShared == 2 ? kClientSlots : kMaxClients; }
 	static constexpr uint32_t kVmTableBytes = GpuVmTable::kDenseTableBytes;   // 4 GiB of VA (1 GiB with 4 MiB)
 	static constexpr uint32_t kVmTableStage = 20u << 20;
@@ -1110,6 +1112,7 @@ private:
 	// that poolOff + kVmFence / kVmKernarg / kVmIb land on them. The area must end below the gfx region (PtPages::areaFor).
 	static constexpr uint32_t kVmDynBase = kVmQueueBase + (16u << 16);
 	static constexpr uint32_t kVmDynStride = 0x3000;
+	static_assert(kVmDynBase + kClientSlots * kVmDynStride <= kGfxOffset, "every client slot's pool area ends below the gfx region");
 	static constexpr uint32_t kVmMqd = 0x0000;
 	static constexpr uint32_t kVmEop = 0x1000;
 	static constexpr uint32_t kVmPq = 0x2000;
