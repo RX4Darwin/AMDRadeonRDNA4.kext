@@ -665,6 +665,7 @@ static BOOL isTargetFormat(MTLPixelFormat f)
 @property (readonly) uint32_t surfaceID;
 @property (readonly) BOOL drawn;       // (work queue) bytes drawn in VRAM are not written back yet
 @property (readonly) BOOL presented;   // the kext presents it from VRAM (WindowServer's), or WindowServer reads it there (an app's)
+@property (readonly) BOOL scanoutName; // WindowServer's internal CoreDisplay Scanout staging surface (kept idle-written only)
 - (void)cpuTouched;                   // the CPU may have written the surface: filled again before the next use
 @end
 static RDNA4Held *heldFor(IOSurfaceRef surface, BOOL make, RDNA4MTLDevice *device, RDNA4MTLBuffer *host);
@@ -895,6 +896,44 @@ static RDNA4MTLBuffer *importedSurface(RDNA4MTLDevice *device, IOSurfaceRef surf
 	return b;
 }
 
+// (WindowServer) Shadowed surfaces' first textures kept a while (textureWithDevice:...iosurface:): held weakly only, the copy was
+// allocated and freed again for every frame, ~1400 host buffers each 5 s while a window moved (2026-12-08). Key -> {texture,
+// last use (s), bytes}; at most 32 and 64 MiB, each 2 s after its last use (@synchronized RDNA4MTLTexture).
+static NSMutableDictionary<NSString *, NSArray *> *gShadowKept;
+static uint64_t gShadowKeptBytes;
+
+static void shadowTrimLocked(CFAbsoluteTime now, NSString *keepKey)
+{
+	auto drop = [](NSString *k) {
+		const uint64_t bytes = [gShadowKept[k][2] unsignedLongLongValue];
+		gShadowKeptBytes = gShadowKeptBytes >= bytes ? gShadowKeptBytes - bytes : 0;
+		[gShadowKept removeObjectForKey:k];
+	};
+	for (NSString *k in gShadowKept.allKeys)
+		if (![k isEqualToString:keepKey] && now - [gShadowKept[k][1] doubleValue] > 2.0)
+			drop(k);
+	while (gShadowKept.count > 32 || gShadowKeptBytes > (64ull << 20)) {
+		NSString *oldest = nil;
+		double oldestAt = HUGE_VAL;
+		for (NSString *k in gShadowKept)
+			if (![k isEqualToString:keepKey] && [gShadowKept[k][1] doubleValue] < oldestAt)
+				oldest = k, oldestAt = [gShadowKept[k][1] doubleValue];
+		if (!oldest)
+			break;
+		drop(oldest);
+	}
+}
+
+static NSUInteger shadowDropKept(void)
+{
+	@synchronized([RDNA4MTLTexture class]) {
+		const NSUInteger n = gShadowKept.count;
+		[gShadowKept removeAllObjects];
+		gShadowKeptBytes = 0;
+		return n;
+	}
+}
+
 static BOOL dropKept(rdna4_t *gpu)
 {
 	NSUInteger n = 0;
@@ -903,6 +942,7 @@ static BOOL dropKept(rdna4_t *gpu)
 		n += gImportsKept.count;
 		[gImportsKept removeAllObjects];
 	}
+	n += shadowDropKept();
 
 	if (poolPurge(gpu))
 		n++;
@@ -1416,8 +1456,33 @@ static char gCopyKey;
 	const BOOL plain = key && fm && d.textureType == MTLTextureType2D && d.sampleCount <= 1 && d.mipmapLevelCount <= 1;
 	@synchronized([RDNA4MTLTexture class]) {
 		shadowed = shadowed ?: [NSMapTable strongToWeakObjectsMapTable];
+		const CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+		auto keep = [&](RDNA4MTLTexture *root) {   // (WindowServer) kept past this frame: gShadowKept
+			if (!heldOn())
+				return;
+			gShadowKept = gShadowKept ?: [NSMutableDictionary dictionary];
+			NSArray *was = gShadowKept[key];
+			if (was && was[0] == root) {
+				gShadowKept[key] = @[ root, @(now), was[2] ];
+			} else {
+				if (was) {
+					const uint64_t old = [was[2] unsignedLongLongValue];
+					gShadowKeptBytes = gShadowKeptBytes >= old ? gShadowKeptBytes - old : 0;
+				}
+				const uint64_t bytes = root.allocatedSize;
+				gShadowKept[key] = @[ root, @(now), @(bytes) ];
+				gShadowKeptBytes += bytes;
+				shadowTrimLocked(now, key);
+			}
+			static CFAbsoluteTime swept;
+			if (now - swept > 1.0) {
+				swept = now;
+				shadowTrimLocked(now, key);
+			}
+		};
 		RDNA4MTLTexture *first = plain ? [shadowed objectForKey:key] : nil;
 		if (first && first->_surface == surface && first->_width == d.width && first->_height == d.height && first->_fm->bpp == fm->bpp) {
+			keep(first);
 			RDNA4MTLTexture *v = [[RDNA4MTLTexture alloc] initViewOf:first format:d.pixelFormat type:MTLTextureType2D levels:NSMakeRange(0, 1)
 			                                                  slices:NSMakeRange(0, 1)];
 			if (v)
@@ -1425,8 +1490,10 @@ static char gCopyKey;
 			return v;
 		}
 		RDNA4MTLTexture *t = [[RDNA4MTLTexture alloc] initWithDevice:device descriptor:d iosurface:surface plane:plane];
-		if (t && t->_surfaceRows && plain)
+		if (t && t->_surfaceRows && plain) {
 			[shadowed setObject:t forKey:key];
+			keep(t);
+		}
 		return t;
 	}
 }
@@ -3191,6 +3258,7 @@ static void deviceIdle(RDNA4MTLDevice *device)
 	std::atomic<bool> _valid;
 	BOOL _presented;   // the kext presents the surface's frames from _vram (rdna4_present_source; an app's: shares them, rdna4_share_source)
 	uint32_t _presentedSeed;
+	BOOL _scanoutName; // IOSurfaceName == "CoreDisplay Scanout" (staging scanout buffers not registered as kext scanout sources)
 }
 
 - (instancetype)initWithDevice:(RDNA4MTLDevice *)device surface:(IOSurfaceRef)surface host:(RDNA4MTLBuffer *)host
@@ -3203,6 +3271,8 @@ static void deviceIdle(RDNA4MTLDevice *device)
 		return nil;
 	}
 	_device = device, _host = host, _surface = surface;
+	id name = CFBridgingRelease(IOSurfaceCopyValue(surface, CFSTR("IOSurfaceName")));
+	_scanoutName = [name isKindOfClass:[NSString class]] && [(NSString *)name isEqualToString:@"CoreDisplay Scanout"];
 	return self;
 }
 
@@ -3217,6 +3287,7 @@ static void deviceIdle(RDNA4MTLDevice *device)
 - (uint64_t)gpu { return _vram.gpu; }
 - (uint32_t)surfaceID { return IOSurfaceGetID(_surface); }
 - (BOOL)presented { return _presented; }
+- (BOOL)scanoutName { return _scanoutName; }
 
 // The kext presents the surface's frames from the VRAM copy, or from the surface's memory again.
 - (void)present:(BOOL)on
@@ -3441,18 +3512,30 @@ static RDNA4Held *heldFor(IOSurfaceRef surface, BOOL make, RDNA4MTLDevice *devic
 // The held surfaces another process may read as soon as a command buffer ends: those no display shows from VRAM
 // (debug.rdna4_pvscanoutsids). Those WindowServer samples itself count too: a screenshot reads the menu bar's, the Dock's and the
 // windows' surfaces, and left out as a frame's intermediates they came out empty or black (Tahoe, 2026-12-02).
+// On Tahoe, WindowServer also keeps 3840x2160 staging surfaces named "CoreDisplay Scanout" that are not in pvscanoutsids; writing
+// them back after every command buffer moved up to 30 GB / 5 s over PCIe and stalled commitAndWaitUntilSubmitted ~2.1 s / 5 s while
+// dragging windows (2026-12-08). Capture targets ("SL.<pid>:CaptureSurface") and window/layer backing surfaces ("flattened-surface")
+// have distinct names and are still written back before scheduledNow. Leave RDNA4_SCANOUT_HELD=0 to include them again.
 static NSArray<RDNA4Held *> *heldReadElsewhere(void)
 {
+	static const BOOL skipScanoutName = !(getenv("RDNA4_SCANOUT_HELD") && !strcmp(getenv("RDNA4_SCANOUT_HELD"), "0"));
 	NSArray<RDNA4Held *> *all;
 	@synchronized([RDNA4Held class]) {
 		all = gHeldAlive.objectEnumerator.allObjects;
 	}
 	uint32_t shown[256];   // (as many as the kext keeps: kPresentSources)
-	size_t len = sizeof shown;
-	if (sysctlbyname("debug.rdna4_pvscanoutsids", shown, &len, NULL, 0))
-		len = 0;   // (an older kext: none known shown)
+	size_t len = 0;
+	BOOL checked = NO;
 	NSMutableArray<RDNA4Held *> *out = [NSMutableArray array];
 	for (RDNA4Held *h in all) {
+		if (heldOn() && skipScanoutName && h.scanoutName)
+			continue;
+		if (!checked) {
+			checked = YES;
+			len = sizeof shown;
+			if (sysctlbyname("debug.rdna4_pvscanoutsids", shown, &len, NULL, 0))
+				len = 0;   // (an older kext: none known shown)
+		}
 		BOOL skip = NO;
 		for (size_t i = 0; !skip && i < len / 4; i++)
 			skip = shown[i] == h.surfaceID;
