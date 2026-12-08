@@ -868,15 +868,29 @@ static NSError *copyRowsOnCard(RDNA4MTLDevice *device, uint64_t from, uint64_t f
 static NSMutableDictionary<NSNumber *, NSArray *> *gImportsKept;   // (importedSurface's) ID -> {import, last use (s)}
 static uint64_t gImportsKeptBytes;
 
+// Release evicted IOSurface imports off the caller's thread so rdna4_free (which drains GPU work under rtLock)
+// does not stall WindowServer's encoding/main thread.
+static void importsReleaseAsync(NSArray<RDNA4MTLBuffer *> *evicted)
+{
+	if (!evicted.count)
+		return;
+	static dispatch_queue_t q;
+	static std::once_flag once;
+	std::call_once(once, ^{
+		q = dispatch_queue_create("RDNA4MTL import free", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+	});
+	dispatch_async(q, ^{ (void)evicted.count; });
+}
+
 // (@synchronized RDNA4MTLBuffer) Bound cached IOSurface host imports by TTL, count, and bytes (LRU).
-static void importsTrimLocked(CFAbsoluteTime now, NSNumber *keepKey)
+static void importsTrimLocked(CFAbsoluteTime now, NSNumber *keepKey, NSMutableArray<RDNA4MTLBuffer *> *evicted)
 {
 	if (!gImportsKept.count)
 		return;
 	const BOOL ws = heldOn();
-	const uint64_t maxBytes = ws ? (1024ull << 20) : (192ull << 20);
-	const NSUInteger maxCount = ws ? 384 : 128;
-	const double ttl = ws ? 4.0 : 1.5;
+	const uint64_t maxBytes = ws ? (2048ull << 20) : (192ull << 20);
+	const NSUInteger maxCount = ws ? 512 : 128;
+	const double ttl = ws ? 8.0 : 1.5;
 
 	for (NSNumber *k in gImportsKept.allKeys) {
 		if (keepKey && [k isEqualToNumber:keepKey])
@@ -885,6 +899,7 @@ static void importsTrimLocked(CFAbsoluteTime now, NSNumber *keepKey)
 		if (now - [entry[1] doubleValue] > ttl) {
 			RDNA4MTLBuffer *oldB = entry[0];
 			gImportsKeptBytes = gImportsKeptBytes >= oldB.length ? gImportsKeptBytes - oldB.length : 0;
+			[evicted addObject:oldB];
 			[gImportsKept removeObjectForKey:k];
 		}
 	}
@@ -905,6 +920,7 @@ static void importsTrimLocked(CFAbsoluteTime now, NSNumber *keepKey)
 			break;
 		RDNA4MTLBuffer *oldB = gImportsKept[oldestKey][0];
 		gImportsKeptBytes = gImportsKeptBytes >= oldB.length ? gImportsKeptBytes - oldB.length : 0;
+		[evicted addObject:oldB];
 		[gImportsKept removeObjectForKey:oldestKey];
 	}
 }
@@ -912,37 +928,46 @@ static void importsTrimLocked(CFAbsoluteTime now, NSNumber *keepKey)
 static RDNA4MTLBuffer *importedSurface(RDNA4MTLDevice *device, IOSurfaceRef surface, void *base, size_t bytes)
 {
 	NSMutableDictionary<NSNumber *, NSArray *> *kept;
+	NSMutableArray<RDNA4MTLBuffer *> *evicted = [NSMutableArray array];
 	static CFAbsoluteTime swept;
 	const CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
 	NSNumber *key = @(IOSurfaceGetID(surface));
+	RDNA4MTLBuffer *hit = nil;
 	@synchronized([RDNA4MTLBuffer class]) {
 		kept = gImportsKept = gImportsKept ?: [NSMutableDictionary dictionary];
 		if (now - swept > 1) {
 			swept = now;
-			importsTrimLocked(now, key);
+			importsTrimLocked(now, key, evicted);
 		}
 		RDNA4MTLBuffer *b = kept[key][0];
 		if (b && b.contents == base && b.length == bytes) {
 			kept[key] = @[ b, @(now) ];
-			return b;
+			hit = b;
 		}
+	}
+	if (hit) {
+		importsReleaseAsync(evicted);
+		return hit;
 	}
 	CFRetain(surface);
 	RDNA4MTLBuffer *b = [[RDNA4MTLBuffer alloc] initWithDevice:device bytesNoCopy:base length:bytes options:MTLResourceStorageModeShared
 	                                               deallocator:^(void *p, NSUInteger n) { CFRelease(surface); }];
 	if (!b) {
 		CFRelease(surface);
+		importsReleaseAsync(evicted);
 		return nil;
 	}
 	@synchronized([RDNA4MTLBuffer class]) {
 		if (NSArray *prev = kept[key]) {
 			RDNA4MTLBuffer *oldB = prev[0];
 			gImportsKeptBytes = gImportsKeptBytes >= oldB.length ? gImportsKeptBytes - oldB.length : 0;
+			[evicted addObject:oldB];
 		}
 		kept[key] = @[ b, @(now) ];
 		gImportsKeptBytes += b.length;
-		importsTrimLocked(now, key);
+		importsTrimLocked(now, key, evicted);
 	}
+	importsReleaseAsync(evicted);
 	return b;
 }
 
