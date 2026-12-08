@@ -275,7 +275,8 @@ private:
 	struct SleepRun { uint64_t mc, bytes, at; };   // a VRAM range and where its bytes are in the sleepCopy chunks
 	// 64 MiB pieces: one 542 MiB buffer (desktop + vkcube) could not be had (card, 2026-11-23), 457 MiB could.
 	static constexpr uint64_t kSleepChunk = 64ull << 20;
-	static constexpr uint32_t kSleepChunks = 64;     // 4 GiB
+	// 16 GiB. With 64 (4 GiB) a sleep with more VRAM in use kept no client; the heaps hand out up to 8 GiB (devHeapInit and the pool's).
+	static constexpr uint32_t kSleepChunks = 256;
 	IOBufferMemoryDescriptor *sleepCopy[kSleepChunks] {};
 	SleepRun *sleepRuns { nullptr };
 	uint32_t  sleepRunCount { 0 };
