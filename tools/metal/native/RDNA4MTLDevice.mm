@@ -2965,8 +2965,10 @@ enum RDNA4IndexKind { kIndexTriSeq = 1, kIndexQuadSeq = 2, kIndexTri16 = 4, kInd
 	RDNA4MTLDevice *_device;
 }
 
-// Translate `function` and load its code object; nil and *error on failure.
-- (instancetype)initWithDevice:(RDNA4MTLDevice *)device function:(id<MTLFunction>)function error:(NSError **)error
+// Translate `function`, with the functions linked into it (`linked`: a descriptor's private linked functions, which MPS's depthwise
+// convolution calls its steps through), and load its code object; nil and *error on failure.
+- (instancetype)initWithDevice:(RDNA4MTLDevice *)device function:(id<MTLFunction>)function linked:(NSArray<id<MTLFunction>> *)linked
+                         error:(NSError **)error
 {
 	if (!(self = [super init]))
 		return nil;
@@ -2974,18 +2976,18 @@ enum RDNA4IndexKind { kIndexTriSeq = 1, kIndexQuadSeq = 2, kIndexTri16 = 4, kInd
 	_indicesOnly = [function.name isEqualToString:@"fixIndexBuffer"];
 	_functionName = function.name;
 	_indexKinds = kIndexTriSeq | kIndexQuadSeq | kIndexTri16 | kIndexStripSeq | kIndexFanSeq;
-	NSError *why = [self loadFunction:function];
+	NSError *why = [self loadFunction:function linked:linked];
 	if (why && error)
 		*error = why;
 	return why ? nil : self;
 }
 
-- (NSError *)loadFunction:(id<MTLFunction>)function
+- (NSError *)loadFunction:(id<MTLFunction>)function linked:(NSArray<id<MTLFunction>> *)linked
 {
 	if (!_device.gpu)
 		return rdna4Error(@"the kext's runtime client is not open (root only)", 0);
 	NSData *elf = nil;
-	NSError *why = translateFunction(function, nil, nil, &elf, &_buffers);
+	NSError *why = translateFunction(function, linked, nil, &elf, &_buffers);
 	if (why)
 		return why;
 	// the kernel's symbol: its name cut at 63 bytes (air2amdgpu.cpp; RDNA4_MAX_NAME)
@@ -8208,21 +8210,28 @@ static void padSlot(uint32_t *page, uint32_t n)
 	return [[RDNA4MTLLibrary alloc] initWithDevice:self path:path];
 }
 
-- (id<MTLComputePipelineState>)newComputePipelineStateWithFunction:(id<MTLFunction>)function error:(NSError **)error
+- (id<MTLComputePipelineState>)computePipelineWithFunction:(id<MTLFunction>)function linked:(NSArray<id<MTLFunction>> *)linked
+                                                     error:(NSError **)error
 {
 	if (function.device != self) {
 		if (error)
 			*error = rdna4Error(@"a function of another device", 0);
 		return nil;
 	}
-	return [[RDNA4MTLComputePipeline alloc] initWithDevice:self function:function error:error];
+	return [[RDNA4MTLComputePipeline alloc] initWithDevice:self function:function linked:linked error:error];
+}
+
+- (id<MTLComputePipelineState>)newComputePipelineStateWithFunction:(id<MTLFunction>)function error:(NSError **)error
+{
+	return [self computePipelineWithFunction:function linked:nil error:error];
 }
 
 // Core Animation's compute pipelines (calculate_average_luma, which picks the menu bar's text colour) come with a descriptor; _MTLDevice's own
-// answer failed and Core Animation aborted, logging the user out (2026-11-20).
+// answer failed and Core Animation aborted, logging the user out (2026-11-20). The descriptor's private linked functions go with the function
+// (MPS's depthwise convolution calls its steps through them).
 - (id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor error:(NSError **)error
 {
-	return [self newComputePipelineStateWithFunction:descriptor.computeFunction error:error];
+	return [self computePipelineWithFunction:descriptor.computeFunction linked:descriptor.linkedFunctions.privateFunctions error:error];
 }
 
 - (id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor options:(MTLPipelineOption)options
@@ -8231,7 +8240,7 @@ static void padSlot(uint32_t *page, uint32_t n)
 {
 	if (reflection)
 		*reflection = nil;
-	return [self newComputePipelineStateWithFunction:descriptor.computeFunction error:error];
+	return [self newComputePipelineStateWithDescriptor:descriptor error:error];
 }
 
 - (id<MTLComputePipelineState>)newComputePipelineStateWithFunction:(id<MTLFunction>)function
@@ -8324,7 +8333,13 @@ static dispatch_queue_t pipelineQueue(void) { return dispatch_get_global_queue(Q
 - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor options:(MTLPipelineOption)options
                             completionHandler:(MTLNewComputePipelineStateWithReflectionCompletionHandler)handler
 {
-	[self newComputePipelineStateWithFunction:descriptor.computeFunction options:options completionHandler:handler];
+	id<MTLFunction> function = descriptor.computeFunction;   // read now: the caller may reuse its descriptor
+	NSArray<id<MTLFunction>> *linked = descriptor.linkedFunctions.privateFunctions;
+	dispatch_async(pipelineQueue(), ^{
+		NSError *error = nil;
+		id<MTLComputePipelineState> state = [self computePipelineWithFunction:function linked:linked error:&error];
+		handler(state, nil, error);
+	});
 }
 
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
