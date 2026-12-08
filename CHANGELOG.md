@@ -25,6 +25,14 @@ otherwise). The newest version is on top. How versions and branches work is in `
   booted the kext's half on default settings, in a combined build (flags `0x3ed`, RX 9070 XT, Tahoe 26.6.2); neither setting at 0,
   and no sandboxed `surfstale`, has run with the kext answering.
 
+- **Cheaper draws for shaders that sample at explicit levels** (GLSL's `textureLod`, which shader packs use, Metal's `level()`). Such
+  a draw made and zeroed a 7 KB buffer when recorded and built and copied its whole 22 KB table page when run, however few textures
+  it bound. The level tables now stay in the page and are updated for the textures the draw binds, and for those an earlier draw
+  left there. For every draw, the two shader RSRC2 registers are set with the others instead of searched for in the stream, and the
+  spare texel's descriptor is made once. On an RX 9070 XT, macOS Tahoe 26.7.3, `test/gl-level-table-probe.c`: 4.2 to 4.6 us of CPU a
+  draw with explicit levels before, 3.0 to 3.2 after; 2.5 to 2.9 without them before, 2.2 to 2.4 after. Every pixel as before, there
+  and in `test/level-table-probe.m`. Not run in a game from this change.
+
 ## 0.5.2 (2026-12-08)
 
 **In short** (on the RX 9070 XT, macOS Tahoe 26.6.2, Samsung 4K144 over DSC and Lenovo 1080p144 over DisplayPort, unless a line
