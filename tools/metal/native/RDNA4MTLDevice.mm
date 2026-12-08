@@ -70,6 +70,7 @@
 #include <mach-o/getsect.h>
 #include <dlfcn.h>
 #include <unordered_map>
+#include <unordered_set>
 #include <algorithm>
 #include <map>
 #include <spawn.h>
@@ -2666,6 +2667,38 @@ static id paravirtCompiler(id device)
 	return ((Init)objc_msgSend)([c alloc], init, (id)data, uuid, plugin, device, 0x20ull);
 }
 
+// Whether `p` (a malloc block of at least 16 bytes) starts with the isa of an Objective-C object. Only the block's first word is read: no
+// message is sent and nothing is retained. The class that word names is looked up in the runtime's class list. The compiler's reply
+// (glProgram's `done`) holds plain heap blocks next to its objects. Retaining one of those as an object (ARC does, on `id o = (__bridge id)p`)
+// reads a garbage isa and crashes in objc_retain.
+static bool isObjcObject(const void *p)
+{
+	static std::mutex lock;
+	static std::unordered_set<uintptr_t> classes;
+	static int listed = -1;
+	static uintptr_t mask;
+	std::lock_guard<std::mutex> guard(lock);
+	if (!mask) {
+		const uintptr_t *m = (const uintptr_t *)dlsym(RTLD_DEFAULT, "objc_debug_isa_class_mask");
+		mask = m ? *m : 0x00007ffffffffff8ull;   // x86_64's non-pointer isa
+	}
+	const uintptr_t cls = *(const uintptr_t *)p & mask;
+	if (!cls)
+		return false;
+	if (classes.count(cls))
+		return true;
+	const int now = objc_getClassList(NULL, 0);   // a class registered since the last look: list again
+	if (now == listed)
+		return false;
+	listed = now;
+	std::vector<__unsafe_unretained Class> all(now + 64);
+	const int got = objc_getClassList(all.data(), (int)all.size());
+	classes.clear();
+	for (int i = 0; i < got && i < (int)all.size(); i++)
+		classes.insert((uintptr_t)(__bridge void *)all[i]);
+	return classes.count(cls) != 0;
+}
+
 static NSArray *glProgram(id<MTLFunction> function, NSData *stage)
 {
 	id f = function;
@@ -2710,9 +2743,9 @@ static NSArray *glProgram(id<MTLFunction> function, NSData *stage)
 		const uintptr_t *w = (const uintptr_t *)reply;
 		for (int i = 0; reply && i < 16; i++) {
 			void *p = (void *)w[i];
-			if ((uintptr_t)p < 0x100000 || !malloc_zone_from_ptr(p) || malloc_size(p) < 16)
+			if ((uintptr_t)p < 0x100000 || !malloc_zone_from_ptr(p) || malloc_size(p) < 16 || !isObjcObject(p))
 				continue;
-			id o = (__bridge id)p;
+			__unsafe_unretained id o = (__bridge id)p;   // (checked above, and not retained before that: a block that is not an object cannot trip objc_retain)
 			if ([o isKindOfClass:[NSData class]] && [(NSData *)o length] >= 4 && !memcmp([(NSData *)o bytes], "MTLB", 4))
 				air = [(NSData *)o copy];
 			else if (!reflection && [o isKindOfClass:[NSData class]] && [(NSData *)o length])   // the function's reflection, the first data

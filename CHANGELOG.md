@@ -5,6 +5,13 @@ otherwise). The newest version is on top. How versions and branches work is in `
 
 ## After 0.5.1 (on `next`, no number yet)
 
+- **Firefox's GPU process no longer crashes in `objc_retain` on its first OpenGL program.** `glProgram` scanned the compiler
+  service's reply for objects and retained every malloc block it found there; Firefox's WebRender shaders get a reply with a plain
+  heap block among its words, and the retain crashed on it. A word now counts as an object only if its isa names a registered class,
+  and nothing is retained before that. On an RX 9070 XT running Tahoe 26.7.3, with an empty Firefox profile and the driver under the
+  test shim: `next` 0.6.0 crashed the GPU helper 4 times in 4 s, all in `objc_retain` under `glProgram`; with this change none of the
+  crashes is there. The helper still crashes, now in another place (a null `GLRTextureResource` in Apple's GL engine), not fixed here.
+
 ## 0.5.1 (2026-12-06)
 
 **In short** (on the RX 9070 XT, macOS Tahoe 26.6.2, Samsung 4K144 over DSC and Lenovo 1080p144 over DisplayPort, unless a line
