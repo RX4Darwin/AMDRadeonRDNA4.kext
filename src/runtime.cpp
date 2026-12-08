@@ -2415,6 +2415,8 @@ IOReturn RDNA4Compute::rtInfo(const void *owner, uint64_t out[9]) {
 		out[2] |= RDNA4_FLAG_RESUMED;
 	if (vmEnabled && c && gfxClientReady() == kIOReturnSuccess)
 		out[2] |= RDNA4_FLAG_GFX;
+	if (vmEnabled && c && scratchEngines())
+		out[2] |= RDNA4_FLAG_SCRATCH;
 	return kIOReturnSuccess;
 }
 
@@ -3234,17 +3236,30 @@ IOReturn RDNA4Compute::rtUnload(const void *owner, uint64_t program) {
 	return kIOReturnSuccess;
 }
 
-// Scratch for a kernel with a private segment (spilled registers): kScratchWaves waves at once, each its lanes' private bytes plus
-// kScratchLaneMargin (a dynamic stack has no fixed size), 256-byte units (Mesa's gfx12 COMPUTE_TMPRING_SIZE: WAVES [11:0], WAVESIZE
-// [26:12]). The SPI gives every wave its slice of COMPUTE_DISPATCH_SCRATCH_BASE (architected flat scratch). Made once per client and
-// grown when a kernel needs more; a buffer of the client's, freed with it.
+// The card's shader engine count (IP discovery gc_info), 0 when unknown. Scratch is sized by it (scratchFor).
+uint32_t RDNA4Compute::scratchEngines() const {
+	uint32_t ses = 0, rbPerSe = 0;
+	if (!env.disc || !env.disc->gcInfo(ses, rbPerSe) || !ses || ses > 16)
+		return 0;
+	return ses;
+}
+
+// Scratch for a kernel with a private segment (spilled registers): kScratchWavesPerSe waves at once in each shader engine, each wave its
+// lanes' private bytes plus kScratchLaneMargin (a dynamic stack has no fixed size), 256-byte units (COMPUTE_TMPRING_SIZE: WAVES [11:0],
+// WAVESIZE from bit 12). WAVES counts the waves of ONE shader engine, so the chip has WAVES * shader engines slots and the buffer must
+// hold that many (AMD's PAL, gfx12ShaderRing.cpp ScratchRing::CalculateWaves, divides the ring's waves by the engine count). With WAVES
+// taken as the chip's total the slots of every engine past the first lay beyond the buffer: the first scratch dispatch on this card
+// (2026-12-05) wrote 36 KiB past its end, a VM fault, and the compute queues stayed dead until a restart. The SPI gives every wave its
+// slice of COMPUTE_DISPATCH_SCRATCH_BASE (architected flat scratch). Made once per client and grown when a kernel needs more; a buffer
+// of the client's, freed with it. With no engine count (IP discovery without a GC table) there is no scratch.
 bool RDNA4Compute::scratchFor(RtClient &c, const void *owner, const CodeObj::Kernel &k, Launch &l) {
-	constexpr uint32_t kScratchWaves = 1024, kScratchLaneMargin = 256;
+	constexpr uint32_t kScratchWavesPerSe = 256, kScratchLaneMargin = 256;
+	const uint32_t ses = scratchEngines();
 	const uint64_t perWave = ((static_cast<uint64_t>(k.privateSegmentSize) + kScratchLaneMargin) * (k.wave32() ? 32 : 64) + 255) & ~255ull;
-	const uint64_t need = perWave * kScratchWaves;
+	const uint64_t need = perWave * kScratchWavesPerSe * ses;
 	uint64_t handle, va;
 
-	if ((perWave >> 8) > 0x7fff)
+	if (!ses || (perWave >> 8) > 0x7fff)
 		return false;
 
 	if (c.scratchBytes < need) {
@@ -3253,11 +3268,12 @@ bool RDNA4Compute::scratchFor(RtClient &c, const void *owner, const CodeObj::Ker
 
 		c.scratchVa = va;
 		c.scratchBytes = need;
-		CLOG("runtime: scratch for vmid %u: %llu KiB (%llu bytes a wave)", c.vmid, need >> 10, perWave);
+		CLOG("runtime: scratch for vmid %u: %llu KiB (%llu bytes a wave, %u waves in each of %u shader engines)", c.vmid, need >> 10, perWave,
+		     kScratchWavesPerSe, ses);
 	}
 
 	l.scratchVa = c.scratchVa;
-	l.tmpring = kScratchWaves | static_cast<uint32_t>(perWave >> 8) << 12;
+	l.tmpring = kScratchWavesPerSe | static_cast<uint32_t>(perWave >> 8) << 12;
 
 	return true;
 }

@@ -19,7 +19,7 @@
 // threadgroup_position_in_grid, threads_per_threadgroup, threads_per_grid and threadgroups_per_grid (uint, uint2 or uint3; ushort too), thread_index_in_threadgroup and the
 // SIMD-group indices (a SIMD group is a wave of 32), SIMD-group functions (simdOp() below), threadgroup memory (declared, or buffer
 // arguments: LDS of the kernel's own) and barriers, local
-// arrays (as long as LLVM keeps them out of scratch memory, which the kext's runtime does not give kernels), device and threadgroup atomic
+// arrays (as long as LLVM keeps them out of scratch memory: a kernel that needs it is refused), device and threadgroup atomic
 // read-modify-writes, textures and samplers (2D: read, write, sample at level 0), and the math and integer functions of legalize() below.
 // Anything else is reported and refused.
 #include "lld/Common/Driver.h"
@@ -1738,9 +1738,12 @@ static std::string compile(Module &m, Function *entry, Function *air, bool pal, 
 	if (tm->addPassesToEmitFile(cg, objectOut, nullptr, CodeGenFileType::ObjectFile))
 		return "this LLVM cannot emit an AMDGPU object";
 	cg.run(m);
-	// A kernel's local array that still needs scratch: refused (the runtime's dispatches have none), by its descriptor's
+	// A kernel that needs scratch (a local array not kept in registers, or spills): refused unless the driver says the kext runs them
+	// (RDNA4_ALLOW_SCRATCH, from the kext's RDNA4_FLAG_SCRATCH). A kext without the flag sizes scratch as WAVES waves in all, but the
+	// register counts them per shader engine: the kernel wrote past the buffer (a VM failure), the dispatches after it timed out and
+	// the compute queues stayed dead until a restart (2026-12-05, a 64-float array indexed at run time). By its descriptor's
 	// private_segment_fixed_size (<kernel>.kd + 4).
-	if (allocas && !pal) {
+	if (!pal && !getenv("RDNA4_ALLOW_SCRATCH")) {   // (all kernels: a spill takes scratch too, with no local array in sight)
 		auto obj = object::ObjectFile::createObjectFile(MemoryBufferRef(StringRef(object.data(), object.size()), "kernel"));
 		if (!obj) {
 			consumeError(obj.takeError());
