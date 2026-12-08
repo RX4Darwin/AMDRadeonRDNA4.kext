@@ -875,8 +875,8 @@ static void importsTrimLocked(CFAbsoluteTime now, NSNumber *keepKey)
 		return;
 	const BOOL ws = heldOn();
 	const uint64_t maxBytes = ws ? (1024ull << 20) : (192ull << 20);
-	const NSUInteger maxCount = ws ? 256 : 128;
-	const double ttl = ws ? 2.0 : 1.5;
+	const NSUInteger maxCount = ws ? 384 : 128;
+	const double ttl = ws ? 4.0 : 1.5;
 
 	for (NSNumber *k in gImportsKept.allKeys) {
 		if (keepKey && [k isEqualToNumber:keepKey])
