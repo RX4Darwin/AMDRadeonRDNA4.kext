@@ -20,6 +20,28 @@ static inline uint32_t unormN(uint64_t bits, uint32_t n) {
 	return static_cast<uint32_t>((m * most + (1ull << (shift - 1))) >> shift);
 }
 
+// A double (its bits) as one of RG11B10Float's unsigned floats (5 exponent bits, bias 15, m of mantissa), to the nearest, with integers
+// only: below zero 0, past the largest finite value that value, infinity and NaN their own.
+static inline uint32_t smallFloat(uint64_t bits, unsigned m) {
+	const int32_t e = static_cast<int32_t>(bits >> 52 & 0x7ff), se = e - 1023 + 15;
+	const uint64_t f = bits & ((1ull << 52) - 1);
+	const uint32_t top = 30u << m | ((1u << m) - 1);
+	if (e == 0x7ff && f)
+		return 31u << m | 1;
+	if (bits >> 63)
+		return 0;
+	if (e == 0x7ff)
+		return 31u << m;
+	if (se >= 31)
+		return top;
+	if (se <= 0) {   // a denormal (rounding up may reach the smallest normal value, which its bits then are)
+		const int32_t shift = 53 - static_cast<int32_t>(m) - se;
+		return e && shift < 64 ? static_cast<uint32_t>(((f | 1ull << 52) + (1ull << (shift - 1))) >> shift) : 0;
+	}
+	const uint32_t v = (static_cast<uint32_t>(se) << m) + static_cast<uint32_t>((f + (1ull << (51 - m))) >> (52 - m));
+	return v > top ? top : v;
+}
+
 // The same, 8 bits.
 static inline uint32_t unorm8(uint64_t bits) {
 	return unormN(bits, 8);
@@ -144,28 +166,6 @@ static const uint8_t kSrgbOf[256] = {
 	241, 241, 242, 242, 243, 243, 244, 244, 245, 245, 246, 246, 246, 247, 247, 248,
 	248, 249, 249, 250, 250, 251, 251, 251, 252, 252, 253, 253, 254, 254, 255, 255,
 };
-
-// A double (its bits) as one of RG11B10Float's unsigned floats (5 exponent bits, bias 15, m of mantissa), to the nearest, with integers
-// only: below zero 0, past the largest finite value that value, infinity and NaN their own.
-static inline uint32_t smallFloat(uint64_t bits, unsigned m) {
-	const int32_t e = static_cast<int32_t>(bits >> 52 & 0x7ff), se = e - 1023 + 15;
-	const uint64_t f = bits & ((1ull << 52) - 1);
-	const uint32_t top = 30u << m | ((1u << m) - 1);
-	if (e == 0x7ff && f)
-		return 31u << m | 1;
-	if (bits >> 63)
-		return 0;
-	if (e == 0x7ff)
-		return 31u << m;
-	if (se >= 31)
-		return top;
-	if (se <= 0) {   // a denormal (rounding up may reach the smallest normal value, which its bits then are)
-		const int32_t shift = 53 - static_cast<int32_t>(m) - se;
-		return e && shift < 64 ? static_cast<uint32_t>(((f | 1ull << 52) + (1ull << (shift - 1))) >> shift) : 0;
-	}
-	const uint32_t v = (static_cast<uint32_t>(se) << m) + static_cast<uint32_t>((f + (1ull << (51 - m))) >> (52 - m));
-	return v > top ? top : v;
-}
 
 // A clear colour (doubles' bits, R G B A) as a 32-bit pattern that fills a target of Metal pixel format `format` (0: unknown 32-bit, as
 // BGRA8) pixel by pixel; any format to zero, others false.
