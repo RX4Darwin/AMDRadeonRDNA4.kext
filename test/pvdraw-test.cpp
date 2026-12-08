@@ -144,6 +144,16 @@ int main() {
 		CHECK(colourInfo(65, true) == 0x00020705u && colourInfo(80, true) == 0x0002880au && colourInfo(0, false) == 0x0002800au);
 		CHECK(colourInfo(103, false) == 0x0003040bu && colourInfo(104, true) == 0x0003050bu);   // RG32Uint, RG32Sint: 32_32, BLEND_BYPASS
 		CHECK(colourInfo(63, false) == 0x00030405u);   // RG16Uint: 16_16 UINT, BLEND_BYPASS
+		{   // RG11B10Float: 11, 11 and 10 bit unsigned floats (6, 6, 5 bits of mantissa), a shader pack's colour buffers
+			CHECK(smallFloat(bitsOf(1.0), 6) == 0x3c0 && smallFloat(bitsOf(1.0), 5) == 0x1e0 && smallFloat(bitsOf(0.0), 6) == 0 && smallFloat(bitsOf(-2.0), 6) == 0);
+			CHECK(smallFloat(bitsOf(65024.0), 6) == 0x7bf && smallFloat(bitsOf(64512.0), 5) == 0x3df && smallFloat(bitsOf(1e9), 6) == 0x7bf);
+			CHECK(smallFloat(0x7ff0000000000000ull, 6) == 0x7c0 && smallFloat(0x7ff8000000000000ull, 6) == 0x7c1 && smallFloat(0xfff0000000000000ull, 6) == 0);
+			// the smallest normal value 2^-14, the largest denormal below it, the smallest denormal 2^-20, and what rounds to nothing
+			CHECK(smallFloat(bitsOf(1.0 / 16384), 6) == 0x040 && smallFloat(bitsOf(63.0 / 1048576), 6) == 0x03f);
+			CHECK(smallFloat(bitsOf(1.0 / 1048576), 6) == 1 && smallFloat(bitsOf(1.0 / 4194304), 6) == 0);
+			const uint64_t colour[4] = {bitsOf(1.0), bitsOf(0.5), bitsOf(2.0), bitsOf(1.0)};
+			CHECK(clearPattern(92, colour, p) && p == (0x3c0u | 0x380u << 11 | 0x200u << 22));
+		}
 		{
 			const uint64_t two[4] = {bitsOf(5.0), bitsOf(9.0), 0, 0}, big[4] = {bitsOf(65536.0), 0, 0, 0};
 			CHECK(clearPattern(63, two, p) && p == (5u | 9u << 16) && !clearPattern(63, big, p) && !clearPattern(63, minus, p));

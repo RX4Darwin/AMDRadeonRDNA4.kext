@@ -145,6 +145,28 @@ static const uint8_t kSrgbOf[256] = {
 	248, 249, 249, 250, 250, 251, 251, 251, 252, 252, 253, 253, 254, 254, 255, 255,
 };
 
+// A double (its bits) as one of RG11B10Float's unsigned floats (5 exponent bits, bias 15, m of mantissa), to the nearest, with integers
+// only: below zero 0, past the largest finite value that value, infinity and NaN their own.
+static inline uint32_t smallFloat(uint64_t bits, unsigned m) {
+	const int32_t e = static_cast<int32_t>(bits >> 52 & 0x7ff), se = e - 1023 + 15;
+	const uint64_t f = bits & ((1ull << 52) - 1);
+	const uint32_t top = 30u << m | ((1u << m) - 1);
+	if (e == 0x7ff && f)
+		return 31u << m | 1;
+	if (bits >> 63)
+		return 0;
+	if (e == 0x7ff)
+		return 31u << m;
+	if (se >= 31)
+		return top;
+	if (se <= 0) {   // a denormal (rounding up may reach the smallest normal value, which its bits then are)
+		const int32_t shift = 53 - static_cast<int32_t>(m) - se;
+		return e && shift < 64 ? static_cast<uint32_t>(((f | 1ull << 52) + (1ull << (shift - 1))) >> shift) : 0;
+	}
+	const uint32_t v = (static_cast<uint32_t>(se) << m) + static_cast<uint32_t>((f + (1ull << (51 - m))) >> (52 - m));
+	return v > top ? top : v;
+}
+
 // A clear colour (doubles' bits, R G B A) as a 32-bit pattern that fills a target of Metal pixel format `format` (0: unknown 32-bit, as
 // BGRA8) pixel by pixel; any format to zero, others false.
 static inline bool clearPattern(uint32_t format, const uint64_t rgba[4], uint32_t &pattern) {
@@ -157,6 +179,7 @@ static inline bool clearPattern(uint32_t format, const uint64_t rgba[4], uint32_
 	case 10: pattern = r * 0x01010101u; return true;
 	case 25: pattern = doubleAsHalf(rgba[0]) * 0x00010001u; return true;
 	case 65: pattern = doubleAsHalf(rgba[0]) | doubleAsHalf(rgba[1]) << 16; return true;
+	case 92: pattern = smallFloat(rgba[0], 6) | smallFloat(rgba[1], 6) << 11 | smallFloat(rgba[2], 5) << 22; return true;   // RG11B10Float
 	case 90: pattern = unormN(rgba[0], 10) | unormN(rgba[1], 10) << 10 | unormN(rgba[2], 10) << 20 | unormN(rgba[3], 2) << 30; return true;
 	case 94: pattern = unormN(rgba[2], 10) | unormN(rgba[1], 10) << 10 | unormN(rgba[0], 10) << 20 | unormN(rgba[3], 2) << 30; return true;
 	case 103: case 104: {   // RG32Uint, RG32Sint: both 32-bit halves the same whole number (WindowServer's brim passes, Tahoe)
