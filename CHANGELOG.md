@@ -39,6 +39,13 @@ otherwise). The newest version is on top. How versions and branches work is in `
   192 KiB. Run on the card (RX 9070 XT, macOS Tahoe 26.7.3) as the same change in a 0.5.1 build: `test/client-slots-probe.m 100` got the
   card 100 times of 100, 145 clients open at once, and a Metal test passed from above them. This branch's kext builds and imports the
   same symbols as that one; it has not been booted.
+- **OpenGL views of some widths no longer copy every frame through the CPU.** A flushed frame goes into AppKit's front buffer, an
+  IOSurface from an `NSIOSurfacePool` that names no row size, so IOSurface rounds the row to 64 bytes. The card walks rows of a
+  multiple of 128 only: at widths like 2241 or 3440 pixels the driver drew a copy and wrote the whole frame back with the CPU at
+  every flush. In a GL process the driver now asks the pool for rows of a multiple of 256 bytes. This hooks a private AppKit
+  selector; without it nothing changes. On an RX 9070 XT, macOS Tahoe 26.7.3: `test/gl-front-buffer-probe.m` fails 6 of its 8
+  widths on `next` and none with this, and the driver's counter of bytes copied to such shadows goes from gigabytes to zero. Not run
+  in a game from this change.
 
 - **Sandboxed apps follow `rdna4-appheld=0` and `rdna4-nativeheld=0`.** The Metal driver read `kern.bootargs` with `sysctlbyname` and took
   a failed read as "on". An Electron app's GPU process (the Claude app, Cursor) is not allowed that sysctl, so it kept its drawables in
