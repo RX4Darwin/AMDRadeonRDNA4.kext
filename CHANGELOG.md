@@ -69,6 +69,13 @@ otherwise). The newest version is on top. How versions and branches work is in `
   `next` 0.6.0 driver, 0 of 20 with this one; unsandboxed 0 of 20 in both. The kext's answer was a stand-in there. The maintainer has since
   booted the kext's half on default settings, in a combined build (flags `0x3ed`, RX 9070 XT, Tahoe 26.6.2); neither setting at 0,
   and no sandboxed `surfstale`, has run with the kext answering.
+- **The iOS Simulator's graphics helper waits for its draws before a command buffer counts as scheduled.** `SimMetalHost` hands a frame to
+  the display at that point, and another process reads it on another queue, which nothing keeps behind the draws: the home screen showed
+  black. In that helper, known by its path, a command buffer now ends by waiting for its draws, held surfaces written back, before it counts
+  as scheduled. No other process changes. `RDNA4_DRAWNFIRST=1` does it everywhere, `0` nowhere. (rndllb). On an RX 9070 XT, macOS Tahoe
+  26.7.3, driver loaded by path: `test/scheduled-drawn-probe.m` had every frame unfinished on `next` and none with this, with held surfaces
+  on and off. This branch has not run in the Simulator, which loads the installed driver. The same step, added at run time to 0.5.0 with
+  other Simulator fixes, made the home screen of the iOS 26.5 Simulator draw (macOS 26.6, `rdna4-appheld=0 rdna4-nativeheld=0`).
 
 - **An OpenGL draw into several colour attachments is one draw.** The driver drew it once for each attachment, running the shaders each time
   and waiting between them, so a shader pack's g-buffer (Minecraft with Iris, two to five attachments) cost many times a one-attachment
