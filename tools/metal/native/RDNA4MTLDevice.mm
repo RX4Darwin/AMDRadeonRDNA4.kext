@@ -776,7 +776,7 @@ static BOOL isTargetFormat(MTLPixelFormat f)
 {
 	switch (f) {
 	case 70: case 71: case 80: case 81: case 115: case 110: case 65: case 10: case 25: case 90: case 94: case 103: case 104: case 63: case 53:
-	case 55: case 105: case 125: case 92: case 30: case 13:
+	case 55: case 105: case 125: case 92: case 30: case 13: case 12: case 32: case 72: case 22: case 62: case 112:
 		return YES;
 	default: return NO;
 	}
@@ -2789,7 +2789,8 @@ static char gCopyKey;
 		memcpy((uint8_t *)bytes + y * bpr, [self at:level x:r.origin.x y:r.origin.y + y z:r.origin.z], r.size.width * self.bpp);
 }
 
-// A clear load action by the CPU: the colour packed as the format stores it (pvdraw.hpp clearPattern; RGBA16Float as four halves).
+// A clear load action by the CPU: the colour packed as the format stores it (pvdraw.hpp clearPattern; RGBA16Float as four halves,
+// RGBA16Snorm as four 16-bit values).
 // ponytail: a CPU fill; a GPU clear when it shows in a profile.
 // A clear colour as the texture's pixel (8 bytes: a 4-byte pixel twice).
 - (uint64_t)pixelFor:(MTLClearColor)c
@@ -2800,6 +2801,8 @@ static char gCopyKey;
 	uint64_t px = 0;
 	if (_format == MTLPixelFormatRGBA16Float)
 		px = doubleAsHalf(bits[0]) | doubleAsHalf(bits[1]) << 16 | (uint64_t)doubleAsHalf(bits[2]) << 32 | (uint64_t)doubleAsHalf(bits[3]) << 48;
+	else if (_format == MTLPixelFormatRGBA16Snorm)
+		px = snormN(bits[0], 16) | (uint64_t)snormN(bits[1], 16) << 16 | (uint64_t)snormN(bits[2], 16) << 32 | (uint64_t)snormN(bits[3], 16) << 48;
 	else {
 		uint32_t pattern = 0;
 		if (!clearPattern((uint32_t)_format, bits, pattern))

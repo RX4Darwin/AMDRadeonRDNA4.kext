@@ -19,6 +19,11 @@ otherwise). The newest version is on top. How versions and branches work is in `
   program is now reflected with one attribute that the shader does not read. (rndllb). On an RX 9070 XT, macOS Tahoe 26.7.3, the driver
   built from this change and loaded by path: `test/gl-no-attribute-probe.c` fails 4 of 5 cases without it (the fifth, a control with an
   attribute, passes) and passes 5 of 5 with it. Minecraft was not run with this change alone.
+- **Signed normalized textures and render targets** (R8, RG8, RGBA8, R16, RG16, RGBA16 snorm). The driver had no row for them: an OpenGL
+  framebuffer with one was incomplete (`GL_FRAMEBUFFER_UNSUPPORTED`) and the texture sampled as zero. Shader packs keep normals in such a
+  buffer (Minecraft with Iris, RGBA8 snorm the size of the screen). They are now textures, colour attachments and clear targets.
+  (rndllb). On an RX 9070 XT, macOS Tahoe 26.7.3, the driver built from this change and loaded by path: `test/gl-snorm-probe.c` fails
+  6 of 6 formats without it and passes 6 of 6 with it (clear, draw, read back and sample). `make test` covers the clear patterns.
 - **Sandboxed apps follow `rdna4-appheld=0` and `rdna4-nativeheld=0`.** The Metal driver read `kern.bootargs` with `sysctlbyname` and took
   a failed read as "on". An Electron app's GPU process (the Claude app, Cursor) is not allowed that sysctl, so it kept its drawables in
   VRAM although the boot-args said not to; with `rdna4-nativeheld=0` WindowServer then read only the surface's memory, which the app writes

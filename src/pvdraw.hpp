@@ -65,6 +65,12 @@ static inline uint32_t colourInfo(uint32_t format, bool swap) {
 	case 125: return 0x0002070eu;   // RGBA32Float: 32_32_32_32 float
 	case 92: return 0x00020706u;    // RG11B10Float: 10_11_11 float
 	case 30: return 0x00020003u;    // RG8Unorm: 8_8 unorm
+	case 12: return 0x00028101u;    // R8Snorm: 8, NUMBER_SNORM (1), BLEND_CLAMP as Mesa's for normalized ones
+	case 32: return 0x00028103u;    // RG8Snorm
+	case 72: return 0x0002810au;    // RGBA8Snorm
+	case 22: return 0x00028102u;    // R16Snorm
+	case 62: return 0x00028105u;    // RG16Snorm
+	case 112: return 0x0002810cu;   // RGBA16Snorm
 	default: return (swap ? 0x0002880au : 0x0002800au) | (format == 71 || format == 81 ? 6u << 8 : 0u);
 	}
 }
@@ -145,6 +151,18 @@ static const uint8_t kSrgbOf[256] = {
 	248, 249, 249, 250, 250, 251, 251, 251, 252, 252, 253, 253, 254, 254, 255, 255,
 };
 
+// A double (its bits) as an n-bit signed normalized value in two's complement: clamped to [-1, 1], times 2^(n-1) - 1, to the nearest.
+static inline uint32_t snormN(uint64_t bits, unsigned n) {
+	const int64_t top = (1 << (n - 1)) - 1;
+	int64_t q = 0;
+	if (!roundedDouble(bits, q, 24))   // (64 and above, infinity; not a number: 0)
+		q = (bits & ~(1ull << 63)) > (0x7ffull << 52) ? 0 : bits >> 63 ? -(1 << 24) : 1 << 24;
+	int64_t v = ((q < 0 ? -q : q) * top + (1 << 23)) >> 24;
+	if (v > top)
+		v = top;
+	return static_cast<uint32_t>(q < 0 ? -v : v) & ((1u << n) - 1);
+}
+
 // A clear colour (doubles' bits, R G B A) as a 32-bit pattern that fills a target of Metal pixel format `format` (0: unknown 32-bit, as
 // BGRA8) pixel by pixel; any format to zero, others false.
 static inline bool clearPattern(uint32_t format, const uint64_t rgba[4], uint32_t &pattern) {
@@ -155,6 +173,11 @@ static inline bool clearPattern(uint32_t format, const uint64_t rgba[4], uint32_
 	case 0: case 80: pattern = b | g << 8 | r << 16 | a << 24; return true;
 	case 81: pattern = kSrgbOf[b] | kSrgbOf[g] << 8 | kSrgbOf[r] << 16 | a << 24; return true;   // sRGB: the colour encoded, alpha as it is
 	case 10: pattern = r * 0x01010101u; return true;
+	case 12: pattern = snormN(rgba[0], 8) * 0x01010101u; return true;
+	case 32: pattern = (snormN(rgba[0], 8) | snormN(rgba[1], 8) << 8) * 0x00010001u; return true;
+	case 72: pattern = snormN(rgba[0], 8) | snormN(rgba[1], 8) << 8 | snormN(rgba[2], 8) << 16 | snormN(rgba[3], 8) << 24; return true;
+	case 22: pattern = snormN(rgba[0], 16) * 0x00010001u; return true;
+	case 62: pattern = snormN(rgba[0], 16) | snormN(rgba[1], 16) << 16; return true;
 	case 25: pattern = doubleAsHalf(rgba[0]) * 0x00010001u; return true;
 	case 65: pattern = doubleAsHalf(rgba[0]) | doubleAsHalf(rgba[1]) << 16; return true;
 	case 90: pattern = unormN(rgba[0], 10) | unormN(rgba[1], 10) << 10 | unormN(rgba[2], 10) << 20 | unormN(rgba[3], 2) << 30; return true;
@@ -241,7 +264,11 @@ static inline const TextureFormat *textureFormat(uint32_t metal) {
 	                                     {14, 6, 4 | 1 << 9, 1}, {24, 12, 4 | 1 << 9, 2},                                         // R8, R16 sint
 	                                     {34, 19, 4 | 5 << 3 | 1 << 9, 2},                                                         // RG8 sint
 	                                     {64, 28, 4 | 5 << 3 | 1 << 9, 4}, {74, 47, 4 | 5 << 3 | 6 << 6 | 7 << 9, 4},              // RG16, RGBA8 sint
-	                                     {114, 56, 4 | 5 << 3 | 6 << 6 | 7 << 9, 8}, {124, 62, 4 | 5 << 3 | 6 << 6 | 7 << 9, 16}};  // RGBA16, RGBA32 sint
+	                                     {114, 56, 4 | 5 << 3 | 6 << 6 | 7 << 9, 8}, {124, 62, 4 | 5 << 3 | 6 << 6 | 7 << 9, 16},  // RGBA16, RGBA32 sint
+	                                     // signed normalized (an OpenGL shader pack's normals: RGBA8 snorm the screen's size, Minecraft with Iris)
+	                                     {12, 2, 4 | 1 << 9, 1}, {32, 15, 4 | 5 << 3 | 1 << 9, 2},                                 // R8, RG8 snorm
+	                                     {72, 43, 4 | 5 << 3 | 6 << 6 | 7 << 9, 4}, {22, 8, 4 | 1 << 9, 2},                        // RGBA8, R16 snorm
+	                                     {62, 24, 4 | 5 << 3 | 1 << 9, 4}, {112, 52, 4 | 5 << 3 | 6 << 6 | 7 << 9, 8}};            // RG16, RGBA16 snorm
 	for (const TextureFormat &e : fmts)
 		if (e.metal == metal)
 			return &e;

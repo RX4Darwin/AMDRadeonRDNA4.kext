@@ -144,6 +144,19 @@ int main() {
 		CHECK(colourInfo(65, true) == 0x00020705u && colourInfo(80, true) == 0x0002880au && colourInfo(0, false) == 0x0002800au);
 		CHECK(colourInfo(103, false) == 0x0003040bu && colourInfo(104, true) == 0x0003050bu);   // RG32Uint, RG32Sint: 32_32, BLEND_BYPASS
 		CHECK(colourInfo(63, false) == 0x00030405u);   // RG16Uint: 16_16 UINT, BLEND_BYPASS
+		{   // signed normalized: clamped to [-1, 1] and rounded, two's complement; 8 NUMBER_SNORM formats (a shader pack's normals)
+			CHECK(snormN(bitsOf(1.0), 8) == 127 && snormN(bitsOf(-1.0), 8) == 0x81 && snormN(bitsOf(-2.0), 16) == 0x8001 && snormN(bitsOf(100.0), 16) == 32767);
+			CHECK(snormN(bitsOf(0.5), 8) == 64 && snormN(bitsOf(-0.5), 8) == 0xc0 && snormN(0, 16) == 0 && snormN(0x7ff8000000000000ull, 8) == 0);
+			const uint64_t s4[4] = {bitsOf(-0.5), bitsOf(0.25), bitsOf(-1.0), bitsOf(1.0)};
+			CHECK(clearPattern(12, s4, p) && p == 0xc0c0c0c0u);
+			CHECK(clearPattern(32, s4, p) && p == 0x20c020c0u);
+			CHECK(clearPattern(72, s4, p) && p == (0xc0u | 0x20u << 8 | 0x81u << 16 | 0x7fu << 24));
+			CHECK(clearPattern(22, s4, p) && p == 0xc000c000u);
+			CHECK(clearPattern(62, s4, p) && p == (0xc000u | 0x2000u << 16));
+			CHECK(!clearPattern(112, s4, p));   // eight bytes a pixel: the Metal driver packs it itself
+			CHECK(colourInfo(12, false) == 0x00028101u && colourInfo(72, true) == 0x0002810au && colourInfo(112, false) == 0x0002810cu);
+			CHECK(textureFormat(72) && textureFormat(72)->gfx == 43 && textureFormat(112) && textureFormat(112)->bpp == 8);
+		}
 		{
 			const uint64_t two[4] = {bitsOf(5.0), bitsOf(9.0), 0, 0}, big[4] = {bitsOf(65536.0), 0, 0, 0};
 			CHECK(clearPattern(63, two, p) && p == (5u | 9u << 16) && !clearPattern(63, big, p) && !clearPattern(63, minus, p));
