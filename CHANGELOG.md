@@ -7,7 +7,8 @@ otherwise). The newest version is on top. How versions and branches work is in `
 
 - **More than 4 GiB of VRAM in use no longer stops a system sleep from keeping the GPU's clients** (`kSleepChunks` 64 to 256). The sleep
   copies what the VRAM heaps hold to host memory in 64 MiB pieces and, with more pieces than that, kept nothing: `power: sleep: clients not
-  kept: no host memory for ... MiB`. The heaps hand out up to about 8 GiB. Built only: not run on the card, and not tested across a sleep.
+  kept: no host memory for ... MiB`. The heaps hand out up to about 8 GiB, and about 15 GiB on a 16 GB card with #92; 16 GiB covers both.
+  This branch is built only: not run on the card, and not tested across a sleep.
 
 - **Sandboxed apps follow `rdna4-appheld=0` and `rdna4-nativeheld=0`.** The Metal driver read `kern.bootargs` with `sysctlbyname` and took
   a failed read as "on". An Electron app's GPU process (the Claude app, Cursor) is not allowed that sysctl, so it kept its drawables in
