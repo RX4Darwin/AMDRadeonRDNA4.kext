@@ -5,6 +5,13 @@ otherwise). The newest version is on top. How versions and branches work is in `
 
 ## After 0.5.2 (on `next`, no number yet)
 
+- **A 16 GB card hands out about 15 GiB of video memory, not 8.** The kext's device heap stopped at half of VRAM and at most 8 GiB, which
+  left half of an RX 9070 XT unused. It now runs from the pool's end up to 256 MiB below the DMUB mailbox, in whole 256 MiB; without the
+  DMUB's address, or if that gives less, the old limit stays. A sleep keeps no client when more video memory is in use than the kext can
+  save: with this heap it takes the 16 GiB limit of #91 to cover a 16 GB card. (rndllb). On an RX 9070 XT, macOS Tahoe 26.7.3, with this
+  change in a local 0.5.1 build (this branch's kext has not been booted): the heap is 15104 MiB (7896 by the old rule),
+  `test/vram-heap-probe` held 40 render targets of 256 MiB (12247 MiB in use) and read every texel back right, with no new kext errors.
+  The heap past about 12 GiB, a sleep, other cards and Vulkan have not been tried.
 - **Sandboxed apps follow `rdna4-appheld=0` and `rdna4-nativeheld=0`.** The Metal driver read `kern.bootargs` with `sysctlbyname` and took
   a failed read as "on". An Electron app's GPU process (the Claude app, Cursor) is not allowed that sysctl, so it kept its drawables in
   VRAM although the boot-args said not to; with `rdna4-nativeheld=0` WindowServer then read only the surface's memory, which the app writes

@@ -5765,15 +5765,23 @@ void RDNA4Compute::dmaTeardown(const char *why) {
 	bounceBus = 0;
 }
 
-// VRAM past the BAR and the compute pool: from the pool's end up to half
-// of the card's VRAM (at most 8 GiB), always below the DMUB memory the
-// display keeps near the top; the firmware's reservations (TMR, discovery)
-// sit above that too.
+// VRAM past the BAR and the compute pool: from the pool's end up to 256 MiB
+// below the DMUB mailbox the display firmware keeps near the top, in whole
+// 256 MiB (the mailbox need not be the lowest of the DMUB's windows; the
+// firmware's reservations, TMR and discovery, sit above it). Without the
+// DMUB's address, or if that gives less, half of the card's VRAM (at most
+// 8 GiB), as it was for every card before.
 void RDNA4Compute::devHeapInit() {
+	constexpr uint64_t kDmubGap = 256ull << 20;
 	const uint64_t base = pool.offset + pool.size;
 	uint64_t top = static_cast<uint64_t>(sv.vramMiB) << 19;
 	if (top > (8ull << 30))
 		top = 8ull << 30;
+	if (dmubVram > kDmubGap && dmubVram < vramBytes()) {
+		const uint64_t below = (dmubVram - kDmubGap) & ~(kDmubGap - 1);
+		if (below > top)
+			top = below;
+	}
 	if (dmubVram && dmubVram < top)
 		top = dmubVram;
 	top &= ~static_cast<uint64_t>(kDevHeapGranule - 1);
