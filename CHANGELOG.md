@@ -5,6 +5,13 @@ otherwise). The newest version is on top. How versions and branches work is in `
 
 ## After 0.5.2 (on `next`, no number yet)
 
+- **Page table lookups stay fast in a client with more than about 4000 table pages.** `PtPages::dirHash` took 12 bits of its product
+  whatever the directory's size, so with `kMaxPages` 8192 every search started in the first quarter of the 16384 slots: on the host,
+  the four lookups of a 2 MiB mapping went from 14 ns to 700 ns at 6000 pages and 1.5 us at 8000. It takes as many bits as the table
+  has now (14 ns throughout). The dirty-page scan also steps over eight clean pages at once (5 us to 0.8 us at 8000 pages), likely
+  small next to the SDMA job each dirty page then costs. (rndllb). Timed on the host only. The change runs in a local 0.5.1 kext on
+  an RX 9070 XT, macOS Tahoe 26.7.3, where no difference was measured; this branch's kext has not been booted.
+
 - **Sparse resources in Vulkan.** The kext's mapping call takes PRT ranges (pages that read zero and drop writes instead of
   faulting), REPLACE and CLEAR, as amdgpu's does (ABI 1.12), and RADV turns on sparse binding and residency when the kext reports
   it (Mesa patch 0015). An empty submission with semaphores to wait for, which sparse binding sends, no longer loses the device:
