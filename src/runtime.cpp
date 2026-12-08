@@ -976,27 +976,45 @@ bool RDNA4Compute::vmInvalidate(uint32_t vmid, const char *tag) {
 	return false;
 }
 
-void RDNA4Compute::releaseHost(RtBuffer &b) {
+RDNA4Compute::DetachedHost RDNA4Compute::detachHost(RtBuffer &b) {
+	DetachedHost h;
 	if (!b.host)
-		return;
-	if (b.hostMap) {
-		b.hostMap->release();
-		b.hostMap = nullptr;
-	}
-	if (b.hostDma) {
-		(void)b.hostDma->clearMemoryDescriptor();
-		b.hostDma->release();
-		b.hostDma = nullptr;
-	}
-	if (b.hostMemory) {
-		if (b.hostImported)   // the client's own pages, wired by rtImportHost
-			b.hostMemory->complete();
-		b.hostMemory->release();
-		b.hostMemory = nullptr;
-	}
+		return h;
+	h.memory = b.hostMemory;
+	h.map = b.hostMap;
+	h.dma = b.hostDma;
+	h.imported = b.hostImported;
+	b.hostMemory = nullptr;
+	b.hostMap = nullptr;
+	b.hostDma = nullptr;
 	b.hostImported = false;
 	b.hostUser = 0;
 	b.host = false;
+	return h;
+}
+
+void RDNA4Compute::releaseDetachedHost(DetachedHost &h) {
+	if (h.map) {
+		h.map->release();
+		h.map = nullptr;
+	}
+	if (h.dma) {
+		(void)h.dma->clearMemoryDescriptor();
+		h.dma->release();
+		h.dma = nullptr;
+	}
+	if (h.memory) {
+		if (h.imported)   // the client's own pages, wired by rtImportHost
+			h.memory->complete();
+		h.memory->release();
+		h.memory = nullptr;
+	}
+	h.imported = false;
+}
+
+void RDNA4Compute::releaseHost(RtBuffer &b) {
+	DetachedHost h = detachHost(b);
+	releaseDetachedHost(h);
 }
 
 /* As releaseHost, for a buffer whose unmap the GPU did not confirm: a translation it still caches may reach the pages,
@@ -2641,10 +2659,12 @@ IOReturn RDNA4Compute::allocLocked(const void *owner, uint64_t bytes, uint64_t &
 IOReturn RDNA4Compute::rtAllocHost(const void *owner, task_t task, uint64_t bytes,
                                    uint64_t flags, uint64_t &handle, uint64_t &gpu,
                                    uint64_t &user) {
-	Locked g(rtLock);
-	IOReturn r = hostChecks(owner, bytes, flags);
-	if (r != kIOReturnSuccess)
-		return r;
+	{
+		Locked g(rtLock);
+		IOReturn r = hostChecks(owner, bytes, flags);
+		if (r != kIOReturnSuccess)
+			return r;
+	}
 	const uint64_t rounded = (bytes + GpuVm::kPageBytes - 1) & ~(GpuVm::kPageBytes - 1);
 	IOBufferMemoryDescriptor *memory = IOBufferMemoryDescriptor::inTaskWithOptions(
 		kernel_task, kIODirectionInOut, rounded, GpuVm::kPageBytes);
@@ -2655,29 +2675,34 @@ IOReturn RDNA4Compute::rtAllocHost(const void *owner, task_t task, uint64_t byte
 		memory->release();
 		return kIOReturnNoMemory;
 	}
-	return mapHostLocked(owner, memory, map, map->getAddress(), false, bytes, flags, handle, gpu, user);
+	return mapHostUnlocked(owner, memory, map, map->getAddress(), false, bytes, flags, handle, gpu, user);
 }
 
 // A range of the caller's own memory (an IOSurface's, the native Metal device's drawables: docs/native-metal-spike.md) wired and mapped
 // into its GPU address space, as rtAllocHost maps the memory it allocates; unwired when the buffer is freed.
 IOReturn RDNA4Compute::rtImportHost(const void *owner, task_t task, uint64_t address, uint64_t bytes, uint64_t flags,
                                     uint64_t &handle, uint64_t &gpu) {
-	Locked g(rtLock);
-	IOReturn r = (address & (GpuVm::kPageBytes - 1)) ? kIOReturnBadArgument : hostChecks(owner, bytes, flags, false);
-	if (r != kIOReturnSuccess)
-		return r;
+	if (address & (GpuVm::kPageBytes - 1))
+		return kIOReturnBadArgument;
+	{
+		Locked g(rtLock);
+		IOReturn r = hostChecks(owner, bytes, flags, false);
+		if (r != kIOReturnSuccess)
+			return r;
+	}
 	const uint64_t rounded = (bytes + GpuVm::kPageBytes - 1) & ~(GpuVm::kPageBytes - 1);
-	// read-only memory (RDNA4_HOST_READ_ONLY): wired for the device to read (kIODirectionOut), mapped without WRITEABLE (mapHostLocked)
+	// read-only memory (RDNA4_HOST_READ_ONLY): wired for the device to read (kIODirectionOut), mapped without WRITEABLE (mapHostUnlocked)
 	IOMemoryDescriptor *memory = IOMemoryDescriptor::withAddressRange(address, rounded, (flags & RDNA4_HOST_READ_ONLY) ? kIODirectionOut
 	                                                                                                                  : kIODirectionInOut, task);
 	if (!memory)
 		return kIOReturnNoMemory;
-	if ((r = memory->prepare()) != kIOReturnSuccess) {
+	IOReturn r = memory->prepare();
+	if (r != kIOReturnSuccess) {
 		memory->release();
 		return r;
 	}
 	uint64_t user = 0;
-	return mapHostLocked(owner, memory, nullptr, address, true, bytes, flags, handle, gpu, user);
+	return mapHostUnlocked(owner, memory, nullptr, address, true, bytes, flags, handle, gpu, user);
 }
 
 // What a host buffer may be: a client with its own VM and DMA, flags the API knows, the per-buffer, per-client and total limits, a free slot.
@@ -2734,33 +2759,14 @@ IOReturn RDNA4Compute::hostChecks(const void *owner, uint64_t bytes, uint64_t fl
 	return kIOReturnSuccess;
 }
 
-// `memory` (wired; `imported`: prepared here, completed when freed) and its user view (`map`, or none for the caller's own range at
-// `userAddress`) into a buffer slot and the client's GPU address space. Takes `memory` and `map` whatever happens.
-IOReturn RDNA4Compute::mapHostLocked(const void *owner, IOMemoryDescriptor *memory, IOMemoryMap *map, uint64_t userAddress, bool imported,
-                                     uint64_t bytes, uint64_t flags, uint64_t &handle, uint64_t &gpu, uint64_t &user) {
-	RtClient *c = vmClientFor(owner);
-	const uint64_t rounded = (bytes + GpuVm::kPageBytes - 1) & ~(GpuVm::kPageBytes - 1);
-	uint32_t slot = 0;
-	while (slot < bufferCap() && buffers[slot].owner)
-		slot++;
-	auto drop = [&]() {
-		if (map)
-			map->release();
-		if (imported)
-			memory->complete();
-		memory->release();
-	};
-	if (!c || slot == bufferCap()) {
-		drop();
-		return kIOReturnNoResources;
-	}
+static IOReturn prepareHostDma(IOMemoryDescriptor *memory, uint64_t rounded, IODMACommand *&dmaOut, uint64_t *&pageBusesOut) {
+	dmaOut = nullptr;
+	pageBusesOut = nullptr;
 	const uint64_t pageCount = rounded / GpuVm::kPageBytes;
 	IODMACommand *dma = IODMACommand::withSpecification(
 		kIODMACommandOutputHost64, 48, 0, IODMACommand::kMapped, 0, GpuVm::kPageBytes);
-	if (!dma) {
-		drop();
+	if (!dma)
 		return kIOReturnNoMemory;
-	}
 	const uint64_t segBytes = pageCount * sizeof(IODMACommand::Segment64);
 	IODMACommand::Segment64 *segments =
 		static_cast<IODMACommand::Segment64 *>(IOMalloc(segBytes));
@@ -2788,65 +2794,106 @@ IOReturn RDNA4Compute::mapHostLocked(const void *owner, IOMemoryDescriptor *memo
 	if (segments)
 		IOFree(segments, segBytes);
 	if (!mapped) {
-		uint64_t repeats;
-		if (reportHostRefusal(c->hostRefusals.dmaMapping, repeats))
-			RLOG("host DMA mapping failed: unix_us=%llu vmid=%u %llu bytes, imported %u repeats=%llu",
-			     hostFailureTimeUs(), c->vmid, rounded, static_cast<unsigned>(imported), repeats);
 		(void)dma->clearMemoryDescriptor();
 		dma->release();
 		if (pageBuses)
 			IOFree(pageBuses, pageCount * sizeof(uint64_t));
-		drop();
 		return kIOReturnNoResources;
 	}
+	dmaOut = dma;
+	pageBusesOut = pageBuses;
+	return kIOReturnSuccess;
+}
 
-	RtBuffer &b = buffers[slot];
-	const uint16_t generation = nextGen(b.gen);
-	b = RtBuffer {};
-	b.owner = owner;
-	b.bytes = bytes;
-	b.va = vaTake(*c, rounded);
-	b.gen = generation;
-	b.host = true;
-	b.hostMemory = memory;
-	b.hostImported = imported;
-	b.hostDma = dma;
-	b.hostMap = map;
-	b.hostUser = userAddress;
-	if (!b.hostUser || !b.va ||
-	    b.va + rounded < b.va || b.va + rounded > GpuVm::kVaEnd ||
-	    !vmMapHost(*c, b.va, pageBuses, rounded,
-                (flags & RDNA4_HOST_EXECUTABLE) != 0, (flags & RDNA4_HOST_READ_ONLY) != 0)) {
-		if (pageBuses)
-			IOFree(pageBuses, pageCount * sizeof(uint64_t));
-		if (b.va) {
-			vmUnmap(*c, b.va, rounded);
-			vaGive(*c, b.va, rounded);
+// `memory` (wired; `imported`: prepared here, completed when freed) and its user view (`map`, or none for the caller's own range at
+// `userAddress`) into a buffer slot and the client's GPU address space. Takes `memory` and `map` whatever happens.
+IOReturn RDNA4Compute::mapHostUnlocked(const void *owner, IOMemoryDescriptor *memory, IOMemoryMap *map, uint64_t userAddress, bool imported,
+                                       uint64_t bytes, uint64_t flags, uint64_t &handle, uint64_t &gpu, uint64_t &user) {
+	const uint64_t rounded = (bytes + GpuVm::kPageBytes - 1) & ~(GpuVm::kPageBytes - 1);
+	const uint64_t pageCount = rounded / GpuVm::kPageBytes;
+	IODMACommand *dma = nullptr;
+	uint64_t *pageBuses = nullptr;
+	const IOReturn dmaR = prepareHostDma(memory, rounded, dma, pageBuses);
+	if (dmaR != kIOReturnSuccess) {
+		if (dmaR == kIOReturnNoResources) {
+			Locked g(rtLock);
+			RtClient *c = vmClientFor(owner);
+			uint64_t repeats;
+			if (c && reportHostRefusal(c->hostRefusals.dmaMapping, repeats))
+				RLOG("host DMA mapping failed: unix_us=%llu vmid=%u %llu bytes, imported %u repeats=%llu",
+				     hostFailureTimeUs(), c->vmid, rounded, static_cast<unsigned>(imported), repeats);
 		}
-		releaseHost(b);
-		b.owner = nullptr;
-		return kIOReturnNoMemory;
+		DetachedHost cleanup { memory, map, nullptr, imported };
+		releaseDetachedHost(cleanup);
+		return dmaR;
+	}
+
+	DetachedHost cleanup { memory, map, dma, imported };
+	IOReturn r = kIOReturnSuccess;
+	{
+		Locked g(rtLock);
+		r = hostChecks(owner, bytes, flags, !imported);
+		RtClient *c = r == kIOReturnSuccess ? vmClientFor(owner) : nullptr;
+		uint32_t slot = 0;
+		if (r == kIOReturnSuccess) {
+			while (slot < bufferCap() && buffers[slot].owner)
+				slot++;
+		}
+		if (r != kIOReturnSuccess) {
+			;
+		} else if (!c || slot == bufferCap()) {
+			r = kIOReturnNoResources;
+		} else {
+			RtBuffer &b = buffers[slot];
+			const uint16_t generation = nextGen(b.gen);
+			b = RtBuffer {};
+			b.owner = owner;
+			b.bytes = bytes;
+			b.va = vaTake(*c, rounded);
+			b.gen = generation;
+			b.host = true;
+			b.hostMemory = memory;
+			b.hostImported = imported;
+			b.hostDma = dma;
+			b.hostMap = map;
+			b.hostUser = userAddress;
+			if (!b.hostUser || !b.va ||
+			    b.va + rounded < b.va || b.va + rounded > GpuVm::kVaEnd ||
+			    !vmMapHost(*c, b.va, pageBuses, rounded,
+			               (flags & RDNA4_HOST_EXECUTABLE) != 0, (flags & RDNA4_HOST_READ_ONLY) != 0)) {
+				if (b.va) {
+					vmUnmap(*c, b.va, rounded);
+					vaGive(*c, b.va, rounded);
+				}
+				(void)detachHost(b);
+				b.owner = nullptr;
+				r = kIOReturnNoMemory;
+			} else if (!vmInvalidateOwned(*c, "host map")) {
+				vmUnmap(*c, b.va, rounded);
+				vaGive(*c, b.va, rounded);
+				(void)detachHost(b);
+				b.owner = nullptr;
+				r = kIOReturnNotResponding;
+			} else {
+				cleanup = DetachedHost {};
+				if (!imported) {   // imports allocate nothing: the VA and the buffer slots limit them (WindowServer on the native device imports every
+					               // window's surface; counted, they ran it past 1 GiB and its own allocations failed, 2026-11-20)
+					c->hostBytes += rounded;
+					hostBytesTotal += rounded;
+				}
+				handle = makeHandle(slot, b.gen);
+				gpu = b.va;
+				user = b.hostUser;
+				RLOG("vmid %u: host buffer %llu bytes %s at GPU VA 0x%llx, user 0x%llx, %llu pages",
+				     c->vmid, bytes, imported ? "imported from the client and mapped" : "mapped", b.va, b.hostUser, pageCount);
+			}
+		}
 	}
 	if (pageBuses)
 		IOFree(pageBuses, pageCount * sizeof(uint64_t));
-	if (!vmInvalidateOwned(*c, "host map")) {
-		vmUnmap(*c, b.va, rounded);
-		vaGive(*c, b.va, rounded);
-		releaseHost(b);
-		b.owner = nullptr;
-		return kIOReturnNotResponding;
-	}
-	if (!imported) {   // imports allocate nothing: the VA and the buffer slots limit them (WindowServer on the native device imports every
-		               // window's surface; counted, they ran it past 1 GiB and its own allocations failed, 2026-11-20)
-		c->hostBytes += rounded;
-		hostBytesTotal += rounded;
-	}
-	handle = makeHandle(slot, b.gen);
-	gpu = b.va;
-	user = b.hostUser;
-	RLOG("vmid %u: host buffer %llu bytes %s at GPU VA 0x%llx, user 0x%llx, %llu pages",
-	     c->vmid, bytes, imported ? "imported from the client and mapped" : "mapped", b.va, b.hostUser, pageCount);
-	return kIOReturnSuccess;
+	if (r != kIOReturnSuccess)
+		releaseDetachedHost(cleanup);
+	return r;
 }
 
 IOReturn RDNA4Compute::rtMapPages(const void *owner, const uint64_t *pageBuses, uint64_t pages, uint64_t &handle, uint64_t &gpu) {
@@ -2895,21 +2942,8 @@ IOReturn RDNA4Compute::rtMapPages(const void *owner, const uint64_t *pageBuses, 
 	return kIOReturnSuccess;
 }
 
-IOReturn RDNA4Compute::rtFree(const void *owner, uint64_t handle) {
-	Locked g(rtLock);
-	const IOReturn state = ownerStateLocked(owner);
-	if (state != kIOReturnSuccess)
-		return state;
-	checkPresentationTimeoutLocked();
-	RtBuffer *b = bufferFor(owner, handle);
-	if (!b)
-		return kIOReturnBadArgument;
-	IOReturn restore = kIOReturnSuccess;
-	if (presentActive && presentOwner == owner && presentHandle == handle)
-		restore = restorePresentationLocked("buffer free");
-	RtClient *c = vmClientFor(owner);
-	if (c && c->gfxOutstanding && owner != idleFreeOwner)
-		gfxClientDrain(*c, "buffer free");   // W12k: an outstanding gfx IB may still use it
+IOReturn RDNA4Compute::freeBufferLocked(const void *owner, uint64_t handle, RtBuffer *b, RtClient *c, DetachedHost &detached,
+                                        IOReturn restore) {
 	const bool host = b->host;
 	if (c && b->va)
 		vmUnmap(*c, b->va, b->bytes);
@@ -2938,7 +2972,7 @@ IOReturn RDNA4Compute::rtFree(const void *owner, uint64_t handle) {
 		if (b->hostMemory)   // rtMapPages' mappings come and go with every paravirtual draw
 			RLOG("vmid %u: host buffer handle 0x%llx unmapped", c ? c->vmid : 0, handle);
 		if (forgotten)
-			releaseHost(*b);
+			detached = detachHost(*b);
 		else
 			leakHost(*b);
 	} else if (!b->foreign && forgotten && vramMappedByOthersLocked(b->mc, b->bytes, owner)) {
@@ -2950,6 +2984,77 @@ IOReturn RDNA4Compute::rtFree(const void *owner, uint64_t handle) {
 	b->owner = nullptr;
 	if (b->foreign)
 		reapOrphansLocked();
+	return restore;
+}
+
+IOReturn RDNA4Compute::rtFree(const void *owner, uint64_t handle) {
+	DetachedHost detached {};
+	IOReturn restore = kIOReturnSuccess;
+	volatile uint32_t *own = nullptr;
+	uint32_t waitFence = 0;
+	bool needWait = false;
+	{
+		Locked g(rtLock);
+		const IOReturn state = ownerStateLocked(owner);
+		if (state != kIOReturnSuccess)
+			return state;
+		checkPresentationTimeoutLocked();
+		RtBuffer *b = bufferFor(owner, handle);
+		if (!b)
+			return kIOReturnBadArgument;
+		if (presentActive && presentOwner == owner && presentHandle == handle)
+			restore = restorePresentationLocked("buffer free");
+		RtClient *c = vmClientFor(owner);
+		if (c && c->gfxOutstanding && owner != idleFreeOwner) {
+			gfxPump();
+			gfxClientRetire(*c);
+			if (c->gfxOutstanding) {
+				waitFence = c->gfxFences[c->gfxOutstanding - 1];
+				own = c->gfxFenceCpu;
+				needWait = true;
+			}
+		}
+		if (!needWait)
+			restore = freeBufferLocked(owner, handle, b, c, detached, restore);
+	}
+	if (needWait) {
+		uint32_t polls = 0;
+		for (; own && polls < 200; polls++) {
+			if (fenceReached(*own, waitFence))
+				break;
+			IODelay(10);
+		}
+		{
+			Locked g(rtLock);
+			const IOReturn state = ownerStateLocked(owner);
+			if (state != kIOReturnSuccess)
+				return restore != kIOReturnSuccess ? restore : state;
+			checkPresentationTimeoutLocked();
+			RtBuffer *b = bufferFor(owner, handle);
+			if (!b)
+				return restore;
+			RtClient *c = vmClientFor(owner);
+			if (c && c->gfxOutstanding) {   // W12k: an outstanding gfx IB may still use it
+				if (c->gfxFenceCpu && !fenceReached(*c->gfxFenceCpu, waitFence)) {
+					uint64_t ns = 0;
+					(void)gfxClientWait(*c, waitFence, 2000, ns, "buffer free", true, own ? polls : 0);
+					const IOReturn afterState = ownerStateLocked(owner);
+					if (afterState != kIOReturnSuccess)
+						return restore != kIOReturnSuccess ? restore : afterState;
+					b = bufferFor(owner, handle);
+					if (!b)
+						return restore;
+					c = vmClientFor(owner);
+				} else if (c->gfxFenceCpu) {
+					gfxClientRetire(*c);
+				} else {
+					gfxClientDrain(*c, "buffer free");
+				}
+			}
+			restore = freeBufferLocked(owner, handle, b, c, detached, restore);
+		}
+	}
+	releaseDetachedHost(detached);
 	return restore;
 }
 
