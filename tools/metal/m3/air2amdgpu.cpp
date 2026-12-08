@@ -1108,10 +1108,12 @@ static std::string legalize(Function &k) {
 			r = b.CreateInsertElement(PoisonValue::get(vt), old, uint64_t(0));
 		} else if (tex.starts_with("read_texture_buffer_1d.v4f") || tex.starts_with("read_texture_buffer_1d.u.v4i") ||
 		           tex.starts_with("read_texture_buffer_1d.s.v4i")) {
-			// (texture, uint coord, i32): a texture made from a buffer (vkQuake's palette, Sublime Text's GL buffer textures), which the host
-			// gives as one linear row, or as rows of 16384 texels when longer (a T# holds at most 16384): texel x at (x % 16384, x / 16384)
+			// (texture, uint coord, i32), or (texture, sampler, uint coord, i32) from newer compilers (AIR 2.8, macOS Tahoe 26.7): a texture
+			// made from a buffer (vkQuake's palette, Sublime Text's GL buffer textures), which the host gives as one linear row, or as rows
+			// of 16384 texels when longer (a T# holds at most 16384): texel x at (x % 16384, x / 16384). The sampler is not used.
 			const bool half = tex.starts_with("read_texture_buffer_1d.v4f16");
-			Value *t = descriptor(c->getArgOperand(0), 8), *x = b.CreateZExtOrTrunc(c->getArgOperand(1), b.getInt32Ty());
+			const unsigned coord = c->getArgOperand(1)->getType()->isPointerTy() ? 2 : 1;
+			Value *t = descriptor(c->getArgOperand(0), 8), *x = b.CreateZExtOrTrunc(c->getArgOperand(coord), b.getInt32Ty());
 			Type *v4f = FixedVectorType::get(b.getFloatTy(), 4);
 			Value *texel = b.CreateIntrinsic(Intrinsic::amdgcn_image_load_2d, {v4f, b.getInt32Ty(), t->getType()},
 			                                 {b.getInt32(15), b.CreateAnd(x, 16383), b.CreateLShr(x, 14), t, b.getInt32(0), b.getInt32(0)});

@@ -29,6 +29,10 @@ otherwise). The newest version is on top. How versions and branches work is in `
   (rndllb). On an RX 9070 XT, macOS Tahoe 26.7.3, the driver built from this change and loaded by path:
   `test/gl-rg11b10-clear-probe.c` fails 7 of 16 clears without it (the 64x64 ones; the 3440x1440 ones the card draws were right) and
   passes 16 of 16 with it. `make test` covers the value.
+- **Buffer textures read the right texel in kernels built by newer compilers.** `texture_buffer<...>.read(i)` in a shader compiled from
+  source on macOS Tahoe 26.7 (AIR 2.8) passes a sampler before the coordinate. The translator took the sampler as the coordinate, so
+  reads past the first texel came back wrong, mostly zero: float, half, uint and int buffer textures alike. (rndllb). On an RX 9070 XT, macOS Tahoe 26.7.3:
+  `test/texture-buffer-probe.m` fails 9 of 9 cases with `next`'s translator and passes 9 of 9 with this one.
 - **Sandboxed apps follow `rdna4-appheld=0` and `rdna4-nativeheld=0`.** The Metal driver read `kern.bootargs` with `sysctlbyname` and took
   a failed read as "on". An Electron app's GPU process (the Claude app, Cursor) is not allowed that sysctl, so it kept its drawables in
   VRAM although the boot-args said not to; with `rdna4-nativeheld=0` WindowServer then read only the surface's memory, which the app writes
