@@ -491,9 +491,11 @@ void encodePicture(Driver *driver, Context *c, uint8_t *data) {
 	// The QP the caller's rate control chose for the picture (H.264: 20 without a bitrate, 39 at 1 Mbit/s for 720p)
 	const uint64_t rate = readWord(d + (hevcPlugin ? 0x3b0 : 0x328));
 	const int qp = rate ? static_cast<int>(readWord(rate + 0x10) & 0xffffffff) : -1;
+	const uint64_t refSurf = hevcPlugin && word32(data, 0x20) ? readWord(d + 0x28) : 0;
+	const uint64_t reconSurf = hevcPlugin ? readWord(d + 0x390) : 0;
 	std::vector<uint8_t> out;
 	bool wasKey = false;
-	if (!c->encoder->ready() || !c->encoder->encode(surface, key, out, wasKey, qp)) {
+	if (!c->encoder->ready() || !c->encoder->encode(surface, key, out, wasKey, qp, refSurf, reconSurf)) {
 		os_log_error(va_log(), "rdna4va: encode: picture not encoded (%zu bytes)", out.size());
 		return;
 	}
