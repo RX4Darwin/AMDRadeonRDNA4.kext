@@ -749,8 +749,8 @@ private:
 	uint32_t mDisplayMisses { 0 };
 	static IOReturn presentAction(OSObject *owner, void *port, void *sid, void *ok, void *);
 	void displayTick();
-	uint64_t presentSource(uint32_t sid, uint64_t bytes, uint64_t *mc = nullptr);   // surface sid's frame in VRAM (pvPresentSource): its GPU
-	                                                                                // address of ours (and its MC address), else 0
+	uint64_t presentSource(uint32_t sid, uint64_t bytes, uint64_t *mc = nullptr, const void **owner = nullptr);   // surface sid's frame in VRAM (pvPresentSource): its GPU
+	                                                                                                          // address of ours (and its MC address / client), else 0
 	// A frame of macOS's scaled modes, larger than any mode of the head ("looks like 2560x1440" draws 5120x2880 on a 3840x2160
 	// monitor): scale.cl puts it into the scanout, dispatched in the frame's IB. Its kernargs a slot per port.
 	struct ScaleKernel { uint64_t code, argsHandle, argsGpu; uint8_t *argsCpu; uint32_t rsrc[3]; bool wave32, tried; };
@@ -8528,12 +8528,14 @@ void RDNA4PvHost::timePresent(uint32_t port, PortTiming &t)
 	}
 }
 
-uint64_t RDNA4PvHost::presentSource(uint32_t sid, uint64_t bytes, uint64_t *mc)
+uint64_t RDNA4PvHost::presentSource(uint32_t sid, uint64_t bytes, uint64_t *mc, const void **owner)
 {
 	uint64_t gpu = 0;
 
 	if (mc)
 		*mc = 0;
+	if (owner)
+		*owner = nullptr;
 
 	IOLockLock(gSourceLock);
 	for (PresentSource &p : gSources) {
@@ -8553,6 +8555,8 @@ uint64_t RDNA4PvHost::presentSource(uint32_t sid, uint64_t bytes, uint64_t *mc)
 		gpu = bytes <= p.bytes ? p.gpu : 0;
 		if (mc && gpu)
 			*mc = p.mc;
+		if (owner)
+			*owner = gpu ? p.client : nullptr;
 	}
 	IOLockUnlock(gSourceLock);
 
@@ -8643,7 +8647,8 @@ bool RDNA4PvHost::presentOnCard(uint32_t port, uint32_t sid)
 	const CardSurface *card = cardSurface(s);
 	bool ok = md && width && height && base + bpr * height <= md->getLength();
 	uint64_t srcMc = 0;
-	const uint64_t inVram = ok ? presentSource(sid, base + bpr * height, &srcMc) : 0;
+	const void *srcOwner = nullptr;
+	const uint64_t inVram = ok ? presentSource(sid, base + bpr * height, &srcMc, &srcOwner) : 0;
 
 	const uint64_t mapAt = nowNs();
 	if (inVram) {   // the native device's frame, in its VRAM
@@ -8706,6 +8711,11 @@ bool RDNA4PvHost::presentOnCard(uint32_t port, uint32_t sid)
 		mPresentCapacityMaxNs = elapsed > mPresentCapacityMaxNs ? elapsed : mPresentCapacityMaxNs;
 	} else {
 		roomForDraw();
+	}
+
+	if (srcOwner) {
+		uint64_t syncNs = 0;
+		(void)gCompute->rtSyncClientGfx(srcOwner, 50, syncNs);
 	}
 
 	// rdna4-presentasync=1: a native frame of the scanout's pitch into a flip buffer by SDMA1, a scaled one by scale.cl on a compute queue;
