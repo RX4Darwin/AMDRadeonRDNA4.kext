@@ -72,6 +72,17 @@ otherwise). The newest version is on top. How versions and branches work is in `
   their rows are not in the format table yet. Integer buffer textures were not run through a Metal compute kernel (this macOS's compiler gives
   `read_texture_buffer_1d` a sampler operand that the translator does not take, for float buffer textures as well); they ran through OpenGL
   only, on a local build with other changes. On that build Geekbench 7's Path Tracer went from 0 to 28341.
+- **A heap's buffers are pieces of the heap's memory.** Each buffer made from an `MTLHeap` had an allocation of its own, so the heap's size
+  meant nothing and `makeAliasable` did nothing. MPS and MPSGraph take their temporaries from heaps and make them aliasable while the objects
+  live on, and in Geekbench 7's loop these added up to the kext's 4 GiB of host memory per process. A piece now goes back to its heap when its
+  buffer is made aliasable or released; `usedSize` and `maxAvailableSizeWithAlignment:` follow, and buffers answer `heap`, `heapOffset` and
+  `isAliasable`. The memory is taken with the first buffer (a heap over 256 MiB a chunk at a time) and goes with the heap and its buffers.
+  A buffer the heap has no room for gets memory of its own, and so do heap textures, which `usedSize` no longer counts. In WindowServer every
+  buffer still has its own; `RDNA4_HEAPS=0` does that in every process.
+- Run on the card (RX 9070 XT, macOS Tahoe 26.7.3): the new `test/heap-probe.m`, with the driver executable loaded by path, passes all 9
+  checks (6 fail without the change). `test/blit-view-probe.mm` still passes all 203 cases and `test/mip-vram-probe.mm` still passes. On a
+  scratch merge with the MPS translation fix, its 17 convolution and 42 operation cases pass. Geekbench 7 was run only on a local build that
+  has this change and others.
 
 ## 0.5.1 (2026-12-06)
 
