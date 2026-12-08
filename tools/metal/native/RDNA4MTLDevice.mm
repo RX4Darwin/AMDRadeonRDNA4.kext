@@ -354,23 +354,32 @@ void allocTrace(NSUInteger length, int change)
 bool poolTake(rdna4_t *gpu, uint64_t bytes, rdna4_buffer_t *buf, void **cpu, bool zero = true)
 {
 	std::vector<Pooled> freed;
-	bool found = false;
+	uint64_t takenBytes = 0;
+	const uint64_t maxOversize = bytes + std::max(bytes / 2, 256ull << 10);
 	{
 		std::lock_guard<std::mutex> hold(gPoolLock);
 		poolExpired(freed, CFAbsoluteTimeGetCurrent());
-		for (size_t i = 0; i < gPool.size() && !found; i++)
-			if (gPool[i].gpu == gpu && gPool[i].bytes == bytes) {
-				*buf = gPool[i].buf, *cpu = gPool[i].cpu;
-				gPooledBytes -= bytes;
-				gPool[i] = gPool.back();
-				gPool.pop_back();
-				found = true;
+		size_t best = gPool.size();
+		for (size_t i = 0; i < gPool.size(); i++) {
+			if (gPool[i].gpu != gpu || gPool[i].bytes < bytes || gPool[i].bytes > maxOversize)
+				continue;
+			if (best == gPool.size() || gPool[i].bytes < gPool[best].bytes) {
+				best = i;
+				if (gPool[best].bytes == bytes)
+					break;
 			}
+		}
+		if (best < gPool.size()) {
+			*buf = gPool[best].buf, *cpu = gPool[best].cpu, takenBytes = gPool[best].bytes;
+			gPooledBytes -= takenBytes;
+			gPool[best] = gPool.back();
+			gPool.pop_back();
+		}
 	}
 	poolFree(freed);
-	if (found && zero)
+	if (takenBytes && zero)
 		memset(*cpu, 0, bytes);
-	return found;
+	return takenBytes != 0;
 }
 
 void poolPut(rdna4_t *gpu, rdna4_buffer_t buf, void *cpu, uint64_t bytes)
@@ -571,12 +580,13 @@ static bool outOfMemory(kern_return_t kr)
 		return nil;
 	const uint64_t bytes = ((length ?: 1) + 4095) & ~4095ull;
 	const StatTime timed { kStatAllocUs };
-	statAdd(kStatAllocs, 1), statAdd(kStatAllocBytes, bytes);
 	kern_return_t kr = allocHostBuffer(device.gpu, bytes, &_buf, &_cpu, zeroed);
 
 	if (outOfMemory(kr) && dropKept(device.gpu))
 		kr = allocHostBuffer(device.gpu, bytes, &_buf, &_cpu, zeroed);
 
+	const uint64_t actual = kr ? bytes : (_buf.bytes ?: bytes);
+	statAdd(kStatAllocs, 1), statAdd(kStatAllocBytes, actual);
 	if (kr) {
 		rdna4Error([NSString stringWithFormat:@"a buffer of %lu bytes", (unsigned long)length], kr);
 		if (kr == kIOReturnNoResources)
@@ -584,9 +594,9 @@ static bool outOfMemory(kern_return_t kr)
 			     gLargeMipBytes.load(), gLargeMipCount.load(), hostWorkingSetBytes());
 		return nil;
 	}
-	gHostLive += bytes, gHostCount += 1;
-	allocTrace(length, +1);
-	_allocated = bytes;
+	gHostLive += actual, gHostCount += 1;
+	allocTrace(actual, +1);
+	_allocated = actual;
 	_device = device;
 	_length = length;
 	_options = options;
@@ -606,7 +616,7 @@ static bool outOfMemory(kern_return_t kr)
 	}
 	gHostLive -= _allocated, gHostCount -= _allocated ? 1 : 0;
 	if (_allocated)
-		allocTrace(_length, -1);
+		allocTrace(_allocated, -1);
 	if (_shadow)
 		gShadowLive -= _allocated, gShadowCount -= 1;
 	if (_deallocator)
@@ -740,6 +750,7 @@ static void bcBlock(const uint8_t *b, uint32_t bytes, bool explicitAlpha, uint8_
 		out[i][3] = a[bits >> (3 * i) & 7];
 }
 
+@class RDNA4ReadCopy;
 @interface RDNA4MTLTexture : NSObject <MTLTexture>
 - (instancetype)initWithDevice:(RDNA4MTLDevice *)device descriptor:(MTLTextureDescriptor *)descriptor;
 // Over an IOSurface (CAMetalLayer's drawables): its memory mapped into the GPU, its rows as the surface has them.
@@ -774,7 +785,7 @@ static void bcBlock(const uint8_t *b, uint32_t bytes, bool explicitAlpha, uint8_
 - (BOOL)copyVideoPlaneToMipBase:(RDNA4MTLTexture *)dst size:(MTLSize)size error:(NSError * __autoreleasing *)error;
 - (NSError *)transferMip:(MTLRegion)region level:(NSUInteger)level bytes:(void *)bytes
                 rowBytes:(NSUInteger)rowBytes upload:(BOOL)upload;
-@property (readonly) RDNA4MTLTexture *readCopy;   // a texture of its size and pitch, kept: what a draw reading its own target samples
+@property (readonly) RDNA4ReadCopy *readCopy;     // a copy kept current for draws reading their own target
 @property (readonly) uint64_t spanBytes;          // from its first row's start to its last row's end
 @property (readonly) uint64_t identity;           // where its first row is, as wrote() counts: in its IOSurface, else its GPU address
 - (void)wroteAll;                                // all of its memory written (wrote())
@@ -843,14 +854,72 @@ static void rangesAdd(uint64_t r[kWrittenRanges][2], uint32_t *count, uint64_t l
 	*count = m;
 }
 
-static NSHashTable<RDNA4MTLTexture *> *gCopied;
+struct RDNA4DirtyRect { uint32_t x0, y0, x1, y1; };
+@interface RDNA4ReadCopy : NSObject {
+@public
+	RDNA4MTLTexture *_texture;
+	RDNA4MTLDevice *__weak _device;
+	uint64_t _identity, _spanBytes, _rowBytes;
+	uint32_t _width, _height, _bpp, _seed;
+	MTLPixelFormat _format;
+	BOOL _fullDirty;
+	std::vector<RDNA4DirtyRect> _rects;
+}
+- (instancetype)initWithTexture:(RDNA4MTLTexture *)texture device:(RDNA4MTLDevice *)device identity:(uint64_t)identity
+                      spanBytes:(uint64_t)spanBytes rowBytes:(uint64_t)rowBytes width:(uint32_t)width height:(uint32_t)height
+                            bpp:(uint32_t)bpp format:(MTLPixelFormat)format seed:(uint32_t)seed;
+- (void)markAll;
+- (void)markRectX0:(uint32_t)x0 y0:(uint32_t)y0 x1:(uint32_t)x1 y1:(uint32_t)y1;
+- (void)markBytesFrom:(uint64_t)lo to:(uint64_t)hi;
+- (uint32_t)takeWritten:(uint64_t[kWrittenRanges][2])out x0:(uint32_t)rx0 y0:(uint32_t)ry0 x1:(uint32_t)rx1 y1:(uint32_t)ry1;
+@end
+
+static NSHashTable<RDNA4ReadCopy *> *gActiveReadCopies;
+static std::atomic<BOOL> gHasReadCopies;
+static NSMutableDictionary<NSNumber *, NSArray *> *gReadCopyKept;   // identity -> { RDNA4ReadCopy, last use (s), bytes }
+static uint64_t gReadCopyKeptBytes;
+
 static void wrote(uint64_t lo, uint64_t hi)
 {
-	if (lo >= hi)
+	if (lo >= hi || !gHasReadCopies.load(std::memory_order_relaxed))
 		return;
 	@synchronized([RDNA4MTLTexture class]) {
-		for (RDNA4MTLTexture *t in gCopied)
-			[t written:lo to:hi];
+		for (RDNA4ReadCopy *rc in gActiveReadCopies)
+			[rc markBytesFrom:lo to:hi];
+	}
+}
+
+static void wroteRect(uint64_t identity, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1)
+{
+	if (x0 >= x1 || y0 >= y1 || !gHasReadCopies.load(std::memory_order_relaxed))
+		return;
+	@synchronized([RDNA4MTLTexture class]) {
+		for (RDNA4ReadCopy *rc in gActiveReadCopies)
+			if (rc->_identity == identity)
+				[rc markRectX0:x0 y0:y0 x1:x1 y1:y1];
+	}
+}
+
+static void readCopyInvalidate(uint64_t identity)
+{
+	if (!gHasReadCopies.load(std::memory_order_relaxed))
+		return;
+	@synchronized([RDNA4MTLTexture class]) {
+		for (RDNA4ReadCopy *rc in gActiveReadCopies)
+			if (rc->_identity == identity)
+				[rc markAll];
+	}
+}
+
+static void readCopyInvalidateSurface(uint32_t surfaceID)
+{
+	if (!surfaceID || !gHasReadCopies.load(std::memory_order_relaxed))
+		return;
+	const uint64_t tag = (1ull << 63) | ((uint64_t)surfaceID << 32);
+	@synchronized([RDNA4MTLTexture class]) {
+		for (RDNA4ReadCopy *rc in gActiveReadCopies)
+			if ((rc->_identity & 0xffffffff00000000ull) == tag)
+				[rc markAll];
 	}
 }
 
@@ -912,7 +981,7 @@ static void shadowTrimLocked(CFAbsoluteTime now, NSString *keepKey)
 	for (NSString *k in gShadowKept.allKeys)
 		if (![k isEqualToString:keepKey] && now - [gShadowKept[k][1] doubleValue] > 2.0)
 			drop(k);
-	while (gShadowKept.count > 32 || gShadowKeptBytes > (64ull << 20)) {
+	while (gShadowKept.count > 256 || gShadowKeptBytes > (128ull << 20)) {
 		NSString *oldest = nil;
 		double oldestAt = HUGE_VAL;
 		for (NSString *k in gShadowKept)
@@ -934,9 +1003,46 @@ static NSUInteger shadowDropKept(void)
 	}
 }
 
+static void readCopyTrimLocked(CFAbsoluteTime now, NSNumber *keepKey, NSMutableArray<RDNA4ReadCopy *> *evicted)
+{
+	if (!gReadCopyKept.count)
+		return;
+	const BOOL ws = heldOn();
+	const NSUInteger maxCount = ws ? 16 : 8;
+	const uint64_t maxBytes = ws ? (256ull << 20) : (128ull << 20);
+	auto drop = [&](NSNumber *k) {
+		NSArray *entry = gReadCopyKept[k];
+		const uint64_t bytes = [entry[2] unsignedLongLongValue];
+		gReadCopyKeptBytes = gReadCopyKeptBytes >= bytes ? gReadCopyKeptBytes - bytes : 0;
+		[evicted addObject:entry[0]];
+		[gReadCopyKept removeObjectForKey:k];
+	};
+	for (NSNumber *k in gReadCopyKept.allKeys)
+		if ((!keepKey || ![k isEqualToNumber:keepKey]) && now - [gReadCopyKept[k][1] doubleValue] > 5.0)
+			drop(k);
+	while (gReadCopyKept.count > maxCount || gReadCopyKeptBytes > maxBytes) {
+		NSNumber *oldest = nil;
+		double oldestAt = HUGE_VAL;
+		for (NSNumber *k in gReadCopyKept)
+			if ((!keepKey || ![k isEqualToNumber:keepKey]) && [gReadCopyKept[k][1] doubleValue] < oldestAt)
+				oldest = k, oldestAt = [gReadCopyKept[k][1] doubleValue];
+		if (!oldest)
+			break;
+		drop(oldest);
+	}
+}
+
+static NSArray<RDNA4ReadCopy *> *readCopyDrainKept(void);
+static void readCopyEvict(NSArray<RDNA4ReadCopy *> *evicted, BOOL sync);
+
 static BOOL dropKept(rdna4_t *gpu)
 {
 	NSUInteger n = 0;
+
+	NSArray<RDNA4ReadCopy *> *evictedCopies = readCopyDrainKept();
+	n += evictedCopies.count;
+	readCopyEvict(evictedCopies, NO);
+	evictedCopies = nil;
 
 	@synchronized([RDNA4MTLBuffer class]) {
 		n += gImportsKept.count;
@@ -963,12 +1069,157 @@ static BOOL vramTargets(void)
 	return on;
 }
 
+@implementation RDNA4ReadCopy
+- (instancetype)initWithTexture:(RDNA4MTLTexture *)texture device:(RDNA4MTLDevice *)device identity:(uint64_t)identity
+                      spanBytes:(uint64_t)spanBytes rowBytes:(uint64_t)rowBytes width:(uint32_t)width height:(uint32_t)height
+                            bpp:(uint32_t)bpp format:(MTLPixelFormat)format seed:(uint32_t)seed
+{
+	if (!(self = [super init]))
+		return nil;
+	_texture = texture;
+	_device = device;
+	_identity = identity;
+	_spanBytes = spanBytes;
+	_rowBytes = rowBytes;
+	_width = width;
+	_height = height;
+	_bpp = bpp;
+	_format = format;
+	_seed = seed;
+	_fullDirty = YES;
+	return self;
+}
+- (void)markAll
+{
+	_fullDirty = YES;
+	_rects.clear();
+}
+- (void)markRectX0:(uint32_t)x0 y0:(uint32_t)y0 x1:(uint32_t)x1 y1:(uint32_t)y1
+{
+	x1 = MIN(x1, _width), y1 = MIN(y1, _height);
+	if (x0 >= x1 || y0 >= y1 || _fullDirty)
+		return;
+	if (!x0 && !y0 && x1 == _width && y1 == _height) {
+		[self markAll];
+		return;
+	}
+	bool merged = true;
+	while (merged) {
+		merged = false;
+		for (size_t i = 0; i < _rects.size();) {
+			const RDNA4DirtyRect &r = _rects[i];
+			if (r.x0 <= x0 && r.y0 <= y0 && r.x1 >= x1 && r.y1 >= y1)
+				return;
+			if (x0 <= r.x0 && y0 <= r.y0 && x1 >= r.x1 && y1 >= r.y1) {
+				_rects[i] = _rects.back();
+				_rects.pop_back();
+				continue;
+			}
+			if ((r.x0 == x0 && r.x1 == x1 && !(r.y1 < y0 || y1 < r.y0)) ||
+			    (r.y0 == y0 && r.y1 == y1 && !(r.x1 < x0 || x1 < r.x0))) {
+				x0 = MIN(x0, r.x0), y0 = MIN(y0, r.y0), x1 = MAX(x1, r.x1), y1 = MAX(y1, r.y1);
+				_rects[i] = _rects.back();
+				_rects.pop_back();
+				merged = true;
+				continue;
+			}
+			i++;
+		}
+	}
+	_rects.push_back({ x0, y0, x1, y1 });
+	while (_rects.size() > 32) {
+		size_t bi = 0, bj = 1;
+		uint64_t bestWaste = UINT64_MAX;
+		for (size_t i = 0; i < _rects.size(); i++)
+			for (size_t j = i + 1; j < _rects.size(); j++) {
+				const uint64_t ux0 = MIN(_rects[i].x0, _rects[j].x0), uy0 = MIN(_rects[i].y0, _rects[j].y0);
+				const uint64_t ux1 = MAX(_rects[i].x1, _rects[j].x1), uy1 = MAX(_rects[i].y1, _rects[j].y1);
+				const uint64_t ai = (uint64_t)(_rects[i].x1 - _rects[i].x0) * (_rects[i].y1 - _rects[i].y0);
+				const uint64_t aj = (uint64_t)(_rects[j].x1 - _rects[j].x0) * (_rects[j].y1 - _rects[j].y0);
+				const uint64_t ua = (ux1 - ux0) * (uy1 - uy0);
+				const uint64_t waste = ua > ai + aj ? ua - ai - aj : 0;
+				if (waste < bestWaste)
+					bestWaste = waste, bi = i, bj = j;
+			}
+		_rects[bi] = { MIN(_rects[bi].x0, _rects[bj].x0), MIN(_rects[bi].y0, _rects[bj].y0),
+			           MAX(_rects[bi].x1, _rects[bj].x1), MAX(_rects[bi].y1, _rects[bj].y1) };
+		_rects[bj] = _rects.back();
+		_rects.pop_back();
+	}
+}
+- (void)markBytesFrom:(uint64_t)lo to:(uint64_t)hi
+{
+	if (_fullDirty || !_rowBytes || !_width || !_height)
+		return;
+	lo = MAX(lo, _identity), hi = MIN(hi, _identity + _spanBytes);
+	if (lo >= hi)
+		return;
+	if (lo <= _identity && hi >= _identity + _spanBytes) {
+		[self markAll];
+		return;
+	}
+	const uint64_t rel0 = lo - _identity, rel1 = hi - _identity;
+	const uint32_t y0 = (uint32_t)(rel0 / _rowBytes);
+	const uint32_t y1 = (uint32_t)MIN((uint64_t)_height, (rel1 + _rowBytes - 1) / _rowBytes);
+	if (y1 == y0 + 1) {
+		const uint32_t x0 = MIN(_width, (uint32_t)((rel0 % _rowBytes) / _bpp));
+		const uint32_t x1 = MIN(_width, (uint32_t)(((rel1 - (uint64_t)y0 * _rowBytes) + _bpp - 1) / _bpp));
+		[self markRectX0:x0 y0:y0 x1:x1 y1:y1];
+	} else {
+		[self markRectX0:0 y0:y0 x1:_width y1:y1];
+	}
+}
+- (uint32_t)takeWritten:(uint64_t[kWrittenRanges][2])out x0:(uint32_t)rx0 y0:(uint32_t)ry0 x1:(uint32_t)rx1 y1:(uint32_t)ry1
+{
+	rx1 = MIN(rx1, _width), ry1 = MIN(ry1, _height);
+	if (rx0 >= rx1 || ry0 >= ry1)
+		return 0;
+	@synchronized([RDNA4MTLTexture class]) {
+		if (_fullDirty) {
+			_fullDirty = NO;
+			_rects.clear();
+			if (ry0 > 0)
+				_rects.push_back({ 0, 0, _width, ry0 });
+			if (ry1 < _height)
+				_rects.push_back({ 0, ry1, _width, _height });
+			out[0][0] = _identity + (uint64_t)ry0 * _rowBytes;
+			out[0][1] = MIN(_identity + _spanBytes, _identity + (uint64_t)(ry1 - 1) * _rowBytes + (uint64_t)_width * _bpp);
+			return out[0][0] < out[0][1] ? 1u : 0u;
+		}
+		uint64_t yRanges[kWrittenRanges][2];
+		uint32_t yn = 0;
+		for (const RDNA4DirtyRect &r : _rects)
+			if (r.x1 > rx0 && r.x0 < rx1 && r.y1 > ry0 && r.y0 < ry1)
+				rangesAdd(yRanges, &yn, MAX(r.y0, ry0), MIN(r.y1, ry1));
+		if (!yn)
+			return 0;
+		for (uint32_t k = 0; k < yn; k++) {
+			const uint32_t sy0 = (uint32_t)yRanges[k][0], sy1 = (uint32_t)yRanges[k][1];
+			std::vector<RDNA4DirtyRect> next;
+			next.reserve(_rects.size() + 1);
+			for (const RDNA4DirtyRect &r : _rects) {
+				if (r.y1 <= sy0 || r.y0 >= sy1) {
+					next.push_back(r);
+					continue;
+				}
+				if (r.y0 < sy0)
+					next.push_back({ r.x0, r.y0, r.x1, sy0 });
+				if (r.y1 > sy1)
+					next.push_back({ r.x0, sy1, r.x1, r.y1 });
+			}
+			_rects.swap(next);
+			out[k][0] = _identity + (uint64_t)sy0 * _rowBytes;
+			out[k][1] = MIN(_identity + _spanBytes, _identity + (uint64_t)(sy1 - 1) * _rowBytes + (uint64_t)_width * _bpp);
+		}
+		return yn;
+	}
+}
+@end
+
 @implementation RDNA4MTLTexture {
 	id<MTLBuffer> _overBuffer;   // made over a buffer (newTextureWithDescriptor:offset:bytesPerRow:): it, the offset and the row pitch given
 	NSUInteger _overOffset, _overRowBytes;
 	uint32_t _swizzle;   // its descriptor's or view's MTLTextureSwizzleChannels, red .. alpha a byte each; 0: none (pvdraw.hpp viewSel)
-	uint64_t _written[kWrittenRanges][2];   // (gCopied) identity addresses [lo, hi), sorted, apart
-	uint32_t _writtenCount;
 	BOOL _shadowAhead;   // (drewIntoShadow) the copy holds newer pixels than the surface: on the root texture, not a view
 	uint32_t _shadowGeneration;      // (drewIntoShadow) counts the draws into the copy
 	RDNA4MTLBuffer *_surfaceImport;  // (writeBackOnCard) the surface's own memory in the GPU
@@ -1098,31 +1349,104 @@ static BOOL vramTargets(void)
 static char gCopyKey;
 // The texture a draw reading its own target samples instead (the card copies the target into it, gpuCopyFrom:): over a buffer of the
 // target's own row pitch, so that the copy is one span.
-- (RDNA4MTLTexture *)readCopy
+- (RDNA4ReadCopy *)readCopy
 {
-	RDNA4MTLTexture *copy = objc_getAssociatedObject(self, &gCopyKey);
-	if (!copy) {
-		// in the card's memory, not the CPU's: written and read there, not across the bus (a 4K target a pass)
-		copy = [[RDNA4MTLTexture alloc] init];
-		if (!_fm || rdna4_alloc(_device.gpu, _rowBytes * _height, &copy->_vram))
-			return nil;
-		copy->_device = _device;
-		copy->_fm = _fm;
-		copy->_format = _format;
-		copy->_width = _width;
-		copy->_height = _height;
-		copy->_rowBytes = _rowBytes;
-		copy->_type = MTLTextureType2D;
-		objc_setAssociatedObject(self, &gCopyKey, copy, OBJC_ASSOCIATION_RETAIN);
-		@synchronized([RDNA4MTLTexture class]) {
-			gCopied = gCopied ?: [NSHashTable weakObjectsHashTable];
-			[gCopied addObject:self];
-			_written[0][0] = self.identity;   // all of it, the first time
-			_written[0][1] = self.identity + self.spanBytes;
-			_writtenCount = 1;
+	if (!_fm || !_width || !_height || !_rowBytes || !_device.gpu)
+		return nil;
+	const BOOL cacheable = _surface && !_surfaceRows && _type == MTLTextureType2D && !_slices && !_isDepth && _samples <= 1 &&
+	                       !_parentLevel && !_parentSlice;
+	const uint64_t ident = self.identity;
+	NSNumber *key = cacheable ? @(ident) : nil;
+	static CFAbsoluteTime swept;
+	const CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+	NSMutableArray<RDNA4ReadCopy *> *evicted = nil;
+	RDNA4ReadCopy *found = nil;
+	@synchronized([RDNA4MTLTexture class]) {
+		if (cacheable) {
+			gReadCopyKept = gReadCopyKept ?: [NSMutableDictionary dictionary];
+			if (now - swept > 1.0) {
+				swept = now;
+				evicted = [NSMutableArray array];
+				readCopyTrimLocked(now, key, evicted);
+			}
+			NSArray *entry = gReadCopyKept[key];
+			RDNA4ReadCopy *cand = entry ? entry[0] : nil;
+			if (cand && cand->_device == _device && cand->_width == _width && cand->_height == _height &&
+			    cand->_rowBytes == _rowBytes && cand->_bpp == self.bpp && cand->_format == _format) {
+				gReadCopyKept[key] = @[ cand, @(now), entry[2] ];
+				const uint32_t seed = IOSurfaceGetSeed(_surface);
+				if (seed != cand->_seed) {
+					cand->_seed = seed;
+					[cand markAll];
+				}
+				found = cand;
+			}
+		} else {
+			RDNA4ReadCopy *cand = objc_getAssociatedObject(self, &gCopyKey);
+			if (cand && cand->_identity == ident && cand->_width == _width && cand->_height == _height &&
+			    cand->_rowBytes == _rowBytes && cand->_bpp == self.bpp)
+				found = cand;
 		}
 	}
-	return copy;
+	if (evicted.count) {
+		readCopyEvict(evicted, NO);
+		[evicted removeAllObjects];
+	}
+	if (found)
+		return found;
+
+	RDNA4MTLTexture *copy = [[RDNA4MTLTexture alloc] init];
+	const uint64_t bytes = (uint64_t)_rowBytes * _height;
+	kern_return_t kr = rdna4_alloc(_device.gpu, bytes, &copy->_vram);
+	if (outOfMemory(kr) && dropKept(_device.gpu))
+		kr = rdna4_alloc(_device.gpu, bytes, &copy->_vram);
+	if (kr)
+		return nil;
+	copy->_device = _device;
+	copy->_fm = _fm;
+	copy->_format = _format;
+	copy->_width = _width;
+	copy->_height = _height;
+	copy->_rowBytes = _rowBytes;
+	copy->_type = MTLTextureType2D;
+	const uint32_t seed = _surface ? IOSurfaceGetSeed(_surface) : 0;
+	RDNA4ReadCopy *made = [[RDNA4ReadCopy alloc] initWithTexture:copy device:_device identity:ident spanBytes:self.spanBytes
+	                                                    rowBytes:_rowBytes width:(uint32_t)_width height:(uint32_t)_height
+	                                                         bpp:self.bpp format:_format seed:seed];
+	@synchronized([RDNA4MTLTexture class]) {
+		gActiveReadCopies = gActiveReadCopies ?: [NSHashTable weakObjectsHashTable];
+		if (cacheable) {
+			gReadCopyKept = gReadCopyKept ?: [NSMutableDictionary dictionary];
+			NSArray *race = gReadCopyKept[key];
+			RDNA4ReadCopy *cand = race ? race[0] : nil;
+			if (cand && cand->_device == _device && cand->_width == _width && cand->_height == _height &&
+			    cand->_rowBytes == _rowBytes && cand->_bpp == self.bpp && cand->_format == _format) {
+				found = cand;
+			} else {
+				if (race) {
+					const uint64_t oldBytes = [race[2] unsignedLongLongValue];
+					gReadCopyKeptBytes = gReadCopyKeptBytes >= oldBytes ? gReadCopyKeptBytes - oldBytes : 0;
+					evicted = evicted ?: [NSMutableArray array];
+					[evicted addObject:race[0]];
+				}
+				gReadCopyKept[key] = @[ made, @(now), @(bytes) ];
+				gReadCopyKeptBytes += bytes;
+				evicted = evicted ?: [NSMutableArray array];
+				readCopyTrimLocked(now, key, evicted);
+				[gActiveReadCopies addObject:made];
+				gHasReadCopies.store(YES, std::memory_order_relaxed);
+				found = made;
+			}
+		} else {
+			objc_setAssociatedObject(self, &gCopyKey, made, OBJC_ASSOCIATION_RETAIN);
+			[gActiveReadCopies addObject:made];
+			gHasReadCopies.store(YES, std::memory_order_relaxed);
+			found = made;
+		}
+	}
+	if (evicted.count)
+		readCopyEvict(evicted, NO);
+	return found;
 }
 - (uint64_t)spanBytes { return _rowBytes * (_height - 1) + _width * self.bpp; }
 - (uint64_t)identity { return _surface && !_surfaceRows ? (1ull << 63 | (uint64_t)IOSurfaceGetID(_surface) << 32) + _offset : self.gpuBase; }
@@ -1136,31 +1460,11 @@ static char gCopyKey;
 }
 - (void)written:(uint64_t)lo to:(uint64_t)hi
 {
-	const uint64_t base = self.identity, end = base + self.spanBytes;
-	lo = MAX(lo, base), hi = MIN(hi, end);
-	if (lo >= hi)
-		return;
-	rangesAdd(_written, &_writtenCount, lo, hi);
+	wrote(lo, hi);
 }
 - (uint32_t)takeWritten:(uint64_t[kWrittenRanges][2])out from:(uint64_t)lo to:(uint64_t)hi
 {
-	@synchronized([RDNA4MTLTexture class]) {
-		uint64_t keep[2 * kWrittenRanges][2];   // the parts outside [lo, hi): still to be copied, by a later draw that reads them
-		uint32_t n = 0, k = 0;
-		for (uint32_t i = 0; i < _writtenCount; i++) {
-			const uint64_t a = _written[i][0], b = _written[i][1];
-			if (MAX(a, lo) < MIN(b, hi))
-				out[n][0] = MAX(a, lo), out[n++][1] = MIN(b, hi);
-			if (a < lo)
-				keep[k][0] = a, keep[k++][1] = MIN(b, lo);
-			if (b > hi)
-				keep[k][0] = MAX(a, hi), keep[k++][1] = b;
-		}
-		_writtenCount = 0;
-		for (uint32_t i = 0; i < k; i++)
-			[self written:keep[i][0] to:keep[i][1]];
-		return n;
-	}
+	return 0;
 }
 
 - (RDNA4MTLTexture *)root
@@ -1822,6 +2126,8 @@ static char gCopyKey;
 	if ([self mipInVram:0])
 		return NULL;
 	[_held cpuTouched];
+	if (_surface && !_surfaceRows && gHasReadCopies.load(std::memory_order_relaxed))
+		readCopyInvalidate(self.identity);
 	return (uint8_t *)_memory.contents + _offset;
 }
 // A texture that only reads a surface uses the copy in VRAM that another texture draws into: read from the surface's memory (written back
@@ -3315,6 +3621,7 @@ static void deviceIdle(RDNA4MTLDevice *device)
 {
 	_valid = false;
 	[self present:NO];
+	readCopyInvalidateSurface(IOSurfaceGetID(_surface));
 }
 
 - (NSError *)sync
@@ -3328,6 +3635,7 @@ static void deviceIdle(RDNA4MTLDevice *device)
 	if (!why) {
 		_valid = true, _seed = seed;
 		statAdd(kStatHeldIn, in.bytes);
+		readCopyInvalidateSurface(IOSurfaceGetID(_surface));
 		[self present:YES];
 	}
 	return why;
@@ -3587,6 +3895,40 @@ static void heldReadBack(RDNA4Held *held, RDNA4MTLDevice *device)
 		back();
 	else if (dispatch_queue_t work = device.work)
 		dispatch_sync(work, back);
+}
+
+static NSArray<RDNA4ReadCopy *> *readCopyDrainKept(void)
+{
+	NSMutableArray<RDNA4ReadCopy *> *evicted = [NSMutableArray array];
+	@synchronized([RDNA4MTLTexture class]) {
+		for (NSNumber *k in gReadCopyKept)
+			[evicted addObject:gReadCopyKept[k][0]];
+		[gReadCopyKept removeAllObjects];
+		gReadCopyKeptBytes = 0;
+	}
+	return evicted;
+}
+
+// Drain GPU work before releasing evicted readCopy VRAM so in-flight draws cannot read freed backing.
+static void readCopyEvict(NSArray<RDNA4ReadCopy *> *evicted, BOOL sync)
+{
+	if (!evicted.count)
+		return;
+	NSMutableSet<RDNA4MTLDevice *> *devices = [NSMutableSet set];
+	for (RDNA4ReadCopy *rc in evicted)
+		if (RDNA4MTLDevice *device = rc->_device)
+			[devices addObject:device];
+	for (RDNA4MTLDevice *device in devices) {
+		if (sync || dispatch_get_specific(&kWorkQueueKey)) {
+			(void)[device drainGfx];
+		} else if (dispatch_queue_t work = device.work) {
+			NSArray<RDNA4ReadCopy *> *keep = evicted;
+			dispatch_async(work, ^{
+				(void)[device drainGfx];
+				(void)keep.count;
+			});
+		}
+	}
 }
 
 // (work queue, after each command buffer) The held surfaces written back 100 ms after the last command buffer, or now if a second went
@@ -5033,6 +5375,7 @@ struct DrawStep { RDNA4Draw d; DrawReads reads; };
 				return why;
 			BOOL barrier = refreshedShadow;
 			RDNA4MTLTexture *fresh = nil;   // the target, copied before this draw
+			RDNA4ReadCopy *freshCopy = nil;
 			for (size_t i = 0; i < step->reads.size(); i++) {
 				const DrawRead &r = step->reads[i];
 				RDNA4MTLTexture *t = r.texture;
@@ -5045,26 +5388,32 @@ struct DrawStep { RDNA4Draw d; DrawReads reads; };
 					// without a barrier (copied once a pass, its glass and Safari's toolbar showed the desktop under the windows, 2026-11-20).
 					// What was written since the last copy only, on the card: copied whole by the CPU (4K, 2000 in 5 s), it took WindowServer's
 					// work queue 3.8 s of each 5 while windows moved.
-					RDNA4MTLTexture *copy = target.readCopy;
+					RDNA4ReadCopy *copy = target.readCopy;
 					if (!copy)
 						return rdna4Error(@"a draw reading its own target: no copy of it", 0);
 					fresh = target;
-					[copy descriptor:dd.textures[r.stage][r.slot]];
+					freshCopy = copy;
+					[copy->_texture descriptor:dd.textures[r.stage][r.slot]];
 				}
 			}
 			uint64_t ranges[kWrittenRanges][2];
-			// The rows it covers only, and a few around them (a sample a little outside them): it writes there only, and Core Animation's
+			// The rect it covers only, and a few pixels around it (a sample a little outside it): it writes there only, and Core Animation's
 			// backdrops are a window's or a menu's rectangle of a 4K target (all of it copied, 10 GB/s on the card while windows moved,
 			// 2026-11-20). WindowServer only: elsewhere a draw may sample anywhere in its target (the iOS Simulator's GPU host read rows
 			// far from those it drew, issue 51), so all that was written since the last copy is copied.
 			enum { kReadMargin = 16 };
 			static const BOOL nearOnly = !strcmp(getprogname(), "WindowServer");
-			const uint64_t row = fresh.rowBytes, y0 = nearOnly && dd.covered[1] > kReadMargin ? dd.covered[1] - kReadMargin : 0,
-			               y1 = nearOnly ? MIN((uint64_t)dd.covered[1] + dd.covered[3] + kReadMargin, (uint64_t)fresh.height) : fresh.height;
-			const uint32_t n = fresh ? [fresh takeWritten:ranges from:fresh.identity + y0 * row to:fresh.identity + y1 * row] : 0;   // 0: copied
+			uint32_t n = 0;
+			if (freshCopy && (!nearOnly || (dd.covered[2] && dd.covered[3]))) {
+				const uint32_t x0 = nearOnly && dd.covered[0] > kReadMargin ? dd.covered[0] - kReadMargin : 0;
+				const uint32_t x1 = nearOnly ? (uint32_t)MIN((uint64_t)dd.covered[0] + dd.covered[2] + kReadMargin, (uint64_t)fresh.width) : (uint32_t)fresh.width;
+				const uint32_t y0 = nearOnly && dd.covered[1] > kReadMargin ? dd.covered[1] - kReadMargin : 0;
+				const uint32_t y1 = nearOnly ? (uint32_t)MIN((uint64_t)dd.covered[1] + dd.covered[3] + kReadMargin, (uint64_t)fresh.height) : (uint32_t)fresh.height;
+				n = [freshCopy takeWritten:ranges x0:x0 y0:y0 x1:x1 y1:y1];   // 0: copied (or disjoint)
+			}
 			RDNA4Copy copies[kWrittenRanges];
 			for (uint32_t i = 0; i < n; i++)
-				copies[i] = (RDNA4Copy){ fresh.gpuBase + (ranges[i][0] - fresh.identity), fresh.readCopy.gpuBase + (ranges[i][0] - fresh.identity),
+				copies[i] = (RDNA4Copy){ fresh.gpuBase + (ranges[i][0] - fresh.identity), freshCopy->_texture.gpuBase + (ranges[i][0] - fresh.identity),
 					                     ranges[i][1] - ranges[i][0] };
 			if ((barrier || n) && (why = [device gpuBarrier:copies count:n]))
 				return why;
@@ -6342,7 +6691,7 @@ enum { kMiscBytes = 0x5800, kMiscTables = 0x1000 };   // (0x5800: the fragment s
 // WindowServer's work queue waited in takeSlot for the card a tenth of the time while a window was dragged, its main thread behind it in
 // waitUntilScheduled, and the apps that ask it about their surfaces at each swap behind that: Mixxx drew 41 frames a second, not 60,
 // 2026-11-29.)
-enum { kSlots = 512, kBatchSlots = 32 };
+enum { kSlots = 512, kBatchSlots = 64 };
 
 // A fence: nothing to wait for, a command buffer's steps run in order on the device's one work queue (VectorKit makes one: Maps,
 // 2026-11-20). Encoders' updateFence: / waitForFence: are answered by RDNA4_ANSWER_MISSING (nothing).
@@ -7898,7 +8247,7 @@ static void padSlot(uint32_t *page, uint32_t n)
 		statAdd(t.onSurface ? kStatDrawnSurface : kStatDrawnOwn, (uint64_t)(cx2 - cx) * (cy2 - cy) * t.bpp);
 	[t heldRows:cy to:cy2 width:cx2];
 	if (cx < cx2 && cy < cy2)
-		wrote(t.identity + cy * t.rowBytes, t.identity + (uint64_t)(cy2 - 1) * t.rowBytes + cx2 * t.bpp);
+		wroteRect(t.identity, cx, cy, cx2, cy2);
 	if (!_drawnInFlight)
 		_drawnInFlight = [NSHashTable weakObjectsHashTable];
 	[_drawnInFlight addObject:t.root];
@@ -7996,9 +8345,14 @@ static void padSlot(uint32_t *page, uint32_t n)
 
 - (id<MTLBuffer>)newBufferWithBytes:(const void *)pointer length:(NSUInteger)length options:(MTLResourceOptions)options
 {
-	RDNA4MTLBuffer *b = [[RDNA4MTLBuffer alloc] initWithDevice:self length:length options:options];
+	RDNA4MTLBuffer *b = [[RDNA4MTLBuffer alloc] initWithDevice:self length:length options:options zeroed:NO];
 	if (b && length)
 		memcpy(b.contents, pointer, length);
+	if (b) {
+		const NSUInteger aligned = (((length ?: 1) + 4095) & ~4095ull);
+		if (aligned > length)
+			memset((uint8_t *)b.contents + length, 0, aligned - length);
+	}
 	return b;
 }
 

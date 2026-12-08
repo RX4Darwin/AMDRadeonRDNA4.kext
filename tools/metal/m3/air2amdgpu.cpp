@@ -1365,6 +1365,11 @@ static std::string legalize(Function &k) {
 			r = b.CreateSelect(b.CreateFCmpOLT(y, zero), b.CreateFNeg(r), r);
 		} else if (op == "abs.s") {
 			r = b.CreateIntrinsic(Intrinsic::abs, {c->getType()}, {c->getArgOperand(0), b.getFalse()});
+		} else if (op == "abs_diff.s" || op == "abs_diff.u") {
+			// Metal absdiff(a, b): unsigned |a - b| without signed overflow (AppleGVAHEVCEncoder's frameStats16x16Tex)
+			Value *a = c->getArgOperand(0), *bv = c->getArgOperand(1);
+			Value *ge = op == "abs_diff.s" ? b.CreateICmpSGE(a, bv) : b.CreateICmpUGE(a, bv);
+			r = b.CreateSelect(ge, b.CreateSub(a, bv), b.CreateSub(bv, a));
 		} else {
 			return f->getName().str() + " is not supported yet";
 		}
@@ -1932,9 +1937,10 @@ static std::string translateShader(Module &m, Function *air, const MDNode *md, b
 			return std::string(vertex ? "vertex" : "fragment") + " output " + kind + " is not supported yet";
 		}
 	}
-	// A position that is a float4x4 in a buffer times a [[stage_in]] attribute (Core Animation's mvp_matrix * position): {"POSM", attribute,
-	// buffer} after the TXRD record, for the native device to bound the draw's pixels from its vertices (the rows a draw reading its own
-	// target needs copied: Core Animation's menu-bar blends are quads of the bar's rows with a scissor of the whole 4K target, 2026-11-20).
+	// A position that is a float4x4 in a buffer times a [[stage_in]] attribute (Core Animation's mvp_matrix * position, and SkyLight's 2D/3D
+	// variants where col3 is added bare for w = 1): {"POSM", attribute, buffer} after the TXRD record, for the native device to bound the
+	// draw's pixels from its vertices (the rows a draw reading its own target needs copied: Core Animation's menu-bar blends are quads of
+	// the bar's rows with a scissor of the whole 4K target, 2026-11-20).
 	uint32_t posm[3] = {};
 	if (vertex && position >= 0)
 		for (BasicBlock &bb : *air)
@@ -1944,23 +1950,41 @@ static std::string translateShader(Module &m, Function *air, const MDNode *md, b
 					pos = iv->getIndices()[0] == static_cast<unsigned>(position) ? iv->getInsertedValueOperand() : iv->getAggregateOperand();
 				if (isa<StructType>(pos->getType()))
 					continue;
-				SmallVector<Value *, 8> work{pos}, terms;
+				struct PosTerm { Value *a, *b; };   // b == nullptr: bare LoadInst for w = 1 translation column (col3)
+				SmallVector<Value *, 8> work{pos};
+				SmallVector<PosTerm, 8> terms;
 				while (!work.empty() && terms.size() <= 4) {
 					Value *v = work.pop_back_val();
-					if (auto *add = dyn_cast<BinaryOperator>(v); add && add->getOpcode() == Instruction::FAdd)
+					if (auto *add = dyn_cast<BinaryOperator>(v); add && add->getOpcode() == Instruction::FAdd) {
 						work.append({add->getOperand(0), add->getOperand(1)});
-					else
-						terms.push_back(v);
+					} else if (auto *ii = dyn_cast<IntrinsicInst>(v); ii && ii->getIntrinsicID() == Intrinsic::fmuladd) {
+						work.push_back(ii->getOperand(2));
+						terms.push_back({ii->getOperand(0), ii->getOperand(1)});
+					} else if (auto *mul = dyn_cast<BinaryOperator>(v); mul && mul->getOpcode() == Instruction::FMul) {
+						terms.push_back({mul->getOperand(0), mul->getOperand(1)});
+					} else {
+						terms.push_back({v, nullptr});
+					}
 				}
-				unsigned seen = 0;
+				unsigned seen = 0, matched = 0;
 				const Argument *buf = nullptr, *attr = nullptr;
-				for (Value *t : terms) {
-					auto *mul = dyn_cast<BinaryOperator>(t);
-					if (!mul || mul->getOpcode() != Instruction::FMul)
-						break;
+				for (const PosTerm &t : terms) {
+					if (!t.b) {
+						auto *col = dyn_cast<LoadInst>(t.a);
+						if (!col || !col->getType()->isVectorTy() || (seen & (1u << 3)))
+							break;
+						APInt off(64, 0);
+						const auto *base = dyn_cast<Argument>(col->getPointerOperand()->stripAndAccumulateConstantOffsets(m.getDataLayout(), off, true));
+						if (!base || off != 48 || (buf && buf != base))
+							break;
+						buf = base, seen |= 1u << 3, matched++;
+						continue;
+					}
+					Value *ops[2] = {t.a, t.b};
+					bool ok = false;
 					for (unsigned o = 0; o < 2; o++) {   // column c of the matrix times a splat of the attribute's component c, either way round
-						auto *col = dyn_cast<LoadInst>(mul->getOperand(o));
-						auto *splat = dyn_cast<ShuffleVectorInst>(mul->getOperand(1 - o));
+						auto *col = dyn_cast<LoadInst>(ops[o]);
+						auto *splat = dyn_cast<ShuffleVectorInst>(ops[1 - o]);
 						if (!col || !splat || !col->getType()->isVectorTy() || splat->getShuffleMask().size() != 4)
 							continue;
 						const int c = splat->getShuffleMask()[0];
@@ -1970,14 +1994,20 @@ static std::string translateShader(Module &m, Function *air, const MDNode *md, b
 						APInt off(64, 0);
 						const auto *base = dyn_cast<Argument>(col->getPointerOperand()->stripAndAccumulateConstantOffsets(m.getDataLayout(), off, true));
 						const auto *a = dyn_cast<Argument>(splat->getOperand(0));
-						if (!same || !base || !a || off != 16 * c || (buf && buf != base) || (attr && attr != a))
+						if (!same || !base || !a || off != 16 * c || (buf && buf != base) || (attr && attr != a) || (seen & (1u << c)))
 							continue;
-						buf = base, attr = a, seen |= 1u << c;
+						buf = base, attr = a, seen |= 1u << c, matched++, ok = true;
 						break;
 					}
+					if (!ok)
+						break;
 				}
+				auto *attrVec = attr ? dyn_cast<FixedVectorType>(attr->getType()) : nullptr;
+				const unsigned attrComps = attrVec ? attrVec->getNumElements() : 0;
+				const bool shapeOk = (seen == 15 && terms.size() == 4 && (attrComps == 3 || attrComps == 4)) ||
+				                     (seen == 11 && terms.size() == 3 && attrComps == 2);
 				const int b = buf ? from[buf->getArgNo()] : -1, v = attr ? from[attr->getArgNo()] : -1;
-				if (terms.size() == 4 && seen == 15 && b >= 100 && b < 100 + static_cast<int>(RDNA4_MTLC_MAX_BUFFERS) && v >= 500 && v < 516)
+				if (shapeOk && matched == terms.size() && b >= 100 && b < 100 + static_cast<int>(RDNA4_MTLC_MAX_BUFFERS) && v >= 500 && v < 516)
 					posm[0] = 0x4d534f50 /* "POSM" */, posm[1] = static_cast<uint32_t>(v - 500), posm[2] = static_cast<uint32_t>(b - 100);
 				break;
 			}
