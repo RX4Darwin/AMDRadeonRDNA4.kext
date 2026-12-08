@@ -418,9 +418,29 @@ bool request(RDNA4Compute &compute, uint8_t hubp, uint64_t mc) {
 	if (peer < 0)
 		return programOne(hubp);
 
-	// ODM 2:1: program both HUBPs back-to-back without OTG_MASTER_UPDATE_LOCK (two MMIO pairs take <2 us vs 4167 us
-	// per 240 Hz frame, avoiding VUPDATE lock stalls under high-rate flipping).
-	return programOne(hubp) && programOne(static_cast<uint8_t>(peer));
+	// ODM 2:1: hold OTG_MASTER_UPDATE_LOCK across both HUBPs so VUPDATE never latches them onto different frames.
+	const uint8_t otg = otgOf(compute, hubp);
+	uint32_t lockReg = 0, before = 0;
+	bool doLock = false;
+	if (otg < Pipe::kMaxOtg) {
+		lockReg = kOtgMasterUpdateLock + static_cast<uint32_t>(otg) * Pipe::Reg::kOtgStride;
+		before = compute.rd(IpDiscovery::HwDmu, GfxReg::Reg { 2, lockReg });
+		doLock = (before != kBad) && !(before & 1u);
+	}
+	if (doLock) {
+		compute.wr(IpDiscovery::HwDmu, GfxReg::Reg { 2, lockReg }, before | 1u);
+		for (uint32_t i = 0; i < 50; i++) {
+			const uint32_t st = compute.rd(IpDiscovery::HwDmu, GfxReg::Reg { 2, lockReg });
+			if (st == kBad || (st & (1u << 8)))
+				break;
+			IODelay(1);
+		}
+	}
+	const bool ok0 = programOne(hubp);
+	const bool ok1 = programOne(static_cast<uint8_t>(peer));
+	if (doLock)
+		compute.wr(IpDiscovery::HwDmu, GfxReg::Reg { 2, lockReg }, before & ~1u);
+	return ok0 && ok1;
 }
 
 bool shown(RDNA4Compute &compute, uint8_t hubp, uint64_t &requested, uint64_t &inUse) {
@@ -435,6 +455,24 @@ bool shown(RDNA4Compute &compute, uint8_t hubp, uint64_t &requested, uint64_t &i
 
 	requested = static_cast<uint64_t>(lo) | static_cast<uint64_t>(hi) << 32;
 	inUse = static_cast<uint64_t>(useLo) | static_cast<uint64_t>(useHi) << 32;
+
+	const int8_t peer = __atomic_load_n(&gOdmPeer[hubp], __ATOMIC_ACQUIRE);
+	if (peer >= 0) {
+		const uint32_t pbase = static_cast<uint32_t>(peer) * Pipe::Reg::kHubpStride;
+		const uint32_t plo = compute.rd(IpDiscovery::HwDmu, GfxReg::Reg { 2, kHubpAddressLo + pbase });
+		const uint32_t phi = compute.rd(IpDiscovery::HwDmu, GfxReg::Reg { 2, kHubpAddressHi + pbase });
+		const uint32_t puseLo = compute.rd(IpDiscovery::HwDmu, GfxReg::Reg { 2, kHubpEarliestLo + pbase });
+		const uint32_t puseHi = compute.rd(IpDiscovery::HwDmu, GfxReg::Reg { 2, kHubpEarliestHi + pbase });
+
+		if (plo != kBad && phi != kBad && puseLo != kBad && puseHi != kBad) {
+			const uint64_t peerReq = static_cast<uint64_t>(plo) | static_cast<uint64_t>(phi) << 32;
+			const uint64_t peerUse = static_cast<uint64_t>(puseLo) | static_cast<uint64_t>(puseHi) << 32;
+			if (inUse == requested && peerUse != requested)
+				inUse = peerUse;
+			else if (inUse == requested && peerReq != requested)
+				inUse = 0;
+		}
+	}
 
 	return true;
 }

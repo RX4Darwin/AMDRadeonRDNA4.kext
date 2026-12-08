@@ -19,7 +19,7 @@
 // threadgroup_position_in_grid, threads_per_threadgroup, threads_per_grid and threadgroups_per_grid (uint, uint2 or uint3; ushort too), thread_index_in_threadgroup and the
 // SIMD-group indices (a SIMD group is a wave of 32), SIMD-group functions (simdOp() below), threadgroup memory (declared, or buffer
 // arguments: LDS of the kernel's own) and barriers, local
-// arrays (as long as LLVM keeps them out of scratch memory, which the kext's runtime does not give kernels), device and threadgroup atomic
+// arrays (as long as LLVM keeps them out of scratch memory: a kernel that needs it is refused), device and threadgroup atomic
 // read-modify-writes, textures and samplers (2D: read, write, sample at level 0), and the math and integer functions of legalize() below.
 // Anything else is reported and refused.
 #include "lld/Common/Driver.h"
@@ -53,6 +53,7 @@
 #include "llvm/Transforms/Scalar/InferAddressSpaces.h"
 #include "llvm/Transforms/Scalar/SROA.h"
 #include "llvm/Transforms/Utils/Cloning.h"
+#include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
 #include "rtlib.h"   // kRtlib: rtlib.c as gfx1201 bitcode (build.sh)
 #include <array>
@@ -140,6 +141,64 @@ static Value *asType(IRBuilder<> &b, Type *t, Value *const xyz[3]) {
 	return r;
 }
 
+// The AIR math functions the AMD backend has neither an instruction nor an expansion for, built from the ones it has; computed in float (a
+// half is widened). A series near zero, where the closed form cancels; a few ulp, as fast math. (MPS's AMD convolution with a tanh after
+// it: Geekbench 7.) nullptr, nothing made, for any other function.
+static Value *derivedMath(IRBuilder<> &b, StringRef op, CallInst *c) {
+	static const StringRef known[] = {"exp10", "log10", "tan", "sinpi", "cospi", "sinh", "cosh", "tanh", "asinh", "acosh", "atanh"};
+	if (!is_contained(known, op) || c->arg_size() != 1 || !c->getType()->isFPOrFPVectorTy() || c->getArgOperand(0)->getType() != c->getType())
+		return nullptr;
+	Type *t = c->getType(), *ft = b.getFloatTy();
+	if (auto *v = dyn_cast<FixedVectorType>(t))
+		ft = FixedVectorType::get(ft, v->getNumElements());
+	Value *x = t == ft ? c->getArgOperand(0) : b.CreateFPExt(c->getArgOperand(0), ft);
+	auto k = [&](double v) -> Value * { return ConstantFP::get(ft, v); };
+	auto of = [&](Intrinsic::ID id, Value *v) -> Value * { return b.CreateIntrinsic(id, {ft}, {v}); };
+	auto signOfX = [&](Value *v) -> Value * { return b.CreateIntrinsic(Intrinsic::copysign, {ft}, {v, x}); };
+	auto poly = [&](Value *z, std::initializer_list<double> highestFirst) {
+		Value *p = nullptr;
+		for (double a : highestFirst)
+			p = p ? b.CreateFAdd(b.CreateFMul(p, z), k(a)) : k(a);
+		return p;
+	};
+	Value *ax = of(Intrinsic::fabs, x), *xx = b.CreateFMul(x, x), *r;
+	// log(v + sqrt(w)), and for a v whose square overflows log(2 v)
+	auto logSum = [&](Value *v, Value *w) {
+		return b.CreateSelect(b.CreateFCmpOGT(v, k(1e18)), b.CreateFAdd(of(Intrinsic::log, v), k(0.69314718055994531)),
+		                      of(Intrinsic::log, b.CreateFAdd(v, of(Intrinsic::sqrt, w))));
+	};
+	if (op == "exp10") {
+		r = of(Intrinsic::exp2, b.CreateFMul(x, k(3.3219280948873622)));
+	} else if (op == "log10") {
+		r = b.CreateFMul(of(Intrinsic::log2, x), k(0.30102999566398120));
+	} else if (op == "tan") {
+		r = b.CreateFDiv(of(Intrinsic::sin, x), of(Intrinsic::cos, x));
+	} else if (op == "sinpi" || op == "cospi") {   // of x less the even number nearest it
+		Value *near = b.CreateFMul(of(Intrinsic::floor, b.CreateFAdd(b.CreateFMul(x, k(0.5)), k(0.5))), k(2.0));
+		r = of(op == "sinpi" ? Intrinsic::sin : Intrinsic::cos, b.CreateFMul(b.CreateFSub(x, near), k(3.141592653589793)));
+	} else if (op == "cosh") {
+		r = b.CreateFMul(b.CreateFAdd(of(Intrinsic::exp, x), of(Intrinsic::exp, b.CreateFNeg(x))), k(0.5));
+	} else if (op == "sinh") {
+		Value *series = b.CreateFMul(x, poly(xx, {1.0 / 362880, 1.0 / 5040, 1.0 / 120, 1.0 / 6, 1.0}));
+		Value *large = signOfX(b.CreateFMul(b.CreateFSub(of(Intrinsic::exp, ax), of(Intrinsic::exp, b.CreateFNeg(ax))), k(0.5)));
+		r = b.CreateSelect(b.CreateFCmpOLT(ax, k(1.0)), series, large);
+	} else if (op == "tanh") {
+		Value *series = b.CreateFMul(x, poly(xx, {-1382.0 / 155925, 62.0 / 2835, -17.0 / 315, 2.0 / 15, -1.0 / 3, 1.0}));
+		Value *e = of(Intrinsic::exp, b.CreateFMul(ax, k(-2.0)));
+		r = b.CreateSelect(b.CreateFCmpOLT(ax, k(0.35)), series, signOfX(b.CreateFDiv(b.CreateFSub(k(1.0), e), b.CreateFAdd(k(1.0), e))));
+	} else if (op == "asinh") {
+		Value *series = b.CreateFMul(x, poly(xx, {-63.0 / 2816, 35.0 / 1152, -5.0 / 112, 3.0 / 40, -1.0 / 6, 1.0}));
+		r = b.CreateSelect(b.CreateFCmpOLT(ax, k(0.35)), series, signOfX(logSum(ax, b.CreateFAdd(xx, k(1.0)))));
+	} else if (op == "acosh") {
+		r = logSum(x, b.CreateFMul(b.CreateFSub(x, k(1.0)), b.CreateFAdd(x, k(1.0))));
+	} else {   // atanh
+		Value *series = b.CreateFMul(x, poly(xx, {1.0 / 13, 1.0 / 11, 1.0 / 9, 1.0 / 7, 1.0 / 5, 1.0 / 3, 1.0}));
+		Value *whole = b.CreateFMul(of(Intrinsic::log, b.CreateFDiv(b.CreateFAdd(k(1.0), x), b.CreateFSub(k(1.0), x))), k(0.5));
+		r = b.CreateSelect(b.CreateFCmpOLT(ax, k(0.35)), series, whole);
+	}
+	return t == ft ? r : b.CreateFPTrunc(r, t);
+}
+
 // Metal's unpack_<unorm|snorm><4x8|2x16>_to_float (a u32 into float4 or float2, or half) and pack_float_to_<...> (back, rounded to
 // nearest); null for the others.
 static Value *packOp(IRBuilder<> &b, StringRef op, CallInst *c) {
@@ -177,6 +236,21 @@ static Value *packOp(IRBuilder<> &b, StringRef op, CallInst *c) {
 	return b.CreateBitCast(v, c->getType());
 }
 
+// Whether every use of `v` ends in an llvm.assume, directly or through phis (the compiler merges two promises into one).
+static bool onlyAssumed(Value *v) {
+	SmallPtrSet<Value *, 8> seen;
+	SmallVector<Value *, 8> next{v};
+	while (!next.empty())
+		for (User *u : next.pop_back_val()->users())
+			if (isa<PHINode>(u)) {
+				if (seen.insert(u).second)
+					next.push_back(u);
+			} else if (!isa<AssumeInst>(u)) {
+				return false;
+			}
+	return true;
+}
+
 // A Metal SIMD-group function (simd_<op>[.u|.s], quad_shuffle_xor) on a wave of 32, Metal's SIMD-group width; null if not supported. Measured on Apple's
 // GPU: a shuffle up or down past the group's edge keeps the lane's own value; reductions, ballots and any/all see the active lanes only.
 // Prefix sums shuffle upwards, so they are right when the inactive lanes are the top ones (a group cut by the grid's edge).
@@ -210,6 +284,8 @@ static Value *simdOp(IRBuilder<> &b, StringRef op, CallInst *c) {
 	auto ballot = [&](Value *cond) { return b.CreateIntrinsic(Intrinsic::amdgcn_ballot, {b.getInt32Ty()}, {cond}); };
 	const auto [what, sign] = op.drop_front(5).split('.');   // "sum" and "u", "max" and "", ...
 	const bool fp = t->isFloatingPointTy();
+	if (op == "quad_broadcast")   // lane `index` (0-3) of the caller's quad, lanes 4n .. 4n + 3 (MPS's AMD convolution kernels)
+		return shuffle(x, b.CreateOr(b.CreateAnd(lane, ~3u), b.CreateAnd(index(), 3)));
 	if (what == "shuffle" || what == "broadcast")
 		return shuffle(x, index());
 	if (what == "shuffle_xor")
@@ -327,6 +403,11 @@ static Type *globalType(Type *t, std::map<Type *, Type *> &done) {
 	return r;
 }
 
+// Whether nothing does anything with the global at `v` but read it, directly or at an offset.
+static bool onlyLoaded(const Value &v) {
+	return all_of(v.users(), [](const User *u) { return isa<LoadInst>(u) || (isa<GEPOperator>(u) && onlyLoaded(*u)); });
+}
+
 // Constant tables (an initialized global in AIR's constant address space: kitty's quad corners through AppleMetalOpenGLRenderer,
 // 2026-11-12): each load from one becomes the value, chosen by the index with selects when one index is not constant. A graphics
 // shader's code is copied out of its object without data or relocations, so a table cannot stay in memory. Up to 64 entries; any other
@@ -336,8 +417,14 @@ static void lowerTables(Function &k) {
 	SmallVector<GlobalVariable *, 4> tables;
 
 	for (GlobalVariable &g : k.getParent()->globals())
-		if (g.getAddressSpace() == 2 && g.isConstant() && g.hasInitializer())
-			tables.push_back(&g);
+		if (g.getAddressSpace() == 2 && g.hasInitializer()) {
+			// one the compiler did not mark constant is one all the same when this module alone sees it and only loads it: Metal's
+			// __metal_implicit_attr_int_expr, an attribute's value from function constants (MPS's depthwise convolution, Geekbench)
+			if (!g.isConstant() && g.hasLocalLinkage() && !g.isExternallyInitialized() && onlyLoaded(g))
+				g.setConstant(true);
+			if (g.isConstant())
+				tables.push_back(&g);
+		}
 	for (GlobalVariable *g : tables) {
 		convertUsersOfConstantsToInstructions({g}, &k);
 
@@ -623,7 +710,9 @@ static std::string legalize(Function &k) {
 		IRBuilder<> b(c);
 		Value *r = nullptr;
 		const auto [op, type] = name.rsplit('.');   // e.g. "min.s" and "i32", "sqrt" and "f32", "wg" and "barrier"
-		if (name == "get_null_intersection_function_table") {   // no intersection functions: rtlib.c's traversal takes none
+		// no intersection functions: rtlib.c's traversal takes none. A null texture: what MPS's depthwise convolution fills the slots of
+		// a texture array it does not use with.
+		if (name == "get_null_intersection_function_table" || name.starts_with("get_null_texture")) {
 			c->replaceAllUsesWith(ConstantPointerNull::get(cast<PointerType>(c->getType())));
 			gone.push_back(c);
 			continue;
@@ -667,7 +756,10 @@ static std::string legalize(Function &k) {
 		if (const size_t i16 = texName.find("_2d.i16."); i16 != std::string::npos)
 			texName.erase(i16 + 3, 4);
 		const StringRef tex = texName;
-		const bool readInt = tex.starts_with("read_texture_2d.u.v4i") || tex.starts_with("read_texture_2d.s.v4i");
+		// (an integer texture's sample too: the hardware gives the stored integers as they are, filtering off; Geekbench 7's path tracer
+		// samples a uint sky)
+		const bool readInt = tex.starts_with("read_texture_2d.u.v4i") || tex.starts_with("read_texture_2d.s.v4i") ||
+		                     tex.starts_with("sample_texture_2d.u.v4i") || tex.starts_with("sample_texture_2d.s.v4i");
 		if (tex.starts_with("sample_texture_2d.v4f") || tex.starts_with("sample_texture_3d.v4f") || tex.starts_with("read_texture_2d.v4f") || readInt) {
 			// sample (texture, sampler, float2 coord, i1, int2 offset, i1 level, float bias or LOD, float min LOD, i32) / read (texture,
 			// sampler, uint2, int2, lod, i32), or without the sampler and the offset (texture, uint2, lod, i32: WindowServer's). A sample's
@@ -775,7 +867,8 @@ static std::string legalize(Function &k) {
 			// an integer texture's uint4 / int4 (or ushort4 / short4): the loaded float4's bits, as integer texels are stored
 			if (readInt)
 				texel = b.CreateIntCast(b.CreateBitCast(texel, FixedVectorType::get(b.getInt32Ty(), 4)),
-				                        cast<StructType>(c->getType())->getElementType(0), tex.starts_with("read_texture_2d.s"));
+				                        cast<StructType>(c->getType())->getElementType(0),
+				                        tex.starts_with("read_texture_2d.s") || tex.starts_with("sample_texture_2d.s"));
 			// {texel, i8 0}, or older AIR's texel alone
 			r = c->getType()->isStructTy() ? b.CreateInsertValue(b.CreateInsertValue(PoisonValue::get(c->getType()), texel, 0), b.getInt8(0), 1) : texel;
 		} else if (tex.starts_with("sample_texture_2d_grad.v4f")) {
@@ -1013,7 +1106,8 @@ static std::string legalize(Function &k) {
 			Value *old = b.CreateIntrinsic(op, {b.getInt32Ty(), b.getInt32Ty(), t->getType()},
 			                               {value, x, y, t, b.getInt32(0), b.getInt32(0)});
 			r = b.CreateInsertElement(PoisonValue::get(vt), old, uint64_t(0));
-		} else if (tex.starts_with("read_texture_buffer_1d.v4f")) {
+		} else if (tex.starts_with("read_texture_buffer_1d.v4f") || tex.starts_with("read_texture_buffer_1d.u.v4i") ||
+		           tex.starts_with("read_texture_buffer_1d.s.v4i")) {
 			// (texture, uint coord, i32): a texture made from a buffer (vkQuake's palette, Sublime Text's GL buffer textures), which the host
 			// gives as one linear row, or as rows of 16384 texels when longer (a T# holds at most 16384): texel x at (x % 16384, x / 16384)
 			const bool half = tex.starts_with("read_texture_buffer_1d.v4f16");
@@ -1023,6 +1117,10 @@ static std::string legalize(Function &k) {
 			                                 {b.getInt32(15), b.CreateAnd(x, 16383), b.CreateLShr(x, 14), t, b.getInt32(0), b.getInt32(0)});
 			if (half)
 				texel = b.CreateFPTrunc(texel, FixedVectorType::get(b.getHalfTy(), 4));
+			// an integer buffer's (GL's isamplerBuffer and usamplerBuffer): the loaded float4's bits, as read_texture_2d's above
+			if (!tex.starts_with("read_texture_buffer_1d.v4f"))
+				texel = b.CreateIntCast(b.CreateBitCast(texel, FixedVectorType::get(b.getInt32Ty(), 4)),
+				                        cast<StructType>(c->getType())->getElementType(0), tex.starts_with("read_texture_buffer_1d.s"));
 			r = b.CreateInsertValue(b.CreateInsertValue(PoisonValue::get(c->getType()), texel, 0), b.getInt8(0), 1);   // {texel, i8 0}
 		} else if (tex.starts_with("sample_texture_1d_array.v4f")) {
 			// (texture, sampler, float x, uint slice, i1, int offset, i1 level, float bias or LOD, float min LOD, i32): WindowServer's colour
@@ -1127,10 +1225,14 @@ static std::string legalize(Function &k) {
 			r = packOp(b, op, c);
 			if (!r)
 				return f->getName().str() + " is not supported yet";
-		} else if (op.starts_with("simd_") || op == "quad_shuffle_xor") {   // (a quad's xor: index 0-3 keeps the lane in its quad)
+		} else if (op.starts_with("simd_") || op == "quad_shuffle_xor" || op == "quad_broadcast") {   // (a quad's xor: index 0-3 keeps the lane in its quad)
 			r = simdOp(b, op, c);
 			if (!r)
 				return f->getName().str() + " is not supported yet";
+		} else if (op == "is_uniform" && onlyAssumed(c)) {
+			// a promise to the compiler that a value is the same across the SIMD group (MPS's AMD convolution kernels): dropped, as
+			// assume(true). Any other use of the answer is still refused below.
+			r = b.getTrue();
 		} else if (name == "wg.barrier") {
 			// (memory flags: 1 device, 2 threadgroup, 4 texture; scope): fence, the hardware barrier, fence.
 			const SyncScope::ID scope = ctx.getOrInsertSyncScopeID(cast<ConstantInt>(c->getArgOperand(0))->getZExtValue() & 1 ? "agent" : "workgroup");
@@ -1365,6 +1467,13 @@ static std::string legalize(Function &k) {
 			r = b.CreateSelect(b.CreateFCmpOLT(y, zero), b.CreateFNeg(r), r);
 		} else if (op == "abs.s") {
 			r = b.CreateIntrinsic(Intrinsic::abs, {c->getType()}, {c->getArgOperand(0), b.getFalse()});
+		} else if (Value *derived = derivedMath(b, op, c)) {
+			r = derived;
+		} else if (op == "abs_diff.s" || op == "abs_diff.u") {
+			// Metal absdiff(a, b): unsigned |a - b| without signed overflow (AppleGVAHEVCEncoder's frameStats16x16Tex)
+			Value *a = c->getArgOperand(0), *bv = c->getArgOperand(1);
+			Value *ge = op == "abs_diff.s" ? b.CreateICmpSGE(a, bv) : b.CreateICmpUGE(a, bv);
+			r = b.CreateSelect(ge, b.CreateSub(a, bv), b.CreateSub(bv, a));
 		} else {
 			return f->getName().str() + " is not supported yet";
 		}
@@ -1635,9 +1744,12 @@ static std::string compile(Module &m, Function *entry, Function *air, bool pal, 
 	if (tm->addPassesToEmitFile(cg, objectOut, nullptr, CodeGenFileType::ObjectFile))
 		return "this LLVM cannot emit an AMDGPU object";
 	cg.run(m);
-	// A kernel's local array that still needs scratch: refused (the runtime's dispatches have none), by its descriptor's
+	// A kernel that needs scratch (a local array not kept in registers, or spills): refused unless the driver says the kext runs them
+	// (RDNA4_ALLOW_SCRATCH, from the kext's RDNA4_FLAG_SCRATCH). A kext without the flag sizes scratch as WAVES waves in all, but the
+	// register counts them per shader engine: the kernel wrote past the buffer (a VM failure), the dispatches after it timed out and
+	// the compute queues stayed dead until a restart (2026-12-05, a 64-float array indexed at run time). By its descriptor's
 	// private_segment_fixed_size (<kernel>.kd + 4).
-	if (allocas && !pal) {
+	if (!pal && !getenv("RDNA4_ALLOW_SCRATCH")) {   // (all kernels: a spill takes scratch too, with no local array in sight)
 		auto obj = object::ObjectFile::createObjectFile(MemoryBufferRef(StringRef(object.data(), object.size()), "kernel"));
 		if (!obj) {
 			consumeError(obj.takeError());
@@ -1700,7 +1812,7 @@ static void returnAfterDiscards(Module &m) {
 // A vertex or fragment function as a gfx12 shader with the hardware ABI of the kext's hand-written triangle shaders, for the host's draws
 // (src/pvgpu.cpp), as an RGFX blob: {char[4] "RGFX", u32 stage (1 vertex, 2 fragment), u32 code bytes, u32 SPI_SHADER_PGM_RSRC1, u32 RSRC2,
 // u32 SPI_PS_INPUT_ENA, u32 SPI_PS_INPUT_ADDR, u32 attributes (bits 0-15 the values between the stages; bit 16 its textures' levels read
-// (RDNA4_MTLC_LEVEL_FIRST); bit 17 it writes a buffer or a texture; bit 18 dual-source blending (the colour and [[color(0), index(1)]] to the dual-source targets); bit 19 the depth
+// (RDNA4_MTLC_LEVEL_FIRST); bit 17 it writes a buffer/texture or reads colour attachment 0 (framebuffer fetch); bit 18 dual-source blending (the colour and [[color(0), index(1)]] to the dual-source targets); bit 19 the depth
 // exported (MRTZ, 32_R); bits 20-27 the colour attachments
 // written when several, chosen by the host; bits 28-30 the one attachment other than 0 written; bit 31: a fragment shader without a colour)}, then the code
 // (relocation-free, the entry at its start), then per attribute
@@ -1740,7 +1852,7 @@ static std::string translateShader(Module &m, Function *air, const MDNode *md, b
 	struct Var { unsigned index; uint32_t hash; bool flat; unsigned bary; bool sprite = false; };
 	std::vector<Var> vars;
 	uint32_t written = 0;   // bit n: buffer n is device memory the shader may write (the host maps it for writing)
-	bool writesTexture = false;
+	bool writesTexture = false, readsFramebuffer = false;
 	uint32_t fragmentWrites[RDNA4_MTLC_MAX_TEXTURES / 32] = {};
 	uint32_t texturesRead = 0;   // bit n: texture n is an argument the shader uses (the blob's "TXRD" record)
 	auto fnv = [](const std::string &name) {
@@ -1803,8 +1915,10 @@ static std::string translateShader(Module &m, Function *air, const MDNode *md, b
 		// sample (vkQuake's transparency resolve); PS_ITER_SAMPLES and the ancillary VGPR's sample when that shows
 		else if (!vertex && kind == "air.sample_id" && !unused)
 			from[index] = 6;
-		else if (!vertex && kind == "air.render_target" && !unused && mdInt(a, 2) == 0)
+		else if (!vertex && kind == "air.render_target" && !unused && mdInt(a, 2) == 0) {
 			from[index] = 4;   // colour attachment 0 as it is (programmable blending): read at the pixel from the host's staged target
+			readsFramebuffer = true;
+		}
 		// An argument buffer (air.indirect_buffer; MoltenVK's descriptor sets) is a buffer of 8-byte handles: a buffer's address, a texture's or
 		// sampler's gpuResourceID = the address of its T# or S# (RDNA4MTLDevice), which the shader loads and passes on as handles.
 		// An acceleration structure (ray queries in a fragment shader: MetalQuake's shadow rays) by its address, as a buffer.
@@ -1930,9 +2044,10 @@ static std::string translateShader(Module &m, Function *air, const MDNode *md, b
 			return std::string(vertex ? "vertex" : "fragment") + " output " + kind + " is not supported yet";
 		}
 	}
-	// A position that is a float4x4 in a buffer times a [[stage_in]] attribute (Core Animation's mvp_matrix * position): {"POSM", attribute,
-	// buffer} after the TXRD record, for the native device to bound the draw's pixels from its vertices (the rows a draw reading its own
-	// target needs copied: Core Animation's menu-bar blends are quads of the bar's rows with a scissor of the whole 4K target, 2026-11-20).
+	// A position that is a float4x4 in a buffer times a [[stage_in]] attribute (Core Animation's mvp_matrix * position, and SkyLight's 2D/3D
+	// variants where col3 is added bare for w = 1): {"POSM", attribute, buffer} after the TXRD record, for the native device to bound the
+	// draw's pixels from its vertices (the rows a draw reading its own target needs copied: Core Animation's menu-bar blends are quads of
+	// the bar's rows with a scissor of the whole 4K target, 2026-11-20).
 	uint32_t posm[3] = {};
 	if (vertex && position >= 0)
 		for (BasicBlock &bb : *air)
@@ -1942,23 +2057,41 @@ static std::string translateShader(Module &m, Function *air, const MDNode *md, b
 					pos = iv->getIndices()[0] == static_cast<unsigned>(position) ? iv->getInsertedValueOperand() : iv->getAggregateOperand();
 				if (isa<StructType>(pos->getType()))
 					continue;
-				SmallVector<Value *, 8> work{pos}, terms;
+				struct PosTerm { Value *a, *b; };   // b == nullptr: bare LoadInst for w = 1 translation column (col3)
+				SmallVector<Value *, 8> work{pos};
+				SmallVector<PosTerm, 8> terms;
 				while (!work.empty() && terms.size() <= 4) {
 					Value *v = work.pop_back_val();
-					if (auto *add = dyn_cast<BinaryOperator>(v); add && add->getOpcode() == Instruction::FAdd)
+					if (auto *add = dyn_cast<BinaryOperator>(v); add && add->getOpcode() == Instruction::FAdd) {
 						work.append({add->getOperand(0), add->getOperand(1)});
-					else
-						terms.push_back(v);
+					} else if (auto *ii = dyn_cast<IntrinsicInst>(v); ii && ii->getIntrinsicID() == Intrinsic::fmuladd) {
+						work.push_back(ii->getOperand(2));
+						terms.push_back({ii->getOperand(0), ii->getOperand(1)});
+					} else if (auto *mul = dyn_cast<BinaryOperator>(v); mul && mul->getOpcode() == Instruction::FMul) {
+						terms.push_back({mul->getOperand(0), mul->getOperand(1)});
+					} else {
+						terms.push_back({v, nullptr});
+					}
 				}
-				unsigned seen = 0;
+				unsigned seen = 0, matched = 0;
 				const Argument *buf = nullptr, *attr = nullptr;
-				for (Value *t : terms) {
-					auto *mul = dyn_cast<BinaryOperator>(t);
-					if (!mul || mul->getOpcode() != Instruction::FMul)
-						break;
+				for (const PosTerm &t : terms) {
+					if (!t.b) {
+						auto *col = dyn_cast<LoadInst>(t.a);
+						if (!col || !col->getType()->isVectorTy() || (seen & (1u << 3)))
+							break;
+						APInt off(64, 0);
+						const auto *base = dyn_cast<Argument>(col->getPointerOperand()->stripAndAccumulateConstantOffsets(m.getDataLayout(), off, true));
+						if (!base || off != 48 || (buf && buf != base))
+							break;
+						buf = base, seen |= 1u << 3, matched++;
+						continue;
+					}
+					Value *ops[2] = {t.a, t.b};
+					bool ok = false;
 					for (unsigned o = 0; o < 2; o++) {   // column c of the matrix times a splat of the attribute's component c, either way round
-						auto *col = dyn_cast<LoadInst>(mul->getOperand(o));
-						auto *splat = dyn_cast<ShuffleVectorInst>(mul->getOperand(1 - o));
+						auto *col = dyn_cast<LoadInst>(ops[o]);
+						auto *splat = dyn_cast<ShuffleVectorInst>(ops[1 - o]);
 						if (!col || !splat || !col->getType()->isVectorTy() || splat->getShuffleMask().size() != 4)
 							continue;
 						const int c = splat->getShuffleMask()[0];
@@ -1968,14 +2101,20 @@ static std::string translateShader(Module &m, Function *air, const MDNode *md, b
 						APInt off(64, 0);
 						const auto *base = dyn_cast<Argument>(col->getPointerOperand()->stripAndAccumulateConstantOffsets(m.getDataLayout(), off, true));
 						const auto *a = dyn_cast<Argument>(splat->getOperand(0));
-						if (!same || !base || !a || off != 16 * c || (buf && buf != base) || (attr && attr != a))
+						if (!same || !base || !a || off != 16 * c || (buf && buf != base) || (attr && attr != a) || (seen & (1u << c)))
 							continue;
-						buf = base, attr = a, seen |= 1u << c;
+						buf = base, attr = a, seen |= 1u << c, matched++, ok = true;
 						break;
 					}
+					if (!ok)
+						break;
 				}
+				auto *attrVec = attr ? dyn_cast<FixedVectorType>(attr->getType()) : nullptr;
+				const unsigned attrComps = attrVec ? attrVec->getNumElements() : 0;
+				const bool shapeOk = (seen == 15 && terms.size() == 4 && (attrComps == 3 || attrComps == 4)) ||
+				                     (seen == 11 && terms.size() == 3 && attrComps == 2);
 				const int b = buf ? from[buf->getArgNo()] : -1, v = attr ? from[attr->getArgNo()] : -1;
-				if (terms.size() == 4 && seen == 15 && b >= 100 && b < 100 + static_cast<int>(RDNA4_MTLC_MAX_BUFFERS) && v >= 500 && v < 516)
+				if (shapeOk && matched == terms.size() && b >= 100 && b < 100 + static_cast<int>(RDNA4_MTLC_MAX_BUFFERS) && v >= 500 && v < 516)
 					posm[0] = 0x4d534f50 /* "POSM" */, posm[1] = static_cast<uint32_t>(v - 500), posm[2] = static_cast<uint32_t>(b - 100);
 				break;
 			}
@@ -2428,7 +2567,7 @@ static std::string translateShader(Module &m, Function *air, const MDNode *md, b
 	const uint32_t head[8] = {0x58464752 /* "RGFX" */, vertex ? 1u : 2u, static_cast<uint32_t>(code.size()), regs[0], regs[1], regs[2], regs[3],
 	                          static_cast<uint32_t>(vars.size()) | writes << 20 | (attachment > 0 ? static_cast<uint32_t>(attachment) << 28 : 0) |
 	                          (noColour ? 1u << 31 : 0) | (f->hasFnAttribute("rdna4-levels") ? 1u << 16 : 0) | (dualMember >= 0 || layerMember >= 0 ? 1u << 18 : 0) | (depthMember >= 0 ? 1u << 19 : 0) |
-	                          (written || writesTexture ? 1u << 17 : 0)};
+	                          (written || writesTexture || readsFramebuffer ? 1u << 17 : 0)};
 	out.hsaco.assign(reinterpret_cast<const char *>(head), sizeof(head));
 	out.hsaco += code.str();
 	for (const Var &v : vars) {
@@ -2482,8 +2621,11 @@ static std::vector<LinkEntry> linkEntries(StringRef in) {
 }
 
 // The linked functions of `linked` (after the first, the translated one) linked into `m`, and each call through `X.MTL_VISIBLE_FN_REF` made
-// a call of X and inlined: the module as plain AIR again, which is what the rest of the translation knows.
-static std::string linkFunctions(Module &m, const std::vector<LinkEntry> &linked) {
+// a call of X and inlined: the module as plain AIR again, which is what the rest of the translation knows. `kept`: the translated one.
+static std::string linkFunctions(Module &m, const std::vector<LinkEntry> &linked, StringRef kept) {
+	if (linked.size() < 2)
+		return "";
+	SmallVector<Function *, 16> defs;
 	for (size_t i = 1; i < linked.size(); i++) {
 		std::string fn = linked[i].name.str();
 		const StringRef bitcode = linked[i].data.starts_with("MTLB") ? functionBitcode(linked[i].data, linked[i].name, fn) : linked[i].data;
@@ -2498,24 +2640,60 @@ static std::string linkFunctions(Module &m, const std::vector<LinkEntry> &linked
 		if (Linker::linkModules(m, std::move(other)))
 			return "the linked function " + fn + " does not link";
 		Function *ref = m.getFunction(fn + ".MTL_VISIBLE_FN_REF"), *def = m.getFunction(fn);
-		if (!ref || !def || def->isDeclaration())
+		if (!def || def->isDeclaration())
 			continue;
-		SmallVector<CallInst *, 4> calls;
-		for (User *u : ref->users())
-			if (auto *c = dyn_cast<CallInst>(u))
-				calls.push_back(c);
-		for (CallInst *c : calls) {
-			if (c->getFunctionType() != def->getFunctionType())
-				return "a call of the linked function " + fn + " with another signature";
-			c->setCalledFunction(def);
-			InlineFunctionInfo ifi;
-			if (!InlineFunction(*c, ifi).isSuccess())
-				return "the linked function " + fn + " cannot be inlined";
-		}
+		defs.push_back(def);
+		if (!ref)
+			continue;
+		for (User *u : make_early_inc_range(ref->users()))
+			if (auto *c = dyn_cast<CallInst>(u); c && c->getCalledFunction() == ref) {
+				if (c->getFunctionType() == def->getFunctionType()) {
+					c->setCalledFunction(def);
+					continue;
+				}
+				// A stitched function takes the inputs its graph names, and the kernel may pass more after them, which go unused: MPS's
+				// stitched reduction hands write_fn the element count, and a softmax's write_fn takes none (Geekbench).
+				FunctionType *takes = def->getFunctionType();
+				bool leading = c->getType() == takes->getReturnType() && !takes->isVarArg() && takes->getNumParams() < c->arg_size();
+				for (unsigned a = 0; leading && a < takes->getNumParams(); a++)
+					leading = c->getArgOperand(a)->getType() == takes->getParamType(a);
+				if (!leading)
+					return "a call of the linked function " + fn + " with another signature";
+				const SmallVector<Value *, 8> args(c->arg_begin(), c->arg_begin() + takes->getNumParams());
+				CallInst *shorter = IRBuilder<>(c).CreateCall(def, args);
+				c->replaceAllUsesWith(shorter);
+				c->eraseFromParent();
+			}
 		if (ref->use_empty())
 			ref->eraseFromParent();
-		if (def->use_empty())
-			def->eraseFromParent();
+	}
+	// Inlined once all are in: one linked function may call another (a few rounds; Metal's visible functions here do not recurse).
+	bool more = true;
+	for (int round = 0; more && round < 16; round++) {
+		more = false;
+		for (Function *def : defs)
+			for (User *u : make_early_inc_range(def->users()))
+				if (auto *c = dyn_cast<CallInst>(u); c && c->getCalledFunction() == def) {
+					InlineFunctionInfo ifi;
+					if (!InlineFunction(*c, ifi).isSuccess())
+						return "the linked function " + def->getName().str() + " cannot be inlined";
+					more = true;
+				}
+	}
+	// Whatever nothing calls goes: functions a kernel does not use (MPS links the same set into all its convolutions) and the linked
+	// modules' own helpers, which their llvm.compiler.used lists keep, would be compiled too, with loads the translation leaves as AIR's.
+	for (const char *list : {"llvm.used", "llvm.compiler.used"})
+		if (GlobalVariable *g = m.getNamedGlobal(list))
+			g->eraseFromParent();
+	for (more = true; more;) {
+		more = false;
+		for (Function &f : make_early_inc_range(m)) {
+			f.removeDeadConstantUsers();
+			if (!f.isDeclaration() && f.getName() != kept && f.use_empty()) {
+				f.eraseFromParent();
+				more = true;
+			}
+		}
 	}
 	return "";
 }
@@ -2540,7 +2718,7 @@ static std::string translate(StringRef input, StringRef requested, Kernel &out) 
 	std::unique_ptr<Module> m = parseIR(MemoryBufferRef(bitcode, "air"), diag, ctx);
 	if (!m)
 		return "cannot read the AIR: " + diag.getMessage().str();
-	if (const std::string why = linkFunctions(*m, linkedFns); !why.empty())
+	if (const std::string why = linkFunctions(*m, linkedFns, fname); !why.empty())
 		return why;
 	Function *air = m->getFunction(fname);
 	for (const char *list : {"air.vertex", "air.fragment"})
@@ -2866,6 +3044,16 @@ static int serve() {
 	for (bool said = false;; said = true) {
 		const io_service_t svc = IOServiceGetMatchingService(MACH_PORT_NULL, IOServiceMatching("RDNA4ComputeService"));
 		const kern_return_t kr = svc ? IOServiceOpen(svc, mach_task_self(), RDNA4_MTLC_TYPE, &conn) : KERN_FAILURE;
+		// Kernels that need scratch are translated only for a kext that runs them (its "Scratch", RDNA4_FLAG_SCRATCH; translate()), as the
+		// Metal driver tells the translator it starts. RDNA4_SCRATCH=0 in the daemon's environment: never.
+		if (kr == KERN_SUCCESS) {
+			const CFTypeRef scratch = IORegistryEntryCreateCFProperty(svc, CFSTR("Scratch"), kCFAllocatorDefault, 0);
+			const char *off = getenv("RDNA4_SCRATCH");
+			if (scratch == kCFBooleanTrue && !(off && !atoi(off)))
+				setenv("RDNA4_ALLOW_SCRATCH", "1", 1);
+			if (scratch)
+				CFRelease(scratch);
+		}
 		if (svc)
 			IOObjectRelease(svc);
 		if (kr == KERN_SUCCESS)
@@ -2874,7 +3062,7 @@ static int serve() {
 			errs() << "air2amdgpu: waiting for the kext's translator door (0x" << Twine::utohexstr(kr) << ")\n";
 		sleep(1);   // the host holds WindowServer's first draws until the helper is there
 	}
-	errs() << "air2amdgpu: connected\n";
+	errs() << "air2amdgpu: connected" << (getenv("RDNA4_ALLOW_SCRATCH") ? ", kernels with scratch allowed" : "") << "\n";
 
 	// Root only opens the door (the kext lets no one else): the metallibs any app sends are parsed and compiled as nobody, who may write
 	// the cache and nothing else of the system's.

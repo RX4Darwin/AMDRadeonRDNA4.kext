@@ -134,6 +134,9 @@ enum {
 #define RDNA4_FLAG_GFX     (1u << 5)   /* W12k: SubmitGfxIb can run now: the gfx ring is up, bring-up has finished with it,
                                         * it is not parked (probe boots) and no client gfx IB has timed out. Additive: the ABI
                                         * version stays 4 (new selectors at the end, this flag). */
+#define RDNA4_FLAG_SCRATCH (1u << 6)   /* kernels that need scratch memory (a private segment) can run: its size follows the card's shader
+                                        * engines (COMPUTE_TMPRING_SIZE.WAVES is per engine). A kext without it faults on the first one and
+                                        * the compute queues stay dead until a restart (2026-12-05), so the translator refuses them without. */
 
 /* A compact view of the SMU 14.0.2/14.0.3 metrics table. */
 typedef struct {

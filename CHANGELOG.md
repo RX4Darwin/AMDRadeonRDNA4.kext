@@ -3,6 +3,177 @@
 What each version adds, and what of it has run on the card (RX 9070 XT, macOS Big Sur 11.6.6 unless a line says
 otherwise). The newest version is on top. How versions and branches work is in `CONTRIBUTING.md`.
 
+## 0.5.2 (2026-12-08)
+
+**In short** (on the RX 9070 XT, macOS Tahoe 26.6.2, Samsung 4K144 over DSC and Lenovo 1080p144 over DisplayPort, unless a line
+says otherwise; the entries below and the commits have the details). All of it ran on the card installed, kext on the EFI and the
+package's bundle in `/Library/GPUBundles`, against 0.5.1: Metal probes, vkQuake, vkQuake2, MetalQuake, Quake 2 (Metal), OpenMW,
+OpenMW RTX, Daggerfall Unity, Safari, Chrome, kitty, Sublime Text and a WindowServer drag, with no hangs or crashes.
+- **Metal for more apps** (rndllb): Firefox's GPU process no longer crashes at launch and its OpenGL windows draw (clip space, culling,
+  managed textures in VRAM); Metal Performance Shaders and MPSGraph kernels translate (Geekbench 7's GPU benchmark runs); integer
+  textures, heaps, depth texture copies, buffers over 256 MiB, command buffers that give up their resources, and compute scratch sized
+  per shader engine.
+- **A faster desktop** (AizawaHikaru233): WindowServer no longer writes its CoreDisplay staging surfaces back after every command
+  buffer (about 15 times less memory traffic in a window drag), its draws overlap, read copies and surface copies are cached, and
+  the kext's runtime lock is no longer held while host memory is wired or a freed buffer waits for the GPU.
+- **Chromium and Electron**: bounded VRAM caches end their GPU process crashes, and stencil views work.
+- **Video**: hardware HEVC encoding with temporal layers no longer smears, and its frame statistics kernel runs.
+- **Display and power**: the memory P-state force survives the cold display init (SMU hangs at 4K 240 Hz), SMU metrics reads are
+  cached and no longer hold the runtime lock, MES clients' frames are finished before they are copied to the screen, ODM 2:1 flips
+  update both halves at once, SDMA compression without page tables is off, and a bring-up that stops early still saves power.
+
+
+- **Firefox's GPU process no longer crashes in `objc_retain` on its first OpenGL program.** `glProgram` scanned the compiler
+  service's reply for objects and retained every malloc block it found there; Firefox's WebRender shaders get a reply with a plain
+  heap block among its words, and the retain crashed on it. A word now counts as an object only if its isa names a registered class,
+  and nothing is retained before that. On an RX 9070 XT running Tahoe 26.7.3, with an empty Firefox profile and the driver under the
+  test shim: `next` 0.6.0 crashed the GPU helper 4 times in 4 s, all in `objc_retain` under `glProgram`; with this change none of the
+  crashes is there. The helper still crashes, now in another place (a null `GLRTextureResource` in Apple's GL engine), not fixed here.
+- **Blits into and out of a managed texture that a render pass moved to the card's memory** no longer fail the command buffer. A managed
+  2D texture of 4 MiB or more moves there when a pass first draws into it and has no host memory after that; a blit recorded before the
+  pass ran after it, was refused (`a blit of a texture that is not a colour texture of this device in the CPU's memory`), and a command
+  buffer stops at its first refused step and drops all the steps after it. Firefox's WebRender (OpenGL) keeps its glyph and icon atlases
+  (2048x2048 BGRA8 and R8) as such textures: the uploads recorded before the first pass were lost when that frame was drawn while the
+  app was active, so tab titles and the URL bar lost letters and toolbar icons were missing. Such a texture is now read and written
+  through the kext by buffer and texture blits, as `replaceRegion` and `getBytes` already did.
+- Run on the card (RX 9070 XT, macOS Tahoe 26.7.3): the new `test/blit-vram-probe.mm`, with the driver executable loaded by path, passes
+  all 16 checks (8 fail without the change); `test/blit-view-probe.mm` still passes all 203 cases, and `test/mip-vram-probe.mm` still
+  passes.
+- **OpenGL apps get OpenGL's clip space and face culling.** Apple's OpenGL renderer (on Metal) marks its pipelines `openGLModeEnabled`,
+  clips depth -w..w, hands over the middle of its depth range as the viewport's znear and the far end as zfar, and relies on the cull
+  mode and the front-face winding. Every pipeline was drawn as Metal's (clip depth 0..w, no culling), so everything in the near half of
+  the depth range was clipped and culling was ignored: Minecraft 26.3 (Sodium) showed sky and no terrain, and Firefox's WebRender window
+  stayed blank. A draw whose pipeline has `openGLModeEnabled` now clips -w..w (`DX_CLIP_SPACE_DEF` off, the viewport's depth range
+  starting as far before znear as zfar is past it) and culls as `setCullMode:` and `setFrontFacingWinding:` say. Metal's own draws are
+  as before: clockwise is the front, nothing is culled.
+- Run on the card (RX 9070 XT, macOS Tahoe 26.7.3): the new `test/cull-clip-probe.m`, with the driver executable loaded by path, gets
+  0 of 48 cases wrong (12 wrong without the change, all of them OpenGL's; the 24 Metal cases pass both ways); `test/blit-view-probe.mm`
+  still passes all 203 cases and `test/mip-vram-probe.mm` still passes. On a scratch merge of this change with the glProgram retain
+  fix, the managed-texture blit fix and the signed-integer texture formats fix, Firefox with an empty profile painted its welcome
+  dialog and toolbar and its GPU helper stayed up; without this change its window stayed blank.
+- **2D textures of every signed-integer format** (R8, R16, RG8, RG16, RGBA8, RGBA16 and RGBA32 sint; R32 and RG32 were there) are built.
+  Without a row in the format table the texture failed to build, Apple's OpenGL logged `unit 0 GLD_TEXTURE_INDEX_2D is unloadable and
+  bound to sampler type (SignedInteger)`, and the process died with a null dereference (address 0x48) in
+  `GLRTextureResource::getGLViewResource`. Firefox's WebRender (OpenGL) keeps its primitive headers in an RGBA32 sint 2D texture, and its
+  GPU process crashed on it. Each new row has the selector bits and size of the uint row of the same width and the image format after it
+  (6, 12, 19, 28, 47, 56, 62), the numbers of Mesa's `GFX11_FORMAT` (`src/amd/registers/gfx11-rsrc.json`), the table Mesa uses for gfx12
+  too.
+- Run on the card (RX 9070 XT, macOS Tahoe 26.7.3): the new `test/gl-int-texture-probe.c`, with the driver executable loaded by path, passes
+  all 45 cases (15 formats, 9 of them signed, each filled 3 ways); without the change each of the 7 added formats stops the process with
+  a segmentation fault (exit 139), and R32 and RG32 pass. Only that one card and system were tried.
+- **Metal Performance Shaders' and MPSGraph's kernels translate.** Geekbench 7's GPU benchmark quit in its Background Blur workload: MPS runs
+  its own AMD convolution kernels, and others for softmax, reductions and the like, through the driver, `air2amdgpu` refused them one
+  construct after another, and MPS aborted with `unable to load function`. The translator now takes `air.quad_broadcast`; `air.is_uniform`
+  when only `llvm.assume` uses it (dropped as true); a constant-address-space global the compiler did not mark constant, when the module
+  only loads it (`__metal_implicit_attr_int_expr`, an attribute's value from function constants); `get_null_texture_*` (what MPS fills
+  unused texture-array slots with); linked functions (a call with more arguments than the stitched function takes keeps the leading ones,
+  linked functions call each other in rounds, and the ones nothing calls and the linked modules' `llvm.used` helpers are dropped, not
+  compiled); and AIR's tanh, exp10, log10, tan, sinpi, cospi, sinh, cosh, asinh, acosh and atanh, built from the instructions the card
+  has (a few ulp, as fast math; a half is widened to float). The driver now passes a compute pipeline descriptor's private linked functions
+  to the translator (it passed none).
+- Run on the card (RX 9070 XT, macOS Tahoe 26.7.3): the new `test/mps-conv-probe.m` (17 MPSGraph convolutions against the CPU, with fused
+  activations), `test/mps-ops-probe.m` (21 MPSGraph operations in float and half) and `test/mps-math-probe.m` (66 cases of the math above),
+  with the driver executable loaded by path, pass 17 of 17, 42 of 42 and 66 of 66. On `next` every convolution case aborts in MPS, 34 of 42
+  operation cases do, and all 66 math cases fail to translate. Of 1765 functions of the system's MPS, Core Image, QuartzCore and OpenGL
+  renderer metallibs that `next`'s translator translates, 1762 give the same bytes now (the other 3 give one of two outputs run to run on
+  `next` as well); so do the 195 captured Firefox shaders and the 26 captured Geekbench kernels that it translates. Geekbench 7 itself was run only on a local build that has these changes and others.
+- **Shaders can sample integer textures and read integer buffer textures.** `air2amdgpu` refused `texture2d<uint>` and `texture2d<int>`
+  sampled with a sampler (`air.sample_texture_2d.u.v4i32` and `.s.v4i32`) and integer buffer textures read with `read()`
+  (`air.read_texture_buffer_1d.u.v4i32` and `.s.v4i32`, which OpenGL's `usamplerBuffer` and `isamplerBuffer` become) with "is not supported
+  yet", so the kernel or shader did not build. Geekbench 7's Path Tracer samples a uint sky and scored 0; Minecraft 26.3's cloud faces are
+  read from an R8 signed-integer buffer texture. The hardware gives the stored integers as they are when filtering is off, so these are
+  loaded as `read_texture_2d` of an integer texture already was: the float4 that comes back is taken as the texel's bits and cast to the
+  integer type, sign-extended for the signed formats.
+- Run on the card (RX 9070 XT, macOS Tahoe 26.7.3): the new `test/int-texture-probe.m`, with the driver executable loaded by path, samples
+  integer 2D textures in compute kernels (R8, RG16, RGBA8 with two addressing modes, R32 and RGBA32 uint; R32 and RG32 sint) and passes 8 of
+  8 cases; without the change all 10 cases fail with "is not supported yet". The other two signed formats it tries (RG16, RGBA8) are skipped:
+  their rows are not in the format table yet. Integer buffer textures were not run through a Metal compute kernel (this macOS's compiler gives
+  `read_texture_buffer_1d` a sampler operand that the translator does not take, for float buffer textures as well); they ran through OpenGL
+  only, on a local build with other changes. On that build Geekbench 7's Path Tracer went from 0 to 28341.
+- **A heap's buffers are pieces of the heap's memory.** Each buffer made from an `MTLHeap` had an allocation of its own, so the heap's size
+  meant nothing and `makeAliasable` did nothing. MPS and MPSGraph take their temporaries from heaps and make them aliasable while the objects
+  live on, and in Geekbench 7's loop these added up to the kext's 4 GiB of host memory per process. A piece now goes back to its heap when its
+  buffer is made aliasable or released; `usedSize` and `maxAvailableSizeWithAlignment:` follow, and buffers answer `heap`, `heapOffset` and
+  `isAliasable`. The memory is taken with the first buffer (a heap over 256 MiB a chunk at a time) and goes with the heap and its buffers.
+  A buffer the heap has no room for gets memory of its own, and so do heap textures, which `usedSize` no longer counts. In WindowServer every
+  buffer still has its own; `RDNA4_HEAPS=0` does that in every process.
+- Run on the card (RX 9070 XT, macOS Tahoe 26.7.3): the new `test/heap-probe.m`, with the driver executable loaded by path, passes all 9
+  checks (6 fail without the change). `test/blit-view-probe.mm` still passes all 203 cases and `test/mip-vram-probe.mm` still passes. On a
+  scratch merge with the MPS translation fix, its 17 convolution and 42 operation cases pass. Geekbench 7 was run only on a local build that
+  has this change and others.
+- **Command buffers give up what they bound once they have run** (buffers, textures, pipeline states, `set*Bytes` data), after their
+  completion handlers, as Metal does. It was kept until the command buffer object itself went, so a loop that keeps its command buffers
+  (Geekbench 7 keeps hundreds) reached the kext's 4 GiB of host memory per process, and MPS then retried the refused allocation without
+  end.
+- **A command queue allows 64 uncompleted command buffers**, or the count it was made with
+  (`newCommandQueueWithMaxCommandBufferCount:`, the queue descriptor): `commandBuffer` waits for one to complete. A loop that never
+  waits made them faster than the card ran them. If none completes within 5 s the queue drops its limit rather than hang.
+  `RDNA4_CB_LIMIT=0` turns the limit off.
+- Run on the card (RX 9070 XT, macOS Tahoe 26.7.3) with the new `test/command-buffer-memory-probe.mm`: `limit` and `kept` pass, `kept`
+  ending at 17 to 34 MB where `next` holds 2.5 GB after 149 command buffers. `graph` and `tiles` need the MPS translation of pull request
+  #70 and ran with it merged in: 50 MB and at most 743 MB, where without this change both reach 2.5 GB (after 147 and 75 runs). Only that
+  one card and system were tried.
+- **Depth textures are copied.** `copyFromTexture:toTexture:` between two depth textures failed the command buffer, and the slice-and-level
+  range form left them out. Both now copy single-sampled `Depth32Float` and `Depth16Unorm` textures of one format (2D, arrays and cubes,
+  every level), each image whole on the card. Stencil (`Stencil8`, `Depth32Float_Stencil8`) and multisampled depth textures, and the copy
+  with an origin and size, are as before.
+- Run on the card (RX 9070 XT, macOS Tahoe 26.7.3): `test/blit-view-probe.mm`, with the driver executable loaded by path, passes all 230
+  cases (16 of them fail without the change). Only that one card and system were tried.
+- **Buffers over 256 MiB.** The kext makes at most 256 MiB in one buffer, so a larger `newBufferWithLength:` returned nil; Geekbench 7
+  asks for a managed buffer of 573723936 bytes. The driver now builds such a buffer from memory of the process's own, imported in equal
+  pieces of at most 256 MiB at GPU addresses that follow one another. A buffer may be up to 2 GiB and a process may hold 4 GiB of them,
+  beside the kext's own 4 GiB, which does not count imports. Textures and acceleration structures that need that much host memory are made
+  too. `newBufferWithBytesNoCopy:` over 256 MiB still returns nil, and `maxBufferLength` still answers 64 MiB.
+- Run on the card (RX 9070 XT, macOS Tahoe 26.7.3): the new `test/large-buffer-probe.m`, with the driver executable loaded by path,
+  passes all 22 checks (on `next` it stops at the first buffer), and `test/blit-view-probe.mm` still passes all 203 cases. Geekbench 7
+  was run only on a local build that has this change and others.
+- **Compute scratch is sized per shader engine.** `COMPUTE_TMPRING_SIZE.WAVES` counts the waves of one shader engine (AMD's PAL, gfx12
+  `ScratchRing::CalculateWaves`). The kext wrote 1024 there with a buffer for 1024 waves in all, so on a four-engine card the slots of three
+  engines lay past its end: a VM fault, and the compute queues dead until a restart (2026-12-05). It now uses 256 waves in each engine, takes
+  the engine count from IP discovery (no count, no scratch) and reports `RDNA4_FLAG_SCRATCH`. Metal kernels that need scratch (a local array
+  not kept in registers, or spilled registers) are translated only on a kext with the flag; until now one that only spilled was translated on
+  any kext. `RDNA4_SCRATCH=0` refuses them all, and so does the kext's translator helper, on any kext. This is the compute side; draws have
+  their own ring.
+- Run on the card (RX 9070 XT, macOS Tahoe 26.7.3): the kext built from this change has not been booted. The same sizing code ran in a local
+  kext with other changes: there the new `test/compute-scratch-probe.mm`, with this change's driver and translator, passes all 15 cases.
+  Other cards and engine counts are untested.
+- Run on the card installed, with the rest of 0.5.2 (RX 9070 XT, macOS Tahoe 26.6.2): the kext logs `256 waves in each of 4 shader
+  engines`, its info call reports `RDNA4_FLAG_SCRATCH`, and `test/compute-scratch-probe.mm` passes all 15 cases.
+- **The paravirtual host's translator runs kernels that need scratch, too.** `air2amdgpu --serve`, the daemon that translates for the
+  paravirtual host (the system's video services among others), was never told the kext runs them, so it refused every kernel with a
+  private segment, AppleGVAHEVCEncoder's `frameStats16x16Tex` among them. The compute service now carries `Scratch` (the info call's
+  test without a client), and the daemon allows them when it is true and `RDNA4_SCRATCH` is not 0; an older kext has no property.
+  On the card a 20 s HEVC 1080p export translates the kernel, gets its scratch, and decodes cleanly.
+- **SMU hangs at 4K 240 Hz** (AizawaHikaru233, #78): the cold display init (`dcn401_init_hw`) cleared the memory P-state force
+  (`DCHUBBUB_ARB_DRAM_STATE_CNTL` bits 5:4) that the kext had set, and the kext still believed it set, so later mode switches left it
+  off; with ODM 2:1 at 4K 240 Hz the SMU then stopped answering. The cold-boot path now forgets the state and sets it again, the force
+  stays on while the memory clock is held at its top level, and `rdna4-dcfclk` is honoured on the ODM 2:1 path. SMU metrics reads are
+  one cached table read (1 s), back off when idle, stop on a link that reads all ones, and no longer hold the runtime lock while the SMU
+  works; a message that was never sent is told apart from one that timed out, so GFXOFF is not entered on an unsent message. Verified
+  by the author at 4K 240 Hz over DP 2.1 UHBR13.5 (20 minutes with VRR, Metal and GFXOFF, no SMU errors).
+- **Hardware HEVC encoding with temporal layers** (AizawaHikaru233, #79): AppleGVAHEVCEncoder's real-time mode references only the
+  even frames; the encoder had two DPB slots and made every P-frame reference the one before, so dropped odd frames smeared the picture.
+  It now tracks the encoder's reference and reconstruction surfaces. The frame statistics shader translates (`air.abs_diff`, and an
+  NV12 plane viewed as a padded RGBA8 texture is allowed when its rows fit the IOSurface).
+- **SDMA compression without page tables off, and power saved after a failed bring-up** (AizawaHikaru233, #80): `SDMA*_DCC_CNTL` boots
+  with compression on for VMID 0 accesses (`0xaabe`), a likely cause of the stage 4 `WRITE_LINEAR` that never lands after a warm restart
+  (issue #40); the kext clears it (`0xaaaa`). Stage 4 logs more when it fails and re-kicks only an unread packet. A bring-up that
+  stops at stage 4 or later now applies clock gating and allows GFXOFF instead of idling at full power.
+- **Chromium and Electron GPU processes** (AizawaHikaru233, #81): held VRAM copies and kept imports are bounded by count, bytes and age,
+  and out of VRAM the driver gives them up and tries again; Dawn's depth and MSAA attachments failed and its error handling crashed the
+  process. Stencil views and views of single levels and slices of depth textures are made; `maxBufferLength` says 256 MiB (was 64).
+- **MES clients' frames finished before they are shown** (AizawaHikaru233, #82): WindowServer draws on its own MES queue while the
+  copy to the screen runs on another; the kext now waits for the client's submitted work (up to 2 ms polled, then a wait) before the
+  copy, which ended double images in window drags. ODM 2:1 flips write both halves' addresses under the update lock and count a buffer
+  free only when neither half scans it out.
+- **WindowServer compositing** (AizawaHikaru233, #83): CoreDisplay's 4K `CoreDisplay Scanout` staging surfaces are no longer written
+  back after every command buffer (up to 30 GB in 5 s before), shadowed surfaces' copies and draws' read copies are cached (read copies
+  with 2D dirty rectangles), and WindowServer's draws overlap with barriers kept where a draw reads its own target. On the card a window
+  drag test wrote back 15 GB instead of 226 GB, with 60 moves a second and clean frames.
+- **The runtime lock held for less** (AizawaHikaru233, #84): wiring host memory, setting up its DMA mapping and waiting for the GPU before
+  a buffer is freed now happen without `rtLock`, which WindowServer's command submission needs; state is checked again once it is
+  taken back.
+
 ## 0.5.1 (2026-12-06)
 
 **In short** (on the RX 9070 XT, macOS Tahoe 26.6.2, Samsung 4K144 over DSC and Lenovo 1080p144 over DisplayPort, unless a line

@@ -400,7 +400,8 @@ bool RDNA4Device::raiseDispclkFor(uint32_t pixelKHz, bool odm2)
 		logDispclkDivider();
 	}
 	// ODM 2:1 (e.g. 4K@240Hz): Linux DML 2.1 asks for 950 MHz DCFCLK (above the 600 MHz kRaised default).
-	if (odm2 && !dcfclkOdm2Held) {
+	uint32_t dcfAsked = 0;
+	if (odm2 && !dcfclkOdm2Held && !Trial::option("rdna4-dcfclk", dcfAsked)) {
 		if (!smu)
 			return false;
 		const uint32_t top = topDpmLevel(kPpclkDcfclk);
@@ -524,8 +525,8 @@ void RDNA4Device::memoryClockFollowDisplays()
 	if (memoryLock)
 		IOLockLock(memoryLock);
 
-	memoryPstateFollowDisplays();
 	memoryClockFollowDisplaysLocked();
+	memoryPstateFollowDisplays();
 
 	if (memoryLock)
 		IOLockUnlock(memoryLock);
@@ -533,9 +534,12 @@ void RDNA4Device::memoryClockFollowDisplays()
 
 /*
  * Memory clock changes allowed at any time (allowMemoryPstate) while every lit
- * mode's vertical blank hides a switch, the GOP's setting otherwise: a short
- * blank is never forced through one, and the firmware's switches wait out
- * their timeouts there instead (rdna4-pstateallow=0: always the GOP's).
+ * mode's vertical blank hides a switch, or while UCLK is already held at its
+ * top DPM level (uclkHeld: no UCLK switch can underflow a short-blank mode,
+ * while keeping DCHUBBUB_ARB_DRAM_STATE_CNTL open avoids 2.7 s FCLK/SMU
+ * P-state stalls at 4K@240Hz). Otherwise the GOP's setting is kept so a short
+ * blank with free UCLK is never forced through a switch (rdna4-pstateallow=0:
+ * always the GOP's).
  * ponytail: the blank alone, not DML's p-state check with the planes' DET.
  */
 void RDNA4Device::memoryPstateFollowDisplays()
@@ -545,11 +549,15 @@ void RDNA4Device::memoryPstateFollowDisplays()
 	for (const ExtraPipe &p : extra)
 		fit = fit && !(p.lit && blankTooShort(p.target.now));
 
-	if (pstateAllowed == fit && pstateKnown)
+	const bool allow = fit || (uclkKnown && uclkHeld);
+
+	if (pstateAllowed == allow && pstateKnown)
 		return;
 
-	allowMemoryPstate(fit, fit ? "the displays' blanks hide a switch" : "a display's blank is too short for a switch");
-	pstateAllowed = fit, pstateKnown = true;
+	allowMemoryPstate(allow, fit ? "the displays' blanks hide a switch" :
+	                         allow ? "UCLK held at top DPM (keeps FCLK/SMU P-state handshakes open)" :
+	                                 "a display's blank is too short for a switch");
+	pstateAllowed = allow, pstateKnown = true;
 }
 
 void RDNA4Device::memoryClockFollowDisplaysLocked()

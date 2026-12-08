@@ -3889,6 +3889,8 @@ void RDNA4Device::keepArbiter() {
 		for (uint32_t i = 0; i < kGopArbCount; i++)
 			coldGopArb[i] = regReadDmu(2, kGopArbFirst + i);
 		coldGopArbKnown = true;
+		pstateKnown = false;   // dcn401_init_hw clears DCHUBBUB_ARB_DRAM_STATE_CNTL[5:4]
+		memoryClockFollowDisplays();
 		return;
 	}
 	uint32_t differ = 0, first = 0, was = 0;
