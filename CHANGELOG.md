@@ -24,6 +24,11 @@ otherwise). The newest version is on top. How versions and branches work is in `
   buffer (Minecraft with Iris, RGBA8 snorm the size of the screen). They are now textures, colour attachments and clear targets.
   (rndllb). On an RX 9070 XT, macOS Tahoe 26.7.3, the driver built from this change and loaded by path: `test/gl-snorm-probe.c` fails
   6 of 6 formats without it and passes 6 of 6 with it (clear, draw, read back and sample). `make test` covers the clear patterns.
+- **Clearing an `RG11B10Float` target gives the colour, not black.** The driver had no clear value for the format, so a clear it filled in
+  itself came out zero (OpenGL's `R11F_G11F_B10F`, a shader pack's colour buffers: Minecraft with Iris cleared its fog colour to black).
+  (rndllb). On an RX 9070 XT, macOS Tahoe 26.7.3, the driver built from this change and loaded by path:
+  `test/gl-rg11b10-clear-probe.c` fails 7 of 16 clears without it (the 64x64 ones; the 3440x1440 ones the card draws were right) and
+  passes 16 of 16 with it. `make test` covers the value.
 - **Sandboxed apps follow `rdna4-appheld=0` and `rdna4-nativeheld=0`.** The Metal driver read `kern.bootargs` with `sysctlbyname` and took
   a failed read as "on". An Electron app's GPU process (the Claude app, Cursor) is not allowed that sysctl, so it kept its drawables in
   VRAM although the boot-args said not to; with `rdna4-nativeheld=0` WindowServer then read only the surface's memory, which the app writes
