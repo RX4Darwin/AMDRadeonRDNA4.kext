@@ -9291,6 +9291,11 @@ static dispatch_queue_t pipelineQueue(void) { return dispatch_get_global_queue(Q
 	});
 }
 
+static id serializedVertexDescriptor(MTLVertexDescriptor *d)   // as Metal serializes it for a reflection (nil: it has nothing)
+{
+	return [d respondsToSelector:@selector(newSerializedDescriptor)] ? ((id (*)(id, SEL))objc_msgSend)(d, @selector(newSerializedDescriptor)) : nil;
+}
+
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
                                                            options:(MTLPipelineOption)options
                                                         reflection:(MTLAutoreleasedRenderPipelineReflection *)reflection
@@ -9305,8 +9310,16 @@ static dispatch_queue_t pipelineQueue(void) { return dispatch_get_global_queue(Q
 		SEL init = sel_registerName("initWithVertexData:fragmentData:serializedVertexDescriptor:device:options:flags:");
 		id r = nil;
 		// the vertex stage's input reflection needs the pipeline's vertex descriptor, serialized as Metal does (nil: Metal aborted)
-		id vd = [descriptor.vertexDescriptor respondsToSelector:@selector(newSerializedDescriptor)]
-		            ? ((id (*)(id, SEL))objc_msgSend)(descriptor.vertexDescriptor, @selector(newSerializedDescriptor)) : nil;
+		id vd = serializedVertexDescriptor(descriptor.vertexDescriptor);
+		// A program that reads no vertex attribute (gl_VertexID alone: Minecraft's clouds) has an empty vertex descriptor, which serializes to
+		// nothing: it got no reflection, and GL bound it no uniform and no texture. Reflected with one attribute the shader does not read.
+		if (v && !vd) {
+			MTLVertexDescriptor *one = [MTLVertexDescriptor vertexDescriptor];
+			one.attributes[30].format = MTLVertexFormatFloat;
+			one.attributes[30].bufferIndex = 30;
+			one.layouts[30].stride = 4;
+			vd = serializedVertexDescriptor(one);
+		}
 		if (state && (v || f) && c && [c instancesRespondToSelector:init] && (!v || vd))
 			r = ((id (*)(id, SEL, id, id, id, id, unsigned long long, unsigned long long))objc_msgSend)([c alloc], init,
 				v ? (id)dispatch_data_create(v.bytes, v.length, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT) : nil,
