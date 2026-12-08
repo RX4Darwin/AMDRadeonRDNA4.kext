@@ -37,6 +37,7 @@ constexpr uint64_t kReadable   = 1ull << 5;
 constexpr uint64_t kWritable   = 1ull << 6;
 constexpr uint64_t kFragMask   = 0x1full << 7;
 constexpr uint64_t kMtypeMask  = 3ull << 54;  // AMDGPU_PTE_MTYPE_GFX12
+constexpr uint64_t kPrt        = 1ull << 56;  // AMDGPU_PTE_PRT_GFX12: not resident, reads zero, no fault
 constexpr uint64_t kPdeBfsMask = 0x1full << 58;
 constexpr uint64_t kPdePte     = 1ull << 63;  // AMDGPU_PDE_PTE_GFX12: a directory entry that is a leaf
 /* AMDGPU_PTE_IS_PTE (amdgpu_vm.h:133) is the SAME bit 63.  On GC 12 every normal leaf PTE
