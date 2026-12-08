@@ -445,6 +445,7 @@ void RDNA4Compute::publishRuntime(uint32_t stage) {
 		// only the hardware/runtime state was rebuilt.
 		rtService->setProperty("HeapBytes", devHeap.size() ? devHeap.size() : heap.size(), 64);
 		rtService->setProperty("DMA", dmaReady);
+		rtService->setProperty("Scratch", vmEnabled && scratchEngines());   // RDNA4_FLAG_SCRATCH, for air2amdgpu --serve
 		if (resumePending) {
 			resumed = true;
 			powerSleeping = false;
@@ -468,6 +469,9 @@ void RDNA4Compute::publishRuntime(uint32_t stage) {
 	svc->setProperty("ABI", static_cast<uint64_t>(RDNA4_COMPUTE_ABI), 32);
 	svc->setProperty("HeapBytes", devHeap.size() ? devHeap.size() : heap.size(), 64);
 	svc->setProperty("DMA", dmaReady);
+	// RDNA4_FLAG_SCRATCH without a client: air2amdgpu --serve (the paravirtual host's translator) reads it to translate kernels that need
+	// scratch, which the host hands to the runtime's dispatch (batchDispatch)
+	svc->setProperty("Scratch", vmEnabled && scratchEngines());
 	if (!svc->attach(env.pci)) {
 		svc->release();
 		RLOG("not published: could not attach to the GPU");
