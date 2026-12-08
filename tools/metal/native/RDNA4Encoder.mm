@@ -64,10 +64,15 @@ struct Encoder::State {
 	VkVideoEncodeRateControlInfoKHR rate { VK_STRUCTURE_TYPE_VIDEO_ENCODE_RATE_CONTROL_INFO_KHR };
 	std::vector<uint8_t> parameterSets;
 	bool ok = false;
+	static constexpr int32_t kMaxDpbSlots = 8;
+	int32_t dpbSlots = 2;
 	uint32_t frame = 0, sinceKey = 0, idrId = 0;   // pictures encoded, since the last IDR picture, IDR pictures
-	int32_t lastSlot = -1;                         // the slot of the picture the next refers to
-	StdVideoEncodeH264ReferenceInfo refInfo[2] {};
-	StdVideoEncodeH265ReferenceInfo refInfo5[2] {};
+	int32_t lastSlot = -1;                         // the slot of the last picture (fallback when refKey is 0)
+	uint64_t slotKey[kMaxDpbSlots] {};             // caller's reconKey stored in each DPB slot (0: empty)
+	uint32_t slotUse[kMaxDpbSlots] {};             // frame+1 when each DPB slot was written (for LRU eviction)
+	int32_t  slotPoc[kMaxDpbSlots] {};             // PicOrderCntVal of the picture in each DPB slot
+	StdVideoEncodeH264ReferenceInfo refInfo[kMaxDpbSlots] {};
+	StdVideoEncodeH265ReferenceInfo refInfo5[kMaxDpbSlots] {};
 
 	void setUpH264(uint32_t mbW, uint32_t mbH) {
 		vui.flags.video_signal_type_present_flag = 1;
@@ -123,7 +128,7 @@ struct Encoder::State {
 				ptl.general_level_idc = l.idc;
 				break;
 			}
-		dpbMgr.max_dec_pic_buffering_minus1[0] = 1;
+		dpbMgr.max_dec_pic_buffering_minus1[0] = uint8_t(std::min<int32_t>(4, std::max<int32_t>(1, dpbSlots - 1)));
 		vps.flags.vps_temporal_id_nesting_flag = 1;
 		vps.flags.vps_sub_layer_ordering_info_present_flag = 1;
 		vps.pDecPicBufMgr = &dpbMgr;
@@ -195,7 +200,8 @@ struct Encoder::State {
 		h265Rate.gopFrameCount = h265Rate.idrPeriod = c.keyInterval;
 		h265Rate.subLayerCount = 1;
 		rate.pNext = c.hevc ? static_cast<const void *>(&h265Rate) : &h264Rate;
-		if (!vkv::create(encoder, profile, c.width, c.height, 2, &rate))
+		dpbSlots = c.hevc ? std::max<int32_t>(2, std::min<int32_t>(kMaxDpbSlots, int32_t(profile.caps.maxDpbSlots))) : 2;
+		if (!vkv::create(encoder, profile, c.width, c.height, uint32_t(dpbSlots), &rate))
 			return false;
 		bool made;
 		if (c.hevc) {
@@ -234,15 +240,50 @@ Encoder::~Encoder() = default;
 bool Encoder::ready() const { return s_->ok; }
 const std::vector<uint8_t> &Encoder::parameterSets() const { return s_->parameterSets; }
 
-bool Encoder::encode(IOSurfaceRef surface, bool forceKey, std::vector<uint8_t> &out, bool &key, int qp) {
+bool Encoder::encode(IOSurfaceRef surface, bool forceKey, std::vector<uint8_t> &out, bool &key, int qp,
+                     uint64_t refKey, uint64_t reconKey) {
 	State &s = *s_;
 	if (!s.ok)
 		return false;
 	const int32_t sliceQp = qp >= 0 && !s.c.bitrate ? std::min(qp, 51) : int32_t(s.c.qp);
 	key = forceKey || s.lastSlot < 0 || (s.c.keyInterval && s.sinceKey >= s.c.keyInterval);
-	if (key)
+	if (key) {
 		s.sinceKey = 0;
-	const int32_t slot = s.lastSlot == 0 ? 1 : 0;
+		for (int32_t i = 0; i < s.dpbSlots; i++) {
+			s.slotKey[i] = 0;
+			s.slotUse[i] = 0;
+			s.slotPoc[i] = 0;
+		}
+	}
+	int32_t refSlot = s.lastSlot;
+	if (!key && s.c.hevc && refKey) {
+		for (int32_t i = 0; i < s.dpbSlots; i++)
+			if (s.slotKey[i] == refKey) {
+				refSlot = i;
+				break;
+			}
+	}
+	int32_t slot = 0;
+	if (!s.c.hevc) {
+		slot = s.lastSlot == 0 ? 1 : 0;
+	} else if (!key) {
+		slot = -1;
+		if (reconKey) {
+			for (int32_t i = 0; i < s.dpbSlots; i++)
+				if (i != refSlot && s.slotKey[i] == reconKey) {
+					slot = i;
+					break;
+				}
+		}
+		if (slot < 0) {
+			uint32_t oldest = UINT32_MAX;
+			for (int32_t i = 0; i < s.dpbSlots; i++)
+				if (i != refSlot && s.slotUse[i] < oldest) {
+					oldest = s.slotUse[i];
+					slot = i;
+				}
+		}
+	}
 	std::vector<uint8_t> bits;
 	bool encoded;
 	if (s.c.hevc) {
@@ -251,9 +292,11 @@ bool Encoder::encode(IOSurfaceRef surface, bool forceKey, std::vector<uint8_t> &
 		memset(lists.RefPicList1, STD_VIDEO_H265_NO_REFERENCE_PICTURE, sizeof(lists.RefPicList1));
 		StdVideoH265ShortTermRefPicSet rps {};
 		if (!key) {
-			lists.RefPicList0[0] = uint8_t(s.lastSlot);
-			rps.num_negative_pics = 1;   // (the picture before, delta POC -1, used by this one)
+			const int32_t delta = std::max<int32_t>(1, int32_t(s.sinceKey) - s.slotPoc[refSlot]);
+			lists.RefPicList0[0] = uint8_t(refSlot);
+			rps.num_negative_pics = 1;
 			rps.used_by_curr_pic_s0_flag = 1;
+			rps.delta_poc_s0_minus1[0] = uint16_t(delta - 1);
 		}
 		StdVideoEncodeH265PictureInfo pic {};
 		pic.flags.is_reference = 1;
@@ -276,8 +319,8 @@ bool Encoder::encode(IOSurfaceRef surface, bool forceKey, std::vector<uint8_t> &
 		self.PicOrderCntVal = pic.PicOrderCntVal;
 		VkVideoEncodeH265DpbSlotInfoKHR selfInfo { VK_STRUCTURE_TYPE_VIDEO_ENCODE_H265_DPB_SLOT_INFO_KHR, nullptr, &self };
 		VkVideoEncodeH265DpbSlotInfoKHR refInfo { VK_STRUCTURE_TYPE_VIDEO_ENCODE_H265_DPB_SLOT_INFO_KHR, nullptr,
-			                                      key ? nullptr : &s.refInfo5[s.lastSlot] };
-		const vkv::Slot ref { s.lastSlot, &refInfo };
+			                                      key ? nullptr : &s.refInfo5[refSlot] };
+		const vkv::Slot ref { refSlot, &refInfo };
 		encoded = vkv::encode(s.encoder, surface, &info, { slot, &selfInfo }, key ? nullptr : &ref, key ? 0 : 1, bits);
 	} else {
 		StdVideoEncodeH264ReferenceListsInfo lists {};
@@ -321,6 +364,13 @@ bool Encoder::encode(IOSurfaceRef surface, bool forceKey, std::vector<uint8_t> &
 	out.insert(out.end(), bits.begin(), bits.end());
 	if (key)
 		s.idrId++;
+	if (reconKey)
+		for (int32_t i = 0; i < s.dpbSlots; i++)
+			if (i != slot && s.slotKey[i] == reconKey)
+				s.slotKey[i] = 0;
+	s.slotKey[slot] = reconKey;
+	s.slotPoc[slot] = int32_t(s.sinceKey);
+	s.slotUse[slot] = s.frame + 1;
 	s.lastSlot = slot;
 	s.sinceKey++;
 	s.frame++;

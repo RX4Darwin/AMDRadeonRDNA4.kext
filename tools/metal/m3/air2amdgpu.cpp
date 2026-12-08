@@ -1468,6 +1468,11 @@ static std::string legalize(Function &k) {
 			r = b.CreateIntrinsic(Intrinsic::abs, {c->getType()}, {c->getArgOperand(0), b.getFalse()});
 		} else if (Value *derived = derivedMath(b, op, c)) {
 			r = derived;
+		} else if (op == "abs_diff.s" || op == "abs_diff.u") {
+			// Metal absdiff(a, b): unsigned |a - b| without signed overflow (AppleGVAHEVCEncoder's frameStats16x16Tex)
+			Value *a = c->getArgOperand(0), *bv = c->getArgOperand(1);
+			Value *ge = op == "abs_diff.s" ? b.CreateICmpSGE(a, bv) : b.CreateICmpUGE(a, bv);
+			r = b.CreateSelect(ge, b.CreateSub(a, bv), b.CreateSub(bv, a));
 		} else {
 			return f->getName().str() + " is not supported yet";
 		}

@@ -33,7 +33,10 @@ public:
 	const std::vector<uint8_t> &parameterSets() const;
 	// One picture from `surface` (NV12). `out`: its access unit, Annex B, the parameter sets first when it is an IDR picture
 	// (`key`); `forceKey` makes it one. `qp` >= 0: this picture's QP (constant-QP sessions: the caller's own rate control).
-	bool encode(IOSurfaceRef surface, bool forceKey, std::vector<uint8_t> &out, bool &key, int qp = -1);
+	// `refKey` / `reconKey`: opaque caller DPB handles (e.g. AppleGVAHEVCEncoder's reference and reconstructed IOSurface pointers)
+	// so temporal-layer P-frames reference the exact picture the caller expects instead of always the immediately preceding frame.
+	bool encode(IOSurfaceRef surface, bool forceKey, std::vector<uint8_t> &out, bool &key, int qp = -1,
+	            uint64_t refKey = 0, uint64_t reconKey = 0);
 
 private:
 	struct State;
