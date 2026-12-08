@@ -256,6 +256,7 @@ static void missingCall(id obj, NSInvocation *inv)
 - (void)freeHandle:(uint64_t)handle;
 - (void)spareImage:(uint32_t[8])t;   // the T# of an unbound texture slot: one texel of the zeroed spare buffer
 - (uint64_t)spareHandle;              // a T# slot holding that T# (an unbound texture handle)
+- (BOOL)dropStandIns;
 @end
 
 static NSError *rdna4Error(NSString *what, kern_return_t kr)
@@ -582,9 +583,9 @@ kern_return_t largeAlloc(rdna4_t *gpu, uint64_t bytes, rdna4_buffer_t *buf, void
 
 static void deviceIdle(RDNA4MTLDevice *device);   // (below: the device's work queue declared first)
 
-// What the caches hold back for reuse (surfaces' imports, freed host memory) given up; NO when they held nothing. Tried once where memory
+// What the caches hold back for reuse (surfaces' imports, freed host memory, held copies) given up; NO when they held nothing. Tried once where memory
 // ran out: WindowServer's address space did with three 4K video players, and the texture it then lacked aborted it (2026-12-02).
-static BOOL dropKept(rdna4_t *gpu);
+static BOOL dropKept(rdna4_t *gpu, BOOL syncEvict = NO);
 
 static bool outOfMemory(kern_return_t kr)
 {
@@ -778,6 +779,8 @@ static BOOL isTargetFormat(MTLPixelFormat f)
 // VRAM 0.17 ms (2026-11-20); written back after every command buffer instead of presented from VRAM, the write-backs (3 GB/s) made it
 // slower. One per surface, the same layout as the surface, decided when a texture is made (all its draws agree).
 @interface RDNA4Held : NSObject
+@property (readonly) RDNA4MTLDevice *device;
+@property (readonly) uint64_t bytes;
 @property (readonly) uint64_t gpu;   // the surface's first byte, in VRAM
 - (NSError *)sync;                   // (work queue) the VRAM copy current before a use on the card
 - (void)dirty:(uint64_t)lo to:(uint64_t)hi;   // (work queue) bytes of the surface drawn in VRAM
@@ -793,6 +796,8 @@ static BOOL appHeld(void);
 static BOOL heldOn(void);
 static char kWorkQueueKey;   // (dispatch_get_specific) set on every device's work queue
 static void heldReadBack(RDNA4Held *held, RDNA4MTLDevice *device);
+static NSArray<RDNA4Held *> *heldDrainKept(void);
+static void heldEvict(NSArray<RDNA4Held *> *evicted, BOOL sync);
 
 // (WindowServer) An app's drawable that the app keeps in VRAM (an app's RDNA4Held, rdna4_share_source), mapped here for reading
 // (rdna4_map_source): Core Animation composites it from the card's memory, not from the surface's (a 4K game's frame read over the bus
@@ -984,47 +989,126 @@ static NSError *copyRowsOnCard(RDNA4MTLDevice *device, uint64_t from, uint64_t f
 // textures of the same surfaces (the displays', the windows') every frame, and each import and its free were kext calls of about 1 ms,
 // 2 s of every 5 while a window moved (2026-11-20). The import holds the surface.
 static NSMutableDictionary<NSNumber *, NSArray *> *gImportsKept;   // (importedSurface's) ID -> {import, last use (s)}
+static uint64_t gImportsKeptBytes;
+
+// Release evicted IOSurface imports off the caller's thread so rdna4_free (which drains GPU work under rtLock)
+// does not stall WindowServer's encoding/main thread.
+static void importsReleaseAsync(NSArray<RDNA4MTLBuffer *> *evicted)
+{
+	if (!evicted.count)
+		return;
+	static dispatch_queue_t q;
+	static std::once_flag once;
+	std::call_once(once, ^{
+		q = dispatch_queue_create("RDNA4MTL import free", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+	});
+	dispatch_async(q, ^{ (void)evicted.count; });
+}
+
+// (@synchronized RDNA4MTLBuffer) Bound cached IOSurface host imports by TTL, count, and bytes (LRU).
+static void importsTrimLocked(CFAbsoluteTime now, NSNumber *keepKey, NSMutableArray<RDNA4MTLBuffer *> *evicted)
+{
+	if (!gImportsKept.count)
+		return;
+	const BOOL ws = heldOn();
+	const uint64_t maxBytes = ws ? (2048ull << 20) : (192ull << 20);
+	const NSUInteger maxCount = ws ? 512 : 128;
+	const double ttl = ws ? 8.0 : 1.5;
+
+	for (NSNumber *k in gImportsKept.allKeys) {
+		if (keepKey && [k isEqualToNumber:keepKey])
+			continue;
+		NSArray *entry = gImportsKept[k];
+		if (now - [entry[1] doubleValue] > ttl) {
+			RDNA4MTLBuffer *oldB = entry[0];
+			gImportsKeptBytes = gImportsKeptBytes >= oldB.length ? gImportsKeptBytes - oldB.length : 0;
+			[evicted addObject:oldB];
+			[gImportsKept removeObjectForKey:k];
+		}
+	}
+
+	while (gImportsKept.count > maxCount || gImportsKeptBytes > maxBytes) {
+		NSNumber *oldestKey = nil;
+		double oldestTime = HUGE_VAL;
+		for (NSNumber *k in gImportsKept) {
+			if (keepKey && [k isEqualToNumber:keepKey])
+				continue;
+			const double t = [gImportsKept[k][1] doubleValue];
+			if (t < oldestTime) {
+				oldestTime = t;
+				oldestKey = k;
+			}
+		}
+		if (!oldestKey)
+			break;
+		RDNA4MTLBuffer *oldB = gImportsKept[oldestKey][0];
+		gImportsKeptBytes = gImportsKeptBytes >= oldB.length ? gImportsKeptBytes - oldB.length : 0;
+		[evicted addObject:oldB];
+		[gImportsKept removeObjectForKey:oldestKey];
+	}
+}
 
 static RDNA4MTLBuffer *importedSurface(RDNA4MTLDevice *device, IOSurfaceRef surface, void *base, size_t bytes)
 {
 	NSMutableDictionary<NSNumber *, NSArray *> *kept;
+	NSMutableArray<RDNA4MTLBuffer *> *evicted = [NSMutableArray array];
 	static CFAbsoluteTime swept;
 	const CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
 	NSNumber *key = @(IOSurfaceGetID(surface));
+	RDNA4MTLBuffer *hit = nil;
 	@synchronized([RDNA4MTLBuffer class]) {
 		kept = gImportsKept = gImportsKept ?: [NSMutableDictionary dictionary];
 		if (now - swept > 1) {
 			swept = now;
-			for (NSNumber *k in kept.allKeys)
-				if (now - [kept[k][1] doubleValue] > 2)
-					[kept removeObjectForKey:k];
+			importsTrimLocked(now, key, evicted);
 		}
 		RDNA4MTLBuffer *b = kept[key][0];
 		if (b && b.contents == base && b.length == bytes) {
 			kept[key] = @[ b, @(now) ];
-			return b;
+			hit = b;
 		}
+	}
+	if (hit) {
+		importsReleaseAsync(evicted);
+		return hit;
 	}
 	CFRetain(surface);
 	RDNA4MTLBuffer *b = [[RDNA4MTLBuffer alloc] initWithDevice:device bytesNoCopy:base length:bytes options:MTLResourceStorageModeShared
 	                                               deallocator:^(void *p, NSUInteger n) { CFRelease(surface); }];
 	if (!b) {
 		CFRelease(surface);
+		importsReleaseAsync(evicted);
 		return nil;
 	}
 	@synchronized([RDNA4MTLBuffer class]) {
+		if (NSArray *prev = kept[key]) {
+			RDNA4MTLBuffer *oldB = prev[0];
+			gImportsKeptBytes = gImportsKeptBytes >= oldB.length ? gImportsKeptBytes - oldB.length : 0;
+			[evicted addObject:oldB];
+		}
 		kept[key] = @[ b, @(now) ];
+		gImportsKeptBytes += b.length;
+		importsTrimLocked(now, key, evicted);
 	}
+	importsReleaseAsync(evicted);
 	return b;
 }
 
-static BOOL dropKept(rdna4_t *gpu)
+static BOOL dropKept(rdna4_t *gpu, BOOL syncEvict)
 {
 	NSUInteger n = 0;
+
+	// Drain and evict held VRAM copies before clearing gImportsKept so released RDNA4Held._host
+	// references drop before we purge imported surfaces.
+	NSArray<RDNA4Held *> *evicted = heldDrainKept();
+	n += evicted.count;
+	heldEvict(evicted, syncEvict);
+	evicted = nil;
 
 	@synchronized([RDNA4MTLBuffer class]) {
 		n += gImportsKept.count;
 		[gImportsKept removeAllObjects];
+		gImportsKeptBytes = 0;
 	}
 
 	if (poolPurge(gpu))
@@ -1033,9 +1117,23 @@ static BOOL dropKept(rdna4_t *gpu)
 	static int logged;
 
 	if (n && logged++ < 8)
-		RLOG(@"RDNA4MTL: out of memory: kept imports and freed buffers given up");
+		RLOG(@"RDNA4MTL: out of memory: kept imports, held VRAM copies, and freed buffers given up");
 
 	return n > 0;
+}
+
+static kern_return_t allocVram(RDNA4MTLDevice *device, uint64_t bytes, rdna4_buffer_t *out, BOOL syncEvict)
+{
+	if (!device.gpu)
+		return kIOReturnNotOpen;
+	kern_return_t kr = rdna4_alloc(device.gpu, bytes, out);
+	if (outOfMemory(kr)) {
+		BOOL freed = dropKept(device.gpu, syncEvict);
+		freed |= [device dropStandIns];
+		if (freed)
+			kr = rdna4_alloc(device.gpu, bytes, out);
+	}
+	return kr;
 }
 
 // Private render targets in the card's memory (_vramTarget), unless RDNA4_RTHOST is set (host memory, as before 2026-11-24).
@@ -1110,7 +1208,7 @@ static BOOL vramTargets(void)
 	// Depth16Unorm (Dawn's, Chrome's compositor) stored as Depth32Float: the same values in [0, 1], finer; ponytail: a CPU or blit copy would see
 	// 4 bytes a pixel, none so far (depth textures have no CPU copy)
 	_stencilBytes = d.pixelFormat == MTLPixelFormatDepth32Float || d.pixelFormat == MTLPixelFormatDepth16Unorm ? 0 : pixels;
-	const kern_return_t kr = rdna4_alloc(device.gpu, _depthBytes + _stencilBytes, &_vram);
+	const kern_return_t kr = allocVram(device, _depthBytes + _stencilBytes, &_vram, YES);
 	if (kr) {
 		rdna4Error([NSString stringWithFormat:@"a %lux%lu depth texture", (unsigned long)d.width, (unsigned long)d.height], kr);
 		return nil;
@@ -1187,7 +1285,7 @@ static char gCopyKey;
 	if (!copy) {
 		// in the card's memory, not the CPU's: written and read there, not across the bus (a 4K target a pass)
 		copy = [[RDNA4MTLTexture alloc] init];
-		if (!_fm || rdna4_alloc(_device.gpu, _rowBytes * _height, &copy->_vram))
+		if (!_fm || allocVram(_device, _rowBytes * _height, &copy->_vram, NO))
 			return nil;
 		copy->_device = _device;
 		copy->_fm = _fm;
@@ -1454,36 +1552,61 @@ static char gCopyKey;
 	if (t->_isDepth) {
 		const BOOL depthFormat = format == MTLPixelFormatDepth32Float || format == MTLPixelFormatDepth32Float_Stencil8 ||
 		                         format == MTLPixelFormatDepth16Unorm;
-		if (!depthFormat || !t->_depthBytes || l || slices.location) {
-			rdna4Error([NSString stringWithFormat:@"a view of format %lu, levels %lu+%lu, slices %lu+%lu of a depth texture of format %lu: "
-			                                      @"its depth, level 0, slice 0, only", (unsigned long)format, (unsigned long)l,
-			                                      (unsigned long)levels.length, (unsigned long)slices.location, (unsigned long)slices.length,
+		const BOOL stencilFormat = format == MTLPixelFormatStencil8 || format == MTLPixelFormatX32_Stencil8;
+		const BOOL validDepth = depthFormat && t->_depthBytes && (format != MTLPixelFormatDepth32Float_Stencil8 || t->_stencilBytes);
+		const BOOL validStencil = stencilFormat && t->_stencilBytes;
+		const NSUInteger maxLevels = MAX(t->_depthLevels, (NSUInteger)1);
+		const NSUInteger maxSlices = MAX(t->_depthSlices, (NSUInteger)1);
+		if ((!validDepth && !validStencil) || l >= maxLevels || slices.location >= maxSlices) {
+			rdna4Error([NSString stringWithFormat:@"a view of format %lu, levels %lu+%lu, slices %lu+%lu of a depth texture of format %lu",
+			                                      (unsigned long)format, (unsigned long)l, (unsigned long)levels.length,
+			                                      (unsigned long)slices.location, (unsigned long)slices.length,
 			                                      (unsigned long)t->_format], 0);
 			return nil;
 		}
+		RDNA4MTLTexture *src = (l || slices.location) ? [t depthLevel:l slice:slices.location] : t;
+		if ((l || slices.location) && src == t) {
+			rdna4Error([NSString stringWithFormat:@"a view of depth level %lu slice %lu of format %lu",
+			                                      (unsigned long)l, (unsigned long)slices.location, (unsigned long)t->_format], 0);
+			return nil;
+		}
 		_isDepth = YES;
-		_vram = t->_vram;
-		_depthBytes = t->_depthBytes;
-		_stencilBytes = format == MTLPixelFormatDepth32Float_Stencil8 ? t->_stencilBytes : 0;
-		_samples = t->_samples;
-		_device = t->_device;
-		_width = t->_width, _height = t->_height;
+		_vram = src->_vram;
+		if (validStencil) {
+			_offset = src->_offset + src->_depthBytes;
+			_depthBytes = 0;
+			_stencilBytes = src->_stencilBytes;
+		} else {
+			_offset = src->_offset;
+			_depthBytes = src->_depthBytes;
+			_stencilBytes = (format == MTLPixelFormatDepth32Float_Stencil8) ? src->_stencilBytes : 0;
+		}
+		_samples = src->_samples;
+		_device = src->_device;
+		_width = src->_width;
+		_height = src->_height;
 		_format = format;
 		_usage = t->_usage;
-		_type = t->_type;
+		_type = (type == MTLTextureType2D || type == MTLTextureType2DMultisample ||
+		         type == MTLTextureType2DArray || type == MTLTextureTypeCube) ? type : src->_type;
+		_depthLevels = MIN(levels.length ?: 1, maxLevels - l);
+		_depthSlices = (_type == MTLTextureTypeCube || _type == MTLTextureType2DArray)
+		               ? MIN(slices.length ?: maxSlices, maxSlices - slices.location) : 0;
+		_layers = _type == MTLTextureType2DArray ? _depthSlices : 0;
 		_parent = t;
 		return self;
 	}
 	// a BC format as its texture keeps it, RGBA8 (sRGB for the sRGB ones): Apple's GL-on-Metal renderer views every texture it binds,
 	// and with none for BC it sampled zeros ("formats are not castable"): OpenMW's world black (2026-11-22)
 	_fm = textureFormat(bcBlockBytes(format) ? (format & 1 ? 71u : 70u) : (uint32_t)format);
-	// Of an array or a cube: as one (its slices from 0), or a 2D image of one of its slices (a render pass's attachment slice, a face).
+	// Of an array or a cube: as one (its slices from slices.location), a 2D image of one slice, or a 3D identity/format-reinterpretation view.
 	const NSUInteger s = slices.location;
+	const BOOL threeD = t->_type == MTLTextureType3D && type == MTLTextureType3D && !l && !s;
 	const BOOL layered = t->_slices && (type == MTLTextureTypeCube || type == MTLTextureTypeCubeArray || type == MTLTextureType2DArray);
-	if (t->_isDepth || !t->_fm || !_fm || _fm->bpp != t->_fm->bpp || l >= have || (s && (layered || s >= t->_slices)) ||
-	    t->_type == MTLTextureType3D) {
+	if (t->_isDepth || !t->_fm || !_fm || _fm->bpp != t->_fm->bpp || l >= have || (s && (t->_slices ? s >= t->_slices : YES)) ||
+	    (t->_type == MTLTextureType3D && !threeD)) {
 		rdna4Error([NSString stringWithFormat:@"a view of format %lu, type %lu, levels %lu+%lu, slices %lu+%lu of a texture of format %lu: only colour "
-		                                      @"textures, the same size a pixel, an array's slices from 0 or one of them, not 3D, so far",
+		                                      @"textures, the same size a pixel, an array's slices or 3D identity view, so far",
 		                                      (unsigned long)format, (unsigned long)type, (unsigned long)l, (unsigned long)levels.length,
 		                                      (unsigned long)s, (unsigned long)slices.length, (unsigned long)t->_format], 0);
 		return nil;
@@ -1510,11 +1633,12 @@ static char gCopyKey;
 	_height = MAX(t->_height >> l, (NSUInteger)1);
 	_format = format;
 	_usage = t->_usage;
-	_type = layered ? type : t->_samples > 1 ? t->_type : type == MTLTextureType1DArray || type == MTLTextureType1D ? type : MTLTextureType2D;
-	_layers = layered || t->_type == MTLTextureType1DArray ? t->_layers : 1;
-	_slices = layered ? t->_slices : 0;
-	_slicePitch = layered ? t->_levelSlice[l] : 0;
-	_depth = 1;
+	_type = threeD ? MTLTextureType3D : layered ? type : t->_samples > 1 ? t->_type : type == MTLTextureType1DArray || type == MTLTextureType1D ? type : MTLTextureType2D;
+	_slices = layered ? MIN(slices.length ?: (t->_slices - s), t->_slices - s) : 0;
+	_layers = layered ? (_type == MTLTextureTypeCube || _type == MTLTextureTypeCubeArray ? MAX(_slices / 6, (NSUInteger)1) : _slices)
+	                  : (t->_type == MTLTextureType1DArray ? t->_layers : 1);
+	_slicePitch = threeD ? t->_slicePitch : layered ? t->_levelSlice[l] : 0;
+	_depth = threeD ? t->_depth : 1;
 	_levels = MIN(levels.length ?: 1, have - l);
 	for (NSUInteger k = 0; k < _levels; k++) {
 		_levelOffset[k] = t->_levelOffset[l + k] + s * t->_levelSlice[l + k] - base;
@@ -1707,7 +1831,7 @@ static char gCopyKey;
 		pitch[i] = (row + 127) & ~(NSUInteger)127;
 		total += ((row + 255) & ~(NSUInteger)255) * height;
 	}
-	if (rdna4_alloc(_device.gpu, total, &_mipTail))
+	if (allocVram(_device, total, &_mipTail, YES))
 		return NO;
 	for (NSUInteger i = 0; i < _levels; ++i)
 		_levelRow[i] = pitch[i];
@@ -1781,12 +1905,16 @@ static char gCopyKey;
 		_rowBytes = d.width * _fm->bpp;
 		// (fragments of under 4 bytes: a 64 KiB block is wider than 128 pixels, up to 256)
 		const NSUInteger align = _fm->bpp * _samples < 4 ? 255 : 127;
-		if (rdna4_alloc(device.gpu, (uint64_t)((d.width + align) & ~align) * ((d.height + align) & ~align) * _fm->bpp * _samples, &_vram))
+		const uint64_t msaaBytes = (uint64_t)((d.width + align) & ~align) * ((d.height + align) & ~align) * _fm->bpp * _samples;
+		const kern_return_t kr = allocVram(device, msaaBytes, &_vram, YES);
+		if (kr) {
+			rdna4Error([NSString stringWithFormat:@"a %lux%lu %ux MSAA texture (%llu bytes)", (unsigned long)d.width, (unsigned long)d.height, _samples, msaaBytes], kr);
 			return nil;
+		}
 	} else if (twoD && d.storageMode == MTLStorageModePrivate && device.gpu && vramTargets() &&
 	           (d.mipmapLevelCount == 1 ? (d.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) != 0
 	                                    : (d.usage & MTLTextureUsageShaderWrite) && !(d.usage & MTLTextureUsageRenderTarget) && !msaa) &&
-	           !rdna4_alloc(device.gpu, bytes, &_vram)) {
+	           !allocVram(device, bytes, &_vram, YES)) {
 		// A private render target in the card's memory: drawn over PCIe in host memory, MetalQuake's 4K RGBA16Float targets made a
 		// full-screen pass about 5 ms (2026-11-24). The CPU cannot reach it: its clears are fills or draws, its blits row copies on the card.
 		// (A large managed one moves there when a pass first draws into it: moveToVram.) One kernels write too, with its mip levels (a storage
@@ -1799,7 +1927,7 @@ static char gCopyKey;
 		                   (d.pixelFormat == MTLPixelFormatR16Unorm || d.pixelFormat == MTLPixelFormatRG16Unorm) && [device mipPlanesKernel];
 		const BOOL sampleOnly = (d.usage & ~MTLTextureUsagePixelFormatView) == MTLTextureUsageShaderRead;
 		if (!(video && sampleOnly && [self allocateNativeVideoMips:d])) {
-			if (video && !rdna4_alloc(device.gpu, fullBytes - _levelOffset[1], &_mipTail)) {
+			if (video && !allocVram(device, fullBytes - _levelOffset[1], &_mipTail, YES)) {
 				_mipTailStart = _levelOffset[1];
 				bytes = _mipTailStart;
 			}
@@ -1846,7 +1974,7 @@ static char gCopyKey;
 {
 	if (_managed)
 		return MTLStorageModeManaged;
-	return _vramTarget ? MTLStorageModePrivate : MTLStorageModeShared;
+	return (_vramTarget || _isDepth || _samples > 1) ? MTLStorageModePrivate : MTLStorageModeShared;
 }
 - (MTLResourceOptions)resourceOptions { return (MTLResourceOptions)self.storageMode << MTLResourceStorageModeShift; }
 - (NSUInteger)allocatedSize
@@ -1982,7 +2110,7 @@ static char gCopyKey;
 
 		deviceIdle(r->_device);
 
-		if (rdna4_alloc(r->_device.gpu, r->_memory.length, &vram))
+		if (allocVram(r->_device, r->_memory.length, &vram, NO))
 			return;
 
 		if (keep && rdna4_write(r->_device.gpu, &vram, 0, r->_memory.contents, r->_memory.length)) {
@@ -3392,8 +3520,9 @@ static void deviceIdle(RDNA4MTLDevice *device)
 	if (!(self = [super init]))
 		return nil;
 	_bytes = (host.length + 255) & ~255ull;
-	if (rdna4_alloc(device.gpu, _bytes, &_vram)) {
-		rdna4Error([NSString stringWithFormat:@"%llu bytes of VRAM for IOSurface %u", _bytes, IOSurfaceGetID(surface)], 0);
+	const kern_return_t kr = allocVram(device, _bytes, &_vram, NO);
+	if (kr) {
+		rdna4Error([NSString stringWithFormat:@"%llu bytes of VRAM for IOSurface %u", _bytes, IOSurfaceGetID(surface)], kr);
 		return nil;
 	}
 	_device = device, _host = host, _surface = surface;
@@ -3408,6 +3537,8 @@ static void deviceIdle(RDNA4MTLDevice *device)
 	rdna4_free(_device.gpu, &_vram);
 }
 
+- (RDNA4MTLDevice *)device { return _device; }
+- (uint64_t)bytes { return _bytes; }
 - (uint64_t)gpu { return _vram.gpu; }
 - (uint32_t)surfaceID { return IOSurfaceGetID(_surface); }
 - (BOOL)presented { return _presented; }
@@ -3583,9 +3714,11 @@ static BOOL heldOn(void)
 	return on;
 }
 
-// The surface's held copy (`make`: made if there is none). Kept 5 s after it was last asked for, and
+// The surface's held copy (`make`: made if there is none). Kept with LRU/TTL bounds in gHeldKept, and
 // as long as a texture uses it: one copy a surface.
-static NSMapTable<NSNumber *, RDNA4Held *> *gHeldAlive;   // weak: while a texture or `kept` holds it (@synchronized RDNA4Held)
+static NSMapTable<NSNumber *, RDNA4Held *> *gHeldAlive;   // weak: while a texture or `gHeldKept` holds it (@synchronized RDNA4Held)
+static NSMutableDictionary<NSNumber *, NSArray *> *gHeldKept;   // (@synchronized RDNA4Held) ID -> {held, last asked for (s)}
+static uint64_t gHeldKeptBytes;                                 // (@synchronized RDNA4Held) sum of h.bytes in gHeldKept
 
 // An app's CAMetalLayer drawables kept in VRAM (holdAsDrawable): drawn there and read there by WindowServer (RDNA4Shared), written back into
 // the surfaces' memory at the idle write-back and each second for anyone reading that. On unless the boot arguments say rdna4-appheld=0
@@ -3603,30 +3736,131 @@ static BOOL appHeld(void)
 	return on;
 }
 
+// (@synchronized RDNA4Held) Evict expired/over-cap entries from gHeldKept into `evicted`, without running write-backs under lock.
+static void heldTrimLocked(CFAbsoluteTime now, NSMutableArray<RDNA4Held *> *evicted, NSNumber *keepKey)
+{
+	if (!gHeldKept.count)
+		return;
+	const BOOL ws = heldOn();
+	const uint64_t maxBytes = ws ? (384ull << 20) : (192ull << 20);
+	const NSUInteger maxCount = ws ? 24 : 12;
+	const double ttl = ws ? 5.0 : 1.5;
+
+	for (NSNumber *k in gHeldKept.allKeys) {
+		if (keepKey && [k isEqualToNumber:keepKey])
+			continue;
+		NSArray *entry = gHeldKept[k];
+		if (now - [entry[1] doubleValue] > ttl) {
+			RDNA4Held *h = entry[0];
+			gHeldKeptBytes = gHeldKeptBytes >= h.bytes ? gHeldKeptBytes - h.bytes : 0;
+			[evicted addObject:h];
+			[gHeldKept removeObjectForKey:k];
+		}
+	}
+
+	while (gHeldKept.count > maxCount || gHeldKeptBytes > maxBytes) {
+		NSNumber *oldestKey = nil;
+		double oldestTime = HUGE_VAL;
+		for (NSNumber *k in gHeldKept) {
+			if (keepKey && [k isEqualToNumber:keepKey])
+				continue;
+			const double t = [gHeldKept[k][1] doubleValue];
+			if (t < oldestTime) {
+				oldestTime = t;
+				oldestKey = k;
+			}
+		}
+		if (!oldestKey)
+			break;
+		RDNA4Held *h = gHeldKept[oldestKey][0];
+		gHeldKeptBytes = gHeldKeptBytes >= h.bytes ? gHeldKeptBytes - h.bytes : 0;
+		[evicted addObject:h];
+		[gHeldKept removeObjectForKey:oldestKey];
+	}
+}
+
+static NSArray<RDNA4Held *> *heldDrainKept(void)
+{
+	NSMutableArray<RDNA4Held *> *evicted = [NSMutableArray array];
+	@synchronized([RDNA4Held class]) {
+		for (NSNumber *k in gHeldKept)
+			[evicted addObject:gHeldKept[k][0]];
+		[gHeldKept removeAllObjects];
+		gHeldKeptBytes = 0;
+	}
+	return evicted;
+}
+
+// MUST always be called OUTSIDE @synchronized([RDNA4Held class]).
+static void heldEvict(NSArray<RDNA4Held *> *evicted, BOOL sync)
+{
+	for (RDNA4Held *h in evicted) {
+		if (!h.drawn)
+			continue;
+		RDNA4MTLDevice *device = h.device;
+		if (sync || dispatch_get_specific(&kWorkQueueKey)) {
+			heldReadBack(h, device);
+		} else if (dispatch_queue_t work = device.work) {
+			dispatch_async(work, ^{
+				NSError *why = nil;
+				if ([h writeBack:&why] && !why)
+					(void)([device gpuBarrier:NULL count:0] ?: [device drainGfx]);
+			});
+		}
+	}
+}
+
 static RDNA4Held *heldFor(IOSurfaceRef surface, BOOL make, RDNA4MTLDevice *device, RDNA4MTLBuffer *host)
 {
 	if (!heldOn() && !appHeld())
 		return nil;
-	static NSMutableDictionary<NSNumber *, NSArray *> *kept;   // ID -> {held, last asked for (s)}
 	static CFAbsoluteTime swept;
 	const CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
 	NSNumber *key = @(IOSurfaceGetID(surface));
+	NSMutableArray<RDNA4Held *> *evicted = [NSMutableArray array];
+	RDNA4Held *h = nil;
 	@synchronized([RDNA4Held class]) {
 		gHeldAlive = gHeldAlive ?: [NSMapTable strongToWeakObjectsMapTable];
-		kept = kept ?: [NSMutableDictionary dictionary];
+		gHeldKept = gHeldKept ?: [NSMutableDictionary dictionary];
 		if (now - swept > 1) {
 			swept = now;
-			for (NSNumber *k in kept.allKeys)
-				if (now - [kept[k][1] doubleValue] > 5)
-					[kept removeObjectForKey:k];
+			heldTrimLocked(now, evicted, key);
 		}
-		RDNA4Held *h = [gHeldAlive objectForKey:key];
-		if (!h && make && host && (h = [[RDNA4Held alloc] initWithDevice:device surface:surface host:host]))
-			[gHeldAlive setObject:h forKey:key];
-		if (h)
-			kept[key] = @[ h, @(now) ];
-		return h;
+		h = [gHeldAlive objectForKey:key];
+		if (h) {
+			if (!gHeldKept[key])
+				gHeldKeptBytes += h.bytes;
+			gHeldKept[key] = @[ h, @(now) ];
+			heldTrimLocked(now, evicted, key);
+		}
 	}
+	if (evicted.count) {
+		heldEvict(evicted, NO);
+		[evicted removeAllObjects];
+	}
+	if (h || !make || !host)
+		return h;
+
+	RDNA4Held *made = [[RDNA4Held alloc] initWithDevice:device surface:surface host:host];
+	if (!made)
+		return nil;
+
+	@synchronized([RDNA4Held class]) {
+		gHeldAlive = gHeldAlive ?: [NSMapTable strongToWeakObjectsMapTable];
+		gHeldKept = gHeldKept ?: [NSMutableDictionary dictionary];
+		h = [gHeldAlive objectForKey:key];
+		if (!h) {
+			h = made;
+			[gHeldAlive setObject:h forKey:key];
+		}
+		if (!gHeldKept[key])
+			gHeldKeptBytes += h.bytes;
+		gHeldKept[key] = @[ h, @(now) ];
+		heldTrimLocked(now, evicted, key);
+	}
+	if (evicted.count)
+		heldEvict(evicted, NO);
+	return h;
 }
 
 // (work queue) What the card drew into every held surface written back into it, waited for: the frames are presented from VRAM, and the
@@ -3961,7 +4195,7 @@ static BOOL integerFormat(MTLPixelFormat f)
 		        : code[i] == 0xc01a0002u ? (uint32_t)((rings >> 32) & 0xffff) | 0xc0000000u | 16u * _outs << 16
 		        : code[i] == 0xc01a0003u ? (uint32_t)RDNA4_TRICOL(kColAttrRingBytes)
 		                                 : code[i];
-	kern_return_t kr = rdna4_alloc(_device.gpu, RDNA4_TRI_CODE_BYTES, &_codeBuffer);
+	kern_return_t kr = allocVram(_device, RDNA4_TRI_CODE_BYTES, &_codeBuffer, YES);
 	if (!kr)
 		kr = rdna4_write(_device.gpu, &_codeBuffer, 0, code, RDNA4_TRI_CODE_BYTES);
 	return kr ? rdna4Error(@"the shaders' code buffer", kr) : nil;
@@ -5060,8 +5294,10 @@ struct DrawStep { RDNA4Draw d; DrawReads reads; };
 			}
 		// A pass of depth (and stencil) only (Unity's shadow maps): as if into a stand-in of the depth's size, colour not written. Refused
 		// before: "a draw without ... a colour attachment", and the command buffer's later work with it (Daggerfall Unity, 2026-11-22).
-		if (!target && (_depth || _stencil) && (target = [device standInFor:_depth ?: _stencil]))
+		if (!target && (_depth || _stencil) && (target = [device standInFor:_depth ?: _stencil])) {
 			d.depthOnly = 1;
+			[_commandBuffer hold:target];
+		}
 		memcpy(d.covered, d.scissor, sizeof d.covered);
 		if (pipeline)
 			[self bound:&d pipeline:pipeline indices:indexBuffer offset:indexOffset type:indexType];
@@ -6152,6 +6388,11 @@ static int64_t earlyBacklog(void)
 	return [self computeCommandEncoder];   // serial either way
 }
 
+- (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDescriptor:(MTLComputePassDescriptor *)descriptor
+{
+	return [self computeCommandEncoder];
+}
+
 - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)pass
 {
 	return [[RDNA4MTLRenderEncoder alloc] initWithCommandBuffer:self pass:pass];
@@ -6165,6 +6406,11 @@ static int64_t earlyBacklog(void)
 - (id<MTLBlitCommandEncoder>)blitCommandEncoder
 {
 	return [[RDNA4MTLBlitEncoder alloc] initWithCommandBuffer:self];
+}
+
+- (id<MTLBlitCommandEncoder>)blitCommandEncoderWithDescriptor:(MTLBlitPassDescriptor *)descriptor
+{
+	return [self blitCommandEncoder];
 }
 
 // The work queue runs the steps in order: a draw is submitted behind the draws before it; anything else (a dispatch, a CPU clear, copy or
@@ -7160,22 +7406,35 @@ static const uint32_t kGfxScratchWaveBytes = (16u << 10) | 256u;
 	const NSUInteger samples = MAX(depth.samples, 1u);
 	NSString *key = [NSString stringWithFormat:@"%lux%lux%lu", (unsigned long)depth.width, (unsigned long)depth.height, (unsigned long)samples];
 	@synchronized(self) {
-		RDNA4MTLTexture *t = _standIns[key];
-		if (t)
+		if (RDNA4MTLTexture *t = _standIns[key])
 			return t;
-		MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:depth.width
-		                                                                             height:depth.height mipmapped:NO];
-		d.usage = MTLTextureUsageRenderTarget;
-		d.storageMode = MTLStorageModePrivate;
-		if (samples > 1)
-			d.textureType = MTLTextureType2DMultisample, d.sampleCount = samples;
-		t = (RDNA4MTLTexture *)[self newTextureWithDescriptor:d];
-		if ([t isKindOfClass:[RDNA4MTLTexture class]]) {
-			_standIns = _standIns ?: [NSMutableDictionary dictionary];
-			_standIns[key] = t;
-			return t;
-		}
+	}
+	MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:depth.width
+	                                                                             height:depth.height mipmapped:NO];
+	d.usage = MTLTextureUsageRenderTarget;
+	d.storageMode = MTLStorageModePrivate;
+	if (samples > 1)
+		d.textureType = MTLTextureType2DMultisample, d.sampleCount = samples;
+	RDNA4MTLTexture *made = (RDNA4MTLTexture *)[self newTextureWithDescriptor:d];
+	if (![made isKindOfClass:[RDNA4MTLTexture class]])
 		return nil;
+	@synchronized(self) {
+		_standIns = _standIns ?: [NSMutableDictionary dictionary];
+		if (RDNA4MTLTexture *existing = _standIns[key])
+			return existing;
+		if (_standIns.count >= 8)
+			[_standIns removeAllObjects];
+		_standIns[key] = made;
+		return made;
+	}
+}
+
+- (BOOL)dropStandIns
+{
+	@synchronized(self) {
+		const BOOL any = _standIns.count > 0;
+		[_standIns removeAllObjects];
+		return any;
 	}
 }
 
@@ -8191,7 +8450,7 @@ static void padSlot(uint32_t *page, uint32_t n)
 // (0 by the catch-all before: Core Image's icon kernels asked) 256 bytes, the sampler's linear and buffer texture base alignment
 - (NSUInteger)minimumLinearTextureAlignmentForPixelFormat:(MTLPixelFormat)format { return 256; }
 - (NSUInteger)minimumTextureBufferAlignmentForPixelFormat:(MTLPixelFormat)format { return 256; }
-- (NSUInteger)maxBufferLength { return 64ull << 20; }   // ponytail: the kext's host-memory BO limit; VRAM buffers when a gate needs more
+- (NSUInteger)maxBufferLength { return 256ull << 20; }   // matches kHostMaxBuffer (src/compute.hpp)
 - (MTLSize)maxThreadsPerThreadgroup { return MTLSizeMake(1024, 1024, 1024); }
 
 - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options
@@ -8943,7 +9202,7 @@ static BOOL fsrFormat(MTLPixelFormat f) { const int k = fsrPixelFormat(f); retur
 		if (_fsrMid.bytes < bytes) {
 			if (_fsrMid.handle)
 				rdna4_free(&_gpu, &_fsrMid);
-			if (const kern_return_t kr = rdna4_alloc(&_gpu, bytes, &_fsrMid))
+			if (const kern_return_t kr = allocVram(self, bytes, &_fsrMid, NO))
 				return rdna4Error(@"the upscale's intermediate image", kr);
 		}
 	}
