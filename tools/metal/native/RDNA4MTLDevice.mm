@@ -5309,14 +5309,40 @@ static NSUInteger imageCount(id<MTLTexture> t)
 	return t.arrayLength * (t.textureType == MTLTextureTypeCube || t.textureType == MTLTextureTypeCubeArray ? 6 : 1);
 }
 
-// A texture whose images the whole-texture and the slice-and-level copies go through one by one: not depth, multisampled, 3D or block
-// compressed (those are left as they were).
+// A texture whose images the whole-texture and the slice-and-level copies go through one by one: not depth (a pair of those is
+// copiesDepth's), multisampled, 3D or block compressed (those are left as they were).
 static BOOL copiesImages(id<MTLTexture> t)
 {
 	if (![(id)t isKindOfClass:[RDNA4MTLTexture class]])
 		return NO;
 	RDNA4MTLTexture *r = (RDNA4MTLTexture *)t;
 	return !r.isDepth && r.samples == 1 && r.textureType != MTLTextureType3D && !bcBlockBytes(r.pixelFormat);
+}
+
+// A pair the same two forms copy: depth textures of one format, without stencil, of one sample. The depth block keeps an image
+// uncompressed in 64KB_2D tiles (Depth16Unorm as Depth32Float), laid out alike in two images of one size, so the card copies it whole.
+static BOOL copiesDepth(id<MTLTexture> from, id<MTLTexture> to)
+{
+	if (![(id)from isKindOfClass:[RDNA4MTLTexture class]] || ![(id)to isKindOfClass:[RDNA4MTLTexture class]])
+		return NO;
+	const MTLPixelFormat format = from.pixelFormat;
+	return (format == MTLPixelFormatDepth32Float || format == MTLPixelFormatDepth16Unorm) && to.pixelFormat == format &&
+	       ((RDNA4MTLTexture *)from).isDepth && ((RDNA4MTLTexture *)to).isDepth && from.sampleCount == 1 && to.sampleCount == 1;
+}
+
+// One image of such a pair (each level and slice after the first is a texture of its own, depthLevel:slice:), behind the draws before
+// it. NO: nothing copied, the two sizes differ or there is no memory for an image.
+static BOOL copyDepthImage(RDNA4MTLCommandBuffer *cb, RDNA4MTLTexture *from, NSUInteger fromSlice, NSUInteger fromLevel, RDNA4MTLTexture *to,
+                           NSUInteger toSlice, NSUInteger toLevel)
+{
+	RDNA4MTLTexture *f = [from depthLevel:fromLevel slice:fromSlice], *t = [to depthLevel:toLevel slice:toSlice];
+	// (depthLevel: answers the texture itself for an image it cannot give)
+	if ((f == from && (fromLevel || fromSlice)) || (t == to && (toLevel || toSlice)) || f.width != t.width || f.height != t.height)
+		return NO;
+	[cb hold:from];   // (and with them their images)
+	[cb hold:to];
+	cardRowCopy(cb, f.gpuBase, f.depthBytes, t.gpuBase, t.depthBytes, t.depthBytes, 1);
+	return YES;
 }
 
 // The bytes the card moves for each row of `width` texels from the left edge of both: it copies whole 4-byte words, so a row of a narrow
@@ -5536,10 +5562,14 @@ static BOOL pairedLevels(id<MTLTexture> from, id<MTLTexture> to, NSUInteger *fro
              sliceCount:(NSUInteger)slices levelCount:(NSUInteger)levels
 {
 	[_commandBuffer writesTo:to];
+	const BOOL depth = copiesDepth(from, to);
 	for (NSUInteger l = 0; l < levels && fromLevel + l < from.mipmapLevelCount && toLevel + l < to.mipmapLevelCount; l++) {
 		const MTLSize size = MTLSizeMake(MIN(levelSide(from.width, fromLevel + l), levelSide(to.width, toLevel + l)),
 		                                 MIN(levelSide(from.height, fromLevel + l), levelSide(to.height, toLevel + l)), 1);
 		for (NSUInteger s = 0; s < slices && fromSlice + s < imageCount(from) && toSlice + s < imageCount(to); s++) {
+			if (depth && copyDepthImage(_commandBuffer, (RDNA4MTLTexture *)from, fromSlice + s, fromLevel + l, (RDNA4MTLTexture *)to,
+			                            toSlice + s, toLevel + l))
+				continue;
 			if (!canCopyImage(from, fromSlice + s, fromLevel + l, to, toSlice + s, toLevel + l, size.width)) {
 				RTRACE(20, @"a texture copy left out: level %lu slice %lu, format %lu type %lu to format %lu type %lu, %lu texels a row",
 				       (unsigned long)(fromLevel + l), (unsigned long)(fromSlice + s), (unsigned long)from.pixelFormat,
@@ -5559,7 +5589,7 @@ static BOOL pairedLevels(id<MTLTexture> from, id<MTLTexture> to, NSUInteger *fro
 {
 	[_commandBuffer writesTo:to];
 	NSUInteger fromBase = 0, toBase = 0;
-	if (copiesImages(from) && copiesImages(to) && pairedLevels(from, to, &fromBase, &toBase)) {
+	if (((copiesImages(from) && copiesImages(to)) || copiesDepth(from, to)) && pairedLevels(from, to, &fromBase, &toBase)) {
 		[self copyFromTexture:from sourceSlice:0 sourceLevel:fromBase toTexture:to destinationSlice:0 destinationLevel:toBase
 		           sliceCount:MIN(imageCount(from), imageCount(to))
 		           levelCount:MIN(from.mipmapLevelCount - fromBase, to.mipmapLevelCount - toBase)];
