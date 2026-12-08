@@ -68,6 +68,7 @@
 #include <CommonCrypto/CommonDigest.h>
 #include <mach-o/dyld.h>
 #include <mach-o/getsect.h>
+#include <mach/mach.h>
 #include <dlfcn.h>
 #include <unordered_map>
 #include <unordered_set>
@@ -508,6 +509,75 @@ kern_return_t allocHostBuffer(rdna4_t *gpu, uint64_t bytes, rdna4_buffer_t *buf,
 		kr = rdna4_alloc_host(gpu, bytes, buf, cpu);
 	return kr;
 }
+
+// A buffer over the kext's largest (RDNA4Compute::kHostMaxBuffer, 256 MiB): memory of this process's own, imported in pieces whose GPU
+// addresses follow one another. The kext hands out a client's addresses first fit, so pieces imported one after another do, unless they
+// fell into a hole that does not hold them all: those are held aside, which fills the hole, and the pieces are taken again. The pieces
+// are all of one size, the memory rounded up to hold them: a smaller last piece fitted a hole the others did not, every time. The kext
+// does not count imports in a client's host memory (kHostMaxClient), so there are limits here. Geekbench 7 asks for a managed buffer of
+// 573723936 bytes (2026-12-05).
+constexpr uint64_t kPieceMax = 256ull << 20, kLargeMax = 2ull << 30, kLargeTotal = 4ull << 30;
+constexpr size_t kPiecesAside = 32;
+std::mutex gLargeLock;   // one buffer's pieces at a time: made at the same time, two take each other's next addresses
+std::atomic<uint64_t> gLargeBytes;
+
+void largeFree(rdna4_t *gpu, std::vector<rdna4_buffer_t> &pieces, void *cpu, uint64_t span)
+{
+	for (rdna4_buffer_t &piece : pieces)
+		rdna4_free(gpu, &piece);   // unmapped and unwired
+	pieces.clear();
+	vm_deallocate(mach_task_self(), reinterpret_cast<vm_address_t>(cpu), span);
+	gLargeBytes -= span;
+}
+
+// `bytes`: over kPieceMax, a multiple of 4096. The memory is new, so zeroed.
+kern_return_t largeAlloc(rdna4_t *gpu, uint64_t bytes, rdna4_buffer_t *buf, void **cpu, std::vector<rdna4_buffer_t> &pieces)
+{
+	if (bytes > kLargeMax)
+		return kIOReturnNoResources;
+	const uint64_t count = (bytes + kPieceMax - 1) / kPieceMax;
+	const uint64_t size = ((bytes + count - 1) / count + 0xffff) & ~0xffffull;   // the kext's addresses come in 64 KiB
+	const uint64_t span = count * size;
+	if (gLargeBytes.fetch_add(span) + span > kLargeTotal) {
+		gLargeBytes -= span;
+		return kIOReturnNoResources;
+	}
+	vm_address_t base = 0;
+	if (vm_allocate(mach_task_self(), &base, span, VM_FLAGS_ANYWHERE)) {
+		gLargeBytes -= span;
+		return kIOReturnNoMemory;
+	}
+	kern_return_t kr = KERN_SUCCESS;
+	{
+		std::lock_guard<std::mutex> hold(gLargeLock);
+		std::vector<rdna4_buffer_t> aside;
+		while (!kr && pieces.size() < count) {
+			rdna4_buffer_t piece;
+			if ((kr = rdna4_import_host(gpu, reinterpret_cast<uint8_t *>(base) + pieces.size() * size, size, 0, &piece)))
+				break;
+			if (pieces.empty() || piece.gpu == pieces.back().gpu + size) {
+				pieces.push_back(piece);
+				continue;
+			}
+			rdna4_free(gpu, &piece);   // (its addresses may be where the next run starts)
+			aside.insert(aside.end(), pieces.begin(), pieces.end());
+			pieces.clear();
+			if (aside.size() > kPiecesAside)
+				kr = kIOReturnNoMemory;
+		}
+		if (!aside.empty())
+			RTRACE(16, @"a buffer of %llu bytes: %zu pieces held aside for addresses that follow%s", bytes, aside.size(), kr ? ", and none did" : "");
+		for (rdna4_buffer_t &piece : aside)
+			rdna4_free(gpu, &piece);
+	}
+	if (kr) {
+		largeFree(gpu, pieces, reinterpret_cast<void *>(base), span);
+		return kr;
+	}
+	*buf = { pieces[0].handle, pieces[0].gpu, bytes };
+	*cpu = reinterpret_cast<void *>(base);
+	return KERN_SUCCESS;
+}
 }   // namespace
 
 static void deviceIdle(RDNA4MTLDevice *device);   // (below: the device's work queue declared first)
@@ -525,6 +595,7 @@ static bool outOfMemory(kern_return_t kr)
 	RDNA4MTLDevice *_device;
 	rdna4_buffer_t _buf;
 	void *_cpu;
+	std::vector<rdna4_buffer_t> _large;   // a large buffer's pieces (largeAlloc): _buf is all of it, at the first one's address
 	NSUInteger _length;
 	MTLResourceOptions _options;
 	void (^_deallocator)(void *, NSUInteger);   // an imported buffer's owner's
@@ -610,10 +681,14 @@ static bool outOfMemory(kern_return_t kr)
 	const uint64_t bytes = ((length ?: 1) + 4095) & ~4095ull;
 	const StatTime timed { kStatAllocUs };
 	statAdd(kStatAllocs, 1), statAdd(kStatAllocBytes, bytes);
-	kern_return_t kr = allocHostBuffer(device.gpu, bytes, &_buf, &_cpu, zeroed);
+	const auto take = [&] {
+		return bytes <= kPieceMax ? allocHostBuffer(device.gpu, bytes, &_buf, &_cpu, zeroed)
+		                          : largeAlloc(device.gpu, bytes, &_buf, &_cpu, _large);
+	};
+	kern_return_t kr = take();
 
 	if (outOfMemory(kr) && dropKept(device.gpu))
-		kr = allocHostBuffer(device.gpu, bytes, &_buf, &_cpu, zeroed);
+		kr = take();
 
 	if (kr) {
 		rdna4Error([NSString stringWithFormat:@"a buffer of %lu bytes", (unsigned long)length], kr);
@@ -641,7 +716,9 @@ static bool outOfMemory(kern_return_t kr)
 	}
 	if (_cpu) {
 		const StatTime timed { kStatFreeUs };
-		if (_allocated && !_buf.handle)
+		if (!_large.empty())
+			largeFree(_device.gpu, _large, _cpu, _large.size() * _large[0].bytes);
+		else if (_allocated && !_buf.handle)
 			slabPut(_device.gpu, _buf, _cpu);
 		else if (_allocated)
 			poolPut(_device.gpu, _buf, _cpu, _allocated);
@@ -8276,7 +8353,8 @@ static void padSlot(uint32_t *page, uint32_t n)
                               deallocator:(void (^)(void *, NSUInteger))deallocator
 {
 	RDNA4MTLBuffer *b = [[RDNA4MTLBuffer alloc] initWithDevice:self bytesNoCopy:pointer length:length options:options deallocator:deallocator];
-	if (b)
+	// (past the kext's largest import no copy is made in its place: the caller's memory may be one the GPU is to write)
+	if (b || length > kPieceMax)
 		return b;
 	// Read-only memory (a CGImage's pixels, say) cannot be wired for the GPU to write (the kext's import): a copy, which nobody can have
 	// changed, and the owner's deallocator kept until it goes.

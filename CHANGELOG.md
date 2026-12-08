@@ -101,6 +101,14 @@ otherwise). The newest version is on top. How versions and branches work is in `
   with an origin and size, are as before.
 - Run on the card (RX 9070 XT, macOS Tahoe 26.7.3): `test/blit-view-probe.mm`, with the driver executable loaded by path, passes all 230
   cases (16 of them fail without the change). Only that one card and system were tried.
+- **Buffers over 256 MiB.** The kext makes at most 256 MiB in one buffer, so a larger `newBufferWithLength:` returned nil; Geekbench 7
+  asks for a managed buffer of 573723936 bytes. The driver now builds such a buffer from memory of the process's own, imported in equal
+  pieces of at most 256 MiB at GPU addresses that follow one another. A buffer may be up to 2 GiB and a process may hold 4 GiB of them,
+  beside the kext's own 4 GiB, which does not count imports. Textures and acceleration structures that need that much host memory are made
+  too. `newBufferWithBytesNoCopy:` over 256 MiB still returns nil, and `maxBufferLength` still answers 64 MiB.
+- Run on the card (RX 9070 XT, macOS Tahoe 26.7.3): the new `test/large-buffer-probe.m`, with the driver executable loaded by path,
+  passes all 22 checks (on `next` it stops at the first buffer), and `test/blit-view-probe.mm` still passes all 203 cases. Geekbench 7
+  was run only on a local build that has this change and others.
 
 ## 0.5.1 (2026-12-06)
 
