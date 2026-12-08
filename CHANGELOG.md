@@ -76,6 +76,13 @@ otherwise). The newest version is on top. How versions and branches work is in `
   attachment after the first took a later fragment at the same depth, which GL_LESS rejects; in one attachment 0 lost its alpha with
   colour and alpha blended apart under GL_LESS (a one-target draw still does: not fixed here). 1500 draws a frame into 1, 2 and 3
   attachments of 1920x1080 took 3.5, 3.9 and 4.3 ms, on `next` 3.5, 21 and 31 ms (three runs each). Not run in a game with this branch.
+- **Cheaper draws for shaders that sample at explicit levels** (GLSL's `textureLod`, which shader packs use, Metal's `level()`). Such
+  a draw made and zeroed a 7 KB buffer when recorded and built and copied its whole 22 KB table page when run, however few textures
+  it bound. The level tables now stay in the page and are updated for the textures the draw binds, and for those an earlier draw
+  left there. For every draw, the two shader RSRC2 registers are set with the others instead of searched for in the stream, and the
+  spare texel's descriptor is made once. On an RX 9070 XT, macOS Tahoe 26.7.3, `test/gl-level-table-probe.c`: 4.2 to 4.6 us of CPU a
+  draw with explicit levels before, 3.0 to 3.2 after; 2.5 to 2.9 without them before, 2.2 to 2.4 after. Every pixel as before, there
+  and in `test/level-table-probe.m`. Not run in a game from this change.
 
 ## 0.5.2 (2026-12-08)
 
