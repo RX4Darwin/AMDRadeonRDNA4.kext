@@ -15,6 +15,14 @@ otherwise). The newest version is on top. How versions and branches work is in `
   the address and the page table counts), for video memory buffers and mapped host memory. The caller only got `kIOReturnNoMemory`.
   Rate limited as the other refusals. (rndllb). A 0.5.1 version of this runs in a local kext on an RX 9070 XT; the line has not been
   seen printed there, and this branch's kext has not been booted.
+- **A 16 GB card hands out about 15 GiB of video memory, not 8.** The kext's device heap stopped at half of VRAM and at most 8 GiB, which
+  left half of an RX 9070 XT unused. It now runs from the pool's end up to 256 MiB below the DMUB mailbox, in whole 256 MiB; without the
+  DMUB's address, or if that gives less, the old limit stays. A sleep still keeps no client when more video memory is in use than the kext can
+  save: about 4 GiB, the most pageable kernel memory macOS gives on x86_64. (rndllb). On an RX 9070 XT, macOS Tahoe 26.7.3, with this
+  change in a local 0.5.1 build (this branch's kext has not been booted): the heap is 15104 MiB (7896 by the old rule),
+  `test/vram-heap-probe` held 40 render targets of 256 MiB (12247 MiB in use) and read every texel back right, with no new kext errors.
+  The heap past about 12 GiB, a sleep, other cards and Vulkan have not been tried.
+  Also booted on an RX 9070 XT, macOS Tahoe 26.6.2, as this branch's kext: heap 15104 MiB, the test suite as without it.
 
 - **Sparse resources in Vulkan.** The kext's mapping call takes PRT ranges (pages that read zero and drop writes instead of
   faulting), REPLACE and CLEAR, as amdgpu's does (ABI 1.12), and RADV turns on sparse binding and residency when the kext reports
