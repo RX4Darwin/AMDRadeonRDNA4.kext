@@ -1811,7 +1811,7 @@ static void returnAfterDiscards(Module &m) {
 // A vertex or fragment function as a gfx12 shader with the hardware ABI of the kext's hand-written triangle shaders, for the host's draws
 // (src/pvgpu.cpp), as an RGFX blob: {char[4] "RGFX", u32 stage (1 vertex, 2 fragment), u32 code bytes, u32 SPI_SHADER_PGM_RSRC1, u32 RSRC2,
 // u32 SPI_PS_INPUT_ENA, u32 SPI_PS_INPUT_ADDR, u32 attributes (bits 0-15 the values between the stages; bit 16 its textures' levels read
-// (RDNA4_MTLC_LEVEL_FIRST); bit 17 it writes a buffer or a texture; bit 18 dual-source blending (the colour and [[color(0), index(1)]] to the dual-source targets); bit 19 the depth
+// (RDNA4_MTLC_LEVEL_FIRST); bit 17 it writes a buffer/texture or reads colour attachment 0 (framebuffer fetch); bit 18 dual-source blending (the colour and [[color(0), index(1)]] to the dual-source targets); bit 19 the depth
 // exported (MRTZ, 32_R); bits 20-27 the colour attachments
 // written when several, chosen by the host; bits 28-30 the one attachment other than 0 written; bit 31: a fragment shader without a colour)}, then the code
 // (relocation-free, the entry at its start), then per attribute
@@ -1851,7 +1851,7 @@ static std::string translateShader(Module &m, Function *air, const MDNode *md, b
 	struct Var { unsigned index; uint32_t hash; bool flat; unsigned bary; bool sprite = false; };
 	std::vector<Var> vars;
 	uint32_t written = 0;   // bit n: buffer n is device memory the shader may write (the host maps it for writing)
-	bool writesTexture = false;
+	bool writesTexture = false, readsFramebuffer = false;
 	uint32_t fragmentWrites[RDNA4_MTLC_MAX_TEXTURES / 32] = {};
 	uint32_t texturesRead = 0;   // bit n: texture n is an argument the shader uses (the blob's "TXRD" record)
 	auto fnv = [](const std::string &name) {
@@ -1914,8 +1914,10 @@ static std::string translateShader(Module &m, Function *air, const MDNode *md, b
 		// sample (vkQuake's transparency resolve); PS_ITER_SAMPLES and the ancillary VGPR's sample when that shows
 		else if (!vertex && kind == "air.sample_id" && !unused)
 			from[index] = 6;
-		else if (!vertex && kind == "air.render_target" && !unused && mdInt(a, 2) == 0)
+		else if (!vertex && kind == "air.render_target" && !unused && mdInt(a, 2) == 0) {
 			from[index] = 4;   // colour attachment 0 as it is (programmable blending): read at the pixel from the host's staged target
+			readsFramebuffer = true;
+		}
 		// An argument buffer (air.indirect_buffer; MoltenVK's descriptor sets) is a buffer of 8-byte handles: a buffer's address, a texture's or
 		// sampler's gpuResourceID = the address of its T# or S# (RDNA4MTLDevice), which the shader loads and passes on as handles.
 		// An acceleration structure (ray queries in a fragment shader: MetalQuake's shadow rays) by its address, as a buffer.
@@ -2041,9 +2043,10 @@ static std::string translateShader(Module &m, Function *air, const MDNode *md, b
 			return std::string(vertex ? "vertex" : "fragment") + " output " + kind + " is not supported yet";
 		}
 	}
-	// A position that is a float4x4 in a buffer times a [[stage_in]] attribute (Core Animation's mvp_matrix * position): {"POSM", attribute,
-	// buffer} after the TXRD record, for the native device to bound the draw's pixels from its vertices (the rows a draw reading its own
-	// target needs copied: Core Animation's menu-bar blends are quads of the bar's rows with a scissor of the whole 4K target, 2026-11-20).
+	// A position that is a float4x4 in a buffer times a [[stage_in]] attribute (Core Animation's mvp_matrix * position, and SkyLight's 2D/3D
+	// variants where col3 is added bare for w = 1): {"POSM", attribute, buffer} after the TXRD record, for the native device to bound the
+	// draw's pixels from its vertices (the rows a draw reading its own target needs copied: Core Animation's menu-bar blends are quads of
+	// the bar's rows with a scissor of the whole 4K target, 2026-11-20).
 	uint32_t posm[3] = {};
 	if (vertex && position >= 0)
 		for (BasicBlock &bb : *air)
@@ -2053,23 +2056,41 @@ static std::string translateShader(Module &m, Function *air, const MDNode *md, b
 					pos = iv->getIndices()[0] == static_cast<unsigned>(position) ? iv->getInsertedValueOperand() : iv->getAggregateOperand();
 				if (isa<StructType>(pos->getType()))
 					continue;
-				SmallVector<Value *, 8> work{pos}, terms;
+				struct PosTerm { Value *a, *b; };   // b == nullptr: bare LoadInst for w = 1 translation column (col3)
+				SmallVector<Value *, 8> work{pos};
+				SmallVector<PosTerm, 8> terms;
 				while (!work.empty() && terms.size() <= 4) {
 					Value *v = work.pop_back_val();
-					if (auto *add = dyn_cast<BinaryOperator>(v); add && add->getOpcode() == Instruction::FAdd)
+					if (auto *add = dyn_cast<BinaryOperator>(v); add && add->getOpcode() == Instruction::FAdd) {
 						work.append({add->getOperand(0), add->getOperand(1)});
-					else
-						terms.push_back(v);
+					} else if (auto *ii = dyn_cast<IntrinsicInst>(v); ii && ii->getIntrinsicID() == Intrinsic::fmuladd) {
+						work.push_back(ii->getOperand(2));
+						terms.push_back({ii->getOperand(0), ii->getOperand(1)});
+					} else if (auto *mul = dyn_cast<BinaryOperator>(v); mul && mul->getOpcode() == Instruction::FMul) {
+						terms.push_back({mul->getOperand(0), mul->getOperand(1)});
+					} else {
+						terms.push_back({v, nullptr});
+					}
 				}
-				unsigned seen = 0;
+				unsigned seen = 0, matched = 0;
 				const Argument *buf = nullptr, *attr = nullptr;
-				for (Value *t : terms) {
-					auto *mul = dyn_cast<BinaryOperator>(t);
-					if (!mul || mul->getOpcode() != Instruction::FMul)
-						break;
+				for (const PosTerm &t : terms) {
+					if (!t.b) {
+						auto *col = dyn_cast<LoadInst>(t.a);
+						if (!col || !col->getType()->isVectorTy() || (seen & (1u << 3)))
+							break;
+						APInt off(64, 0);
+						const auto *base = dyn_cast<Argument>(col->getPointerOperand()->stripAndAccumulateConstantOffsets(m.getDataLayout(), off, true));
+						if (!base || off != 48 || (buf && buf != base))
+							break;
+						buf = base, seen |= 1u << 3, matched++;
+						continue;
+					}
+					Value *ops[2] = {t.a, t.b};
+					bool ok = false;
 					for (unsigned o = 0; o < 2; o++) {   // column c of the matrix times a splat of the attribute's component c, either way round
-						auto *col = dyn_cast<LoadInst>(mul->getOperand(o));
-						auto *splat = dyn_cast<ShuffleVectorInst>(mul->getOperand(1 - o));
+						auto *col = dyn_cast<LoadInst>(ops[o]);
+						auto *splat = dyn_cast<ShuffleVectorInst>(ops[1 - o]);
 						if (!col || !splat || !col->getType()->isVectorTy() || splat->getShuffleMask().size() != 4)
 							continue;
 						const int c = splat->getShuffleMask()[0];
@@ -2079,14 +2100,20 @@ static std::string translateShader(Module &m, Function *air, const MDNode *md, b
 						APInt off(64, 0);
 						const auto *base = dyn_cast<Argument>(col->getPointerOperand()->stripAndAccumulateConstantOffsets(m.getDataLayout(), off, true));
 						const auto *a = dyn_cast<Argument>(splat->getOperand(0));
-						if (!same || !base || !a || off != 16 * c || (buf && buf != base) || (attr && attr != a))
+						if (!same || !base || !a || off != 16 * c || (buf && buf != base) || (attr && attr != a) || (seen & (1u << c)))
 							continue;
-						buf = base, attr = a, seen |= 1u << c;
+						buf = base, attr = a, seen |= 1u << c, matched++, ok = true;
 						break;
 					}
+					if (!ok)
+						break;
 				}
+				auto *attrVec = attr ? dyn_cast<FixedVectorType>(attr->getType()) : nullptr;
+				const unsigned attrComps = attrVec ? attrVec->getNumElements() : 0;
+				const bool shapeOk = (seen == 15 && terms.size() == 4 && (attrComps == 3 || attrComps == 4)) ||
+				                     (seen == 11 && terms.size() == 3 && attrComps == 2);
 				const int b = buf ? from[buf->getArgNo()] : -1, v = attr ? from[attr->getArgNo()] : -1;
-				if (terms.size() == 4 && seen == 15 && b >= 100 && b < 100 + static_cast<int>(RDNA4_MTLC_MAX_BUFFERS) && v >= 500 && v < 516)
+				if (shapeOk && matched == terms.size() && b >= 100 && b < 100 + static_cast<int>(RDNA4_MTLC_MAX_BUFFERS) && v >= 500 && v < 516)
 					posm[0] = 0x4d534f50 /* "POSM" */, posm[1] = static_cast<uint32_t>(v - 500), posm[2] = static_cast<uint32_t>(b - 100);
 				break;
 			}
@@ -2539,7 +2566,7 @@ static std::string translateShader(Module &m, Function *air, const MDNode *md, b
 	const uint32_t head[8] = {0x58464752 /* "RGFX" */, vertex ? 1u : 2u, static_cast<uint32_t>(code.size()), regs[0], regs[1], regs[2], regs[3],
 	                          static_cast<uint32_t>(vars.size()) | writes << 20 | (attachment > 0 ? static_cast<uint32_t>(attachment) << 28 : 0) |
 	                          (noColour ? 1u << 31 : 0) | (f->hasFnAttribute("rdna4-levels") ? 1u << 16 : 0) | (dualMember >= 0 || layerMember >= 0 ? 1u << 18 : 0) | (depthMember >= 0 ? 1u << 19 : 0) |
-	                          (written || writesTexture ? 1u << 17 : 0)};
+	                          (written || writesTexture || readsFramebuffer ? 1u << 17 : 0)};
 	out.hsaco.assign(reinterpret_cast<const char *>(head), sizeof(head));
 	out.hsaco += code.str();
 	for (const Var &v : vars) {
