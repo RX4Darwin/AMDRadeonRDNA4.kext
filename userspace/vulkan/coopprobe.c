@@ -9,12 +9,18 @@
 //  it also measures how fast each runs, all in registers (shaders/coopbench.comp): the instructions' rate, not a GEMM's.
 //
 //    make mesa        (the driver and this program, into the product directory's bin/), or by hand:
-//    clang -arch x86_64 -mmacosx-version-min=11.0 -std=gnu11 -I <work>/mesa/include -I userspace/vulkan \
-//        userspace/vulkan/coopprobe.c -o coopprobe
+//    clang -arch x86_64 -mmacosx-version-min=11.0 -std=gnu11 -I <work>/mesa/include -I userspace/vulkan userspace/vulkan/coopprobe.c -o coopprobe
 //    ./coopprobe <path>/libvulkan_radeon.dylib [bench]
+//  For Windows (under Wine, through its vulkan-1.dll), with Homebrew's mingw-w64:
+//    x86_64-w64-mingw32-gcc -O2 -std=gnu11 -I <work>/mesa/include -I userspace/vulkan userspace/vulkan/coopprobe.c -o coopprobe.exe
+//    wine coopprobe.exe vulkan-1.dll [bench]
 //  The shaders are shaders/coopprobe.comp and coopbench.comp (their headers say how the .h files are made).
 //
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <dlfcn.h>
+#endif
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -37,8 +43,13 @@ enum { N = 16 };
 static const double kBenchFlopsPerGroup = 8.0 * 512 * 2 * 16 * 16 * 16;
 
 static double now(void) {
+#ifdef _WIN32
+	LARGE_INTEGER t, f; QueryPerformanceCounter(&t); QueryPerformanceFrequency(&f);
+	return (double)t.QuadPart / f.QuadPart;
+#else
 	struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
 	return t.tv_sec + t.tv_nsec * 1e-9;
+#endif
 }
 
 static const char *component(VkComponentTypeKHR t) {
@@ -68,10 +79,18 @@ static unsigned char e4m3(float f) {
 }
 
 int main(int argc, char **argv) {
+	/* The driver itself (its ICD entry), or a Vulkan loader (vulkan-1.dll under Wine, libvulkan.1.dylib) */
+#ifdef _WIN32
+	HMODULE lib = LoadLibraryA(argc > 1 ? argv[1] : "vulkan-1.dll");
+	if (!lib) { printf("LoadLibrary: error %lu\n", GetLastError()); return 1; }
+	GetProc gip = (GetProc)(void *)GetProcAddress(lib, "vkGetInstanceProcAddr");
+#else
 	void *lib = dlopen(argc > 1 ? argv[1] : "libvulkan_radeon.dylib", RTLD_LAZY);  /* as the loader does: some symbols (libelf) are only bound if used */
 	if (!lib) { printf("dlopen: %s\n", dlerror()); return 1; }
 	GetProc gip = (GetProc)dlsym(lib, "vk_icdGetInstanceProcAddr");
-	if (!gip) { printf("no vk_icdGetInstanceProcAddr\n"); return 1; }
+	if (!gip) gip = (GetProc)dlsym(lib, "vkGetInstanceProcAddr");
+#endif
+	if (!gip) { printf("no vk_icdGetInstanceProcAddr or vkGetInstanceProcAddr\n"); return 1; }
 	F(NULL, vkCreateInstance)
 	VkApplicationInfo app = { VK_STRUCTURE_TYPE_APPLICATION_INFO, 0, "coopprobe", 1, "none", 0, VK_API_VERSION_1_3 };
 	VkInstanceCreateInfo ici = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, 0, 0, &app };
