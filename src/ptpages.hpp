@@ -63,7 +63,8 @@ private:
 // Insert-only hash from a 64-bit key to a dense page id (clients never free a page-table page while they are open, so nothing is ever removed).
 class Directory {
 public:
-	static constexpr uint32_t kCapacity = 2 * kMaxPages;   // at most half full
+	static constexpr uint32_t kCapacity = 2 * kMaxPages; // a power of two (dirHash); at most half full
+	static_assert(!(kCapacity & (kCapacity - 1)), "PtPages::Directory::kCapacity must be a power of two");
 	void init();
 	int find(uint64_t key) const;                        // id, or -1
 	bool insert(uint64_t key, uint16_t id);

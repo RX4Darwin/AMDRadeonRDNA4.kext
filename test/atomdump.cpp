@@ -6005,6 +6005,34 @@ static int testSparseTree() {
 		           "tree: creating a sparse page performs one physical-address lookup and cannot fail on a redundant second lookup");
 		lookup.sp.releaseAll(lookup.host, true);
 	}
+	// A full client: every page is found again under its own id, and the dirty scan, which steps over eight clean pages at a time,
+	// returns what was marked and nothing else, at both ends of a byte of the bitmap and at the last page.
+	{
+		static TreeEnv full;
+		full = TreeEnv {};
+		full.open(PtPages::kMaxPages);      // the root, id 0
+		PtPages::Page page;
+		bool found = true;
+		for (uint32_t i = 1; found && i < PtPages::kMaxPages; i++)
+			found = full.sp.get(full.host, 3, i, true, page) && page.id == i;
+		for (uint32_t i = 1; found && i < PtPages::kMaxPages; i++)
+			found = full.sp.get(full.host, 3, i, false, page) && page.id == i;
+		f += check(found && !full.sp.get(full.host, 3, PtPages::kMaxPages, false, page),
+		           "tree: a client with every page backed finds each under its own id and none it never made");
+		full.sync();
+		const uint32_t marked[] = { 0, 7, 8, 9, 23, 4096, PtPages::kMaxPages - 8, PtPages::kMaxPages - 1 };
+		for (uint32_t id : marked)
+			full.sp.markDirty(id);
+		uint32_t id, seen = 0;
+		uint64_t *shadow, off;
+		bool same = true;
+		while (same && full.sp.nextDirty(id, shadow, off)) {
+			same = seen < 8 && id == marked[seen++];
+			full.sp.clean(id);
+		}
+		f += check(same && seen == 8, "tree: the dirty scan returns the marked pages in order, across clean bytes of the bitmap");
+		full.close();
+	}
 	const uint64_t MC = kFbMcBase + 0x1000000;
 	static TreeEnv e;
 	e = TreeEnv {};
