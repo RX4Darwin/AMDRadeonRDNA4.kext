@@ -13,6 +13,12 @@ otherwise). The newest version is on top. How versions and branches work is in `
   through a reserved buffer with two of four tiles backed, and the backed tiles hold the data, the others read zero; coopprobe
   unchanged; the new RADV on the old kext keeps sparse off. The installed driver bundle still carries the old RADV.
 
+- **OpenGL programs that read no vertex attribute get their uniforms and textures.** A program that takes its corners from `gl_VertexID`
+  has an empty vertex descriptor, which Metal serializes to nothing. The driver then gave Apple's GL renderer no reflection for the
+  program, and GL bound it no uniform and no texture: they read 0 (Minecraft's clouds, and full-screen passes written this way). Such a
+  program is now reflected with one attribute that the shader does not read. (rndllb). On an RX 9070 XT, macOS Tahoe 26.7.3, the driver
+  built from this change and loaded by path: `test/gl-no-attribute-probe.c` fails 4 of 5 cases without it (the fifth, a control with an
+  attribute, passes) and passes 5 of 5 with it. Minecraft was not run with this change alone.
 - **Sandboxed apps follow `rdna4-appheld=0` and `rdna4-nativeheld=0`.** The Metal driver read `kern.bootargs` with `sysctlbyname` and took
   a failed read as "on". An Electron app's GPU process (the Claude app, Cursor) is not allowed that sysctl, so it kept its drawables in
   VRAM although the boot-args said not to; with `rdna4-nativeheld=0` WindowServer then read only the surface's memory, which the app writes
