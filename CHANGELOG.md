@@ -5,6 +5,12 @@ otherwise). The newest version is on top. How versions and branches work is in `
 
 ## After 0.5.2 (on `next`, no number yet)
 
+- **A whole-image texture copy that fails when it runs is left out**, and the command buffer goes on. The slice-and-level form (and
+  `copyFromTexture:toTexture:` where it goes through it) already left out an image it could not copy; a copy that failed later still
+  stopped the command buffer, which the iOS Simulator takes as fatal. No real copy is known to fail this way. (rndllb). On an RX 9070 XT,
+  macOS Tahoe 26.7.3, with the failure put in by `test/blit-failed-copy-probe.mm`: 3 of 7 cases fail without the change, 0 with it;
+  `test/blit-view-probe.mm` passes 230 of 230.
+
 - **Sparse resources in Vulkan.** The kext's mapping call takes PRT ranges (pages that read zero and drop writes instead of
   faulting), REPLACE and CLEAR, as amdgpu's does (ABI 1.12), and RADV turns on sparse binding and residency when the kext reports
   it (Mesa patch 0015). An empty submission with semaphores to wait for, which sparse binding sends, no longer loses the device:
