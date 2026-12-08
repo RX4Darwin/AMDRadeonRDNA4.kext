@@ -605,6 +605,14 @@ RDNA4Compute::N48nState *RDNA4Compute::n48nOf(const void *owner) const {
 	return nullptr;
 }
 
+// Whether a Vulkan client has work on the graphics ring that has not finished (its fence short of its last submission). rtLock held.
+bool RDNA4Compute::n48nRingBusy() const {
+	for (const N48nState *s : n48n)
+		if (s && s->ringUseCount && static_cast<int32_t>(*poolDw(static_cast<uint32_t>(s->fencePage)) - s->ringSequence) < 0)
+			return true;
+	return false;
+}
+
 IOReturn RDNA4Compute::n48nOpen(const void *owner) {
 	if (!rtLock)
 		return kIOReturnNotReady;

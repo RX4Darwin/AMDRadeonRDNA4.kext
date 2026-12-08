@@ -4412,7 +4412,9 @@ bool RDNA4Compute::pauseUnlocked(const RtClient &c, const void *owner) {
 bool RDNA4Compute::gfxClientWait(RtClient &c, uint32_t fence, uint32_t timeoutMs, uint64_t &ns, const char *why, bool pause, uint32_t firstPoll) {
 	// Slow is not hung: past the timeout the wait goes on while the CP still moves (another IB, less of it left, or fences coming), up to
 	// kMovingMs in all, and ends only once nothing moved for kStillMs. Copies of 4K targets from the guest's memory took longer than the
-	// host's 50 ms in a batch, and the ring was ended under them (2026-11-07).
+	// host's 50 ms in a batch, and the ring was ended under them (2026-11-07). A Vulkan client's unfinished work counts as moving too: its
+	// one long IB ends with its fence alone, and the CP, already in this client's IB, waits on it without moving. coopprobe's 0.3 s rounds
+	// had address space 2's work taken for hung and reset five times (2026-12-08); a real hang is still ended at kMovingMs.
 	static constexpr uint32_t kMovingMs = 2000, kStillMs = 30;
 	const void *owner = c.owner;
 	const uint64_t t0 = mach_absolute_time();
@@ -4433,7 +4435,7 @@ bool RDNA4Compute::gfxClientWait(RtClient &c, uint32_t fence, uint32_t timeoutMs
 		if (now - t0 > span) {
 			const uint64_t at = static_cast<uint64_t>(rdGc(CpIb1BaseLo)) << 32 | rdGc(CpIb1Bufsz);
 
-			if (at != where || *c.gfxFenceCpu != seen || !movedAt) {
+			if (at != where || *c.gfxFenceCpu != seen || !movedAt || n48nRingBusy()) {
 				where = at;
 				seen = *c.gfxFenceCpu;
 				movedAt = now;
