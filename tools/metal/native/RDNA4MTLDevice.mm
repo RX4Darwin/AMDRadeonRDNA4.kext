@@ -1266,8 +1266,11 @@ static char gCopyKey;
 	void *base = IOSurfaceGetBaseAddress(surface);
 	const NSUInteger offset = planar ? (uint8_t *)IOSurfaceGetBaseAddressOfPlane(surface, plane) - (uint8_t *)base : 0;
 	_fm = textureFormat((uint32_t)d.pixelFormat);
-	if ((plane && plane >= IOSurfaceGetPlaneCount(surface)) || !_fm || !d.width || !d.height || d.width > width || d.height > height ||
-	    d.width * _fm->bpp > bpr) {
+	// AppleGVAHEVCEncoder views 1080p NV12 plane 0 (1920x1080) as macroblock-aligned 480x1088 RGBA8Uint:
+	// allow padded height when the rows fit inside the IOSurface allocation.
+	const BOOL fitsAlloc = offset <= bytes && bpr && d.height <= (bytes - offset) / bpr;
+	if ((plane && plane >= IOSurfaceGetPlaneCount(surface)) || !_fm || !d.width || !d.height || d.width > width ||
+	    (d.height > height && !fitsAlloc) || d.width * _fm->bpp > bpr) {
 		rdna4Error([NSString stringWithFormat:@"an IOSurface texture of format %lu, %lux%lu, %zu bytes a row (plane %lu at %lu): only the formats "
 		                                      @"of pvdraw.hpp textureFormat, so far",
 		                                      (unsigned long)d.pixelFormat, (unsigned long)d.width, (unsigned long)d.height, bpr,
