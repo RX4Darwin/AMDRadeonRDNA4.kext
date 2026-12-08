@@ -10,6 +10,15 @@ otherwise). The newest version is on top. How versions and branches work is in `
   (rndllb). On an RX 9070 XT, macOS Tahoe 26.7.3, the driver built from this change and loaded by path:
   `test/gl-rg11b10-clear-probe.c` fails 7 of 16 clears without it (the 64x64 ones; the 3440x1440 ones the card draws were right) and
   passes 16 of 16 with it. `make test` covers the value.
+
+- **Sparse resources in Vulkan.** The kext's mapping call takes PRT ranges (pages that read zero and drop writes instead of
+  faulting), REPLACE and CLEAR, as amdgpu's does (ABI 1.12), and RADV turns on sparse binding and residency when the kext reports
+  it (Mesa patch 0015). An empty submission with semaphores to wait for, which sparse binding sends, no longer loses the device:
+  RADV waits for them on the CPU (patch 0016). Through Wine and vkd3d-proton, D3D12 now reports tiled resources tier 4 and
+  feature level 12_1 (was 11_1, the level FSR 4's path stopped at). On the RX 9070 XT, Tahoe 26.6.2: `d3d12probe` copies
+  through a reserved buffer with two of four tiles backed, and the backed tiles hold the data, the others read zero; coopprobe
+  unchanged; the new RADV on the old kext keeps sparse off. The installed driver bundle still carries the old RADV.
+
 - **Sandboxed apps follow `rdna4-appheld=0` and `rdna4-nativeheld=0`.** The Metal driver read `kern.bootargs` with `sysctlbyname` and took
   a failed read as "on". An Electron app's GPU process (the Claude app, Cursor) is not allowed that sysctl, so it kept its drawables in
   VRAM although the boot-args said not to; with `rdna4-nativeheld=0` WindowServer then read only the surface's memory, which the app writes
