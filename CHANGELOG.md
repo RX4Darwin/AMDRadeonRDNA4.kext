@@ -33,6 +33,13 @@ otherwise). The newest version is on top. How versions and branches work is in `
   source on macOS Tahoe 26.7 (AIR 2.8) passes a sampler before the coordinate. The translator took the sampler as the coordinate, so
   reads past the first texel came back wrong, mostly zero: float, half, uint and int buffer textures alike. (rndllb). On an RX 9070 XT, macOS Tahoe 26.7.3:
   `test/texture-buffer-probe.m` fails 9 of 9 cases with `next`'s translator and passes 9 of 9 with this one.
+- **256 GPU client slots instead of 64** (`kClientSlots`, `rdna4-vmshared=2`). A process holds one from opening a Metal device until it
+  exits, and after a day of desktop use all 64 were taken: every program started after that got no Metal device. 256 is what the 12 KiB
+  per-client pool areas fit below the gfx region, and a `static_assert` now holds the two together; the runtime's client records grow by
+  192 KiB. Run on the card (RX 9070 XT, macOS Tahoe 26.7.3) as the same change in a 0.5.1 build: `test/client-slots-probe.m 100` got the
+  card 100 times of 100, 145 clients open at once, and a Metal test passed from above them. This branch's kext builds and imports the
+  same symbols as that one; it has not been booted.
+
 - **Sandboxed apps follow `rdna4-appheld=0` and `rdna4-nativeheld=0`.** The Metal driver read `kern.bootargs` with `sysctlbyname` and took
   a failed read as "on". An Electron app's GPU process (the Claude app, Cursor) is not allowed that sysctl, so it kept its drawables in
   VRAM although the boot-args said not to; with `rdna4-nativeheld=0` WindowServer then read only the surface's memory, which the app writes
