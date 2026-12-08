@@ -59,6 +59,19 @@ otherwise). The newest version is on top. How versions and branches work is in `
   operation cases do, and all 66 math cases fail to translate. Of 1765 functions of the system's MPS, Core Image, QuartzCore and OpenGL
   renderer metallibs that `next`'s translator translates, 1762 give the same bytes now (the other 3 give one of two outputs run to run on
   `next` as well); so do the 195 captured Firefox shaders and the 26 captured Geekbench kernels that it translates. Geekbench 7 itself was run only on a local build that has these changes and others.
+- **Shaders can sample integer textures and read integer buffer textures.** `air2amdgpu` refused `texture2d<uint>` and `texture2d<int>`
+  sampled with a sampler (`air.sample_texture_2d.u.v4i32` and `.s.v4i32`) and integer buffer textures read with `read()`
+  (`air.read_texture_buffer_1d.u.v4i32` and `.s.v4i32`, which OpenGL's `usamplerBuffer` and `isamplerBuffer` become) with "is not supported
+  yet", so the kernel or shader did not build. Geekbench 7's Path Tracer samples a uint sky and scored 0; Minecraft 26.3's cloud faces are
+  read from an R8 signed-integer buffer texture. The hardware gives the stored integers as they are when filtering is off, so these are
+  loaded as `read_texture_2d` of an integer texture already was: the float4 that comes back is taken as the texel's bits and cast to the
+  integer type, sign-extended for the signed formats.
+- Run on the card (RX 9070 XT, macOS Tahoe 26.7.3): the new `test/int-texture-probe.m`, with the driver executable loaded by path, samples
+  integer 2D textures in compute kernels (R8, RG16, RGBA8 with two addressing modes, R32 and RGBA32 uint; R32 and RG32 sint) and passes 8 of
+  8 cases; without the change all 10 cases fail with "is not supported yet". The other two signed formats it tries (RG16, RGBA8) are skipped:
+  their rows are not in the format table yet. Integer buffer textures were not run through a Metal compute kernel (this macOS's compiler gives
+  `read_texture_buffer_1d` a sampler operand that the translator does not take, for float buffer textures as well); they ran through OpenGL
+  only, on a local build with other changes. On that build Geekbench 7's Path Tracer went from 0 to 28341.
 
 ## 0.5.1 (2026-12-06)
 
