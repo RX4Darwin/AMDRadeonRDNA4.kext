@@ -1524,7 +1524,7 @@ private:
 	uint64_t       faultPageBus { 0 };
 	void faultPageToSystem();
 	bool vmJobFaulted(uint32_t vmid);  // the hub has latched a fault for this address space: its job is dead
-	void dmaTeardown(const char *why);
+	void dmaTeardown(const char *why, bool keepBounce = false);  // keepBounce: the sleep's (dmaInit reuses it)
 	void devHeapInit();
 	bool sdmaRun(const uint32_t *pkt, uint32_t dwords, uint32_t timeoutMs);
 	bool bounceCopy(uint64_t vramMc, uint32_t hostOffset, uint32_t bytes, bool toGpu);

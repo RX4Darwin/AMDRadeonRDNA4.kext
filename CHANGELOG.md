@@ -5,6 +5,14 @@ otherwise). The newest version is on top. How versions and branches work is in `
 
 ## After 0.5.2 (on `next`, no number yet)
 
+- **Clients kept across a sleep come back at the wake when gigabytes were saved.** The sleep released the copy engine's 16 MiB
+  physically contiguous bounce buffer, and with a few GiB of saved clients in host memory the wake could not get one again: the
+  kept clients were then thrown away (`could not go back (no copy engine)`) and WindowServer crashed or vanished. The buffer is now
+  kept through the sleep. Saving still stops at about 4 GiB, the most pageable kernel memory macOS gives on x86_64. On an RX 9070 XT,
+  macOS Tahoe 26.6.2: 3561 MiB in 23 clients saved in 1068 ms and back in 422 ms, 2 GiB of render targets read back right, new
+  clients and mtlprobe after the wake (two wakes like that, one more with nothing extra held); the first hung a gfx job about 45 s later, when a sleep request came during a
+  2 GiB allocation, and that did not happen again.
+
 - **Page table lookups stay fast in a client with more than about 4000 table pages.** `PtPages::dirHash` took 12 bits of its product
   whatever the directory's size, so with `kMaxPages` 8192 every search started in the first quarter of the 16384 slots: on the host,
   the four lookups of a 2 MiB mapping went from 14 ns to 700 ns at 6000 pages and 1.5 us at 8000. It takes as many bits as the table

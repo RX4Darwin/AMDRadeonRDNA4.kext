@@ -5208,7 +5208,7 @@ void RDNA4Compute::powerWillSleep() {
 	wr(IpDiscovery::HwGc, CpMeCntl, rdGc(CpMeCntl) | kCpMePfpHalt | kCpMeMeHalt);
 	wr(IpDiscovery::HwGc, CpMecRs64Cntl, rdGc(CpMecRs64Cntl) | kRs64Halt);
 	sleepKept = sleepSaveLocked();   // while the copy engine still runs
-	dmaTeardown("system sleep");
+	dmaTeardown("system sleep", true);
 	RLOG("power: quiesce complete; compute engines halted");
 }
 
@@ -5611,30 +5611,34 @@ bool RDNA4Compute::dmaInit() {
 		RLOG("dma: not set up: %s", !sdmaRing.sizeBytes() ? "no SDMA queue" : "no compute pool");
 		return false;
 	}
-	// 1. Pinned (buffer memory is wired), physically contiguous, 40-bit.
-	bounce = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-		kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous, kBounceBytes,
-		0x000000fffffff000ull);
-	if (!bounce) {
-		dmaTeardown("no contiguous 16 MiB bounce buffer");
-		return false;
-	}
-	bounceVa = static_cast<uint8_t *>(bounce->getBytesNoCopy());
+	// 1-2 only when the buffer is not kept from before a sleep: a contiguous 16 MiB may not be had again at the wake
+	// (with gigabytes of saved clients in host memory), and without it the kept clients cannot go back.
+	if (!bounceBus) {
+		// 1. Pinned (buffer memory is wired), physically contiguous, 40-bit.
+		bounce = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+			kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous, kBounceBytes,
+			0x000000fffffff000ull);
+		if (!bounce) {
+			dmaTeardown("no contiguous 16 MiB bounce buffer");
+			return false;
+		}
+		bounceVa = static_cast<uint8_t *>(bounce->getBytesNoCopy());
 
-	// 2. The address the device uses for it: an IOMapper's, if the system
-	//    has one, else the physical one. One segment, or no DMA.
-	bounceDma = IODMACommand::withSpecification(kIODMACommandOutputHost64, 40, 0,
-	                                            IODMACommand::kMapped, 0, 1);
-	UInt64 off = 0;
-	IODMACommand::Segment64 seg {};
-	UInt32 nseg = 1;
-	if (!bounceVa || !bounceDma || bounceDma->setMemoryDescriptor(bounce) != kIOReturnSuccess ||
-	    bounceDma->gen64IOVMSegments(&off, &seg, &nseg) != kIOReturnSuccess || nseg != 1 ||
-	    seg.fLength < kBounceBytes) {
-		dmaTeardown("the bounce buffer has no single DMA segment");
-		return false;
+		// 2. The address the device uses for it: an IOMapper's, if the system
+		//    has one, else the physical one. One segment, or no DMA.
+		bounceDma = IODMACommand::withSpecification(kIODMACommandOutputHost64, 40, 0,
+		                                            IODMACommand::kMapped, 0, 1);
+		UInt64 off = 0;
+		IODMACommand::Segment64 seg {};
+		UInt32 nseg = 1;
+		if (!bounceVa || !bounceDma || bounceDma->setMemoryDescriptor(bounce) != kIOReturnSuccess ||
+		    bounceDma->gen64IOVMSegments(&off, &seg, &nseg) != kIOReturnSuccess || nseg != 1 ||
+		    seg.fLength < kBounceBytes) {
+			dmaTeardown("the bounce buffer has no single DMA segment");
+			return false;
+		}
+		bounceBus = seg.fIOVMAddr;
 	}
-	bounceBus = seg.fIOVMAddr;
 
 	// 3. amdgpu's AGP layout (amdgpu_gmc_agp_location, amdgpu_gmc_agp_addr,
 	//    gfxhub_v12_0_init_system_aperture_regs): AGP_BASE 0, the aperture
@@ -5758,8 +5762,8 @@ bool RDNA4Compute::dmaInit() {
 	return true;
 }
 
-void RDNA4Compute::dmaTeardown(const char *why) {
-	RLOG("dma: off — %s; transfers stay on the CPU through the BAR", why);
+void RDNA4Compute::dmaTeardown(const char *why, bool keepBounce) {
+	RLOG("dma: off — %s; transfers stay on the CPU through the BAR%s", why, keepBounce ? " (bounce buffer kept)" : "");
 	dmaReady = false;
 	wr(IpDiscovery::HwGc, GcAgpBase, 0);
 	wr(IpDiscovery::HwGc, GcAgpBot, 0xffffff);                 // aperture closed
@@ -5769,6 +5773,8 @@ void RDNA4Compute::dmaTeardown(const char *why) {
 		env.pci->setBusMasterEnable(busMasterWas);
 		busMasterSet = false;
 	}
+	if (keepBounce)
+		return;
 	if (bounceDma) {
 		bounceDma->clearMemoryDescriptor();
 		bounceDma->release();
