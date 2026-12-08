@@ -7518,6 +7518,21 @@ static bool glServerSurface(GLSurface &g)
 	return true;
 }
 
+// A GL view's front buffer is AppKit's, not ours: -[NSIOAccelSurface frontBuffer] has GL draw each flushed frame into an IOSurface of an
+// NSIOSurfacePool, and the window shows that. The pool asks no bytes a row, so it got IOSurface's own pitch, the row rounded to 64, which
+// at half of all widths (2241, and 3440, a whole ultrawide screen) is not the multiple of 128 the card walks: a shadow, written back by
+// the CPU at every flush, 3-4 ms of a Minecraft frame (2026-12-05). Ask for rows of a multiple of 256 bytes, as our own buffers have.
+static void *(*gRealSurfacePool)(void *, SEL, NSDictionary *);   // (an init: void * so ARC retains nothing around self)
+static void *surfacePool(void *self, SEL _cmd, NSDictionary *properties)
+{
+	const NSUInteger row = [properties[(id)kIOSurfaceWidth] unsignedIntegerValue] * [properties[(id)kIOSurfaceBytesPerElement] unsignedIntegerValue];
+	if (!row || properties[(id)kIOSurfaceBytesPerRow] || properties[(id)kIOSurfaceAllocSize] || properties[(id)kIOSurfacePlaneInfo])
+		return gRealSurfacePool(self, _cmd, properties);
+	NSMutableDictionary *aligned = [properties mutableCopy];
+	aligned[(id)kIOSurfaceBytesPerRow] = @((row + 255) & ~(NSUInteger)255);
+	return gRealSurfacePool(self, _cmd, aligned);
+}
+
 static void glSurfacesInstall(void)
 {
 	static std::mutex lock;
@@ -7554,8 +7569,14 @@ static void glSurfacesInstall(void)
 		if (strstr(_dyld_get_image_name(i), "/AppKit.framework/Versions/C/AppKit"))
 			asked = rebindImport((const struct mach_header_64 *)_dyld_get_image_header(i), "CGSGetSurfaceBinding", (void *)glSurfaceBinding, (void **)&gRealSurfaceBinding) &&
 			        rebindImport((const struct mach_header_64 *)_dyld_get_image_header(i), "CGSGetSurfaceOpacity", (void *)glSurfaceOpacity, (void **)&gRealSurfaceOpacity);
-	RLOG(@"RDNA4MTL: GL window surfaces in this process: %@%@%@", ok ? @"ours" : @"NOT redirected (SkyLight's imports not found)",
-	     bind ? @", their bindings followed" : @"", asked ? @", their bindings and opacity asked for 4 times a second" : @"");
+	Method pool = class_getInstanceMethod(NSClassFromString(@"NSIOSurfacePool"), NSSelectorFromString(@"initWithSurfaceProperties:"));
+	if (pool) {
+		gRealSurfacePool = (void *(*)(void *, SEL, NSDictionary *))method_getImplementation(pool);
+		method_setImplementation(pool, (IMP)surfacePool);
+	}
+	RLOG(@"RDNA4MTL: GL window surfaces in this process: %@%@%@%@", ok ? @"ours" : @"NOT redirected (SkyLight's imports not found)",
+	     bind ? @", their bindings followed" : @"", asked ? @", their bindings and opacity asked for 4 times a second" : @"",
+	     pool ? @", AppKit's front buffers with rows of 256" : @"");
 }
 
 // A GL window's drawable: the IOSurfaces of the surface with its id (setDrawableSurface)

@@ -13,6 +13,14 @@ otherwise). The newest version is on top. How versions and branches work is in `
   through a reserved buffer with two of four tiles backed, and the backed tiles hold the data, the others read zero; coopprobe
   unchanged; the new RADV on the old kext keeps sparse off. The installed driver bundle still carries the old RADV.
 
+- **OpenGL views of some widths no longer copy every frame through the CPU.** A flushed frame goes into AppKit's front buffer, an
+  IOSurface from an `NSIOSurfacePool` that names no row size, so IOSurface rounds the row to 64 bytes. The card walks rows of a
+  multiple of 128 only: at widths like 2241 or 3440 pixels the driver drew a copy and wrote the whole frame back with the CPU at
+  every flush. In a GL process the driver now asks the pool for rows of a multiple of 256 bytes. This hooks a private AppKit
+  selector; without it nothing changes. On an RX 9070 XT, macOS Tahoe 26.7.3: `test/gl-front-buffer-probe.m` fails 6 of its 8
+  widths on `next` and none with this, and the driver's counter of bytes copied to such shadows goes from gigabytes to zero. Not run
+  in a game from this change.
+
 - **Sandboxed apps follow `rdna4-appheld=0` and `rdna4-nativeheld=0`.** The Metal driver read `kern.bootargs` with `sysctlbyname` and took
   a failed read as "on". An Electron app's GPU process (the Claude app, Cursor) is not allowed that sysctl, so it kept its drawables in
   VRAM although the boot-args said not to; with `rdna4-nativeheld=0` WindowServer then read only the surface's memory, which the app writes
