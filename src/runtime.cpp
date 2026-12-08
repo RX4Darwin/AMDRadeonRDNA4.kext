@@ -4468,6 +4468,82 @@ IOReturn RDNA4Compute::rtWaitGfxFence(const void *owner, uint32_t fence, uint32_
 	return kIOReturnTimeout;
 }
 
+IOReturn RDNA4Compute::rtSyncClientGfx(const void *clientOwner, uint32_t timeoutMs, uint64_t &ns) {
+	ns = 0;
+	uint32_t targetFence = 0, seen = 0;
+	volatile uint32_t *fenceCpu = nullptr;
+	bool held = false;
+	const RtClient *orig = nullptr;
+	{
+		Locked g(rtLock);
+		if (!clientOwner || !vmEnabled || !gfxMode || gfxWedged || powerSleeping)
+			return kIOReturnSuccess;
+		RtClient *c = vmClientFor(clientOwner);
+		if (!c || !c->gfxFenceCpu)
+			return kIOReturnSuccess;
+		if (c->mesSlot < 0 && !c->gfxOnQ1)
+			return kIOReturnSuccess;
+		gfxPump();
+		gfxClientRetire(*c);
+		if (!c->gfxOutstanding)
+			return kIOReturnSuccess;
+		targetFence = c->gfxFence;
+		fenceCpu = c->gfxFenceCpu;
+		seen = *fenceCpu;
+		held = gfxHeldCount > 0;
+		orig = c;
+	}
+
+	const uint64_t t0 = mach_absolute_time();
+	for (uint32_t polls = 0; polls < 200; polls++) {
+		const uint32_t cur = *fenceCpu;
+		if (fenceReached(cur, targetFence)) {
+			absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+			return kIOReturnSuccess;
+		}
+		if (held && cur != seen) {
+			Locked g(rtLock);
+			RtClient *cc = vmClientFor(clientOwner);
+			if (!cc || cc != orig || !cc->gfxFenceCpu || (cc->mesSlot < 0 && !cc->gfxOnQ1)) {
+				absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+				return kIOReturnSuccess;
+			}
+			gfxPump();
+			gfxClientRetire(*cc);
+			held = gfxHeldCount > 0;
+			seen = *cc->gfxFenceCpu;
+			if (!cc->gfxOutstanding || fenceReached(seen, targetFence)) {
+				absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+				return kIOReturnSuccess;
+			}
+		}
+		IODelay(10);
+	}
+
+	Locked g(rtLock);
+	if (!vmEnabled || !gfxMode || gfxWedged || powerSleeping)
+		return kIOReturnSuccess;
+	RtClient *c = vmClientFor(clientOwner);
+	if (!c || c != orig || !c->gfxFenceCpu || (c->mesSlot < 0 && !c->gfxOnQ1))
+		return kIOReturnSuccess;
+	gfxPump();
+	gfxClientRetire(*c);
+	if (!c->gfxOutstanding || fenceReached(*c->gfxFenceCpu, targetFence)) {
+		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+		return kIOReturnSuccess;
+	}
+	waitAborted = false;
+	if (gfxClientWait(*c, targetFence, timeoutMs ? timeoutMs : 50, ns, "present sync", true, 200))
+		return kIOReturnSuccess;
+	if (c->owner != clientOwner)
+		return kIOReturnSuccess;
+	if (waitAborted) {
+		waitAborted = false;
+		return kIOReturnAborted;
+	}
+	return kIOReturnTimeout;
+}
+
 /* rdna4-gfxclient=1, on the bring-up thread after the G3 baseline passed: a synthetic client (internal owner token, its own VMID and page
  * tables), a gfx IB built from two WRITE_DATA packets to a data page mapped in that VMID, two submissions with their per-client fences. It
  * proves the ring path (CONTEXT_CONTROL + IB in a client VMID + fence) with memory the IB reaches only through the client's tables. The

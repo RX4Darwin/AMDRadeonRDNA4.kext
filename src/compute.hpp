@@ -1020,6 +1020,8 @@ public:
 	// W12k: a client's own gfx IB on the kernel's gfx ring (runtime.cpp, docs/w12k-gfx-submit.md)
 	IOReturn rtSubmitGfxIb(const void *owner, uint64_t ibVa, uint64_t dwords, uint64_t flags, uint64_t &fence);
 	IOReturn rtWaitGfxFence(const void *owner, uint32_t fence, uint32_t timeoutMs, uint64_t &ns);
+	// Wait until a client on another gfx queue (MES or queue 1) finishes all IBs submitted so far before Ring 0 / SDMA1 / compute presents its VRAM surface.
+	IOReturn rtSyncClientGfx(const void *clientOwner, uint32_t timeoutMs, uint64_t &ns);
 	bool rtGfxFenceDone(const void *owner, uint32_t fence);   // without waiting: whether the card has written `fence` yet
 	bool rtFenceDone(const void *owner, uint32_t fence);      // ... the same for a compute IB's fence (rtSubmitIb)
 	IOReturn rtPresent(const void *owner, uint64_t handle, uint64_t offset,
