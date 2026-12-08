@@ -771,9 +771,11 @@ static void bcBlock(const uint8_t *b, uint32_t bytes, bool explicitAlpha, uint8_
 - (void)wroteBackOnCard:(uint32_t)generation;
 - (NSError *)generateMipmaps;
 - (BOOL)mipInVram:(NSUInteger)level;
+- (BOOL)managedInVram;   // a managed texture that moveToVram: moved to the card's memory: the CPU reaches it through the kext (transferTarget)
 - (BOOL)copyVideoPlaneToMipBase:(RDNA4MTLTexture *)dst size:(MTLSize)size error:(NSError * __autoreleasing *)error;
 - (NSError *)transferMip:(MTLRegion)region level:(NSUInteger)level bytes:(void *)bytes
                 rowBytes:(NSUInteger)rowBytes upload:(BOOL)upload;
+- (NSError *)transferTarget:(MTLRegion)region bytes:(void *)bytes rowBytes:(NSUInteger)rowBytes upload:(BOOL)upload;
 @property (readonly) RDNA4MTLTexture *readCopy;   // a texture of its size and pitch, kept: what a draw reading its own target samples
 @property (readonly) uint64_t spanBytes;          // from its first row's start to its last row's end
 @property (readonly) uint64_t identity;           // where its first row is, as wrote() counts: in its IOSurface, else its GPU address
@@ -1729,6 +1731,7 @@ static char gCopyKey;
 	return (_memory || _nativeMipChain) ? _memory.allocatedSize + self.root->_mipTail.bytes : (NSUInteger)_vram.bytes;
 }
 - (BOOL)isFramebufferOnly { return NO; }
+- (BOOL)managedInVram { return _vramTarget && _managed && !_memory && _vram.handle; }
 - (BOOL)mipInVram:(NSUInteger)level
 {
 	return _nativeMipChain || (_mipTailStart && _offset + _levelOffset[level] >= _mipTailStart);
@@ -1877,8 +1880,9 @@ static char gCopyKey;
 	}
 }
 
-// The CPU's read or write of a render target in the card's memory (a managed one: replaceRegion, getBytes): rows through the kext. A read
-// waits for the draws before it.
+// The CPU's read or write of a render target in the card's memory (a managed one: replaceRegion, getBytes, and the blits that end in
+// them): rows through the kext. A read waits for the draws before it, unless it is a step on the work queue (a blit): those are
+// drained before it runs, and the work queue cannot wait for itself.
 - (NSError *)transferTarget:(MTLRegion)r bytes:(void *)bytes rowBytes:(NSUInteger)bpr upload:(BOOL)upload
 {
 	RDNA4MTLTexture *root = self.root;
@@ -1895,7 +1899,7 @@ static char gCopyKey;
 	rdna4_t *gpu = _device.gpu;
 	kern_return_t kr = KERN_SUCCESS;
 
-	if (!upload)
+	if (!upload && !dispatch_get_specific(&kWorkQueueKey))
 		deviceIdle(_device);
 
 	for (NSUInteger y = 0; y < r.size.height && !kr; y++) {
@@ -5198,8 +5202,9 @@ RDNA4_ANSWER_MISSING
 
 static NSError *colourOnly(id<MTLTexture> t)
 {
-	// (the CPU's: not one in the card's memory only, a multisampled one)
-	return [(id)t isKindOfClass:[RDNA4MTLTexture class]] && !((RDNA4MTLTexture *)t).isDepth && (((RDNA4MTLTexture *)t).memory || [(RDNA4MTLTexture *)t mipInVram:0]) ? nil
+	// (the CPU's: not one in the card's memory only, a multisampled one; a managed one a pass moved there is the kext's to read and write)
+	return [(id)t isKindOfClass:[RDNA4MTLTexture class]] && !((RDNA4MTLTexture *)t).isDepth &&
+	               (((RDNA4MTLTexture *)t).memory || [(RDNA4MTLTexture *)t mipInVram:0] || [(RDNA4MTLTexture *)t managedInVram]) ? nil
 	       : rdna4Error(@"a blit of a texture that is not a colour texture of this device in the CPU's memory", 0);
 }
 
@@ -5440,22 +5445,23 @@ static BOOL pairedLevels(id<MTLTexture> from, id<MTLTexture> to, NSUInteger *fro
 			return why;
 		[f refresh];   // (a shadowed surface's copy current)
 		const MTLRegion dstRegion = MTLRegionMake2D(toOrigin.x, toOrigin.y, size.width, size.height);
-		const BOOL fromVram = [f mipInVram:0];
+		const BOOL fromVram = [f mipInVram:0], fromManaged = [f managedInVram];   // (managed: moved there after this copy was recorded)
 		const BOOL toVram = !toSlice && toLevel < to.mipmapLevelCount && [(RDNA4MTLTexture *)to mipInVram:toLevel];
 		const MTLRegion srcRegion = MTLRegionMake2D(fromOrigin.x, fromOrigin.y, size.width, size.height);
 		if ((fromVram || toVram) && ![f fits:srcRegion level:0])
 			return rdna4Error(@"a VRAM mip copy past the source texture", 0);
-		if ((fromVram || toVram) && f.bpp != ((RDNA4MTLTexture *)to).bpp)
+		if ((fromVram || fromManaged || toVram) && f.bpp != ((RDNA4MTLTexture *)to).bpp)
 			return rdna4Error(@"a VRAM mip copy with different pixel sizes", 0);
 		__attribute__((objc_precise_lifetime)) NSMutableData *sourceData = nil;
 		const uint8_t *source;
 		NSUInteger pitch;
-		if (fromVram) {
+		if (fromVram || fromManaged) {
 			pitch = size.width * f.bpp;
 			sourceData = [NSMutableData dataWithLength:pitch * size.height];
 			if (!sourceData)
 				return rdna4Error(@"staging a VRAM mip copy", kIOReturnNoMemory);
-			if (NSError *err = [f transferMip:srcRegion level:0 bytes:sourceData.mutableBytes rowBytes:pitch upload:NO])
+			if (NSError *err = fromVram ? [f transferMip:srcRegion level:0 bytes:sourceData.mutableBytes rowBytes:pitch upload:NO]
+			                            : [f transferTarget:srcRegion bytes:sourceData.mutableBytes rowBytes:pitch upload:NO])
 				return err;
 			source = (const uint8_t *)sourceData.bytes;
 		} else {
