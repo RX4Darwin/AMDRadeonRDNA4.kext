@@ -1820,8 +1820,9 @@ static void returnAfterDiscards(Module &m) {
 // (relocation-free, the entry at its start), then per attribute
 // {u32 hash of its AIR name (FNV-1a), u32 flags: bit 0 flat, bit 1 the point's coordinate (no name)}: the vertex function's outputs in ring-slot order, the fragment function's
 // inputs in hardware-input order; the host matches them by name (SPI_PS_INPUT_CNTL_n). Then {"TXRD", u32 bit n: texture n is used}, and for a
-// vertex shader whose position is a buffer's float4x4 times an attribute, {"POSM", u32 the attribute, u32 the buffer}; last, for a shader that
-// uses scratch, {"SCRT", u32 its bytes a lane}.
+// vertex shader whose position is a buffer's float4x4 times an attribute, {"POSM", u32 the attribute, u32 the buffer}; for a fragment shader
+// that exports each attachment it writes to its own target (only when asked: RDNA4_AIR2AMDGPU_MRT), {"MRTS", u32 those attachments' bits};
+// last, for a shader that uses scratch, {"SCRT", u32 its bytes a lane}.
 // Both stages get two user SGPRs, the address of the stage's table (the host's): 64-bit buffer addresses by Metal buffer index at +0, and in
 // both stages the textures' T#s (8 dwords) at +64 + 32 n and the samplers' S#s (4 dwords) at +576 + 16 n (n 0-15).
 //   vertex   amdgpu_gs, an NGG shader as src/shaders/nggcol.s: s3 = merged_wave_info ([7:0] vertices, [15:8] primitives, [27:24] wave in
@@ -2139,6 +2140,12 @@ static std::string translateShader(Module &m, Function *air, const MDNode *md, b
 		colourMember = chosen;
 		writes = __builtin_popcount(writes) > 1 ? writes : 0;
 	}
+	// All at once, for a host that asks (RDNA4_AIR2AMDGPU_MRT: the native driver, translating for an OpenGL pipeline): attachments 0..n-1
+	// written and none read: each from 1 on also exported to its own target, beside export 0, which the table still picks; the host draws
+	// them in one draw, or a target at a time with the others' targets masked off (record "MRTS").
+	uint32_t together = writes && !(writes & (writes + 1)) && dualMember < 0 && getenv("RDNA4_AIR2AMDGPU_MRT") ? writes : 0;
+	for (const auto &input : from)
+		together = input.second == 4 ? 0 : together;
 	if (!vertex && !noColour && !colourZero) {
 		// what the function returns and each output's kind and index, for adding the case
 		std::string what, type;
@@ -2366,11 +2373,11 @@ static std::string translateShader(Module &m, Function *air, const MDNode *md, b
 			                              : PoisonValue::get(air->getArg(k)->getType()));
 		return b.CreateCall(air, args);
 	};
-	auto exportF32 = [&](unsigned target, Value *v4, bool vm) {
+	auto exportF32 = [&](unsigned target, Value *v4, bool vm, bool done = true) {
 		Value *c[4];
 		for (unsigned k = 0; k < 4; k++)
 			c[k] = b.CreateExtractElement(v4, k);
-		b.CreateIntrinsic(Intrinsic::amdgcn_exp, {f32}, {b.getInt32(target), b.getInt32(15), c[0], c[1], c[2], c[3], b.getTrue(), b.getInt1(vm)});
+		b.CreateIntrinsic(Intrinsic::amdgcn_exp, {f32}, {b.getInt32(target), b.getInt32(15), c[0], c[1], c[2], c[3], b.getInt1(done), b.getInt1(vm)});
 	};
 	if (vertex) {
 		b.CreateIntrinsic(Intrinsic::amdgcn_init_exec, {}, {b.getInt64(-1)});
@@ -2500,6 +2507,10 @@ static std::string translateShader(Module &m, Function *air, const MDNode *md, b
 				}
 				b.CreateIntrinsic(Intrinsic::amdgcn_exp, {f32}, {b.getInt32(21), b.getInt32(15), c0[0], c0[1], c0[2], c0[3], b.getFalse(), b.getTrue()});
 				b.CreateIntrinsic(Intrinsic::amdgcn_exp, {f32}, {b.getInt32(22), b.getInt32(15), c1[0], c1[1], c1[2], c1[3], b.getTrue(), b.getTrue()});
+			} else if (together) {   // mrt0 .. mrtn-1; done and the valid mask on the last only
+				const unsigned targets = __builtin_popcount(together);
+				for (unsigned n = 0; n < targets; n++)
+					exportF32(n, n ? toVec4(b.CreateExtractValue(colour, static_cast<unsigned>(memberOf[n]))) : out, n + 1 == targets, n + 1 == targets);
 			} else {
 				exportF32(0, out, true);   // mrt0: as four floats (half widened; missing components 0, alpha 1)
 			}
@@ -2587,6 +2598,10 @@ static std::string translateShader(Module &m, Function *air, const MDNode *md, b
 	}
 	if (posm[0])
 		out.hsaco.append(reinterpret_cast<const char *>(posm), sizeof(posm));
+	if (together) {
+		const uint32_t exported[2] = {0x5354524d /* "MRTS" */, together};
+		out.hsaco.append(reinterpret_cast<const char *>(exported), sizeof(exported));
+	}
 	// last, for a shader that spills into scratch: {"SCRT", u32 the bytes of scratch a lane of its stages reserves}; the native device
 	// refuses a draw whose lanes need more than its scratch ring holds
 	if (scratch) {

@@ -52,6 +52,17 @@ otherwise). The newest version is on top. How versions and branches work is in `
   booted the kext's half on default settings, in a combined build (flags `0x3ed`, RX 9070 XT, Tahoe 26.6.2); neither setting at 0,
   and no sandboxed `surfstale`, has run with the kext answering.
 
+- **An OpenGL draw into several colour attachments is one draw.** The driver drew it once for each attachment, running the shaders each time
+  and waiting between them, so a shader pack's g-buffer (Minecraft with Iris, two to five attachments) cost many times a one-attachment
+  draw. For OpenGL pipelines the translator now exports every attachment when attachments 0..n-1 are written and none is read (record
+  `MRTS`, asked for with `RDNA4_AIR2AMDGPU_MRT`), and the driver programs CB_COLOR1..7 and their blending. A draw a target as before:
+  Metal's own pipelines, layered and depth-only passes, a hole in the written attachments, targets of different sizes or sample counts,
+  a draw that samples one of its targets, and a process whose shaders are translated through the kext. `RDNA4_MRT=0` turns it off.
+  On an RX 9070 XT, macOS Tahoe 26.7.3, driver loaded by path: `test/gl-mrt-probe.c` passes all 64 checks. 6 fail on `next`: in five an
+  attachment after the first took a later fragment at the same depth, which GL_LESS rejects; in one attachment 0 lost its alpha with
+  colour and alpha blended apart under GL_LESS (a one-target draw still does: not fixed here). 1500 draws a frame into 1, 2 and 3
+  attachments of 1920x1080 took 3.5, 3.9 and 4.3 ms, on `next` 3.5, 21 and 31 ms (three runs each). Not run in a game with this branch.
+
 ## 0.5.2 (2026-12-08)
 
 **In short** (on the RX 9070 XT, macOS Tahoe 26.6.2, Samsung 4K144 over DSC and Lenovo 1080p144 over DisplayPort, unless a line
