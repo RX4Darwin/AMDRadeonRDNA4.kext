@@ -1394,9 +1394,18 @@ private:
 	bool vmInvalidateOwned(RtClient &c, const char *tag);
 	void logClientFault(RtClient &client, const char *tag);
 	void scrubFaultPage();
+	struct DetachedHost {
+		IOMemoryDescriptor *memory { nullptr };
+		IOMemoryMap *map { nullptr };
+		IODMACommand *dma { nullptr };
+		bool imported { false };
+	};
 	IOReturn hostChecks(const void *owner, uint64_t bytes, uint64_t flags, bool counted = true);   // counted: against the host quotas
-	IOReturn mapHostLocked(const void *owner, IOMemoryDescriptor *memory, IOMemoryMap *map, uint64_t userAddress, bool imported, uint64_t bytes,
-	                       uint64_t flags, uint64_t &handle, uint64_t &gpu, uint64_t &user);
+	IOReturn mapHostUnlocked(const void *owner, IOMemoryDescriptor *memory, IOMemoryMap *map, uint64_t userAddress, bool imported, uint64_t bytes,
+	                         uint64_t flags, uint64_t &handle, uint64_t &gpu, uint64_t &user);
+	IOReturn freeBufferLocked(const void *owner, uint64_t handle, RtBuffer *b, RtClient *c, DetachedHost &detached, IOReturn restore);
+	static DetachedHost detachHost(RtBuffer &buffer);
+	static void releaseDetachedHost(DetachedHost &detached);
 	void releaseHost(RtBuffer &buffer);
 	void leakHost(RtBuffer &buffer);
 	void retireIbFences(RtClient &client);
