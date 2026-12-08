@@ -6430,6 +6430,22 @@ static void eventWait(id event, uint64_t value)
 		RTRACE(20, @"event %p: value %llu not reached within %d ms: the work after the wait goes on", event, value, kTimeoutMs);
 }
 
+// The iOS Simulator's graphics helper (SimMetalHost) hands a frame to the display when its command buffer is scheduled, and the display
+// reads it from another process on another queue, which nothing keeps behind the draws: the home screen showed black. In that helper a
+// command buffer ends by waiting for its draws (held surfaces written back, as before any CPU step), and so counts as scheduled once its
+// frame is in memory. Known by its path: the helper renames itself. RDNA4_DRAWNFIRST=1: every process; 0: none.
+static BOOL drawnBeforeScheduled(void)
+{
+	static const BOOL on = [] {
+		if (const char *forced = getenv("RDNA4_DRAWNFIRST"))
+			return (BOOL)(atoi(forced) != 0);
+		char path[1200];
+		uint32_t room = sizeof path;
+		return (BOOL)(!_NSGetExecutablePath(path, &room) && strstr(path, "/SimMetalHost.xpc/"));
+	}();
+	return on;
+}
+
 @implementation RDNA4MTLCommandBuffer {
 	RDNA4MTLCommandQueue *_queue;
 	NSMutableArray<RDNA4Op> *_ops;
@@ -6863,6 +6879,10 @@ static int64_t earlyBacklog(void)
 {
 	if (_status >= MTLCommandBufferStatusCommitted)
 		return;
+	if (drawnBeforeScheduled()) {
+		RDNA4MTLDevice *device = (RDNA4MTLDevice *)self.device;
+		[self record:^NSError * { return [device drainGfx]; }];
+	}
 	struct sigaction now;
 	if (gAbortStack && !sigaction(SIGABRT, NULL, &now) && now.sa_handler != abortStack)
 		signal(SIGABRT, abortStack);
