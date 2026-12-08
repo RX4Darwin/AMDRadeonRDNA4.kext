@@ -2666,13 +2666,60 @@ static int testN48N() {
 	                  mapping(N48N_VA_OP_MAP, vram, 0x200000, 0x2000, 0x2000, rw) == N48N::kBadArgument &&        // past the buffer's end
 	                  mapping(N48N_VA_OP_MAP, vram, 0x200800, 0, 0x1000, rw) == N48N::kBadArgument &&             // not page aligned
 	                  mapping(N48N_VA_OP_MAP, 77, 0x200000, 0, 0x1000, rw) == N48N::kNotFound &&
-	                  mapping(N48N_VA_OP_MAP, vram, 0x200000, 0, 0x1000, N48N_VM_PAGE_PRT) == N48N::kUnsupported &&
-	                  mapping(N48N_VA_OP_CLEAR, vram, 0x200000, 0, 0x1000, 0) == N48N::kUnsupported &&
+	                  mapping(N48N_VA_OP_MAP, vram, 0x200000, 0, 0x1000, N48N_VM_PAGE_PRT) == N48N::kBadArgument &&   // PRT of a buffer
+	                  mapping(N48N_VA_OP_CLEAR, vram, 0x200000, 0, 0x1000, 0) == N48N::kBadArgument &&             // CLEAR of a buffer
+	                  mapping(N48N_VA_OP_MAP, 0, 0x200000, 0x1000, 0x1000, N48N_VM_PAGE_PRT) == N48N::kBadArgument &&  // PRT at an offset
+	                  mapping(N48N_VA_OP_UNMAP, 0, 0x200000, 0, 0x1000, N48N_VM_PAGE_PRT) == N48N::kBadArgument &&
+	                  mapping(N48N_VA_OP_CLEAR, 0, 0x200000, 0, 0x1000, rw) == N48N::kBadArgument &&
+	                  mapping(N48N_VA_OP_REPLACE, vram, 0x200000, 0x2000, 0x2000, rw) == N48N::kBadArgument &&     // past the buffer's end
+	                  mapping(5, vram, 0x200000, 0, 0x1000, rw) == N48N::kBadArgument &&
 	                  mapping(N48N_VA_OP_UNMAP, vram, low, 0x1000, 0x1000, 0) == N48N::kBadArgument,              // not the mapping that is there
 	                  "n48n: a mapping request that must be refused was accepted");
 	failures += check(mapping(N48N_VA_OP_UNMAP, vram, low, 0x1000, 0x2000, 0) == N48N::kSuccess && !walk(low, phys, flags) &&
 	                  mapping(N48N_VA_OP_MAP, vram, low, 0, 0x3000, rw) == N48N::kSuccess && walk(low + 0x2000, phys, flags),
 	                  "n48n: unmap, then the range mapped again");
+	// Sparse binding: a PRT range, buffers put over parts of it and taken off again, a hole cleared in it.
+	auto leaf = [&](uint64_t va) {
+		uint64_t table = c.root(), entry = 0;
+		for (uint32_t level = 0; level < GpuVm::kLevels; level++) {
+			if (!readEntry(&host, table + GpuVm::index(va, level) * 8, entry))
+				return 0ull;
+			if (level + 1 < GpuVm::kLevels)
+				table = GpuVm::entryPhysical(entry);
+		}
+		return entry;
+	};
+	const uint64_t prtLeaf = GpuVm::kPrt | GpuVm::kSnooped | GpuVm::kSystem | GpuVm::kIsPte, sp = 0x500000000ull;
+	const uint32_t prt = N48N_VM_PAGE_PRT;
+	failures += check(mapping(N48N_VA_OP_MAP, 0, sp, 0, 0x10000, prt) == N48N::kSuccess && leaf(sp + 0x3000) == prtLeaf &&
+	                  !walk(sp + 0x3000, phys, flags) && mapping(N48N_VA_OP_MAP, 0, sp + 0xf000, 0, 0x2000, prt) == N48N::kBadArgument &&
+	                  mapping(N48N_VA_OP_REPLACE, vram, sp + 0x4000, 0x1000, 0x2000, rw) == N48N::kSuccess &&
+	                  walk(sp + 0x5008, phys, flags) && phys == c.buffer(vram)->memory.physical + 0x2008 &&
+	                  leaf(sp + 0x3000) == prtLeaf && leaf(sp + 0x6000) == prtLeaf,
+	                  "n48n: a PRT range (leaf 0x%llx) and a buffer bound inside it", (unsigned long long)leaf(sp + 0x3000));
+	failures += check(mapping(N48N_VA_OP_REPLACE, 0, sp + 0x4000, 0, 0x2000, prt) == N48N::kSuccess && leaf(sp + 0x4000) == prtLeaf &&
+	                  mapping(N48N_VA_OP_CLEAR, 0, sp + 0x2000, 0, 0x1000, 0) == N48N::kSuccess && leaf(sp + 0x2000) == 0 &&
+	                  leaf(sp + 0x1000) == prtLeaf && leaf(sp + 0x3000) == prtLeaf &&
+	                  mapping(N48N_VA_OP_MAP, sys, sp + 0x2000, 0, 0x1000, rw) == N48N::kSuccess &&      // the hole is free
+	                  mapping(N48N_VA_OP_MAP, sys, sp + 0x3000, 0, 0x1000, rw) == N48N::kBadArgument &&  // its sides are not
+	                  mapping(N48N_VA_OP_MAP, sys, sp + 0x1000, 0, 0x1000, rw) == N48N::kBadArgument &&
+	                  mapping(N48N_VA_OP_CLEAR, 0, sp, 0, 0x10000, 0) == N48N::kSuccess && leaf(sp + 0x2000) == 0 &&
+	                  leaf(sp + 0x8000) == 0 && mapping(N48N_VA_OP_MAP, sys, sp, 0, 0x4000, rw) == N48N::kSuccess &&
+	                  mapping(N48N_VA_OP_UNMAP, sys, sp, 0, 0x4000, 0) == N48N::kSuccess,
+	                  "n48n: unbinding, a hole cleared in a PRT range, the range cleared");
+	// Every slot taken by PRT ranges with gaps between: a bind that would need one more is refused with nothing
+	// changed; one over a range, the gap and the next range joins them and frees a slot for it.
+	uint32_t ranges = 0;
+	while (mapping(N48N_VA_OP_MAP, 0, sp + ranges * 0x3000ull, 0, 0x2000, prt) == N48N::kSuccess)
+		ranges++;
+	failures += check(ranges > 4000 && mapping(N48N_VA_OP_REPLACE, sys, sp + 0x1000, 0, 0x1000, rw) == N48N::kNoMemory &&
+	                  leaf(sp + 0x1000) == prtLeaf && mapping(N48N_VA_OP_REPLACE, 0, sp + 0x1000, 0, 0x4000, prt) == N48N::kSuccess &&
+	                  mapping(N48N_VA_OP_REPLACE, sys, sp + 0x4000, 0, 0x1000, rw) == N48N::kSuccess &&
+	                  walk(sp + 0x4000, phys, flags) && phys == c.buffer(sys)->memory.token &&
+	                  mapping(N48N_VA_OP_CLEAR, 0, sp, 0, ranges * 0x3000ull, 0) == N48N::kSuccess && leaf(sp) == 0 &&
+	                  mapping(N48N_VA_OP_MAP, 0, sp, 0, 0x2000, prt) == N48N::kSuccess &&
+	                  mapping(N48N_VA_OP_CLEAR, 0, sp, 0, 0x2000, 0) == N48N::kSuccess,
+	                  "n48n: %u PRT ranges fill the slots; binds refused and joined as room allows", ranges);
 	// Freeing a buffer takes its mappings with it, and the GPU is told before the memory is reused.
 	const uint64_t flushes = host.flushes;
 	const uint64_t free1[1] = { vram }, free9[1] = { 9 };
