@@ -5,6 +5,10 @@ otherwise). The newest version is on top. How versions and branches work is in `
 
 ## After 0.5.2 (on `next`, no number yet)
 
+- **A buffer refused for lack of video memory is logged.** The caller only got `kIOReturnNoMemory`, with no line in the kext
+  log to say why. The log now names the process, the size asked for and how much of the heap is free, rate limited like the
+  other refusals. (rndllb). Builds and passes `make test`; a kext from this branch has not been booted, and the line has not
+  been seen printing.
 - **RDNA4 Gadget installs FSR 4 into a Wine prefix.** A new section in the Tweaks tab (above Anti-Lag; the tab now scrolls) puts Proton's
   `amdxc64.dll` (shipped in the app when `tools/build/amdxc64.sh` has built it) and AMD's `amdxcffx64.dll` 4.0.0 (downloaded from
   AMD, checked by size and SHA-256, never shipped) into the chosen prefix's `system32`, and sets `FSR4_UPGRADE=1` in its

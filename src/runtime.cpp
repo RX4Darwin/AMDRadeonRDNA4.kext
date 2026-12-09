@@ -2644,8 +2644,13 @@ IOReturn RDNA4Compute::allocLocked(const void *owner, uint64_t bytes, uint64_t &
 	if (slot == bufferCap() || clientOverQuota(owner, false))
 		return kIOReturnNoResources;
 	uint64_t off;
-	if (!h.alloc(bytes, off))
+	if (!h.alloc(bytes, off)) {
+		uint64_t repeats;
+		if (c && reportHostRefusal(c->hostRefusals.videoMemory, repeats))
+			RLOG("no video memory: unix_us=%llu pid %d (%s) %llu bytes, %llu of %llu MiB free repeats=%llu",
+			     hostFailureTimeUs(), c->pid, c->proc, bytes, h.freeBytes() >> 20, h.size() >> 20, repeats);
 		return kIOReturnNoMemory;
+	}
 
 	// Zeroed: the heaps hand out what other clients left. Without the copy engine the CPU zeroes the pool it reaches.
 	const uint64_t length = h.lengthOf(off);
