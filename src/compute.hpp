@@ -1095,7 +1095,9 @@ private:
 #endif
 	bool clientOverQuota(const void *owner, bool program) const;   // rdna4-vmshared=2: per-client buffer/program counts
 	static constexpr uint32_t kMaxClients = 8;              // the per-client-HQD path and rdna4-vmshared=1 (static VMIDs 8-15)
-	static constexpr uint32_t kClientSlots = 64;            // rdna4-vmshared=2 (VMIDs from the pool): the array size, bounded by memory not hardware
+	// rdna4-vmshared=2 (VMIDs from the pool): the array size, bounded by memory not hardware. 256 is what the compact areas below fit under
+	// the gfx region. With 64 a desktop had them all taken after a day, and every program started after that got no Metal device.
+	static constexpr uint32_t kClientSlots = 256;
 	uint32_t clientCap() const { return vmShared == 2 ? kClientSlots : kMaxClients; }
 	static constexpr uint32_t kVmTableBytes = GpuVmTable::kDenseTableBytes;   // 4 GiB of VA (1 GiB with 4 MiB)
 	static constexpr uint32_t kVmTableStage = 20u << 20;
@@ -1110,6 +1112,7 @@ private:
 	// that poolOff + kVmFence / kVmKernarg / kVmIb land on them. The area must end below the gfx region (PtPages::areaFor).
 	static constexpr uint32_t kVmDynBase = kVmQueueBase + (16u << 16);
 	static constexpr uint32_t kVmDynStride = 0x3000;
+	static_assert(kVmDynBase + kClientSlots * kVmDynStride <= kGfxOffset, "every client slot's pool area ends below the gfx region");
 	static constexpr uint32_t kVmMqd = 0x0000;
 	static constexpr uint32_t kVmEop = 0x1000;
 	static constexpr uint32_t kVmPq = 0x2000;
@@ -1312,6 +1315,7 @@ private:
 	static bool treePageThunk(void *ctx, uint32_t level, uint64_t key, bool create, uint64_t *&entries, uint64_t &phys, uint32_t &id);
 	static void treeDirtyThunk(void *ctx, uint32_t id);
 	bool sparseSync(RtClient &c);      // every page whose shadow changed goes to its VRAM page
+	void reportNotMapped(RtClient &c, uint64_t bytes, uint64_t va);   // a buffer that got no place in its VM, logged
 	uint64_t *ptEntry(RtClient &c, uint64_t off);
 	struct PtCtx { RDNA4Compute *self; RtClient *c; };
 	static uint64_t *ptEntryThunk(void *ctx, uint64_t off);
@@ -1520,7 +1524,7 @@ private:
 	uint64_t       faultPageBus { 0 };
 	void faultPageToSystem();
 	bool vmJobFaulted(uint32_t vmid);  // the hub has latched a fault for this address space: its job is dead
-	void dmaTeardown(const char *why);
+	void dmaTeardown(const char *why, bool keepBounce = false);  // keepBounce: the sleep's (dmaInit reuses it)
 	void devHeapInit();
 	bool sdmaRun(const uint32_t *pkt, uint32_t dwords, uint32_t timeoutMs);
 	bool bounceCopy(uint64_t vramMc, uint32_t hostOffset, uint32_t bytes, bool toGpu);
