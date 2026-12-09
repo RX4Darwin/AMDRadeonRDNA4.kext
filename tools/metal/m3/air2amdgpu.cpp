@@ -706,8 +706,12 @@ static std::string legalize(Function &k) {
 		if (!f || !f->getName().starts_with("air."))
 			continue;
 		StringRef name = f->getName().drop_front(4);
-		name.consume_front("fast_");
+		const bool fast = name.consume_front("fast_");
 		IRBuilder<> b(c);
+		FastMathFlags fmf = c->getFastMathFlags();
+		if (fast)
+			fmf.setFast();
+		b.setFastMathFlags(fmf);
 		Value *r = nullptr;
 		const auto [op, type] = name.rsplit('.');   // e.g. "min.s" and "i32", "sqrt" and "f32", "wg" and "barrier"
 		// no intersection functions: rtlib.c's traversal takes none. A null texture: what MPS's depthwise convolution fills the slots of
@@ -1684,8 +1688,32 @@ static std::string compile(Module &m, Function *entry, Function *air, bool pal, 
 	const Target *target = TargetRegistry::lookupTarget(triple, err);
 	if (!target)
 		return "no AMDGPU target in this LLVM: " + err;
-	std::unique_ptr<TargetMachine> tm(target->createTargetMachine(triple, "gfx1201", "", TargetOptions(), std::nullopt, std::nullopt,
+	bool denormsDisable = false, fastMathEnable = false;
+	if (NamedMDNode *opts = m.getNamedMetadata("air.compile_options")) {
+		auto check = [&](const MDString *s) {
+			if (!s)
+				return;
+			if (s->getString() == "air.compile.denorms_disable")
+				denormsDisable = true;
+			else if (s->getString() == "air.compile.fast_math_enable")
+				fastMathEnable = true;
+		};
+		for (const MDNode *n : opts->operands()) {
+			for (const MDOperand &op : n->operands()) {
+				check(dyn_cast<MDString>(op));
+				if (auto *sub = dyn_cast<MDNode>(op))
+					for (const MDOperand &sop : sub->operands())
+						check(dyn_cast<MDString>(sop));
+			}
+		}
+	}
+	TargetOptions topt;
+	if (fastMathEnable)
+		topt.AllowFPOpFusion = FPOpFusion::Fast;
+	std::unique_ptr<TargetMachine> tm(target->createTargetMachine(triple, "gfx1201", "", topt, std::nullopt, std::nullopt,
 	                                                              pal ? CodeGenOptLevel::Default : CodeGenOptLevel::Aggressive));
+	if (!pal && denormsDisable)
+		entry->addFnAttr("denormal-fp-math-f32", "preserve-sign,preserve-sign");
 	m.setTargetTriple(triple);
 	m.setDataLayout(tm->createDataLayout());
 	if (std::string why = linkRayQueries(m); !why.empty())
@@ -2995,6 +3023,25 @@ static std::string translate(StringRef input, StringRef requested, Kernel &out) 
 	                                    m.get());
 	kernel->setCallingConv(CallingConv::AMDGPU_KERNEL);
 	kernel->addFnAttr("amdgpu-flat-work-group-size", "1,1024");
+	for (const char *a : {"amdgpu-no-dispatch-ptr", "amdgpu-no-queue-ptr", "amdgpu-no-dispatch-id", "amdgpu-no-implicitarg-ptr",
+	                      "amdgpu-no-heap-ptr", "amdgpu-no-hostcall-ptr", "amdgpu-no-multigrid-sync-arg", "amdgpu-no-completion-action",
+	                      "amdgpu-no-default-queue", "amdgpu-no-lds-kernel-id"})
+		kernel->addFnAttr(a);
+	for (const auto &[idx, arg] : roles) {
+		if (arg.role != Buffer)
+			continue;
+		const unsigned loc = static_cast<unsigned>(arg.location);
+		Argument *srcArg = air->getArg(idx);
+		if (srcArg->hasAttribute(Attribute::ReadOnly) || !(written & (1u << loc))) {
+			if (!kernel->hasParamAttribute(loc, Attribute::WriteOnly))
+				kernel->addParamAttr(loc, Attribute::ReadOnly);
+		} else if (srcArg->hasAttribute(Attribute::WriteOnly)) {
+			if (!kernel->hasParamAttribute(loc, Attribute::ReadOnly))
+				kernel->addParamAttr(loc, Attribute::WriteOnly);
+		}
+		if (srcArg->hasAttribute("air-buffer-no-alias") || srcArg->getType() == PointerType::get(ctx, 2))
+			kernel->addParamAttr(loc, Attribute::NoAlias);
+	}
 	IRBuilder<> b(BasicBlock::Create(ctx, "entry", kernel));
 	Value *group[3], *item[3], *size[3], *actual[3], *grid[3], *pos[3], *groups[3];
 	const Intrinsic::ID groupId[3] = {Intrinsic::amdgcn_workgroup_id_x, Intrinsic::amdgcn_workgroup_id_y, Intrinsic::amdgcn_workgroup_id_z};

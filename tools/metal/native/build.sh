@@ -31,7 +31,7 @@ fw=$c/Frameworks/AMDRadeonRDNA4.framework
 a=$fw/Versions/A
 abi=$(sed -n 's/^#define RDNA4_COMPUTE_ABI[^0-9]*\([0-9]*\)u.*/\1/p' include/rdna4compute.h)
 mkdir -p "$a/Headers" "$a/Resources"
-clang -x c -arch x86_64 -mmacosx-version-min=13.0 -std=c11 -O2 -Wall -Iinclude -dynamiclib \
+clang -x c -arch x86_64 -mmacosx-version-min=13.0 -std=c11 -O3 -Wall -Iinclude -dynamiclib \
 	-install_name @rpath/AMDRadeonRDNA4.framework/Versions/A/AMDRadeonRDNA4 -current_version "$version" -compatibility_version 1 \
 	userspace/rdna4-run/librdna4.c -framework IOKit -framework CoreFoundation -o "$a/AMDRadeonRDNA4"
 cp userspace/rdna4-run/librdna4.h include/rdna4compute.h include/rdna4vulkan.h "$a/Headers/"
@@ -42,7 +42,7 @@ ln -s A "$fw/Versions/Current"
 for l in AMDRadeonRDNA4 Headers Resources; do
 	ln -s "Versions/Current/$l" "$fw/$l"
 done
-clang++ -std=c++17 -arch x86_64 -mmacosx-version-min=13.0 -fobjc-arc -O2 -Wall -Wno-protocol -Wno-objc-protocol-property-synthesis -Wno-objc-protocol-method-implementation -bundle \
+clang++ -std=c++17 -arch x86_64 -mmacosx-version-min=13.0 -fobjc-arc -O3 -Wall -Wno-protocol -Wno-objc-protocol-property-synthesis -Wno-objc-protocol-method-implementation -bundle \
 	-Iinclude -Iuserspace/rdna4-run -Isrc -Ilib/Mesa/include tools/metal/native/RDNA4MTLDevice.mm tools/metal/native/RDNA4FXTemporal.mm tools/metal/native/RDNA4VA.mm tools/metal/native/RDNA4VAHevc.mm tools/metal/native/RDNA4VAH264.mm tools/metal/native/RDNA4H264Decoder.mm tools/metal/native/RDNA4H264.cpp tools/metal/native/RDNA4VP9.cpp tools/metal/native/RDNA4VP9Decoder.mm tools/metal/native/RDNA4Encoder.mm tools/metal/native/RDNA4VkVideo.mm tools/metal/native/RDNA4JPEG.cpp tools/metal/native/RDNA4JpegDecoder.mm -F"$c/Frameworks" -framework AMDRadeonRDNA4 -Wl,-rpath,@loader_path/../Frameworks \
 	-framework Foundation -framework Metal -framework IOKit -framework IOSurface -framework QuartzCore -o "$c/MacOS/$name"
 

@@ -295,6 +295,7 @@ struct HeapPiece { rdna4_buffer_t buf; void *cpu; size_t chunk; uint64_t at, off
 - (const rdna4_buffer_t *)runtimeBuffer;        // its runtime buffer (an import's handle: rdna4_share_source)
 - (kern_return_t)readVramAt:(uint64_t)offset into:(void *)dst length:(uint64_t)len;
 - (kern_return_t)writeVramAt:(uint64_t)offset from:(const void *)src length:(uint64_t)len;
+- (uint64_t)syncHostGpu;
 - (void)ensureImported;
 @end
 
@@ -1043,6 +1044,8 @@ static bool vramPoolPurge(rdna4_t *gpu)
 	std::atomic<bool> _lazyImport;
 	os_unfair_lock _importLock;
 	uint64_t _importObjId;
+	rdna4_buffer_t _syncHost;
+	BOOL _syncHostFailed;
 }
 - (BOOL)isComplete { deviceIdle(_device); return YES; }
 - (void)waitUntilComplete { deviceIdle(_device); }   // (Sublime Text's GL)
@@ -1178,6 +1181,7 @@ static bool vramPoolPurge(rdna4_t *gpu)
 {
 	if (!(self = [super init]) || !device.gpu)
 		return nil;
+	_importLock = OS_UNFAIR_LOCK_INIT;
 	const uint64_t bytes = ((length ?: 1) + 4095) & ~4095ull;
 	const MTLStorageMode sm = (MTLStorageMode)((options & MTLResourceStorageModeMask) >> MTLResourceStorageModeShift);
 	if ((sm == MTLStorageModeManaged || (sm == MTLStorageModePrivate && !isWindowServer())) && length >= 2048 && vramManagedOn()) {
@@ -1261,6 +1265,10 @@ static bool vramPoolPurge(rdna4_t *gpu)
 		return;
 	}
 	if (_vram) {
+		if (_syncHost.handle) {
+			rdna4_free(_device.gpu, &_syncHost);
+			_syncHost = {};
+		}
 		if (_buf.handle) {
 			const uint64_t bytes = ((_length ?: 1) + 4095) & ~4095ull;
 			vramPoolPut(_device.gpu, bytes, _buf);
@@ -1332,6 +1340,27 @@ static bool vramPoolPurge(rdna4_t *gpu)
 - (kern_return_t)writeVramAt:(uint64_t)offset from:(const void *)src length:(uint64_t)len
 {
 	return rdna4_write(_device.gpu, &_buf, _vramOffset + offset, src, len);
+}
+- (uint64_t)syncHostGpu
+{
+	if (!_vram || !_cpu || !_length || ((uintptr_t)_cpu & 4095) != 0)
+		return 0;
+	const uint64_t bytes = (_length + 4095) & ~4095ull;
+	if (bytes > kPieceMax)
+		return 0;
+	os_unfair_lock_lock(&_importLock);
+	if (!_syncHost.handle && !_syncHostFailed) {
+		kern_return_t kr = rdna4_import_host(_device.gpu, _cpu, bytes, 0, &_syncHost);
+		if (outOfMemory(kr) && dropKept(_device.gpu))
+			kr = rdna4_import_host(_device.gpu, _cpu, bytes, 0, &_syncHost);
+		if (kr != KERN_SUCCESS) {
+			_syncHostFailed = YES;
+			_syncHost = {};
+		}
+	}
+	const uint64_t gpu = _syncHost.handle ? _syncHost.gpu : 0;
+	os_unfair_lock_unlock(&_importLock);
+	return gpu;
 }
 - (void)didModifyRange:(NSRange)range
 {
@@ -1857,12 +1886,15 @@ static kern_return_t allocVram(RDNA4MTLDevice *device, uint64_t bytes, rdna4_buf
 {
 	if (!device.gpu)
 		return kIOReturnNotOpen;
-	kern_return_t kr = rdna4_alloc(device.gpu, bytes, out);
+	const uint64_t aligned = ((bytes ?: 1) + 4095) & ~4095ull;
+	if (vramPoolTake(device.gpu, aligned, out))
+		return KERN_SUCCESS;
+	kern_return_t kr = rdna4_alloc(device.gpu, aligned, out);
 	if (outOfMemory(kr)) {
 		BOOL freed = dropKept(device.gpu, syncEvict);
 		freed |= [device dropStandIns];
 		if (freed)
-			kr = rdna4_alloc(device.gpu, bytes, out);
+			kr = rdna4_alloc(device.gpu, aligned, out);
 	}
 	return kr;
 }
@@ -3007,14 +3039,19 @@ static char gCopyKey;
 		gLargeMipCount--;
 	}
 	[_device freeHandle:_handle];
-	if (_vram.handle && !_parent)   // (a view's is its parent's)
-		rdna4_free(_device.gpu, &_vram);
+	if (_vram.handle && !_parent) {   // (a view's is its parent's)
+		const uint64_t bytes = ((_vram.bytes ?: 1) + 4095) & ~4095ull;
+		vramPoolPut(_device.gpu, bytes, _vram);
+		_vram.handle = 0;
+	}
 	if (_mipTail.handle) {
 		if (_largeMipBytes || _nativeMipChain) {
 			gMipTailBytes -= (_mipTail.bytes + 4095) & ~4095ull;
 			gMipTailCount--;
 		}
-		rdna4_free(_device.gpu, &_mipTail);
+		const uint64_t bytes = ((_mipTail.bytes ?: 1) + 4095) & ~4095ull;
+		vramPoolPut(_device.gpu, bytes, _mipTail);
+		_mipTail.handle = 0;
 	}
 }
 
@@ -4443,6 +4480,38 @@ static bool parseComputeElf(const uint8_t *elf, size_t len, const char *symbol, 
 	return true;
 }
 
+struct RingCodeEntry {
+	rdna4_t *gpu;
+	NSData *elf;
+	std::string symbol;
+	rdna4_program_t prog;
+	uint32_t priv;
+	rdna4_buffer_t codeBuf;
+};
+constexpr size_t kRingCodeCacheMax = 128;
+static std::mutex gRingCodeLock;
+static std::vector<RingCodeEntry> gRingCodeCache;
+
+static void ringCodeCachePurge(rdna4_t *gpu)
+{
+	std::vector<RingCodeEntry> evicted;
+	{
+		std::lock_guard<std::mutex> hold(gRingCodeLock);
+		for (size_t i = 0; i < gRingCodeCache.size();) {
+			if (!gpu || gRingCodeCache[i].gpu == gpu) {
+				evicted.push_back(std::move(gRingCodeCache[i]));
+				gRingCodeCache[i] = std::move(gRingCodeCache.back());
+				gRingCodeCache.pop_back();
+				continue;
+			}
+			i++;
+		}
+	}
+	for (RingCodeEntry &e : evicted)
+		if (e.codeBuf.handle)
+			rdna4_free(e.gpu, &e.codeBuf);
+}
+
 static std::mutex gComputeProgLock;
 static std::vector<__unsafe_unretained RDNA4MTLComputePipeline *> gLoadedCompute;
 
@@ -4452,6 +4521,7 @@ static std::vector<__unsafe_unretained RDNA4MTLComputePipeline *> gLoadedCompute
 	NSString *_symbol;
 	uint64_t _staticLdsBytes;
 	rdna4_buffer_t _codeBuf;
+	BOOL _codeCached;
 }
 
 // Translate `function`, with the functions linked into it (`linked`: a descriptor's private linked functions, which MPS's depthwise
@@ -4527,17 +4597,32 @@ static std::vector<__unsafe_unretained RDNA4MTLComputePipeline *> gLoadedCompute
 	// the kernel's symbol: its name cut at 63 bytes (air2amdgpu.cpp; RDNA4_MAX_NAME)
 	_elf = elf;
 	_symbol = function.name.length > 63 ? [function.name substringToIndex:63] : function.name;
+	const char *sym = _symbol.UTF8String;
+	{
+		std::lock_guard<std::mutex> hold(gRingCodeLock);
+		for (const RingCodeEntry &e : gRingCodeCache) {
+			if (e.gpu == _device.gpu && e.elf.bytes == elf.bytes && e.elf.length == elf.length && e.symbol == sym) {
+				_ringProgram = e.prog;
+				_privateBytes = e.priv;
+				_ringLoaded = YES;
+				_staticLdsBytes = e.prog.ldsBytes;
+				_codeCached = YES;
+				return nil;
+			}
+		}
+	}
 	rdna4_program_t parsed = {};
 	uint32_t priv = UINT32_MAX;
 	uint64_t entryVa = 0;
 	std::vector<uint8_t> image;
-	const bool parsedOk = parseComputeElf((const uint8_t *)elf.bytes, elf.length, _symbol.UTF8String,
+	const bool parsedOk = parseComputeElf((const uint8_t *)elf.bytes, elf.length, sym,
 	                                      &parsed, &priv, &entryVa, &image);
 	_privateBytes = parsedOk ? priv : UINT32_MAX;
 	if (parsedOk && [_device canDispatchOnRing:&parsed privateBytes:priv]) {
-		kern_return_t kr = rdna4_alloc(_device.gpu, image.size(), &_codeBuf);
+		const uint64_t aligned = ((image.size() ?: 1) + 4095) & ~4095ull;
+		kern_return_t kr = vramPoolTake(_device.gpu, aligned, &_codeBuf) ? KERN_SUCCESS : rdna4_alloc(_device.gpu, aligned, &_codeBuf);
 		if (outOfMemory(kr) && dropKept(_device.gpu))
-			kr = rdna4_alloc(_device.gpu, image.size(), &_codeBuf);
+			kr = rdna4_alloc(_device.gpu, aligned, &_codeBuf);
 		if (kr == KERN_SUCCESS) {
 			kr = rdna4_write(_device.gpu, &_codeBuf, 0, image.data(), image.size());
 			if (kr == KERN_SUCCESS) {
@@ -4545,9 +4630,24 @@ static std::vector<__unsafe_unretained RDNA4MTLComputePipeline *> gLoadedCompute
 				_ringProgram = parsed;
 				_ringLoaded = YES;
 				_staticLdsBytes = parsed.ldsBytes;
+				std::lock_guard<std::mutex> hold(gRingCodeLock);
+				for (const RingCodeEntry &e : gRingCodeCache) {
+					if (e.gpu == _device.gpu && e.elf.bytes == elf.bytes && e.elf.length == elf.length && e.symbol == sym) {
+						vramPoolPut(_device.gpu, aligned, _codeBuf);
+						_codeBuf = {};
+						_ringProgram = e.prog;
+						_staticLdsBytes = e.prog.ldsBytes;
+						_codeCached = YES;
+						return nil;
+					}
+				}
+				if (gRingCodeCache.size() < kRingCodeCacheMax) {
+					gRingCodeCache.push_back({ _device.gpu, elf, sym, parsed, priv, _codeBuf });
+					_codeCached = YES;
+				}
 				return nil;
 			}
-			rdna4_free(_device.gpu, &_codeBuf);
+			vramPoolPut(_device.gpu, aligned, _codeBuf);
 			_codeBuf = {};
 		}
 	}
@@ -4557,7 +4657,10 @@ static std::vector<__unsafe_unretained RDNA4MTLComputePipeline *> gLoadedCompute
 - (void)dealloc
 {
 	if (_codeBuf.handle) {
-		rdna4_free(_device.gpu, &_codeBuf);
+		if (!_codeCached) {
+			const uint64_t aligned = ((_codeBuf.bytes ?: 1) + 4095) & ~4095ull;
+			vramPoolPut(_device.gpu, aligned, _codeBuf);
+		}
 		_codeBuf.handle = 0;
 	}
 	std::lock_guard<std::mutex> hold(gComputeProgLock);
@@ -7246,6 +7349,20 @@ static BOOL pairedLevels(id<MTLTexture> from, id<MTLTexture> to, NSUInteger *fro
 
 - (void)fillBuffer:(id<MTLBuffer>)buffer range:(NSRange)range value:(uint8_t)value
 {
+	RDNA4MTLDevice *device = (RDNA4MTLDevice *)self.device;
+	if ([(id)buffer isKindOfClass:[RDNA4MTLBuffer class]] && ((RDNA4MTLBuffer *)buffer).vram &&
+	    device.gfx && range.length && NSMaxRange(range) <= buffer.length &&
+	    ((buffer.gpuAddress | range.location | range.length) & 3) == 0) {
+		[_commandBuffer hold:buffer];
+		const uint64_t dstGpu = buffer.gpuAddress + range.location, len = range.length;
+		const uint32_t pat = (uint32_t)value * 0x01010101u;
+		[_commandBuffer recordDraw:^NSError * {
+			wrote(dstGpu, dstGpu + len);
+			const RDNA4Copy fill = { 0, dstGpu, len, pat };
+			return [device gpuBarrier:&fill count:1];
+		}];
+		return;
+	}
 	[_commandBuffer record:^NSError * {
 		if (NSMaxRange(range) > buffer.length)
 			return rdna4Error(@"a buffer fill past its end", 0);
@@ -7495,7 +7612,17 @@ static BOOL pairedLevels(id<MTLTexture> from, id<MTLTexture> to, NSUInteger *fro
 	else if ([(id)resource isKindOfClass:[RDNA4MTLTexture class]])
 		b = ((RDNA4MTLTexture *)resource).memory;
 	if (b && b.vram && b.contents && b.length) {
+		RDNA4MTLDevice *device = (RDNA4MTLDevice *)_commandBuffer.device;
+		const uint64_t dstGpu = (device.gfx && (b.length & 3) == 0) ? [b syncHostGpu] : 0;
 		[_commandBuffer hold:resource];
+		if (dstGpu) {
+			const uint64_t srcGpu = b.gpuAddress, len = b.length;
+			[_commandBuffer recordDraw:^NSError * {
+				const RDNA4Copy copy = { srcGpu, dstGpu, len, 0 };
+				return [device gpuBarrier:&copy count:1] ?: [device gpuBarrier:NULL count:0];
+			}];
+			return;
+		}
 		[_commandBuffer record:^NSError * {
 			const kern_return_t kr = [b readVramAt:0 into:b.contents length:b.length];
 			return kr ? rdna4Error(@"reading a buffer from VRAM", kr) : nil;
@@ -8899,6 +9026,9 @@ RDNA4_ANSWER_MISSING
 	uint32_t _batchTail;                 // dwords in the batch's last slot, before its padding
 	BOOL _overlapRun;                    // draws of a GL app overlapping on the card since the last barrier, in this batch: their caches unflushed
 	BOOL _clComputeRun;                  // OpenCL dispatches chaining across slots in this batch (L0/L1 invalidated per dispatch, idleBarrier at batch end)
+	uint32_t _clPackOff;                 // next 64-byte-aligned kernarg offset in _batchFirst + _batchCount - 1 when _clComputeRun
+	uint64_t _clProgGpu;                 // last compute state in the current packed run
+	uint32_t _clRsrc1, _clRsrc2, _clLds, _clTmpring, _clSize[3];
 	uint64_t _runColour[8], _runDepth;   // what the run draws into: colour by attachment, the depth
 	uint64_t _runRange[kSlots][2];       // the index memory its draws read and its index jobs wrote, [start, end)
 	uint32_t _runRanges;
@@ -9014,6 +9144,7 @@ static void abortStack(int sig)
 
 - (void)dealloc
 {
+	ringCodeCachePurge(&_gpu);
 	vramPoolPurge(&_gpu);
 	clImportCachePurge(&_gpu);
 	drainImportedFree();
@@ -9616,6 +9747,64 @@ static void padSlot(uint32_t *page, uint32_t n)
 		if (!scratchVa)
 			return rdna4Error(@"allocating compute ring scratch", kIOReturnNoMemory);
 	}
+	const uint32_t lds = ((uint32_t)k->ldsBytes + 1023) / 1024 * 1024 / 512;   // ldsSizeField: 1 KiB granules in 512-byte units
+	const uint32_t rsrc2 = ((uint32_t)k->rsrc2 & ~(0x1ffu << 15)) | lds << 15;
+	const uint32_t curTmpring = (k->rsrc2 & 1) ? tmpring : 0;
+	const uint64_t alignedKa = (kernargBytes + 63ull) & ~63ull;
+	static const char *const chainEnv = getenv("RDNA4_CL_CHAIN");
+	const BOOL clChainOn = !chainEnv || atoi(chainEnv) != 0;
+	const BOOL inClCandidate = !job.outBytes && !_overlapRun && (gClPrograms.load() || !isWindowServer()) && clChainOn;
+	if (inClCandidate && _clComputeRun && _batchCount > 0 && !drawTimeOn() &&
+	    _batchTail + 64 <= RDNA4_TRIRUN_PAGE / 4 && _clPackOff + alignedKa <= kMiscBytes) {
+		const uint32_t tailSlot = _batchFirst + _batchCount - 1;
+		uint8_t *kernarg = _miscCpu + (uint64_t)tailSlot * kMiscBytes + _clPackOff;
+		if (_clPackOff + kernargBytes > kMiscTables)
+			_levelsReady[tailSlot] = false;
+		memset(kernarg, 0, kernargBytes);
+		memcpy(kernarg, args, argsLength);
+		const uint64_t kernargGpu = _misc.gpu + (uint64_t)tailSlot * kMiscBytes + _clPackOff;
+		uint32_t ib[64], n = 0;
+		const uint32_t acquire[8] = { 0xc0065800u, 0, 0xffffffffu, 0x00ffffffu, 0, 0, 0x0000000au, 0x000003b1u };
+		memcpy(ib + n, acquire, sizeof acquire), n += 8;
+		auto sh = [&](uint32_t reg, std::initializer_list<uint32_t> v) {
+			ib[n++] = 0xc0007600u | (uint32_t)v.size() << 16;
+			ib[n++] = reg;
+			for (uint32_t x : v)
+				ib[n++] = x;
+		};
+		const BOOL sameProg = _clProgGpu == k->gpu && _clRsrc1 == (uint32_t)k->rsrc1 && _clRsrc2 == rsrc2 && _clLds == lds;
+		if (!sameProg) {
+			sh(0x20c, { (uint32_t)(k->gpu >> 8), (uint32_t)(k->gpu >> 40) });                               // COMPUTE_PGM_LO, HI
+			sh(0x212, { (uint32_t)k->rsrc1, rsrc2 });                                                         // RSRC1, RSRC2 (LDS_SIZE)
+			sh(0x228, { (uint32_t)k->rsrc3 });                                                                // RSRC3
+		}
+		if (curTmpring != _clTmpring) {
+			sh(0x218, { curTmpring });                                                                        // COMPUTE_TMPRING_SIZE
+			if (k->rsrc2 & 1)
+				sh(0x210, { (uint32_t)(scratchVa >> 8), (uint32_t)(scratchVa >> 40) });                       // COMPUTE_DISPATCH_SCRATCH_BASE
+		}
+		if (_clSize[0] != size[0] || _clSize[1] != size[1] || _clSize[2] != size[2])
+			sh(0x207, { size[0], size[1], size[2] });                                                         // COMPUTE_NUM_THREAD_X, Y, Z
+		if ((k->rsrc2 >> 1) & 0x1f)
+			sh(0x240, { (uint32_t)kernargGpu, (uint32_t)(kernargGpu >> 32) });                               // COMPUTE_USER_DATA_0, 1
+		ib[n++] = 0xc0031502u;   // DISPATCH_DIRECT, SHADER_TYPE compute
+		ib[n++] = groups[0], ib[n++] = groups[1], ib[n++] = groups[2];
+		ib[n++] = 1u | 1u << 2 | (k->properties & 1u << 10 ? 1u << 15 : 0u);   // COMPUTE_SHADER_EN, FORCE_START_AT_000, CS_W32_EN
+		ib[n++] = Pm4::header(Pm4::OpEventWrite, 0), ib[n++] = 7u | 4u << 8;   // EVENT_WRITE: CS_PARTIAL_FLUSH, EVENT_INDEX 4
+		uint32_t *page = (uint32_t *)(_ibCpu + (uint64_t)tailSlot * RDNA4_TRIRUN_PAGE);
+		memcpy(page + _batchTail, ib, n * 4);
+		_batchTail += n;
+		padSlot(page, _batchTail);
+		__sync_synchronize();
+		_clPackOff += (uint32_t)alignedKa;
+		_clProgGpu = k->gpu;
+		_clRsrc1 = (uint32_t)k->rsrc1;
+		_clRsrc2 = rsrc2;
+		_clLds = lds;
+		_clTmpring = curTmpring;
+		_clSize[0] = size[0], _clSize[1] = size[1], _clSize[2] = size[2];
+		return nil;
+	}
 	uint32_t slot = 0;
 	NSError *taken = [self takeSlot:&slot];
 	if (taken)
@@ -9626,7 +9815,6 @@ static void padSlot(uint32_t *page, uint32_t n)
 	memset(kernarg, 0, kernargBytes);
 	memcpy(kernarg, args, argsLength);
 	const uint64_t kernargGpu = _misc.gpu + (uint64_t)slot * kMiscBytes + 0x100;
-	const uint32_t lds = ((uint32_t)k->ldsBytes + 1023) / 1024 * 1024 / 512;   // ldsSizeField: 1 KiB granules in 512-byte units
 	// Apple's GL renderer's fixIndexBuffer, inside a run of draws: while its memory is none that the run's draws and jobs have used, the draws
 	// before it go on, and the draw after it needs it finished, nothing more (CS_PARTIAL_FLUSH). The run's first draw invalidated the caches.
 	// GL reuses these outputs and counts on Metal's hazard tracking: about 3 % of the jobs write the indices of one of the 4 draws before them,
@@ -9637,8 +9825,6 @@ static void padSlot(uint32_t *page, uint32_t n)
 				return false;
 		return true;
 	};
-	static const char *const chainEnv = getenv("RDNA4_CL_CHAIN");
-	const BOOL clChainOn = !chainEnv || atoi(chainEnv) != 0;
 	const BOOL inRun = job.outBytes && _overlapRun && _runRanges < kSlots && untouched(job.out, job.outBytes) && (!job.inBytes || untouched(job.in, job.inBytes));
 	const BOOL inClChain = !inRun && !job.outBytes && (gClPrograms.load() || !isWindowServer()) && clChainOn;
 	const BOOL clCont = inClChain && _clComputeRun && _batchCount > 0;
@@ -9656,7 +9842,7 @@ static void padSlot(uint32_t *page, uint32_t n)
 			ib[n++] = x;
 	};
 	sh(0x20c, { (uint32_t)(k->gpu >> 8), (uint32_t)(k->gpu >> 40) });                               // COMPUTE_PGM_LO, HI
-	sh(0x212, { (uint32_t)k->rsrc1, ((uint32_t)k->rsrc2 & ~(0x1ffu << 15)) | lds << 15 });             // RSRC1, RSRC2 (LDS_SIZE)
+	sh(0x212, { (uint32_t)k->rsrc1, rsrc2 });                                                         // RSRC1, RSRC2 (LDS_SIZE)
 	sh(0x228, { (uint32_t)k->rsrc3 });                                                                // RSRC3
 	sh(0x215, { 0 });                                                                                 // COMPUTE_RESOURCE_LIMITS
 	if (k->rsrc2 & 1) {
@@ -9680,6 +9866,13 @@ static void padSlot(uint32_t *page, uint32_t n)
 	if (inClChain) {
 		_clComputeRun = YES;
 		_overlapRun = NO;
+		_clPackOff = 0x100 + (uint32_t)alignedKa;
+		_clProgGpu = k->gpu;
+		_clRsrc1 = (uint32_t)k->rsrc1;
+		_clRsrc2 = rsrc2;
+		_clLds = lds;
+		_clTmpring = curTmpring;
+		_clSize[0] = size[0], _clSize[1] = size[1], _clSize[2] = size[2];
 	} else if (!inRun) {
 		n += [self idleBarrier:ib + n];
 		_overlapRun = NO;
@@ -9782,7 +9975,7 @@ static void padSlot(uint32_t *page, uint32_t n)
 - (void)finishAfterDraws:(void (^)(NSError *))finish canOverlap:(BOOL)canOverlap
 {
 	static const char *const env = getenv("RDNA4_ASYNCDONE");
-	if (!canOverlap || !(env ? atoi(env) == 1 : gGlPrograms.load() || heldOn())) {
+	if (!canOverlap || !(env ? atoi(env) == 1 : gGlPrograms.load() || heldOn() || !isWindowServer())) {
 		NSError *drained = [self drainGfx];
 		if (_finishing)
 			dispatch_sync(_finishing, ^{});
