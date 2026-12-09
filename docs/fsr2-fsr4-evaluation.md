@@ -55,13 +55,15 @@ They are Windows DLLs, so only Windows programs can load them: on macOS that mea
   the kext to put a video memory buffer the CPU writes into system memory when the CPU's 96 MiB window of VRAM cannot hold
   it, as amdgpu does (FSR 4's descriptor pool is 500 MiB). The probe's synthetic scene does not show a quality difference
   between 4.1.2 and 3.1.6; that needs a real scene.
-- **D3D12: FSR 3.1 only, so far.** `fsr4probe12.cpp` through vkd3d-proton gets 3.1.6 at most. The SDK's D3D12 DLL asks
-  the driver for FSR 4 through `amdxc64.dll`'s `IAmdExtFfxApi`, and AMD's Windows driver answers with its own
-  `amdxcffx64.dll`. Proton has an `amdxc64` shim (LGPL) that passes the call on to `amdxcffx64.dll` when `FSR4_UPGRADE=1`;
-  a mingw build of it loads and is asked as expected, but without `amdxcffx64.dll` it can only decline. Most games
-  with FSR use the D3D12 version, so this is the route that matters for games.
+- **D3D12: runs on the card, as games use it.** The D3D12 version asks the driver for FSR 4 through `amdxc64.dll`'s
+  `IAmdExtFfxApi`; AMD's Windows driver answers with its own `amdxcffx64.dll`. Proton has an `amdxc64` shim (LGPL) that
+  passes the call on to `amdxcffx64.dll` when `FSR4_UPGRADE=1`. With a mingw build of that shim, `amdxcffx64.dll` 4.0.0
+  (the only build AMD still serves, at download.amd.com, 17.8 MB; its licence is not stated, so each user fetches it, as
+  Proton does), and FSR 3.1's `amd_fidelityfx_dx12.dll` from SDK 1.1.4 (what FSR 3.1 games ship), `fsr4probe12.cpp`
+  through vkd3d-proton is offered "4.0.0 *" and upscales in 0.94 ms a frame. SDK 2.4.0's D3D12 DLLs get 3.1.6 at most:
+  `amdxcffx64.dll` 4.0.0 refuses their requests (E_INVALIDARG), and newer builds come only with AMD's driver package.
 - **Native macOS (MetalFX): still no.** A Metal program cannot load a Windows DLL, and taking the shaders or the model out
   of one is the reverse engineering the licence forbids. MetalFX on our device keeps FSR 1 and FSR 3.1.
 
-Verdict: no `lib/` submodule (there is no source). FSR 4 is for Windows games under Wine: Vulkan works now; D3D12 needs
-`amdxcffx64.dll`, which comes with AMD's Windows driver and is not in the SDK.
+Verdict: no `lib/` submodule (there is no source). FSR 4 is for Windows games under Wine, and both of its routes run on
+the card: Vulkan with the SDK's DLLs, D3D12 with the `amdxc64` shim and AMD's `amdxcffx64.dll`.

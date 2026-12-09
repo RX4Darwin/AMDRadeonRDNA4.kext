@@ -76,7 +76,9 @@ int main(int argc, char **argv) {
 	};
 
 	ffxCreateBackendDX12Desc backend = { { FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12 }, dev };
-	Ffx ffx = ffxStart("amd_fidelityfx_loader_dx12.dll", dev, &backend.header, argc, argv);
+	// FSR4PROBE_DLL names another FFX API DLL, such as SDK 1.1's amd_fidelityfx_dx12.dll that FSR 3.1 games ship.
+	const char *dll = getenv("FSR4PROBE_DLL");
+	Ffx ffx = ffxStart(dll ? dll : "amd_fidelityfx_loader_dx12.dll", dev, &backend.header, argc, argv);
 
 	const D3D12_RESOURCE_STATES srv = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, uavState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
 	ID3D12Resource *color = texture(DXGI_FORMAT_R32G32B32A32_FLOAT, RW, RH, false, srv),

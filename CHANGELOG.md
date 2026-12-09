@@ -11,8 +11,9 @@ otherwise). The newest version is on top. How versions and branches work is in `
   2 GiB (1 GiB a buffer). `userspace/vulkan/fsr4probe.cpp` (Vulkan) and `fsr4probe12.cpp` (D3D12 through vkd3d-proton) are
   Windows test programs for Wine with AMD's FidelityFX SDK 2.4.0 DLLs, which are not in this repository. On an RX 9070 XT, macOS Tahoe
   26.6.2, Wine 11.23: the SDK's Vulkan DLL offers FSR 4.1.2 and it upscales 960x540 to 1920x1080 in 0.97 ms a frame (FSR 3.1.6:
-  0.41 ms). The D3D12 DLL offers 3.1.6 at most: FSR 4 there comes from AMD's Windows driver (`amdxcffx64.dll`). The
-  suite after the change: no hangs, no crashes, the game numbers as before.
+  0.41 ms). Through D3D12 as games use it (FSR 3.1's SDK 1.1.4 DLL, a mingw build of Proton's `amdxc64` shim and AMD's
+  `amdxcffx64.dll` 4.0.0, which each user fetches from AMD) FSR 4.0.0 is offered and upscales in 0.94 ms a frame;
+  `FSR4PROBE_DLL` picks the DLL. The suite after the change: no hangs, no crashes, the game numbers as before.
 
 - **Clients kept across a sleep come back at the wake when gigabytes were saved.** The sleep released the copy engine's 16 MiB
   physically contiguous bounce buffer, and with a few GiB of saved clients in host memory the wake could not get one again: the
