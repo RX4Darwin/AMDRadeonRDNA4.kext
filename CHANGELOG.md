@@ -5,6 +5,21 @@ otherwise). The newest version is on top. How versions and branches work is in `
 
 ## After 0.5.2 (on `next`, no number yet)
 
+- **IOSurface found without Lilu's notice**: on boots where Lilu missed IOSurface's load, every pipe transaction lacked a
+  surface and the displays stayed black but for the cursor (seen on an R9700 under Sequoia 15.8.1, and on our rig on
+  2026-12-06). Its functions are now solved from the kernel's kext list when first needed. `debug.rdna4_accelpipes` counts
+  transactions per pipe: performed, with a surface, shown. (b4rightnow, from #46.)
+- **The boot display can switch back to its boot mode** when the GOP lit it in a mode Linux's request-timing table lacks
+  (3440x1440@60 on an LG ULTRAGEAR): the plane's request timing as the GOP set it is kept and written back. 3440x1440@60 ->
+  1600x900 -> 3440x1440 measured 60.002 Hz on the R9700; it was refused for good before. (b4rightnow, from #46.)
+- **Passing the card through to a Proxmox VM**: `docs/passthrough-proxmox.md` and `tools/vm/proxmox/rdna4-passthrough.sh`
+  (the VM's settings, a small VRAM BAR, a cold card, and the host freeze on the second VM start that a cycle through the
+  host's amdgpu prevents). (b4rightnow, from #46.)
+
+  On an RX 9070 XT, macOS Tahoe 26.6.2, the three together: boot normal (Lilu reported IOSurface, so the fallback did not
+  run; it cannot be made to here), every transaction on both displays with a surface and shown; the Samsung's switches
+  between 4K144 DSC, 4K60 and 1080p went through the DSC path, so the boot-mode code did not run; the suite as before.
+
 - **A buffer refused for lack of video memory is logged.** The caller only got `kIOReturnNoMemory`, with no line in the kext
   log to say why. The log now names the process, the size asked for and how much of the heap is free, rate limited like the
   other refusals. (rndllb). Builds and passes `make test`; a kext from this branch has not been booted, and the line has not
