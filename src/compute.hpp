@@ -372,7 +372,7 @@ public:   // (debug.rdna4_fan's handler)
 	                                             // minpwm P | acoustic TARGET LIMIT; 0 or an errno
 	void fanDescribe(char *out, size_t size);    // what is applied, for reading debug.rdna4_fan
 	void pmSurveyNow() { gfxPmSurvey("on request (debug.rdna4_pmsurvey)", false); }   // GC power state into the log
-	void gfxOffDescribe(char *out, size_t size) const;   // debug.rdna4_gfxoff
+	void gfxOffDescribe(char *out, size_t size);   // debug.rdna4_gfxoff
 	void fanLimits(char *out, size_t size);      // the board's limits, for reading debug.rdna4_fan_limits
 	// debug.rdna4_gputimeline (compute.cpp, docs/gpu-parallel-plan.md): the timeline of the gfx submissions and of rtLock's long waits
 	// and holds. timelineSet allocates the records the first time; timelineRead hands out the complete ones since the last read.
@@ -390,7 +390,12 @@ public:   // (debug.rdna4_fan's handler)
 	int gfxQ0DepthSet(int depth);   // debug.rdna4_gfxq0depth
 	// debug.rdna4_mes (docs/mes-plan.md M1): 1 starts the MES pipes the PSP loaded at boot (and nothing else), 0 halts them again
 	int mesStart(int mode);
-	bool mesUp { false };           // MES started: GFXOFF held off
+	bool mesUp { false };           // MES started
+	bool mesGfxOff { true };        // debug.rdna4_mesgfxoff=0: GFXOFF held off while MES runs
+	uint32_t mesGfxOffLogs { 0 };   // MES state logs around GFXOFF so far (the first few only)
+	void mesGfxOffLog(const char *when);
+	void mesGfxOffSet(bool on);
+	void hqdWptrToPoll();
 	// (mes.cpp, rtLock held) M2: MES's KIQ queue and its SET_HW_RESOURCES; M3: the scheduler pipe's queue, mapped through the KIQ, with its
 	// SET_HW_RESOURCES and a status query; halting MES (its queues down, RLC_CP_SCHEDULERS back)
 	bool mesKiqStartLocked();
@@ -790,6 +795,7 @@ private:
 	uint32_t gfxOffAllows { 0 }, gfxOffRefusals { 0 };
 	uint32_t gfxOffLate { 0 };   // AllowGfxOff messages the SMU did not answer in time; kGfxOffLateMax end the re-arming
 	mutable uint32_t gfxOffBy[7] {};             // wakes by: compute job, gfx job, copy, Vulkan, doorbell, register access, other
+	mutable uint32_t gfxOffLastReg { 0 };        // the last register access that woke GFX (seg << 16 | dword)
 	const char *gfxOffLastWhy { "" };
 	mutable uint64_t gfxOffSince { 0 }, gfxOffNs { 0 };   // when the last Allow went out; the time GFXOFF was allowed in all
 	mutable uint64_t gfxOffLastWake { 0 }, gfxOffLastAllow { 0 };   // mach times of the last wake and Allow (wedge snapshots)

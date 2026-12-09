@@ -5,6 +5,10 @@ otherwise). The newest version is on top. How versions and branches work is in `
 
 ## After 0.5.3 (on `next`, no number yet)
 
+- **GFXOFF with MES running**: GFX powers down when idle on the default desktop again (MES had held it off since 0.5.0): about 3 W
+  less with the displays asleep. The compute queues' write pointers go where the power-up restore reads them, CP_STAT's top bit (set
+  while MES runs) no longer counts as busy, and reading the SMU's metrics no longer wakes GFX. `debug.rdna4_mesgfxoff=0` turns it off.
+
 ## 0.5.3 (2026-12-09)
 
 **In short** (on the RX 9070 XT, macOS Tahoe 26.6.2, Samsung 4K144 over DSC and Lenovo 1080p144, unless a line says otherwise; the

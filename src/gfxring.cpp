@@ -174,7 +174,7 @@ bool RDNA4Compute::gfxRingResume() {
 	}
 	uint32_t stat = 0xffffffff;
 	for (uint32_t us = 0; us < 100000; us += 10) {
-		stat = rdGc(CpStat);
+		stat = rdGc(CpStat) & (mesUp ? 0x7fffffffu : ~0u);   // (MES running holds CP_STAT's top bit: gfxOffIdle; without the mask, 100 ms each wake)
 		if (stat == 0)
 			break;
 		IODelay(10);
