@@ -244,10 +244,13 @@ static void missingCall(id obj, NSInvocation *inv)
 - (id<MTLLibrary>)newLibraryWithData:(dispatch_data_t)data error:(NSError **)error;
 @end
 
+@class RDNA4MTLBuffer, RDNA4MTLCommandBuffer;
+
 @interface RDNA4MTLDevice : _MTLDevice <MTLDevice>   // MTLAddDevice asserts conformsToProtocol:@protocol(MTLDevice)
 - (instancetype)initWithAcceleratorPort:(io_service_t)service;         // nil unless RDNA4_NATIVE_MTL is set
 - (instancetype)initNativeWithAcceleratorPort:(io_service_t)service;   // whatever the environment (the router's choice)
 - (rdna4_t *)gpu;   // nil until the kext's runtime client is open
+- (BOOL)gfx;
 - (const rdna4_program_t *)mipPlanesKernel;
 - (const rdna4_program_t *)copyPlaneKernel;
 - (NSError *)drainGfx;   // waits for the draws submitted so far (the work queue)
@@ -260,6 +263,8 @@ static void missingCall(id obj, NSInvocation *inv)
 - (void)spareImage:(uint32_t[8])t;   // the T# of an unbound texture slot: one texel of the zeroed spare buffer
 - (uint64_t)spareHandle;              // a T# slot holding that T# (an unbound texture handle)
 - (BOOL)dropStandIns;
+- (BOOL)registerDirtyVramBuffer:(RDNA4MTLBuffer *)buf;
+- (NSError *)flushDirtyVramForCommandBuffer:(RDNA4MTLCommandBuffer *)cb;
 @end
 
 static NSError *rdna4Error(NSString *what, kern_return_t kr)
@@ -296,6 +301,8 @@ struct HeapPiece { rdna4_buffer_t buf; void *cpu; size_t chunk; uint64_t at, off
 - (kern_return_t)readVramAt:(uint64_t)offset into:(void *)dst length:(uint64_t)len;
 - (kern_return_t)writeVramAt:(uint64_t)offset from:(const void *)src length:(uint64_t)len;
 - (uint64_t)syncHostGpu;
+- (BOOL)takeDirtyVramLo:(uint64_t *)lo hi:(uint64_t *)hi;
+- (void)flushDirtyVramSync;
 - (void)ensureImported;
 @end
 
@@ -643,6 +650,12 @@ static BOOL vramManagedOn(void)
 	if (env)
 		return atoi(env) != 0;
 	return isOpenCLProcess();
+}
+
+static BOOL deferredVramUploadOn(void)
+{
+	static const BOOL on = (!getenv("RDNA4_DEFERRED_UPLOAD") || atoi(getenv("RDNA4_DEFERRED_UPLOAD"))) && !isWindowServer();
+	return on;
 }
 
 static BOOL asyncImportFreeOn(void)
@@ -1046,6 +1059,9 @@ static bool vramPoolPurge(rdna4_t *gpu)
 	uint64_t _importObjId;
 	rdna4_buffer_t _syncHost;
 	BOOL _syncHostFailed;
+	uint64_t _dirtyLo, _dirtyHi;
+	std::atomic<bool> _hasDirty;
+	BOOL _inDirtyList;
 }
 - (BOOL)isComplete { deviceIdle(_device); return YES; }
 - (void)waitUntilComplete { deviceIdle(_device); }   // (Sublime Text's GL)
@@ -1335,11 +1351,88 @@ static bool vramPoolPurge(rdna4_t *gpu)
 - (NSUInteger)allocatedSize { return (NSUInteger)_buf.bytes; }
 - (kern_return_t)readVramAt:(uint64_t)offset into:(void *)dst length:(uint64_t)len
 {
+	[self flushDirtyVramSync];
 	return rdna4_read(_device.gpu, &_buf, _vramOffset + offset, dst, len);
 }
 - (kern_return_t)writeVramAt:(uint64_t)offset from:(const void *)src length:(uint64_t)len
 {
+	[self flushDirtyVramSync];
 	return rdna4_write(_device.gpu, &_buf, _vramOffset + offset, src, len);
+}
+- (void)flushDirtyVramSync
+{
+	if (!_hasDirty.load(std::memory_order_acquire))
+		return;
+	os_unfair_lock_lock(&_importLock);
+	if (!_hasDirty.load(std::memory_order_relaxed)) {
+		os_unfair_lock_unlock(&_importLock);
+		return;
+	}
+	const uint64_t lo = _dirtyLo, hi = _dirtyHi;
+	_dirtyLo = _dirtyHi = 0;
+	_hasDirty.store(false, std::memory_order_release);
+	os_unfair_lock_unlock(&_importLock);
+	if (lo < hi)
+		rdna4_write(_device.gpu, &_buf, _vramOffset + lo, (const uint8_t *)_cpu + lo, hi - lo);
+}
+- (BOOL)takeDirtyVramLo:(uint64_t *)lo hi:(uint64_t *)hi
+{
+	os_unfair_lock_lock(&_importLock);
+	_inDirtyList = NO;
+	if (!_hasDirty.load(std::memory_order_relaxed)) {
+		os_unfair_lock_unlock(&_importLock);
+		return NO;
+	}
+	*lo = _dirtyLo;
+	*hi = _dirtyHi;
+	_dirtyLo = _dirtyHi = 0;
+	_hasDirty.store(false, std::memory_order_release);
+	os_unfair_lock_unlock(&_importLock);
+	return *lo < *hi;
+}
+- (BOOL)deferVramUploadRange:(NSRange)range
+{
+	if (!deferredVramUploadOn() || !_vram || !_cpu || _heap || !range.length || NSMaxRange(range) > _length ||
+	    ((uintptr_t)_cpu & 4095) != 0 || _length > kPieceMax || (_length & 3) != 0 || !_device.gfx)
+		return NO;
+	const uint64_t lo = (uint64_t)range.location & ~3ull;
+	const uint64_t hi = MIN((uint64_t)_length, ((uint64_t)NSMaxRange(range) + 3ull) & ~3ull);
+	if (lo >= hi)
+		return YES;
+	os_unfair_lock_lock(&_importLock);
+	const bool hadDirty = _hasDirty.load(std::memory_order_relaxed);
+	if (hadDirty && (lo > _dirtyHi + (256u << 10) || _dirtyLo > hi + (256u << 10))) {
+		const uint64_t oldLo = _dirtyLo, oldHi = _dirtyHi;
+		_dirtyLo = lo;
+		_dirtyHi = hi;
+		os_unfair_lock_unlock(&_importLock);
+		if (oldLo < oldHi)
+			rdna4_write(_device.gpu, &_buf, _vramOffset + oldLo, (const uint8_t *)_cpu + oldLo, oldHi - oldLo);
+		return YES;
+	}
+	if (hadDirty) {
+		_dirtyLo = MIN(_dirtyLo, lo);
+		_dirtyHi = MAX(_dirtyHi, hi);
+	} else {
+		_dirtyLo = lo;
+		_dirtyHi = hi;
+		_hasDirty.store(true, std::memory_order_release);
+	}
+	const BOOL needRegister = !_inDirtyList;
+	if (needRegister)
+		_inDirtyList = YES;
+	os_unfair_lock_unlock(&_importLock);
+	if (needRegister && ![_device registerDirtyVramBuffer:self]) {
+		os_unfair_lock_lock(&_importLock);
+		const uint64_t syncLo = _dirtyLo, syncHi = _dirtyHi;
+		_dirtyLo = _dirtyHi = 0;
+		_hasDirty.store(false, std::memory_order_release);
+		_inDirtyList = NO;
+		os_unfair_lock_unlock(&_importLock);
+		if (syncLo < syncHi)
+			rdna4_write(_device.gpu, &_buf, _vramOffset + syncLo, (const uint8_t *)_cpu + syncLo, syncHi - syncLo);
+	}
+	return YES;
 }
 - (uint64_t)syncHostGpu
 {
@@ -1364,8 +1457,10 @@ static bool vramPoolPurge(rdna4_t *gpu)
 }
 - (void)didModifyRange:(NSRange)range
 {
-	if (_vram && _cpu && range.length && NSMaxRange(range) <= _length)
-		[self writeVramAt:range.location from:(const uint8_t *)_cpu + range.location length:range.length];
+	if (_vram && _cpu && range.length && NSMaxRange(range) <= _length) {
+		if (![self deferVramUploadRange:range])
+			[self writeVramAt:range.location from:(const uint8_t *)_cpu + range.location length:range.length];
+	}
 }
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state { return MTLPurgeableStateNonVolatile; }
 
@@ -3208,8 +3303,8 @@ static char gCopyKey;
 	if (first < base || (uint64_t)(last - base) > _memory.length)
 		return;
 	const uint64_t off = (uint64_t)(first - base), len = (uint64_t)(last - first);
-	if ([_memory writeVramAt:off from:first length:len] == KERN_SUCCESS)
-		wrote(_memory.gpuAddress + off, _memory.gpuAddress + off + len);
+	[_memory didModifyRange:NSMakeRange(off, len)];
+	wrote(_memory.gpuAddress + off, _memory.gpuAddress + off + len);
 }
 
 - (void)loadVramFrom:(uint8_t *)first to:(uint8_t *)last
@@ -6126,10 +6221,13 @@ struct DispatchStep { uint8_t args[8 * kMaxBufferIndex + 32]; uint32_t argsLengt
 			for (int i = 0; i < 16; i++)   // unbound slots: the spare texel (an all-zero T# can stall the texture unit)
 				if (![(id)_textures[i] isKindOfClass:[RDNA4MTLTexture class]] || !((RDNA4MTLTexture *)_textures[i]).sampleable)
 					memcpy(table + RDNA4_MTLC_TABLE_TEXTURES + 32 * i, spare, 32);
-			id<MTLBuffer> t = [self.device newBufferWithBytes:table length:sizeof table options:MTLResourceStorageModeShared];
-			const uint64_t at = t.gpuAddress;
+			__unsafe_unretained id<MTLBuffer> t = nil;
+			NSUInteger off = 0;
+			[_commandBuffer stage:table length:sizeof table into:&t offset:&off];
+			const uint64_t at = t ? t.gpuAddress + off : [(RDNA4MTLDevice *)self.device defaultComputeTable];
 			memcpy(p + 8 * n + 24, &at, 8);
-			[_commandBuffer hold:t];
+			if (t)
+				[_commandBuffer hold:t];
 		}
 		__unsafe_unretained RDNA4MTLDevice *device = (RDNA4MTLDevice *)self.device;
 		NSArray<RDNA4MTLTexture *> *late = [_commandBuffer refreshShadows:shadowed];   // (see the draw's)
@@ -8259,6 +8357,8 @@ static int64_t earlyBacklog(void)
 		if (tl)
 			RLOG(@"RDNA4MTL timeline: cb %u (%@) starts, %lu ops, %lu draws, %.2f ms after commit", cbNumber, self.label ?: @"-",
 			     (unsigned long)self->_ops.count, (unsigned long)self->_draws.count, (started - self->_committedUs) / 1e3);
+		if (self->_ops.count)
+			why = [device flushDirtyVramForCommandBuffer:self];
 		for (NSUInteger i = 0; i < self->_ops.count && !why; i++) {
 			const BOOL draw = [self->_draws containsIndex:i];
 			const uint64_t t0 = nowUs();
@@ -8371,7 +8471,7 @@ static int64_t earlyBacklog(void)
 			statAdd(kStatRunUs, done - started);
 			uint64_t vblNs = 0;   // the kext's last VBL event on display 0 (the same clock): where in the frame this one was made, committed, done
 			size_t vblLen = sizeof vblNs;
-			if (!sysctlbyname("debug.rdna4_pvvblat", &vblNs, &vblLen, NULL, 0) && vblNs / 1000 <= self->_createdUs && done - vblNs / 1000 < 20000) {
+			if ((isWindowServer() || self->_drawables.count) && !sysctlbyname("debug.rdna4_pvvblat", &vblNs, &vblLen, NULL, 0) && vblNs / 1000 <= self->_createdUs && done - vblNs / 1000 < 20000) {
 				const uint64_t vbl = vblNs / 1000;
 				statAdd(kStatFramed, 1), statAdd(kStatVblMade, self->_createdUs - vbl), statAdd(kStatVblCommitted, self->_committedUs - vbl),
 					statAdd(kStatVblDone, done - vbl);
@@ -8404,12 +8504,19 @@ static int64_t earlyBacklog(void)
 			NSArray<MTLCommandBufferHandler> *completed = [self->_completed copy];
 			[self->_completed removeAllObjects];
 			[self dropSlot];   // (before the handlers: one of them may take a new command buffer)
-			dispatch_async(handlers, ^{
-				for (MTLCommandBufferHandler h in completed)
-					h(self);
-				[self letGo];
+			if (completed.count) {
+				dispatch_async(handlers, ^{
+					for (MTLCommandBufferHandler h in completed)
+						h(self);
+					[self letGo];
+					dispatch_group_leave(self->_done);
+				});
+			} else {
 				dispatch_group_leave(self->_done);
-			});
+				dispatch_async(handlers, ^{
+					[self letGo];
+				});
+			}
 			// (on the work queue: an overlapped command buffer ends on the finishing queue, and the write-back writes the gfx ring)
 			if (heldOn() || appHeld())
 				dispatch_async(device.work, ^{
@@ -9018,6 +9125,9 @@ RDNA4_ANSWER_MISSING
 	RDNA4MTLRenderPipeline *_slotPipe[kSlots];   // what each slot's draw is (pipeline, vertices, instances, target size and format): a hang
 	uint32_t _slotWhat[kSlots][5];               // names the draws in flight (described then: formatted for each draw, 4000 a second, it cost)
 	NSHashTable *_drawnInFlight;               // the targets of the draws since the last drainGfx (work queue only)
+	os_unfair_lock _dirtyVramLock;
+	NSMutableArray<RDNA4MTLBuffer *> *_dirtyVramBuffers;
+	std::atomic<uint32_t> _dirtyVramCount;
 	dispatch_queue_t _finishing;               // finishAfterDraws
 	NSMutableDictionary<NSString *, RDNA4MTLTexture *> *_standIns;   // standInFor:, by size and samples
 	BOOL _drawsInFlight;                       // a draw since the last drainGfx: drainGfx checks _lastSlot's stream fence word
@@ -9137,6 +9247,9 @@ static void abortStack(int sig)
 	// user-interactive: WindowServer's main thread waits for its submits (commitAndWaitUntilSubmitted); at the default QoS it ran at 31
 	_work = dispatch_queue_create("RDNA4MTL work", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
 	dispatch_queue_set_specific(_work, &kWorkQueueKey, &kWorkQueueKey, NULL);
+	_dirtyVramLock = OS_UNFAIR_LOCK_INIT;
+	_dirtyVramBuffers = [NSMutableArray array];
+	_dirtyVramCount.store(0, std::memory_order_relaxed);
 	RLOG(@"RDNA4MTLDevice: for service 0x%x (registry ID 0x%llx): the kext's runtime client: %s", service, _registryID,
 	      _open ? "open" : rdna4_error(kr));
 	return _open ? self : nil;   // no device without the GPU (the router then makes Apple's)
@@ -9144,6 +9257,7 @@ static void abortStack(int sig)
 
 - (void)dealloc
 {
+	_dirtyVramBuffers = nil;
 	ringCodeCachePurge(&_gpu);
 	vramPoolPurge(&_gpu);
 	clImportCachePurge(&_gpu);
@@ -9173,6 +9287,73 @@ static void abortStack(int sig)
 }
 
 - (rdna4_t *)gpu { return _open ? &_gpu : NULL; }
+
+- (BOOL)registerDirtyVramBuffer:(RDNA4MTLBuffer *)buf
+{
+	if (!buf)
+		return NO;
+	os_unfair_lock_lock(&_dirtyVramLock);
+	if (_dirtyVramBuffers.count >= 64) {
+		os_unfair_lock_unlock(&_dirtyVramLock);
+		return NO;
+	}
+	[_dirtyVramBuffers addObject:buf];
+	_dirtyVramCount.store((uint32_t)_dirtyVramBuffers.count, std::memory_order_release);
+	os_unfair_lock_unlock(&_dirtyVramLock);
+	return YES;
+}
+
+- (NSError *)flushDirtyVramForCommandBuffer:(RDNA4MTLCommandBuffer *)cb
+{
+	if (!_dirtyVramCount.load(std::memory_order_acquire))
+		return nil;
+	os_unfair_lock_lock(&_dirtyVramLock);
+	NSArray<RDNA4MTLBuffer *> *list = _dirtyVramBuffers;
+	_dirtyVramBuffers = [NSMutableArray array];
+	_dirtyVramCount.store(0, std::memory_order_release);
+	os_unfair_lock_unlock(&_dirtyVramLock);
+	if (!list.count)
+		return nil;
+	std::vector<RDNA4Copy> copies;
+	copies.reserve(list.count);
+	for (RDNA4MTLBuffer *b in list) {
+		uint64_t lo = 0, hi = 0;
+		if (![b takeDirtyVramLo:&lo hi:&hi] || lo >= hi)
+			continue;
+		const uint64_t len = hi - lo;
+		const uint64_t hostGpu = [b syncHostGpu];
+		if (hostGpu) {
+			[cb hold:b];
+			copies.push_back(RDNA4Copy { hostGpu + lo, b.gpuAddress + lo, len, 0 });
+		} else {
+			const kern_return_t kr = [b writeVramAt:lo from:(const uint8_t *)b.contents + lo length:len];
+			if (kr != KERN_SUCCESS)
+				return rdna4Error(@"deferred VRAM upload fallback", kr);
+		}
+	}
+	if (copies.empty())
+		return nil;
+	size_t idx = 0;
+	while (idx < copies.size()) {
+		uint32_t batchCount = 0;
+		uint64_t batchBytes = 0;
+		uint32_t batchPackets = 0;
+		while (idx + batchCount < copies.size() && batchCount < 32) {
+			const uint64_t cBytes = copies[idx + batchCount].bytes;
+			const uint32_t cPackets = (uint32_t)((cBytes + (1ull << 25) - 1) >> 25) ?: 1;
+			if (batchCount && (batchBytes + cBytes > (512ull << 20) || batchPackets + cPackets > 96))
+				break;
+			batchBytes += cBytes;
+			batchPackets += cPackets;
+			batchCount++;
+		}
+		NSError *why = [self gpuBarrier:&copies[idx] count:batchCount fresh:YES];
+		if (why)
+			return why;
+		idx += batchCount;
+	}
+	return nil;
+}
 
 // A wave's slot in the draws' scratch ring: 64 lanes of 256 bytes (an odd count of 256s spreads the channels)
 static const uint32_t kGfxScratchWaveBytes = (16u << 10) | 256u;
@@ -10574,8 +10755,12 @@ static void padSlot(uint32_t *page, uint32_t n)
 	if (b && length) {
 		if (b.contents)
 			memcpy(b.contents, pointer, length);
-		if (b.vram)
-			[b writeVramAt:0 from:pointer length:length];
+		if (b.vram) {
+			if (b.contents)
+				[b didModifyRange:NSMakeRange(0, length)];
+			else
+				[b writeVramAt:0 from:pointer length:length];
+		}
 	}
 	if (b && !b.vram) {
 		const NSUInteger aligned = (((length ?: 1) + 4095) & ~4095ull);
