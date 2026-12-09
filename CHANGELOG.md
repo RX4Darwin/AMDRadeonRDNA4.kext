@@ -5,6 +5,15 @@ otherwise). The newest version is on top. How versions and branches work is in `
 
 ## After 0.5.2 (on `next`, no number yet)
 
+- **RDNA4 Gadget installs FSR 4 into a Wine prefix.** A new section in the Tweaks tab (above Anti-Lag; the tab now scrolls) puts Proton's
+  `amdxc64.dll` (shipped in the app when `tools/build/amdxc64.sh` has built it) and AMD's `amdxcffx64.dll` 4.0.0 (downloaded from
+  AMD, checked by size and SHA-256, never shipped) into the chosen prefix's `system32`, and sets `FSR4_UPGRADE=1` in its
+  `HKCU\Environment`, which Wine hands to every program. Remove takes them out again. It refuses while `wineserver` runs, which
+  would write the registry back. `RDNA4Gadget --fsr4 install|remove <prefix>` does the same from a terminal. On an RX 9070 XT,
+  macOS Tahoe 26.6.2, Wine 11.23: install from the command line, then `fsr4probe12` with nothing set in its launcher is offered
+  FSR 4.0.0 (0.94 ms a frame); after remove it gets 3.1.4 and the registry key is as before. The tab's scrolling and the new
+  section were looked at on the card; the buttons themselves were not clicked.
+
 - **AMD's FSR 4 upscaler runs on the card through RADV.** FSR 4 asks for a 500 MiB descriptor pool, which RADV puts in video
   memory the CPU can write. That part of VRAM is 96 MiB, and the kext refused a buffer that did not fit, where amdgpu tries again
   in system memory. The kext now does the same, and its per-client system memory caps rose from 512 MiB (64 MiB a buffer) to

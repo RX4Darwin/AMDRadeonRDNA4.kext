@@ -22,7 +22,7 @@ struct GadgetView: View {
             .labelsHidden()
             switch tab {
             case 0: driver
-            case 1: TweaksView()
+            case 1: ScrollView { TweaksView().padding(.trailing, 12) }   // (taller than the popover: room for the scroll bar)
             case 2: FanView(model: model)
             default: gadget
             }
@@ -186,6 +186,9 @@ struct TweaksView: View {
     @AppStorage("AntiLag") private var antiLag = false          // the Metal driver keeps the CPU at most a frame ahead
     @AppStorage("AntiLag2") private var antiLag2 = false        // Mesa's Anti-Lag layer loaded into Vulkan games
     @AppStorage("MetalFXFSR") private var metalFXFSR = true     // MetalFX's scalers answered by AMD FSR 1 (spatial) and FSR 3.1 (temporal)
+    @AppStorage("Fsr4Prefix") private var fsr4Prefix = Fsr4.defaultPrefix.path   // the Wine prefix FSR 4 goes into
+    @State private var fsr4Status = ""
+    @State private var fsr4Busy = false
 
     // Anti-Lag 2: Mesa's layer is an implicit one loaded while ENABLE_LAYER_MESA_ANTI_LAG=1, set for the login session's apps
     static func applyAntiLag2(_ on: Bool) {
@@ -223,12 +226,65 @@ struct TweaksView: View {
             Text("Games that use Apple's MetalFX upscaling get AMD FSR on the card: FSR 1 for its spatial mode, FSR 3.1 for its temporal mode. Off, MetalFX's own scalers are used, which do not run on this card.")
                 .font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             Divider()
+            fsr4
+            Divider()
             Toggle("Anti-Lag", isOn: $antiLag).toggleStyle(.switch)
             Toggle("Anti-Lag 2 (Vulkan games that support it)", isOn: Binding(get: { antiLag2 }, set: { antiLag2 = $0; Self.applyAntiLag2($0) }))
                 .toggleStyle(.switch)
             Text("Anti-Lag keeps a game's CPU at most one frame ahead of the card: frames show sooner after input. Anti-Lag 2 is for Vulkan games that build it in (VK_AMD_anti_lag).")
                 .font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             Text("All of these apply to games started after a change.").font(.caption2).foregroundStyle(.secondary)
+        }
+    }
+
+    // FSR 4 for D3D12 games under Wine: Proton's amdxc64.dll and AMD's amdxcffx64.dll into a prefix (Fsr4.swift)
+    private var fsr4: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("FSR 4 in Windows games under Wine")
+            HStack {
+                Text(fsr4Prefix.replacingOccurrences(of: NSHomeDirectory(), with: "~")).font(.caption).lineLimit(1).truncationMode(.middle)
+                Spacer()
+                Button("Choose…") { choosePrefix() }
+            }
+            HStack {
+                Button("Install") { runFsr4(install: true) }
+                Button("Remove") { runFsr4(install: false) }
+                if fsr4Busy { ProgressView().controlSize(.small) }
+            }
+            .disabled(fsr4Busy)
+            Text(fsr4Status.isEmpty ? (Fsr4.installed(in: URL(fileURLWithPath: fsr4Prefix)) ? "Installed in this prefix." : "Not installed in this prefix.") : fsr4Status)
+                .font(.caption)
+            Text("D3D12 games with FSR 3.1 get AMD's FSR 4 instead, as Proton gives it on Linux, in a Wine that runs on this driver's Vulkan with vkd3d-proton. Install puts Proton's amdxc64.dll and AMD's amdxcffx64.dll (FSR 4.0.0, 17.8 MB, downloaded from AMD) into the prefix and sets FSR4_UPGRADE=1 there. Quit the prefix's programs first.")
+                .font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func choosePrefix() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.showsHiddenFiles = true
+        panel.message = "Choose a Wine prefix (the folder with drive_c and user.reg)"
+        panel.directoryURL = URL(fileURLWithPath: fsr4Prefix)
+        NSApp.activate(ignoringOtherApps: true)
+        if panel.runModal() == .OK, let url = panel.url {
+            fsr4Prefix = url.path
+            fsr4Status = ""
+        }
+    }
+
+    private func runFsr4(install: Bool) {
+        let prefix = URL(fileURLWithPath: fsr4Prefix)
+        fsr4Busy = true
+        fsr4Status = install ? "Installing…" : "Removing…"
+        Task {
+            do {
+                if install { try await Fsr4.install(into: prefix) } else { try Fsr4.remove(from: prefix) }
+                fsr4Status = install ? "Installed in this prefix." : "Removed from this prefix."
+            } catch {
+                fsr4Status = error.localizedDescription
+            }
+            fsr4Busy = false
         }
     }
 }

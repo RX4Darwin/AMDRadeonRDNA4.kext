@@ -86,6 +86,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
+// RDNA4Gadget --fsr4 install|remove <Wine prefix>: the Tweaks tab's FSR 4 install, from a terminal
+if CommandLine.arguments.count == 4, CommandLine.arguments[1] == "--fsr4" {
+    let prefix = URL(fileURLWithPath: (CommandLine.arguments[3] as NSString).expandingTildeInPath)
+    let install = CommandLine.arguments[2] == "install"
+    let done = DispatchSemaphore(value: 0)
+    var failure: Error?
+    Task {
+        do { if install { try await Fsr4.install(into: prefix) } else { try Fsr4.remove(from: prefix) } } catch { failure = error }
+        done.signal()
+    }
+    done.wait()
+    if let failure { print("FSR 4: \(failure.localizedDescription)"); exit(1) }
+    print("FSR 4: \(install ? "installed in" : "removed from") \(prefix.path)")
+    exit(0)
+}
+
 let app = NSApplication.shared
 let delegate = AppDelegate()
 app.delegate = delegate

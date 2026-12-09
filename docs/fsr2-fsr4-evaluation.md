@@ -62,6 +62,8 @@ They are Windows DLLs, so only Windows programs can load them: on macOS that mea
   Proton does), and FSR 3.1's `amd_fidelityfx_dx12.dll` from SDK 1.1.4 (what FSR 3.1 games ship), `fsr4probe12.cpp`
   through vkd3d-proton is offered "4.0.0 *" and upscales in 0.94 ms a frame. SDK 2.4.0's D3D12 DLLs get 3.1.6 at most:
   `amdxcffx64.dll` 4.0.0 refuses their requests (E_INVALIDARG), and newer builds come only with AMD's driver package.
+  RDNA4 Gadget's Tweaks tab installs both DLLs into a chosen Wine prefix and sets `FSR4_UPGRADE=1` in its registry
+  (`userspace/gadget/Fsr4.swift`).
 - **Native macOS (MetalFX): still no.** A Metal program cannot load a Windows DLL, and taking the shaders or the model out
   of one is the reverse engineering the licence forbids. MetalFX on our device keeps FSR 1 and FSR 3.1.
 
