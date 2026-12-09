@@ -57,7 +57,7 @@ They are Windows DLLs, so only Windows programs can load them: on macOS that mea
   between 4.1.2 and 3.1.6; that needs a real scene.
 - **D3D12: runs on the card, as games use it.** The D3D12 version asks the driver for FSR 4 through `amdxc64.dll`'s
   `IAmdExtFfxApi`; AMD's Windows driver answers with its own `amdxcffx64.dll`. Proton has an `amdxc64` shim (LGPL) that
-  passes the call on to `amdxcffx64.dll` when `FSR4_UPGRADE=1`. With a mingw build of that shim, `amdxcffx64.dll` 4.0.0
+  passes the call on to `amdxcffx64.dll` when `FSR4_UPGRADE=1`. With that shim built by `tools/build/amdxc64.sh` (from the `lib/wine` submodule, ValveSoftware/wine), `amdxcffx64.dll` 4.0.0
   (the only build AMD still serves, at download.amd.com, 17.8 MB; its licence is not stated, so each user fetches it, as
   Proton does), and FSR 3.1's `amd_fidelityfx_dx12.dll` from SDK 1.1.4 (what FSR 3.1 games ship), `fsr4probe12.cpp`
   through vkd3d-proton is offered "4.0.0 *" and upscales in 0.94 ms a frame. SDK 2.4.0's D3D12 DLLs get 3.1.6 at most:
