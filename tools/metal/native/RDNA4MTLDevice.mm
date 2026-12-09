@@ -4584,10 +4584,20 @@ static BOOL integerFormat(MTLPixelFormat f)
 		_blob[k] = blob;
 		_words[k] = (const uint32_t *)blob.bytes;
 	}
-	const uint32_t *vs = (const uint32_t *)_blob[0].bytes, *ps = (const uint32_t *)_blob[1].bytes;
 	const uint32_t room[2] = { RDNA4_TRI_PS_OFFSET - 4 * RDNA4_TRI_SHADER_PAD, RDNA4_TRI_CODE_BYTES - RDNA4_TRI_PS_OFFSET - 4 * RDNA4_TRI_SHADER_PAD };
 	for (int k = 0; k < 2; k++) {
 		const uint32_t *h = (const uint32_t *)_blob[k].bytes;
+		// Code too long for its slot: left out like a shader that did not translate, not an error, as Core Animation aborts WindowServer
+		// when a pipeline fails to build (its Xgc fragment shader, 546520 bytes of code, 2026-12-06).
+		if (_blob[k].length >= 4 * kHead && h[0] == kRgfxMagic && h[1] == (uint32_t)k + 1 && h[2] > room[k]) {
+			RLOG(@"RDNA4MTL: %@: its draws are left out: the %s shader's %u bytes do not fit its slot of %u", _names, k ? "fragment" : "vertex",
+			     h[2], room[k]);
+			_broken = YES;
+			const uint32_t stub[9] = { kRgfxMagic, (uint32_t)k + 1, 4, 0, 0, 0, 0, k ? 0x80000000u : 0, 0xbfb00000u };
+			_blob[k] = [NSData dataWithBytes:stub length:sizeof stub];
+			_words[k] = (const uint32_t *)_blob[k].bytes;
+			h = _words[k];
+		}
 		if (_blob[k].length < 4 * kHead || h[0] != kRgfxMagic || h[1] != (uint32_t)k + 1 || h[2] > room[k] || (h[7] & 0xffff) > 16 ||
 		    4ull * kHead + h[2] + 8ull * (h[7] & 0xffff) > _blob[k].length)
 			return rdna4Error([NSString stringWithFormat:@"%@: not a %s shader that fits its slot", fn[k].name, k ? "fragment" : "vertex"], 0);
@@ -4595,6 +4605,7 @@ static BOOL integerFormat(MTLPixelFormat f)
 		if (h[7] & 0x7fff0000u & ~(k ? 0x7fff0000u : 0x00070000u))
 			return rdna4Error([NSString stringWithFormat:@"%@: attributes 0x%x not supported yet", fn[k].name, h[7]], 0);
 	}
+	const uint32_t *vs = (const uint32_t *)_blob[0].bytes, *ps = (const uint32_t *)_blob[1].bytes;
 	for (int k = 0; k < 2; k++) {   // the records after the values (TXRD, POSM)
 		const uint32_t *h = (const uint32_t *)_blob[k].bytes, *rec = h + kHead + h[2] / 4 + 2 * (h[7] & 0xffff);
 		const uint8_t *end = (const uint8_t *)h + _blob[k].length;

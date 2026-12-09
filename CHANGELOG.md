@@ -54,6 +54,26 @@ otherwise). The newest version is on top. How versions and branches work is in `
   `test/vram-heap-probe` held 40 render targets of 256 MiB (12247 MiB in use) and read every texel back right, with no new kext errors.
   The heap past about 12 GiB, a sleep, other cards and Vulkan have not been tried.
   Also booted on an RX 9070 XT, macOS Tahoe 26.6.2, as this branch's kext: heap 15104 MiB, the test suite as without it.
+- **A load through a null pointer in a vertex or fragment shader no longer hangs the card.** A load through an address below 4 GiB (a
+  null pointer or a small offset from one; Apple's GPUs read zeros there) did not come back on this card: the wave waited for ever and
+  the gfx ring could not be reset before a power cycle. A vertex shader of Firefox's WebRender did that on Home Assistant's settings page:
+  the registers in the hang dump show a float4x4 read through a null pointer. The translator now gives such a load zeros. Every vertex stage is guarded, fragment stages
+  up to 20000 IR instructions; kernels, stores and atomics are not. `RDNA4_AIR2AMDGPU_NOGUARD=1` turns the guard off,
+  `RDNA4_AIR2AMDGPU_FRAGCAP` moves the fragment limit, `RDNA4_AIR2AMDGPU_GUARDLOG=1` says what was done.
+- **A shader too long for its slot leaves its pipeline's draws out instead of failing the pipeline**, which Core Animation answers by
+  aborting WindowServer: with the guard on every stage its Xgc fragment shader grew from 489944 to 546520 bytes, past the slot's 523264,
+  and WindowServer died at every start. A guarded shader that comes out near its slot's size is also compiled again without the guard.
+- **A guarded shader whose local array would go to scratch is compiled again without the guard** instead of failing the pipeline: the
+  guard's instructions can take a loop past what LLVM unrolls, which leaves the array's indices to run time (vkQuake's MD5 vertex shader
+  quit the game this way). Run on the card: `test/null-load-probe.m` without `draw` has such a shader, refused before this for 336 bytes
+  of scratch, now drawing the colour the CPU computes. Offline, of 329 shaders (195 captured from Firefox) 268 come out byte for byte as
+  before and 59 are refused as before; only the other 2, which failed this way, now translate. The two null-load shaders come out byte for
+  byte as in the build their draws ran on. Not run: vkQuake.
+- Run on the card (RX 9070 XT, macOS Tahoe 26.7.3), driver loaded by path: `test/null-load-probe.m draw` passes (the vertex and fragment
+  null loads finish and read zeros, valid pointers draw as before), and a vertex shader over its slot gives a pipeline whose draw is left
+  out (`next`: `not a vertex shader that fits its slot`). Offline: the 167 render functions of QuartzCore's, SkyLight's and CoreDisplay's
+  libraries that translate, and 29 shaders Core Animation built in an offscreen render, all fit their slots; Xgc is 489856 bytes, as on
+  `next`. Not run: the null loads without the guard, Home Assistant or WindowServer on this branch.
 
 - **Sparse resources in Vulkan.** The kext's mapping call takes PRT ranges (pages that read zero and drop writes instead of
   faulting), REPLACE and CLEAR, as amdgpu's does (ABI 1.12), and RADV turns on sparse binding and residency when the kext reports
