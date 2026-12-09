@@ -6460,6 +6460,93 @@ RDNA4_ANSWER_MISSING
 static bool gAbortStack;   // WindowServer on our accelerator: kept as SIGABRT's handler (commit puts it back over WindowServer's own)
 static void abortStack(int sig);
 
+// An IOSurface an app hands to Core Animation goes to the window server at once, and nothing makes the window server's reads wait for the
+// app's own draws into it: set as a layer's contents right after commit, it was composed unfinished (test/layer-contents-probe.m). An app
+// need not wait for its command buffer first (Chromium's GPU process was not seen to). So -[CALayer setContents:] and -setContentsChanged
+// wait for the committed command buffers that write the surface. Not in WindowServer, not in an OpenGL app. RDNA4_HANDOVERWAIT=0: no wait.
+struct RDNA4Handover {
+	dispatch_group_t drawn;
+	unsigned pending;
+};
+// By surface id: the command buffers committed and not done writing it. Never destructed: one may still be ending on another thread while
+// the process exits.
+static std::mutex &gHandoverLock = *new std::mutex;
+static std::unordered_map<uint32_t, RDNA4Handover> &gHandovers = *new std::unordered_map<uint32_t, RDNA4Handover>;
+static void (*gRealSetContents)(id, SEL, id);
+static void (*gRealSetContentsChanged)(id, SEL);
+
+static bool handoverOn(void)
+{
+	static const bool on = strcmp(getprogname(), "WindowServer") && !(getenv("RDNA4_HANDOVERWAIT") && !atoi(getenv("RDNA4_HANDOVERWAIT")));
+	return on && !gGlPrograms.load();
+}
+static void handoverWait(id contents)
+{
+	if (!contents || CFGetTypeID((__bridge CFTypeRef)contents) != IOSurfaceGetTypeID())
+		return;
+	dispatch_group_t drawn = nil;
+	{
+		std::lock_guard<std::mutex> hold(gHandoverLock);
+		auto at = gHandovers.find(IOSurfaceGetID((__bridge IOSurfaceRef)contents));
+		if (at != gHandovers.end())
+			drawn = at->second.drawn;
+	}
+	// bounded: the drawing may itself be waiting for something this thread owes it (an event it signals next)
+	static std::atomic<bool> said;
+	if (drawn && dispatch_group_wait(drawn, dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC)) && !said.exchange(true))
+		RLOG(@"RDNA4MTL: a surface went to Core Animation before its drawing was done (not within 250 ms)");
+}
+static void handoverSetContents(id layer, SEL cmd, id contents)
+{
+	handoverWait(contents);
+	gRealSetContents(layer, cmd, contents);
+}
+static void handoverSetContentsChanged(id layer, SEL cmd)
+{
+	handoverWait([(CALayer *)layer contents]);
+	gRealSetContentsChanged(layer, cmd);
+}
+static void handoverInstall(void)
+{
+	static std::once_flag once;
+	std::call_once(once, [] {
+		Class layer = objc_getClass("CALayer");
+		if (Method set = class_getInstanceMethod(layer, @selector(setContents:))) {
+			gRealSetContents = (void (*)(id, SEL, id))method_getImplementation(set);
+			method_setImplementation(set, (IMP)handoverSetContents);
+		}
+		if (Method changed = class_getInstanceMethod(layer, NSSelectorFromString(@"setContentsChanged"))) {
+			gRealSetContentsChanged = (void (*)(id, SEL))method_getImplementation(changed);
+			method_setImplementation(changed, (IMP)handoverSetContentsChanged);
+		}
+	});
+}
+// (commit) the surfaces the command buffer writes, until it is done with them (handoverDrawn)
+static void handoverCommitted(NSIndexSet *surfaces)
+{
+	handoverInstall();
+	std::lock_guard<std::mutex> hold(gHandoverLock);
+	for (NSUInteger sid = surfaces.firstIndex; sid != NSNotFound; sid = [surfaces indexGreaterThanIndex:sid]) {
+		RDNA4Handover &h = gHandovers[(uint32_t)sid];
+		if (!h.drawn)
+			h.drawn = dispatch_group_create();
+		h.pending++;
+		dispatch_group_enter(h.drawn);
+	}
+}
+static void handoverDrawn(NSIndexSet *surfaces)
+{
+	std::lock_guard<std::mutex> hold(gHandoverLock);
+	for (NSUInteger sid = surfaces.firstIndex; sid != NSNotFound; sid = [surfaces indexGreaterThanIndex:sid]) {
+		auto at = gHandovers.find((uint32_t)sid);
+		if (at == gHandovers.end())
+			continue;
+		dispatch_group_leave(at->second.drawn);
+		if (!--at->second.pending)
+			gHandovers.erase(at);
+	}
+}
+
 // An event's value: a shared event's own (signaledValue), else one kept with the event (a plain MTLEvent has none it shows).
 static const void *const kEventValue = &kEventValue;
 static void eventSignal(id event, uint64_t value)
@@ -6511,6 +6598,8 @@ static BOOL drawnBeforeScheduled(void)
 	                                     // for before it runs (its queue's gate)
 	dispatch_group_t _scheduledGroup, _done;
 	BOOL _writesSurface;   // a pass, copy or kernel of it may write an IOSurface's texture (writesTo:)
+	NSMutableIndexSet *_surfacesWritten;   // their surface ids (handoverCommitted)
+	NSIndexSet *_handedOver;               // those it was committed with, until it is done with them (handoverDrawn)
 	BOOL _waitsScheduled;  // its commit will wait until it is scheduled (commitAndWaitUntilSubmitted): submit runs it in place
 	std::atomic<bool> _hasSlot;   // one of its queue's places (takeSlot), until it completes
 	NSMutableSet<RDNA4Held *> *_writtenHeld;   // the held surfaces among them (WindowServer)
@@ -6757,6 +6846,11 @@ static BOOL drawnBeforeScheduled(void)
 {
 	if ([(id)texture isKindOfClass:[RDNA4MTLTexture class]] && ((RDNA4MTLTexture *)texture).onSurface) {
 		_writesSurface = YES;
+		if (handoverOn())
+			if (IOSurfaceRef surface = ((RDNA4MTLTexture *)texture).root.iosurface) {
+				_surfacesWritten = _surfacesWritten ?: [NSMutableIndexSet new];
+				[_surfacesWritten addIndex:IOSurfaceGetID(surface)];
+			}
 
 		if (RDNA4Held *held = ((RDNA4MTLTexture *)texture).held) {
 			_writtenHeld = _writtenHeld ?: [NSMutableSet set];
@@ -6948,6 +7042,10 @@ static int64_t earlyBacklog(void)
 	dispatch_group_enter(_scheduledGroup);
 	gUnscheduled++;
 	dispatch_group_enter(_done);
+	if (_surfacesWritten) {
+		_handedOver = [_surfacesWritten copy];
+		handoverCommitted(_handedOver);
+	}
 	[_queue committed:self];
 	if (_drawables.count)
 		antiLagPace(self);
@@ -7081,6 +7179,10 @@ static int64_t earlyBacklog(void)
 				self->_error = heldWriteBackAll(device, NO);
 			if (delayScheduled)
 				scheduledNow();
+			if (self->_handedOver) {   // (before the drawables are presented)
+				handoverDrawn(self->_handedOver);
+				self->_handedOver = nil;
+			}
 			const uint64_t done = nowUs();
 			self->_doneUs = done;
 			statAdd(kStatRunUs, done - started);

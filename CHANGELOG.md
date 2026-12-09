@@ -133,6 +133,13 @@ otherwise). The newest version is on top. How versions and branches work is in `
   spare texel's descriptor is made once. On an RX 9070 XT, macOS Tahoe 26.7.3, `test/gl-level-table-probe.c`: 4.2 to 4.6 us of CPU a
   draw with explicit levels before, 3.0 to 3.2 after; 2.5 to 2.9 without them before, 2.2 to 2.4 after. Every pixel as before, there
   and in `test/level-table-probe.m`. Not run in a game from this change.
+- **A surface handed to Core Animation is drawn first.** An app may set a layer's contents to an IOSurface right after committing the
+  command buffer that draws it; nothing made the window server's reads wait for those draws, and it composed the surface unfinished.
+  `-[CALayer setContents:]` and `-setContentsChanged` now wait, at most 250 ms, for the committed command buffers that write that surface.
+  Not in WindowServer, not in an OpenGL app. `RDNA4_HANDOVERWAIT=0`: no wait. (rndllb). On an RX 9070 XT, macOS Tahoe 26.7.3, driver loaded
+  by path: `test/layer-contents-probe.m` showed unfinished frames on `next` and none with this, with held surfaces on and off. No
+  application is known to be fixed by it: the flicker in an Electron app that led to it was #58 (fixed by #67), and that app's GPU process
+  was not seen to block in this wait. What the wait costs an app has not been measured.
 
 ## 0.5.2 (2026-12-08)
 
