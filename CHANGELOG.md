@@ -3,7 +3,25 @@
 What each version adds, and what of it has run on the card (RX 9070 XT, macOS Big Sur 11.6.6 unless a line says
 otherwise). The newest version is on top. How versions and branches work is in `CONTRIBUTING.md`.
 
-## After 0.5.2 (on `next`, no number yet)
+## 0.5.3 (2026-12-09)
+
+**In short** (on the RX 9070 XT, macOS Tahoe 26.6.2, Samsung 4K144 over DSC and Lenovo 1080p144, unless a line says otherwise; the
+entries below and the commits have the details). Every change ran on the card installed, in batches against the build before it:
+Metal probes, vkQuake, vkQuake2, MetalQuake, Quake 2 (Metal), OpenMW, OpenMW RTX, Daggerfall Unity and Safari, with no hangs or
+crashes.
+- **Video memory** (mostly rndllb): a 16 GB card hands out about 15 GiB, not 8; 256 GPU client slots instead of 64; page table lookups stay
+  fast in large clients; a buffer refused or not mapped is logged with the program and the size. Clients kept across a system sleep
+  come back when gigabytes were saved (a sleep still keeps none above about 4 GiB).
+- **Shaders that hung the card or failed their pipeline** (rndllb): a load through a null pointer in a vertex or fragment shader no
+  longer hangs the card, a shader too long for its slot leaves its draws out, and neither change costs vkQuake its models.
+- **Metal and OpenGL fixes** (rndllb): programs without vertex attributes, signed normalized formats, `RG11B10Float` clears, buffer
+  textures from newer compilers, a draw into several attachments as one draw, cheaper explicit-level sampling (shader packs), OpenGL
+  views of some widths without a CPU copy, a surface handed to Core Animation drawn before it is shown, sandboxed apps following
+  `rdna4-appheld=0`, and the iOS Simulator's home screen.
+- **Vulkan and FSR 4**: sparse resources in RADV; AMD's FSR 4 runs on the card through RADV, in Vulkan and in D3D12 under Wine; RDNA4
+  Gadget installs FSR 4 into a Wine prefix (AMD's DLL is downloaded from AMD, never shipped).
+- **Display** (b4rightnow): IOSurface is found even when Lilu misses its load (a black desktop with only the cursor before), and a
+  boot display the GOP lit in an unlisted mode can switch back to it; notes for passing the card through to a Proxmox VM.
 
 - **IOSurface found without Lilu's notice**: on boots where Lilu missed IOSurface's load, every pipe transaction lacked a
   surface and the displays stayed black but for the cursor (seen on an R9700 under Sequoia 15.8.1, and on our rig on
