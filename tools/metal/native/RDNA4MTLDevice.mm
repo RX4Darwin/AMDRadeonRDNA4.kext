@@ -925,53 +925,89 @@ struct PooledVram {
 	uint64_t bytes;
 	rdna4_buffer_t buf;
 	CFAbsoluteTime at;
+	void *cpu;
+	uint64_t cpuBytes;
+	rdna4_buffer_t syncHost;
 };
 constexpr size_t kVramPoolCount = 64;
 constexpr uint64_t kVramPoolBytes = 1024ull << 20;
+constexpr uint64_t kVramPoolHostBytes = 256ull << 20;
 constexpr double kVramPoolTtl = 5.0;
 static std::mutex gVramPoolLock;
 static std::vector<PooledVram> gVramPool;
 static uint64_t gVramPoolBytes;
+static uint64_t gVramPoolHostBytes;
 
-static bool vramPoolTake(rdna4_t *gpu, uint64_t bytes, rdna4_buffer_t *out)
+static void vramPoolFreeEntry(PooledVram e)
+{
+	if (e.syncHost.handle)
+		rdna4_free(e.gpu, &e.syncHost);
+	if (e.cpu && e.cpuBytes)
+		vm_deallocate(mach_task_self(), reinterpret_cast<vm_address_t>(e.cpu), e.cpuBytes);
+	if (e.buf.handle)
+		rdna4_free(e.gpu, &e.buf);
+}
+
+static bool vramPoolTake(rdna4_t *gpu, uint64_t bytes, rdna4_buffer_t *out, void **outCpu = nullptr, rdna4_buffer_t *outSyncHost = nullptr)
 {
 	if (!gpu || !vramPoolOn())
 		return false;
 	const CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
 	std::vector<PooledVram> expired;
+	PooledVram picked = {};
 	bool found = false;
 	{
 		std::lock_guard<std::mutex> hold(gVramPoolLock);
+		size_t exactIdx = SIZE_MAX, fallbackIdx = SIZE_MAX;
 		for (size_t i = 0; i < gVramPool.size();) {
 			PooledVram &e = gVramPool[i];
 			if (e.gpu == gpu && now - e.at > kVramPoolTtl) {
 				gVramPoolBytes -= e.bytes;
+				gVramPoolHostBytes -= e.cpuBytes;
 				expired.push_back(e);
 				gVramPool[i] = gVramPool.back();
 				gVramPool.pop_back();
 				continue;
 			}
 			if (e.gpu == gpu && e.bytes == bytes) {
-				*out = e.buf;
-				gVramPoolBytes -= e.bytes;
-				gVramPool[i] = gVramPool.back();
-				gVramPool.pop_back();
-				found = true;
-				break;
+				const bool hasCpu = e.cpu != nullptr;
+				if (hasCpu == (outCpu != nullptr) && exactIdx == SIZE_MAX)
+					exactIdx = i;
+				else if (fallbackIdx == SIZE_MAX)
+					fallbackIdx = i;
 			}
 			i++;
 		}
+		const size_t pick = exactIdx != SIZE_MAX ? exactIdx : fallbackIdx;
+		if (pick != SIZE_MAX) {
+			picked = gVramPool[pick];
+			gVramPoolBytes -= picked.bytes;
+			gVramPoolHostBytes -= picked.cpuBytes;
+			gVramPool[pick] = gVramPool.back();
+			gVramPool.pop_back();
+			found = true;
+		}
 	}
 	for (PooledVram &e : expired)
-		rdna4_free(e.gpu, &e.buf);
-	return found;
+		vramPoolFreeEntry(e);
+	if (!found)
+		return false;
+	*out = picked.buf;
+	if (outCpu) {
+		*outCpu = picked.cpu;
+		if (outSyncHost)
+			*outSyncHost = picked.syncHost;
+	} else if (picked.cpu || picked.syncHost.handle) {
+		picked.buf.handle = 0;
+		vramPoolFreeEntry(picked);
+	}
+	return true;
 }
 
-static void vramPoolPut(rdna4_t *gpu, uint64_t bytes, rdna4_buffer_t buf)
+static void vramPoolPut(rdna4_t *gpu, uint64_t bytes, rdna4_buffer_t buf, void *cpu = nullptr, uint64_t cpuBytes = 0, rdna4_buffer_t syncHost = {})
 {
-	if (!gpu || !vramPoolOn() || bytes > kVramPoolBytes) {
-		if (buf.handle)
-			rdna4_free(gpu, &buf);
+	if (!gpu || !buf.handle || !vramPoolOn() || bytes > kVramPoolBytes) {
+		vramPoolFreeEntry({ gpu, bytes, buf, 0, cpu, cpuBytes, syncHost });
 		return;
 	}
 	const CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
@@ -983,6 +1019,7 @@ static void vramPoolPut(rdna4_t *gpu, uint64_t bytes, rdna4_buffer_t buf)
 			PooledVram &e = gVramPool[i];
 			if (e.gpu == gpu && now - e.at > kVramPoolTtl) {
 				gVramPoolBytes -= e.bytes;
+				gVramPoolHostBytes -= e.cpuBytes;
 				evicted.push_back(e);
 				gVramPool[i] = gVramPool.back();
 				gVramPool.pop_back();
@@ -1004,16 +1041,25 @@ static void vramPoolPut(rdna4_t *gpu, uint64_t bytes, rdna4_buffer_t buf)
 			if (oldestIdx == SIZE_MAX)
 				break;
 			gVramPoolBytes -= gVramPool[oldestIdx].bytes;
+			gVramPoolHostBytes -= gVramPool[oldestIdx].cpuBytes;
 			evicted.push_back(gVramPool[oldestIdx]);
 			gVramPool[oldestIdx] = gVramPool.back();
 			gVramPool.pop_back();
 			gpuCount--;
 		}
-		gVramPool.push_back({ gpu, bytes, buf, now });
+		const bool keepHost = cpu && cpuBytes == bytes && gVramPoolHostBytes + cpuBytes <= kVramPoolHostBytes;
+		if (keepHost) {
+			gVramPool.push_back({ gpu, bytes, buf, now, cpu, cpuBytes, syncHost });
+			gVramPoolHostBytes += cpuBytes;
+		} else {
+			gVramPool.push_back({ gpu, bytes, buf, now, nullptr, 0, {} });
+			if (cpu || syncHost.handle)
+				evicted.push_back({ gpu, 0, {}, 0, cpu, cpuBytes, syncHost });
+		}
 		gVramPoolBytes += bytes;
 	}
 	for (PooledVram &e : evicted)
-		rdna4_free(e.gpu, &e.buf);
+		vramPoolFreeEntry(e);
 }
 
 static bool vramPoolPurge(rdna4_t *gpu)
@@ -1024,6 +1070,7 @@ static bool vramPoolPurge(rdna4_t *gpu)
 		for (size_t i = 0; i < gVramPool.size();) {
 			if (!gpu || gVramPool[i].gpu == gpu) {
 				gVramPoolBytes -= gVramPool[i].bytes;
+				gVramPoolHostBytes -= gVramPool[i].cpuBytes;
 				evicted.push_back(gVramPool[i]);
 				gVramPool[i] = gVramPool.back();
 				gVramPool.pop_back();
@@ -1033,7 +1080,7 @@ static bool vramPoolPurge(rdna4_t *gpu)
 		}
 	}
 	for (PooledVram &e : evicted)
-		rdna4_free(e.gpu, &e.buf);
+		vramPoolFreeEntry(e);
 	return !evicted.empty();
 }
 
@@ -1201,40 +1248,65 @@ static bool vramPoolPurge(rdna4_t *gpu)
 	const uint64_t bytes = ((length ?: 1) + 4095) & ~4095ull;
 	const MTLStorageMode sm = (MTLStorageMode)((options & MTLResourceStorageModeMask) >> MTLResourceStorageModeShift);
 	if ((sm == MTLStorageModeManaged || (sm == MTLStorageModePrivate && !isWindowServer())) && length >= 2048 && vramManagedOn()) {
-		kern_return_t kr = vramPoolTake(device.gpu, bytes, &_buf) ? KERN_SUCCESS : rdna4_alloc(device.gpu, bytes, &_buf);
+		void *pooledCpu = nullptr;
+		rdna4_buffer_t pooledSyncHost = {};
+		const bool wantManagedCpu = (sm == MTLStorageModeManaged);
+		kern_return_t kr = (wantManagedCpu ? vramPoolTake(device.gpu, bytes, &_buf, &pooledCpu, &pooledSyncHost)
+		                                   : vramPoolTake(device.gpu, bytes, &_buf))
+		                       ? KERN_SUCCESS
+		                       : rdna4_alloc(device.gpu, bytes, &_buf);
 		if (outOfMemory(kr) && dropKept(device.gpu))
 			kr = rdna4_alloc(device.gpu, bytes, &_buf);
-		if (kr == KERN_SUCCESS && zeroed) {
+		if (kr == KERN_SUCCESS && wantManagedCpu) {
+			if (pooledCpu) {
+				_cpu = pooledCpu;
+				_vramOwnedCpu = bytes;
+				_syncHost = pooledSyncHost;
+				if (zeroed && length)
+					memset(_cpu, 0, length);
+			} else {
+				vm_address_t base = 0;
+				if (!vm_allocate(mach_task_self(), &base, bytes, VM_FLAGS_ANYWHERE)) {
+					_cpu = reinterpret_cast<void *>(base);
+					_vramOwnedCpu = bytes;
+				} else {
+					rdna4_free(device.gpu, &_buf);
+					_buf = {};
+					kr = kIOReturnNoMemory;
+				}
+			}
+		}
+		const BOOL deferZero = zeroed && wantManagedCpu && deferredVramUploadOn() && length <= kPieceMax && (length & 3) == 0 && device.gfx;
+		if (kr == KERN_SUCCESS && zeroed && !deferZero) {
 			static const uint8_t kZeros[256 * 1024] = {};
 			for (uint64_t off = 0; off < bytes && kr == KERN_SUCCESS; off += sizeof kZeros)
 				kr = rdna4_write(device.gpu, &_buf, off, kZeros, MIN((uint64_t)sizeof kZeros, bytes - off));
 			if (kr != KERN_SUCCESS) {
+				if (_syncHost.handle) {
+					rdna4_free(device.gpu, &_syncHost);
+					_syncHost = {};
+				}
+				if (_vramOwnedCpu) {
+					vm_deallocate(mach_task_self(), reinterpret_cast<vm_address_t>(_cpu), _vramOwnedCpu);
+					_cpu = nullptr;
+					_vramOwnedCpu = 0;
+				}
 				rdna4_free(device.gpu, &_buf);
 				_buf = {};
 			}
 		}
 		if (kr == KERN_SUCCESS) {
+			_vram = YES;
 			if (sm == MTLStorageModePrivate) {
-				_vram = YES;
 				_cpu = nullptr;
 				_vramOwnedCpu = 0;
-				_device = device;
-				_length = length;
-				_options = options;
-				return self;
 			}
-			vm_address_t base = 0;
-			if (!vm_allocate(mach_task_self(), &base, bytes, VM_FLAGS_ANYWHERE)) {
-				_vram = YES;
-				_cpu = reinterpret_cast<void *>(base);
-				_vramOwnedCpu = bytes;
-				_device = device;
-				_length = length;
-				_options = options;
-				return self;
-			}
-			rdna4_free(device.gpu, &_buf);
-			_buf = {};
+			_device = device;
+			_length = length;
+			_options = options;
+			if (deferZero)
+				[self deferVramUploadRange:NSMakeRange(0, length)];
+			return self;
 		}
 	}
 	const StatTime timed { kStatAllocUs };
@@ -1281,14 +1353,21 @@ static bool vramPoolPurge(rdna4_t *gpu)
 		return;
 	}
 	if (_vram) {
+		if (_buf.handle) {
+			const uint64_t bytes = ((_length ?: 1) + 4095) & ~4095ull;
+			if (_vramOwnedCpu == bytes && _cpu) {
+				vramPoolPut(_device.gpu, bytes, _buf, _cpu, _vramOwnedCpu, _syncHost);
+				_syncHost = {};
+				_vramOwnedCpu = 0;
+				_cpu = nullptr;
+			} else {
+				vramPoolPut(_device.gpu, bytes, _buf);
+			}
+			_buf.handle = 0;
+		}
 		if (_syncHost.handle) {
 			rdna4_free(_device.gpu, &_syncHost);
 			_syncHost = {};
-		}
-		if (_buf.handle) {
-			const uint64_t bytes = ((_length ?: 1) + 4095) & ~4095ull;
-			vramPoolPut(_device.gpu, bytes, _buf);
-			_buf.handle = 0;
 		}
 		if (_vramOwnedCpu)
 			vm_deallocate(mach_task_self(), reinterpret_cast<vm_address_t>(_cpu), _vramOwnedCpu);
@@ -4771,6 +4850,7 @@ static std::vector<__unsafe_unretained RDNA4MTLComputePipeline *> gLoadedCompute
 - (NSUInteger)maxTotalThreadsPerThreadgroup { return 1024; }
 - (NSUInteger)threadExecutionWidth { return 32; }   // a wave of 32
 - (NSUInteger)staticThreadgroupMemoryLength { return (NSUInteger)_staticLdsBytes; }
+- (BOOL)supportIndirectCommandBuffers { return NO; }
 
 RDNA4_ANSWER_MISSING
 @end
@@ -4957,6 +5037,7 @@ typedef struct { uint64_t src, dst, bytes; uint32_t pattern; } RDNA4Copy;   // G
 // On the card, before the next draw: a wait for the draws in flight, then the copies (none: the wait alone)
 - (NSError *)gpuBarrier:(const RDNA4Copy *)copies count:(uint32_t)count;
 - (NSError *)gpuBarrier:(const RDNA4Copy *)copies count:(uint32_t)count fresh:(BOOL)fresh;   // fresh: the caches invalidated before the copies
+- (NSError *)gpuBarrier:(const RDNA4Copy *)copies count:(uint32_t)count fresh:(BOOL)fresh flushAfter:(BOOL)flushAfter;
 // A kernel on the gfx ring behind the draws before it, not waited for (GL apps, or RDNA4_RINGDISPATCH=1)
 - (BOOL)canDispatchOnRing:(const rdna4_program_t *)k;
 - (BOOL)canDispatchOnRing:(const rdna4_program_t *)k privateBytes:(uint32_t)privateBytes;
@@ -7717,7 +7798,7 @@ static BOOL pairedLevels(id<MTLTexture> from, id<MTLTexture> to, NSUInteger *fro
 			const uint64_t srcGpu = b.gpuAddress, len = b.length;
 			[_commandBuffer recordDraw:^NSError * {
 				const RDNA4Copy copy = { srcGpu, dstGpu, len, 0 };
-				return [device gpuBarrier:&copy count:1] ?: [device gpuBarrier:NULL count:0];
+				return [device gpuBarrier:&copy count:1 fresh:NO flushAfter:YES];
 			}];
 			return;
 		}
@@ -8341,7 +8422,8 @@ static int64_t earlyBacklog(void)
 	// hand them to the queue's thread and sleep: two thread switches a flush, about 80 us, 16 times a frame of Mixxx's and a tenth of
 	// its main thread (2026-11-30). RDNA4_INPLACE=0 hands them over as before.
 	static const BOOL inPlaceOn = !getenv("RDNA4_INPLACE") || atoi(getenv("RDNA4_INPLACE"));
-	const BOOL inPlace = _waitsScheduled && inPlaceOn;
+	const BOOL inPlace = inPlaceOn && dispatch_get_specific(&kWorkQueueKey) == NULL &&
+	                     (_waitsScheduled || (!isWindowServer() && !_drawables.count && !waits.count && !gClPrograms.load()));
 	dispatch_block_t run = ^{
 		const uint64_t started = nowUs();
 		self->_startedUs = started;
@@ -8513,9 +8595,7 @@ static int64_t earlyBacklog(void)
 				});
 			} else {
 				dispatch_group_leave(self->_done);
-				dispatch_async(handlers, ^{
-					[self letGo];
-				});
+				[self letGo];
 			}
 			// (on the work queue: an overlapped command buffer ends on the finishing queue, and the write-back writes the gfx ring)
 			if (heldOn() || appHeld())
@@ -9136,6 +9216,7 @@ RDNA4_ANSWER_MISSING
 	uint32_t _batchTail;                 // dwords in the batch's last slot, before its padding
 	BOOL _overlapRun;                    // draws of a GL app overlapping on the card since the last barrier, in this batch: their caches unflushed
 	BOOL _clComputeRun;                  // OpenCL dispatches chaining across slots in this batch (L0/L1 invalidated per dispatch, idleBarrier at batch end)
+	BOOL _gpuIdleSynced;                 // YES when all prior work on gfx ring ended with an idleBarrier (no redundant leading idleBarrier needed)
 	uint32_t _clPackOff;                 // next 64-byte-aligned kernarg offset in _batchFirst + _batchCount - 1 when _clComputeRun
 	uint64_t _clProgGpu;                 // last compute state in the current packed run
 	uint32_t _clRsrc1, _clRsrc2, _clLds, _clTmpring, _clSize[3];
@@ -9247,6 +9328,7 @@ static void abortStack(int sig)
 	// user-interactive: WindowServer's main thread waits for its submits (commitAndWaitUntilSubmitted); at the default QoS it ran at 31
 	_work = dispatch_queue_create("RDNA4MTL work", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
 	dispatch_queue_set_specific(_work, &kWorkQueueKey, &kWorkQueueKey, NULL);
+	_gpuIdleSynced = YES;
 	_dirtyVramLock = OS_UNFAIR_LOCK_INIT;
 	_dirtyVramBuffers = [NSMutableArray array];
 	_dirtyVramCount.store(0, std::memory_order_relaxed);
@@ -9607,6 +9689,7 @@ static void padSlot(uint32_t *page, uint32_t n)
 		_slotKind[slot] |= kSlotBatchFirst;
 	_batchCount++;
 	_batchTail = n;
+	_gpuIdleSynced = NO;
 }
 
 - (NSError *)flushBatch
@@ -9619,6 +9702,7 @@ static void padSlot(uint32_t *page, uint32_t n)
 		padSlot(page, tail);
 		_overlapRun = NO;
 		_clComputeRun = NO;
+		_gpuIdleSynced = YES;
 	}
 	__sync_synchronize();   // the pages in memory before the card reads them
 	const uint64_t t0 = nowUs();
@@ -9651,17 +9735,22 @@ static void padSlot(uint32_t *page, uint32_t n)
 // was most of WindowServer's frame time.
 - (NSError *)gpuBarrier:(const RDNA4Copy *)copies count:(uint32_t)count
 {
-	return [self gpuBarrier:copies count:count fresh:NO];
+	return [self gpuBarrier:copies count:count fresh:NO flushAfter:NO];
 }
 
 - (NSError *)gpuBarrier:(const RDNA4Copy *)copies count:(uint32_t)count fresh:(BOOL)fresh
+{
+	return [self gpuBarrier:copies count:count fresh:fresh flushAfter:NO];
+}
+
+- (NSError *)gpuBarrier:(const RDNA4Copy *)copies count:(uint32_t)count fresh:(BOOL)fresh flushAfter:(BOOL)flushAfter
 {
 	// the gfx buffers made first, as a draw does (a pass whose first work is a clear, GL's into its window's buffer, reached them unmade:
 	// a null IB page, 2026-11-21)
 	if (!self.gfx)
 		return rdna4Error(@"a copy or fill on the card without the device's gfx buffers", 0);
 	static uint32_t ib[RDNA4_TRIRUN_PAGE / 4];
-	uint32_t n = _lastFence || _batchCount ? [self idleBarrier:ib] : 0;
+	uint32_t n = ((_lastFence || _batchCount) && !_gpuIdleSynced) ? [self idleBarrier:ib] : 0;
 	if (fresh && count) {   // ACQUIRE_MEM as a draw run's first: what the CPU wrote since is not read from stale L2 lines
 		const uint32_t acquire[8] = { 0xc0065800u, 0, 0xffffffffu, 0x00ffffffu, 0, 0, 0x0000000au, 0x0000c3b1u };
 		memcpy(ib + n, acquire, sizeof acquire);
@@ -9685,6 +9774,11 @@ static void padSlot(uint32_t *page, uint32_t n)
 		n += 7;
 		at += len;
 	}
+	if (flushAfter && count) {
+		if (n + 15 > sizeof ib / 4 - 1)
+			return rdna4Error([NSString stringWithFormat:@"%u copies on the card: no room for trailing barrier", count], 0);
+		n += [self idleBarrier:ib + n];
+	}
 	if (!n)
 		return nil;   // nothing in flight to wait for, nothing to copy
 	uint32_t slot = 0;
@@ -9707,6 +9801,7 @@ static void padSlot(uint32_t *page, uint32_t n)
 	memcpy(_ibCpu + (uint64_t)slot * RDNA4_TRIRUN_PAGE, ib, n * 4);
 	_slotKind[slot] = timed ? kSlotBarrier | kSlotDraw : drawTimeOn() ? kSlotBarrier : 0;
 	[self queueSlot:slot dwords:n];   // (_lastSlot stays the last draw's: its stream fence is what drainGfx checks)
+	_gpuIdleSynced = (count == 0 || flushAfter);
 	_slotPipe[slot] = nil;
 	for (uint32_t c = 0; c < count; c++) {
 		widenRange(_slotUse[slot][0], copies[c].dst, copies[c].bytes);
@@ -10011,7 +10106,7 @@ static void padSlot(uint32_t *page, uint32_t n)
 	const BOOL clCont = inClChain && _clComputeRun && _batchCount > 0;
 	if (inRun)
 		_runRange[_runRanges][0] = job.out, _runRange[_runRanges][1] = job.out + job.outBytes, _runRanges++;
-	uint32_t ib[96], n = (inRun || clCont) ? 0 : [self idleBarrier:ib];
+	uint32_t ib[96], n = (inRun || clCont || _gpuIdleSynced) ? 0 : [self idleBarrier:ib];
 	const uint32_t gcr = clCont ? 0x000003b1u : 0x0000c3b1u;   // chained compute: GLI/GLM/GLK/GLV/GL1 only, keep L2/Infinity Cache hot
 	const uint32_t acquire[8] = { 0xc0065800u, 0, 0xffffffffu, 0x00ffffffu, 0, 0, 0x0000000au, gcr };
 	if (!inRun)
@@ -10063,6 +10158,8 @@ static void padSlot(uint32_t *page, uint32_t n)
 	__sync_synchronize();
 	_slotKind[slot] = drawTimeOn() ? kSlotDispatch : 0;
 	[self queueSlot:slot dwords:n];   // (_lastSlot stays the last draw's: its stream fence is what drainGfx checks)
+	if (!inClChain && !inRun)
+		_gpuIdleSynced = YES;
 	_slotPipe[slot] = nil;   // (no stream fence of its own: the batch's fence is what drainGfx waits for)
 	if (job.outBytes) {
 		widenRange(_slotUse[slot][0], job.out, job.outBytes);
@@ -10233,6 +10330,7 @@ static void padSlot(uint32_t *page, uint32_t n)
 		streamFence = *(volatile uint32_t *)(_miscCpu + (uint64_t)_lastSlot * kMiscBytes);
 	if (drew && streamFence != 1)
 		return rdna4Error([NSString stringWithFormat:@"the draws finished but the last stream's fence reads %u", streamFence], 0);
+	_gpuIdleSynced = YES;
 	return nil;
 }
 
