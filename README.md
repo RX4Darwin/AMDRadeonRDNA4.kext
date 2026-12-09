@@ -379,7 +379,7 @@ default).
 | `rdna4-accelgl=0` | OpenGL in software on the driver's own accelerator (default 1: Apple's GL-on-Metal renderer on the driver's Metal device; `sysctl debug.rdna4_accelgl` switches it for apps started afterwards). |
 | `rdna4-webkitgpu=0` | Leave Safari's sandboxed GPU process to the system policy (default on: it is allowed to load the driver bundle, so WebGL runs on the card). |
 | `rdna4-mes=0` | Every app's graphics work on the one graphics ring, not on MES queues of their own (default 6; `rdna4-mesdepth=<n>`: how many of WindowServer's command buffers its queue holds, default 1, 0 = no limit). |
-| `rdna4-appheld=0` | Apps' window frames (CAMetalLayer drawables) drawn in host memory, not in VRAM (WindowServer then reads them over the bus). |
+| `rdna4-appheld=0` | Apps' window frames (CAMetalLayer drawables) drawn in host memory, not in VRAM (WindowServer then reads them over the bus); `rdna4-nativeheld=0` has the same effect. The kext tells the Metal driver of both, so sandboxed apps, which cannot read the boot-args, follow them too. |
 | `rdna4-vcn=0`, `rdna4-gva=0` | No hardware video (the video engine and JPEG decoder for Vulkan Video, default on); macOS's own video (VideoToolbox) in software (default: on the card). |
 | `rdna4-presentasync=1` | The presents' copies and scaling on the card's second DMA engine and a compute queue, off the graphics ring (`sysctl debug.rdna4_presentasync` switches it live). |
 | `rdna4-gfxcap=<MHz>` | The highest graphics clock (`0`: the card's own; also a lasting setting, see *Power*). |
@@ -487,6 +487,7 @@ make package                    # AMDRadeonRDNA4-<version>.pkg: the bundle and i
 make CONFIG=DEBUG               # unoptimised, with DEBUG defined
 make test                       # host-side tests: parsers, EDID fixtures, the display engines' plans against Linux's
 make clean                      # what make built (make distclean: all of Build/)
+tools/build/amdxc64.sh          # optional: Proton's amdxc64.dll from lib/wine (sparse), for FSR 4 in D3D12 games under Wine
 ```
 
 The results go to `Build/AMDRadeonRDNA4-<version>-<RELEASE|DEBUG>/` (the kext, the driver bundle, and `bin/` with the programs);

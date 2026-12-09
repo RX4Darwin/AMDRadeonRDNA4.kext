@@ -1108,10 +1108,12 @@ static std::string legalize(Function &k) {
 			r = b.CreateInsertElement(PoisonValue::get(vt), old, uint64_t(0));
 		} else if (tex.starts_with("read_texture_buffer_1d.v4f") || tex.starts_with("read_texture_buffer_1d.u.v4i") ||
 		           tex.starts_with("read_texture_buffer_1d.s.v4i")) {
-			// (texture, uint coord, i32): a texture made from a buffer (vkQuake's palette, Sublime Text's GL buffer textures), which the host
-			// gives as one linear row, or as rows of 16384 texels when longer (a T# holds at most 16384): texel x at (x % 16384, x / 16384)
+			// (texture, uint coord, i32), or (texture, sampler, uint coord, i32) from newer compilers (AIR 2.8, macOS Tahoe 26.7): a texture
+			// made from a buffer (vkQuake's palette, Sublime Text's GL buffer textures), which the host gives as one linear row, or as rows
+			// of 16384 texels when longer (a T# holds at most 16384): texel x at (x % 16384, x / 16384). The sampler is not used.
 			const bool half = tex.starts_with("read_texture_buffer_1d.v4f16");
-			Value *t = descriptor(c->getArgOperand(0), 8), *x = b.CreateZExtOrTrunc(c->getArgOperand(1), b.getInt32Ty());
+			const unsigned coord = c->getArgOperand(1)->getType()->isPointerTy() ? 2 : 1;
+			Value *t = descriptor(c->getArgOperand(0), 8), *x = b.CreateZExtOrTrunc(c->getArgOperand(coord), b.getInt32Ty());
 			Type *v4f = FixedVectorType::get(b.getFloatTy(), 4);
 			Value *texel = b.CreateIntrinsic(Intrinsic::amdgcn_image_load_2d, {v4f, b.getInt32Ty(), t->getType()},
 			                                 {b.getInt32(15), b.CreateAnd(x, 16383), b.CreateLShr(x, 14), t, b.getInt32(0), b.getInt32(0)});
@@ -1571,7 +1573,35 @@ static void constantIndices(Function &f) {
 	}
 }
 
-static std::string compile(Module &m, Function *entry, Function *air, bool pal, SmallVectorImpl<char> &object, bool *localArrays = nullptr) {
+// A load through a global address below 4 GiB, where no client's address space holds anything (a null pointer, or a small offset from
+// one: an argument buffer's slot that was never bound; Apple's GPUs read such a load as zeros), stalled the gfx queue for good on this
+// card: the wave waited for a load that never came back, the dummy page for faulting accesses did not answer it, and the ring could not
+// be reset (2026-12-06: a vertex shader of Firefox's WebRender read a float4x4 through a null pointer on Home Assistant's settings page).
+// Such a load reads the stage's table instead and gives zero. Vertex and fragment stages (see the call in translateShader), not kernels,
+// and loads only, not stores or atomics. RDNA4_AIR2AMDGPU_NOGUARD=1: no guard.
+static void guardNullLoads(Function &k, unsigned tableArg) {
+	LLVMContext &ctx = k.getContext();
+	Type *i64 = Type::getInt64Ty(ctx);
+	IRBuilder<> eb(&*k.getEntryBlock().getFirstInsertionPt());
+	Value *table = eb.CreateIntToPtr(eb.CreateOr(eb.CreateZExt(k.getArg(tableArg), i64), eb.CreateShl(eb.CreateZExt(k.getArg(tableArg + 1), i64), 32)),
+	                                 PointerType::get(ctx, 1));
+	SmallVector<LoadInst *, 64> loads;
+	for (Instruction &i : instructions(k))
+		if (auto *l = dyn_cast<LoadInst>(&i); l && l->isSimple() && l->getPointerAddressSpace() == 1 && !l->getType()->isAggregateType())
+			loads.push_back(l);
+	for (LoadInst *l : loads) {
+		IRBuilder<> b(l);
+		Value *null = b.CreateICmpEQ(b.CreateLShr(b.CreatePtrToInt(l->getPointerOperand(), i64), 32), ConstantInt::get(i64, 0));
+		l->setOperand(l->getPointerOperandIndex(), b.CreateSelect(null, table, l->getPointerOperand()));
+		b.SetInsertPoint(l->getNextNode());
+		auto *r = cast<Instruction>(b.CreateSelect(null, Constant::getNullValue(l->getType()), l));
+		l->replaceAllUsesWith(r);
+		r->setOperand(2, l);   // (replaceAllUsesWith took the select's own use too)
+	}
+}
+
+static std::string compile(Module &m, Function *entry, Function *air, bool pal, SmallVectorImpl<char> &object, bool *localArrays = nullptr,
+                           unsigned guardTable = ~0u, unsigned guardMaxInstrs = ~0u, bool *guarded = nullptr) {
 	// The AIR function and whatever it calls inlined into the entry; the module's other entry points go (they need not translate).
 	for (const char *list : {"air.kernel", "air.vertex", "air.fragment"})
 		for (unsigned i = 0; m.getNamedMetadata(list) && i < m.getNamedMetadata(list)->getNumOperands(); i++)
@@ -1627,6 +1657,16 @@ static std::string compile(Module &m, Function *entry, Function *air, bool pal, 
 		m.eraseNamedMetadata(n);
 	if (verifyModule(m, &errs()))
 		return "the retargeted module does not verify";
+	if (guardTable != ~0u && !getenv("RDNA4_AIR2AMDGPU_NOGUARD")) {
+		const unsigned n = entry->getInstructionCount();
+		if (getenv("RDNA4_AIR2AMDGPU_GUARDLOG"))
+			errs() << "guard: " << n << " IR instructions, cap " << guardMaxInstrs << (n <= guardMaxInstrs ? ": guarded\n" : ": left alone\n");
+		if (n <= guardMaxInstrs) {
+			guardNullLoads(*entry, guardTable);
+			if (guarded)
+				*guarded = true;
+		}
+	}
 
 	// Only the new kernel stays visible: the module's other AIR kernels and functions go unless it uses them.
 	for (Function &f : m)
@@ -1809,6 +1849,44 @@ static void returnAfterDiscards(Module &m) {
 		}
 }
 
+// The bytes of scratch a lane of a shader object's hardware stages reserves (PAL metadata); 0 for none, or an object that cannot be read.
+static uint64_t shaderScratch(ArrayRef<char> object) {
+	uint64_t scratch = 0;
+	auto obj = object::ObjectFile::createObjectFile(MemoryBufferRef(StringRef(object.data(), object.size()), "shader"));
+	if (!obj) {
+		consumeError(obj.takeError());
+		return 0;
+	}
+	auto *elf = dyn_cast<object::ELF64LEObjectFile>(obj->get());
+	if (!elf)
+		return 0;
+	const auto &ef = elf->getELFFile();
+	auto shdrs = ef.sections();
+	if (!shdrs) {
+		consumeError(shdrs.takeError());
+		return 0;
+	}
+	for (const auto &sh : *shdrs) {
+		if (sh.sh_type != ELF::SHT_NOTE)
+			continue;
+		Error err = Error::success();
+		for (const auto &note : ef.notes(sh, err)) {
+			msgpack::Document doc;
+			if (note.getName() != "AMDGPU" || note.getType() != ELF::NT_AMDGPU_METADATA || !doc.readFromBlob(toStringRef(note.getDesc(4)), false))
+				continue;
+			msgpack::DocNode &pipes = doc.getRoot().getMap(true)["amdpal.pipelines"];
+			if (!pipes.isArray() || pipes.getArray().size() < 1)
+				continue;
+			for (auto &stage : pipes.getArray()[0].getMap(true)[".hardware_stages"].getMap(true))
+				if (stage.second.isMap())
+					if (auto &size = stage.second.getMap(true)[".scratch_memory_size"]; size.getKind() == msgpack::Type::UInt)
+						scratch = std::max<uint64_t>(scratch, size.getUInt());
+		}
+		consumeError(std::move(err));
+	}
+	return scratch;
+}
+
 // A vertex or fragment function as a gfx12 shader with the hardware ABI of the kext's hand-written triangle shaders, for the host's draws
 // (src/pvgpu.cpp), as an RGFX blob: {char[4] "RGFX", u32 stage (1 vertex, 2 fragment), u32 code bytes, u32 SPI_SHADER_PGM_RSRC1, u32 RSRC2,
 // u32 SPI_PS_INPUT_ENA, u32 SPI_PS_INPUT_ADDR, u32 attributes (bits 0-15 the values between the stages; bit 16 its textures' levels read
@@ -1818,8 +1896,9 @@ static void returnAfterDiscards(Module &m) {
 // (relocation-free, the entry at its start), then per attribute
 // {u32 hash of its AIR name (FNV-1a), u32 flags: bit 0 flat, bit 1 the point's coordinate (no name)}: the vertex function's outputs in ring-slot order, the fragment function's
 // inputs in hardware-input order; the host matches them by name (SPI_PS_INPUT_CNTL_n). Then {"TXRD", u32 bit n: texture n is used}, and for a
-// vertex shader whose position is a buffer's float4x4 times an attribute, {"POSM", u32 the attribute, u32 the buffer}; last, for a shader that
-// uses scratch, {"SCRT", u32 its bytes a lane}.
+// vertex shader whose position is a buffer's float4x4 times an attribute, {"POSM", u32 the attribute, u32 the buffer}; for a fragment shader
+// that exports each attachment it writes to its own target (only when asked: RDNA4_AIR2AMDGPU_MRT), {"MRTS", u32 those attachments' bits};
+// last, for a shader that uses scratch, {"SCRT", u32 its bytes a lane}.
 // Both stages get two user SGPRs, the address of the stage's table (the host's): 64-bit buffer addresses by Metal buffer index at +0, and in
 // both stages the textures' T#s (8 dwords) at +64 + 32 n and the samplers' S#s (4 dwords) at +576 + 16 n (n 0-15).
 //   vertex   amdgpu_gs, an NGG shader as src/shaders/nggcol.s: s3 = merged_wave_info ([7:0] vertices, [15:8] primitives, [27:24] wave in
@@ -2137,6 +2216,12 @@ static std::string translateShader(Module &m, Function *air, const MDNode *md, b
 		colourMember = chosen;
 		writes = __builtin_popcount(writes) > 1 ? writes : 0;
 	}
+	// All at once, for a host that asks (RDNA4_AIR2AMDGPU_MRT: the native driver, translating for an OpenGL pipeline): attachments 0..n-1
+	// written and none read: each from 1 on also exported to its own target, beside export 0, which the table still picks; the host draws
+	// them in one draw, or a target at a time with the others' targets masked off (record "MRTS").
+	uint32_t together = writes && !(writes & (writes + 1)) && dualMember < 0 && getenv("RDNA4_AIR2AMDGPU_MRT") ? writes : 0;
+	for (const auto &input : from)
+		together = input.second == 4 ? 0 : together;
 	if (!vertex && !noColour && !colourZero) {
 		// what the function returns and each output's kind and index, for adding the case
 		std::string what, type;
@@ -2364,11 +2449,11 @@ static std::string translateShader(Module &m, Function *air, const MDNode *md, b
 			                              : PoisonValue::get(air->getArg(k)->getType()));
 		return b.CreateCall(air, args);
 	};
-	auto exportF32 = [&](unsigned target, Value *v4, bool vm) {
+	auto exportF32 = [&](unsigned target, Value *v4, bool vm, bool done = true) {
 		Value *c[4];
 		for (unsigned k = 0; k < 4; k++)
 			c[k] = b.CreateExtractElement(v4, k);
-		b.CreateIntrinsic(Intrinsic::amdgcn_exp, {f32}, {b.getInt32(target), b.getInt32(15), c[0], c[1], c[2], c[3], b.getTrue(), b.getInt1(vm)});
+		b.CreateIntrinsic(Intrinsic::amdgcn_exp, {f32}, {b.getInt32(target), b.getInt32(15), c[0], c[1], c[2], c[3], b.getInt1(done), b.getInt1(vm)});
 	};
 	if (vertex) {
 		b.CreateIntrinsic(Intrinsic::amdgcn_init_exec, {}, {b.getInt64(-1)});
@@ -2498,6 +2583,10 @@ static std::string translateShader(Module &m, Function *air, const MDNode *md, b
 				}
 				b.CreateIntrinsic(Intrinsic::amdgcn_exp, {f32}, {b.getInt32(21), b.getInt32(15), c0[0], c0[1], c0[2], c0[3], b.getFalse(), b.getTrue()});
 				b.CreateIntrinsic(Intrinsic::amdgcn_exp, {f32}, {b.getInt32(22), b.getInt32(15), c1[0], c1[1], c1[2], c1[3], b.getTrue(), b.getTrue()});
+			} else if (together) {   // mrt0 .. mrtn-1; done and the valid mask on the last only
+				const unsigned targets = __builtin_popcount(together);
+				for (unsigned n = 0; n < targets; n++)
+					exportF32(n, n ? toVec4(b.CreateExtractValue(colour, static_cast<unsigned>(memberOf[n]))) : out, n + 1 == targets, n + 1 == targets);
 			} else {
 				exportF32(0, out, true);   // mrt0: as four floats (half widened; missing components 0, alpha 1)
 			}
@@ -2507,8 +2596,41 @@ static std::string translateShader(Module &m, Function *air, const MDNode *md, b
 
 	SmallVector<char, 0> object;
 	bool localArrays = false;
-	if (std::string why = compile(m, f, air, true, object, &localArrays); !why.empty())
+	// The null-load guard on every vertex stage, and on fragment stages up to a size: it adds instructions to each load, and a fragment shader
+	// of WindowServer's (Xgc) grew from 489944 to 546520 bytes with it, past the 523264 the pixel shader's slot holds
+	// (RDNA4_TRI_CODE_BYTES - RDNA4_TRI_PS_OFFSET - the padding); the driver failed the pipeline and Core Animation aborted WindowServer at
+	// every start (2026-12-06). Small fragment shaders keep it: a build that guarded vertex stages only hung on Home Assistant's map page.
+	unsigned fragmentCap = 20000;   // IR instructions after inlining; Xgc has 30120
+	if (const char *e = getenv("RDNA4_AIR2AMDGPU_FRAGCAP"))
+		fragmentCap = static_cast<unsigned>(strtoul(e, nullptr, 10));
+	// A guarded shader that comes out near its slot's size (130048 bytes of vertex code, 523264 of fragment code), or with a local array in
+	// scratch (the guard's instructions can take a loop past what LLVM unrolls, which leaves the array's indices to run time: vkQuake's MD5
+	// vertex shader), is compiled again without the guard, from a copy made before the first compile: the guard must never be what keeps a
+	// shader from drawing.
+	const std::string entryName = f->getName().str(), airName = air->getName().str();
+	std::unique_ptr<Module> pristine;
+	if (!getenv("RDNA4_AIR2AMDGPU_NOGUARD"))
+		pristine = CloneModule(m);
+	bool guarded = false;
+	if (std::string why = compile(m, f, air, true, object, &localArrays, kTable, vertex ? ~0u : fragmentCap, &guarded); !why.empty())
 		return why;
+	const bool tooLong = guarded && object.size() > (vertex ? 100000u : 480000u);
+	const bool arrayInScratch = guarded && !tooLong && localArrays && shaderScratch(object);
+	if (tooLong || arrayInScratch) {
+		if (getenv("RDNA4_AIR2AMDGPU_GUARDLOG")) {
+			if (tooLong)
+				errs() << "guard: " << object.size() << " bytes with it, too near the slot: compiled again without\n";
+			else
+				errs() << "guard: a local array in scratch with it: compiled again without\n";
+		}
+		Function *pf = pristine->getFunction(entryName), *pa = pristine->getFunction(airName);
+		if (!pf || !pa)
+			return "the unguarded copy of the shader has lost its functions";
+		object.clear();
+		localArrays = false;
+		if (std::string why = compile(*pristine, pf, pa, true, object, &localArrays); !why.empty())
+			return why;
+	}
 	// The code and the registers LLVM chose (PAL metadata: amdpal.pipelines[0].registers, register number -> value).
 	auto obj = object::ObjectFile::createObjectFile(MemoryBufferRef(StringRef(object.data(), object.size()), "shader"));
 	auto *elf = obj ? dyn_cast<object::ELF64LEObjectFile>(obj->get()) : nullptr;
@@ -2532,7 +2654,7 @@ static std::string translateShader(Module &m, Function *air, const MDNode *md, b
 			if (auto v = sym.getValue(); !v || *v != 0)
 				return "the shader's entry is not at the start of its code";
 	uint32_t regs[4] = {};   // RSRC1, RSRC2, SPI_PS_INPUT_ENA, SPI_PS_INPUT_ADDR
-	uint64_t scratch = 0;    // the bytes of scratch a lane of its stages reserves
+	const uint64_t scratch = shaderScratch(object);   // the bytes of scratch a lane of its stages reserves
 	const uint64_t want[4] = {vertex ? 0x2c8au : 0x2c0au, vertex ? 0x2c8bu : 0x2c0bu, 0xa1b3, 0xa1b4};
 	const auto &ef = elf->getELFFile();
 	if (auto shdrs = ef.sections())
@@ -2547,10 +2669,6 @@ static std::string translateShader(Module &m, Function *air, const MDNode *md, b
 				msgpack::DocNode &pipes = doc.getRoot().getMap(true)["amdpal.pipelines"];
 				if (!pipes.isArray() || pipes.getArray().size() < 1)
 					continue;
-				for (auto &stage : pipes.getArray()[0].getMap(true)[".hardware_stages"].getMap(true))
-					if (stage.second.isMap())
-						if (auto &size = stage.second.getMap(true)[".scratch_memory_size"]; size.getKind() == msgpack::Type::UInt)
-							scratch = std::max<uint64_t>(scratch, size.getUInt());
 				for (auto &kv : pipes.getArray()[0].getMap(true)[".registers"].getMap(true))
 					for (unsigned k = 0; k < 4; k++)
 						if (kv.first.getKind() == msgpack::Type::UInt && kv.first.getUInt() == want[k])
@@ -2585,6 +2703,10 @@ static std::string translateShader(Module &m, Function *air, const MDNode *md, b
 	}
 	if (posm[0])
 		out.hsaco.append(reinterpret_cast<const char *>(posm), sizeof(posm));
+	if (together) {
+		const uint32_t exported[2] = {0x5354524d /* "MRTS" */, together};
+		out.hsaco.append(reinterpret_cast<const char *>(exported), sizeof(exported));
+	}
 	// last, for a shader that spills into scratch: {"SCRT", u32 the bytes of scratch a lane of its stages reserves}; the native device
 	// refuses a draw whose lanes need more than its scratch ring holds
 	if (scratch) {

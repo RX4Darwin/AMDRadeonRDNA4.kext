@@ -37,8 +37,9 @@ constexpr uint32_t kSuccess = 0, kNoMemory = 0xe00002bd, kNoResources = 0xe00002
                    kUnsupported = 0xe00002c7, kBusy = 0xe00002d5, kTimeout = 0xe00002d6, kNotReady = 0xe00002d8,
                    kAborted = 0xe00002eb, kNotResponding = 0xe00002ed, kNotFound = 0xe00002f0;
 
-// Per-client limits, the ones their kext and Mesa's stand-in use.
-constexpr uint64_t kSystemCap = 512ull << 20, kSystemMaxBuffer = 64ull << 20;
+// Per-client limits on wired system memory (RADV's GTT heap). Their kext and Mesa's stand-in had 512 MiB and 64 MiB a
+// buffer; FSR 4 asks for a 500 MiB descriptor pool, which lands here when the CPU's part of VRAM cannot hold it.
+constexpr uint64_t kSystemCap = 2048ull << 20, kSystemMaxBuffer = 1024ull << 20;
 constexpr uint32_t kMaxMaps = 4096;
 constexpr uint64_t kVaFirst = 0x10000, kVaBits = 48;
 // Work that makes no progress for this long is lost (amdgpu gives its graphics queue the same 10 s): the call
@@ -174,6 +175,8 @@ private:
 	uint32_t scan(uint32_t selector, const uint64_t *in, const void *structIn, uint64_t *out, void *structOut);
 	bool     scanGiveBack();
 	void     unmapTable(const Map &m);
+	bool     carve(uint64_t va, uint64_t bytes, bool room);
+	void     record(const Map &m, bool join);
 	void     reset();
 };
 

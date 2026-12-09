@@ -1,0 +1,35 @@
+#version 450
+// Matrix-instruction throughput for coopprobe's "bench" (userspace/vulkan/coopprobe.c): each subgroup of 32 loads one
+// A and one B (fp16, or FP8 E4M3 with -DFP8) and runs 8 independent accumulators through ITERS multiply-adds each,
+// all in registers, then stores their sum (so nothing is optimised away). 2*16*16*16 flops per multiply-add.
+// Made into coopbench_f16.h and coopbench_f8.h with glslangValidator --target-env vulkan1.3 -V [-DFP8]
+// --vn coopbench_f16|coopbench_f8.
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#ifdef FP8
+#extension GL_EXT_float_e4m3 : require
+#define ELEM floate4m3_t
+#else
+#define ELEM float16_t
+#endif
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#define ITERS 512
+layout(local_size_x = 32) in;
+layout(binding = 0) readonly buffer A { ELEM a[]; };
+layout(binding = 1) readonly buffer B { ELEM b[]; };
+layout(binding = 2) writeonly buffer C { float c[]; };
+#define ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+void main() {
+	coopmat<ELEM, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ma;
+	coopmat<ELEM, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mb;
+	coopMatLoad(ma, a, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+	coopMatLoad(mb, b, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+	ACC c0 = ACC(0.0), c1 = ACC(1.0), c2 = ACC(2.0), c3 = ACC(3.0), c4 = ACC(4.0), c5 = ACC(5.0), c6 = ACC(6.0), c7 = ACC(7.0);
+	for (int i = 0; i < ITERS; i++) {
+		c0 = coopMatMulAdd(ma, mb, c0); c1 = coopMatMulAdd(ma, mb, c1);
+		c2 = coopMatMulAdd(ma, mb, c2); c3 = coopMatMulAdd(ma, mb, c3);
+		c4 = coopMatMulAdd(ma, mb, c4); c5 = coopMatMulAdd(ma, mb, c5);
+		c6 = coopMatMulAdd(ma, mb, c6); c7 = coopMatMulAdd(ma, mb, c7);
+	}
+	coopMatStore(c0 + c1 + c2 + c3 + c4 + c5 + c6 + c7, c, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+}

@@ -109,7 +109,8 @@ void Directory::init() {
 }
 
 static uint32_t dirHash(uint64_t key) {
-	return static_cast<uint32_t>((key * 0x9e3779b97f4a7c15ull) >> 52) & (Directory::kCapacity - 1);
+	// the product's top log2(kCapacity) bits
+	return static_cast<uint32_t>((key * 0x9e3779b97f4a7c15ull) >> (64 - __builtin_ctz(Directory::kCapacity))) & (Directory::kCapacity - 1);
 }
 
 int Directory::find(uint64_t key) const {
@@ -188,6 +189,10 @@ bool Sparse::get(const Host &h, uint32_t level, uint64_t key, bool create, Page 
 
 bool Sparse::nextDirty(uint32_t &id, uint64_t *&shadowPage, uint64_t &heapOffset) const {
 	for (uint32_t i = 0; i < nextId; i++) {
+		if (!dirtyBits[i >> 3]) {
+			i |= 7;   // none of these eight
+			continue;
+		}
 		if (dirtyBits[i >> 3] & (1u << (i & 7))) {
 			id = i;
 			shadowPage = shadow[i];

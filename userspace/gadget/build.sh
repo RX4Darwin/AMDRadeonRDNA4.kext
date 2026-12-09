@@ -8,14 +8,22 @@ version=${2:-0.0.0}
 app="$out/RDNA4Gadget.app"
 tmp=$(mktemp -d)
 cp "$here/check.swift" "$tmp/main.swift"   # (top-level code: compiled as a main.swift)
-xcrun swiftc -target x86_64-apple-macos13.0 -o "$tmp/check" "$tmp/main.swift" "$here"/Driver.swift
+xcrun swiftc -target x86_64-apple-macos13.0 -o "$tmp/check" "$tmp/main.swift" "$here"/Driver.swift "$here"/Fsr4.swift
 "$tmp/check"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 xcrun swiftc -O -target x86_64-apple-macos13.0 -sdk "$(xcrun --show-sdk-path)" -module-name RDNA4Gadget \
 	-o "$app/Contents/MacOS/RDNA4Gadget" "$here"/main.swift "$here"/Model.swift "$here"/Views.swift "$here"/Sensors.swift \
-	"$here"/Driver.swift "$here"/Fan.swift
+	"$here"/Driver.swift "$here"/Fan.swift "$here"/Fsr4.swift
 sed "s/@VERSION@/$version/g" "$here/Info.plist" > "$app/Contents/Info.plist"
+# Proton's amdxc64.dll for the Tweaks tab's FSR 4 under Wine, with its licence, when tools/build/amdxc64.sh has built it (needs mingw-w64)
+root=$(cd "$here/../.." && pwd)
+if [ -f "$root/Build/amdxc64/amdxc64.dll" ]; then
+	cp "$root/Build/amdxc64/amdxc64.dll" "$app/Contents/Resources/"
+	cp "$root/lib/wine/COPYING.LIB" "$app/Contents/Resources/amdxc64-COPYING.LIB"
+else
+	echo "build.sh: no Build/amdxc64/amdxc64.dll (tools/build/amdxc64.sh): the app's FSR 4 install will say so" >&2
+fi
 # The icon: an asset catalog's (Assets.car, and AppIcon.icns for older systems) from AppIcon.png, a full-bleed square that macOS masks
 # itself (an icon with its own rounded corners and transparency sat on a white plate on Tahoe)
 set="$tmp/Assets.xcassets/AppIcon.appiconset"

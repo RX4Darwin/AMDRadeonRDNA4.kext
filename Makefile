@@ -38,7 +38,7 @@ PRODUCT      = AMDRadeonRDNA4
 # The one place the version is written (CONTRIBUTING.md says when it changes). It goes into the bundle's Info.plist,
 # the kext's kmod_info and the name of the product directory. The commit a build was made from ("-dirty": with
 # uncommitted changes) goes into the kernel log and the registry (AMDRadeonRDNA4,Build) beside it.
-VERSION      = 0.5.2
+VERSION      = 0.5.3
 
 # RELEASE: -Os, what every card test up to 0.1.0 ran. DEBUG: -O0 and DEBUG defined (Lilu's DBGLOG lines).
 CONFIG       ?= RELEASE
@@ -227,7 +227,7 @@ $(BIN)/freeze-watch.sh: tools/rig/freeze-watch.sh
 # The Vulkan driver and its test programs for the card tests (docs/todo-vulkantest.md): Mesa with the patches of
 # userspace/vulkan/mesa-patches on the lib/Mesa submodule (fetched the first time, about 150 MB), copied, patched and built in
 # $(BUILD)/radv-build by `make mesa`.
-# `make clean` keeps that tree. Once it is built, every `make` puts the library, vkprobe and swapprobe (built against
+# `make clean` keeps that tree. Once it is built, every `make` puts the library, vkprobe, swapprobe and coopprobe (built against
 # Mesa's headers) beside the other programs, for whichever configuration is being made.
 RADV_DIR     = $(BUILD)/radv-build
 RADV_BUILT   = $(RADV_DIR)/build/src/amd/vulkan/libvulkan_radeon.dylib
@@ -237,7 +237,7 @@ mesa:
 	@$(MAKE) vulkan-products
 	@otool -l $(RADV_LIB) | grep -A4 LC_BUILD_VERSION | grep -q 'minos $(DEPLOY)' || \
 		{ echo "$(RADV_LIB) is not built for macOS $(DEPLOY)" >&2; exit 1; }
-	@echo "Built $(RADV_LIB), $(BIN)/vkprobe, $(BIN)/swapprobe and $(BIN)/winprobe for $(ARCH) (min macOS $(DEPLOY))"
+	@echo "Built $(RADV_LIB), $(BIN)/vkprobe, $(BIN)/swapprobe, $(BIN)/coopprobe and $(BIN)/winprobe for $(ARCH) (min macOS $(DEPLOY))"
 
 vulkan-products:
 	@[ -f $(RADV_BUILT) ] || exit 0; \
@@ -245,7 +245,7 @@ vulkan-products:
 	cmp -s $(RADV_BUILT) $(RADV_LIB) || { echo "cp $(RADV_BUILT) $(RADV_LIB)"; cp $(RADV_BUILT) $(RADV_LIB); }; \
 	al=$(RADV_DIR)/build/src/vulkan/anti-lag-layer/libVkLayer_MESA_anti_lag.dylib; \
 	[ ! -f $$al ] || cmp -s $$al $(BIN)/libVkLayer_MESA_anti_lag.dylib || { echo "cp $$al $(BIN)/"; cp $$al $(BIN)/; }; \
-	for p in vkprobe swapprobe; do \
+	for p in vkprobe swapprobe coopprobe; do \
 		if [ ! -f $(BIN)/$$p ] || [ $(VULKAN)/$$p.c -nt $(BIN)/$$p ]; then \
 			echo "$(CXX) -x c ... $(VULKAN)/$$p.c -o $(BIN)/$$p"; \
 			$(CXX) -x c $(USER_FLAGS) -I$(RADV_DIR)/mesa/include -I$(VULKAN) $(VULKAN)/$$p.c -o $(BIN)/$$p || exit 1; \

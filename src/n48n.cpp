@@ -135,12 +135,12 @@ uint32_t Client::create(const n48n_gem_create_in &in, uint64_t *out) {
 		return kNoResources;
 
 	Buffer b {};
-	if (in.domains & N48N_GEM_DOMAIN_VRAM) {
-		// The pool the CPU can reach first; the other only for a buffer the CPU will not touch.
-		const bool highAllowed = (flags & N48N_GEM_NO_CPU_ACCESS) && !(flags & N48N_GEM_CPU_ACCESS_REQUIRED);
-		if (!be.allocVram(be.context, bytes, align, highAllowed, b.memory))
-			return kNoMemory;
-	} else {
+	// The pool the CPU can reach first; the other only for a buffer the CPU will not touch.
+	const bool highAllowed = (flags & N48N_GEM_NO_CPU_ACCESS) && !(flags & N48N_GEM_CPU_ACCESS_REQUIRED);
+	const bool inVram = (in.domains & N48N_GEM_DOMAIN_VRAM) && be.allocVram(be.context, bytes, align, highAllowed, b.memory);
+	// Video memory that cannot be had goes to system memory, as amdgpu_gem_object_create retries a VRAM-only buffer
+	// in GTT: the pool the CPU reaches is small (a CPU-written descriptor pool of FSR 4's is 500 MiB).
+	if (!inVram) {
 		if (bytes > kSystemMaxBuffer || systemUsed + bytes > kSystemCap || !be.allocSystem(be.context, bytes, b.memory))
 			return kNoMemory;
 		systemUsed += bytes;
@@ -188,29 +188,108 @@ uint32_t Client::release(uint32_t handle) {
 	return kSuccess;
 }
 
+// Take [va, va + bytes) out of the mappings recorded: those inside it go, those across an end are cut back, one
+// around it is split in two. Their table entries stay, for the caller to overwrite or clear. False, with nothing
+// changed, if there would be no free slot left for the split and, with `room`, one more mapping.
+bool Client::carve(uint64_t va, uint64_t bytes, bool room) {
+	const uint64_t end = va + bytes;
+	uint32_t free = 0, needed = room;
+	for (const Map &m : maps) {
+		if (!m.bytes || (va <= m.va && m.va + m.bytes <= end))
+			free++;
+		else if (m.va < va && end < m.va + m.bytes)
+			needed++;
+	}
+	if (free < needed)
+		return false;
+	Map split {};
+	for (Map &m : maps) {
+		const uint64_t mEnd = m.va + m.bytes;
+		if (!m.bytes || mEnd <= va || end <= m.va)
+			continue;
+		if (m.va < va && end < mEnd)
+			split = Map { end, mEnd - end, m.offset + (end - m.va), m.handle, m.flags };
+		if (va <= m.va && mEnd <= end) {
+			m = Map {};
+		} else if (m.va < va) {
+			m.bytes = va - m.va;
+		} else {
+			m.offset += end - m.va;
+			m.bytes = mEnd - end;
+			m.va = end;
+		}
+	}
+	if (split.bytes)
+		for (Map &m : maps)
+			if (!m.bytes) {
+				m = split;
+				break;
+			}
+	return true;
+}
+
+// Record a mapping; with `join`, joined to a neighbour that continues it (the same buffer, its next bytes, the same
+// flags; any two PRT ranges): sparse binding cuts a reservation into many pieces and puts it back together. A buffer's
+// own MAP is never joined, so UNMAP finds it as it was made. carve() made room.
+void Client::record(const Map &n, bool join) {
+	Map *left = nullptr, *right = nullptr, *slot = nullptr;
+	for (Map &m : maps) {
+		if (!m.bytes) {
+			if (!slot)
+				slot = &m;
+			continue;
+		}
+		if (!join || m.handle != n.handle || m.flags != n.flags)
+			continue;
+		if (m.va + m.bytes == n.va && (!n.handle || m.offset + m.bytes == n.offset))
+			left = &m;
+		else if (n.va + n.bytes == m.va && (!n.handle || n.offset + n.bytes == m.offset))
+			right = &m;
+	}
+	if (left) {
+		left->bytes += n.bytes;
+		if (right) {
+			left->bytes += right->bytes;
+			*right = Map {};
+		}
+	} else if (right) {
+		right->bytes += n.bytes;
+		right->va = n.va;
+		right->offset = n.offset;
+	} else {
+		*slot = n;
+	}
+}
+
+// Linux's GEM_VA: MAP a buffer or a PRT range where nothing is mapped, UNMAP a buffer's mapping as it was made,
+// REPLACE whatever is in a range with a buffer or PRT (sparse binding), CLEAR a range. A PRT page reads as zero and
+// drops writes instead of faulting (gmc_v12_0_get_vm_pte: PRT, snooped, system, not valid, no address).
 uint32_t Client::mapping(const n48n_gem_va &v) {
 	if (v._pad || v.vm_timeline_point || v.vm_timeline_syncobj_out || v.num_syncobj_handles ||
 	    v.input_fence_syncobj_handles)
 		return kBadArgument;
-	if (v.handle == 0 || (v.flags & N48N_VM_PAGE_PRT))
-		return kUnsupported;
-	if (v.operation == N48N_VA_OP_CLEAR || v.operation == N48N_VA_OP_REPLACE)
-		return kUnsupported;
-	if (v.operation != N48N_VA_OP_MAP && v.operation != N48N_VA_OP_UNMAP)
+	const uint32_t op = v.operation;
+	if (op != N48N_VA_OP_MAP && op != N48N_VA_OP_UNMAP && op != N48N_VA_OP_CLEAR && op != N48N_VA_OP_REPLACE)
 		return kBadArgument;
-	const Buffer *b = buffer(v.handle);
-	if (!b)
+	const bool prt = v.flags & N48N_VM_PAGE_PRT;
+	const Buffer *b = nullptr;
+	if (op == N48N_VA_OP_CLEAR || prt) {
+		const uint32_t allowed = N48N_VM_DELAY_UPDATE | (op == N48N_VA_OP_CLEAR ? 0 : N48N_VM_PAGE_PRT);
+		if (v.handle || v.offset_in_bo || (v.flags & ~allowed) || op == N48N_VA_OP_UNMAP)
+			return kBadArgument;
+	} else if (!(b = buffer(v.handle))) {
 		return kNotFound;
+	}
 	if (!canonical(v.va_address) || ((v.va_address | v.offset_in_bo | v.map_size) & (kPage - 1)) || v.map_size == 0)
 		return kBadArgument;
-	const uint64_t va = v.va_address & kVaMask;
+	const uint64_t va = v.va_address & kVaMask, pages = v.map_size / kPage;
 	// Inside one half of the address space: never across the seam at bit 47.
 	if (va < kVaFirst || v.map_size > kVaMask + 1 - va || (va >> 47) != ((va + v.map_size - 1) >> 47))
 		return kBadArgument;
-	if (v.offset_in_bo > b->bytes || v.map_size > b->bytes - v.offset_in_bo)
+	if (b && (v.offset_in_bo > b->bytes || v.map_size > b->bytes - v.offset_in_bo))
 		return kBadArgument;
 
-	if (v.operation == N48N_VA_OP_UNMAP) {
+	if (op == N48N_VA_OP_UNMAP) {
 		for (Map &m : maps)
 			if (m.bytes && m.handle == v.handle && m.va == va && m.bytes == v.map_size) {
 				(void)quiesce();
@@ -221,39 +300,46 @@ uint32_t Client::mapping(const n48n_gem_va &v) {
 			}
 		return kBadArgument;
 	}
+	if (op == N48N_VA_OP_CLEAR) {
+		if (!carve(va, v.map_size, false))
+			return kNoMemory;
+		VmTree::unmap(be.tables, rootPage, va, pages);
+		be.flush(be.context);
+		return kSuccess;
+	}
 
 	const uint32_t known = N48N_VM_DELAY_UPDATE | N48N_VM_PAGE_READABLE | N48N_VM_PAGE_WRITEABLE |
 	                       N48N_VM_PAGE_EXECUTABLE | N48N_VM_MTYPE_MASK | N48N_VM_PAGE_NOALLOC;
-	if ((v.flags & ~known) || ((v.flags & N48N_VM_MTYPE_MASK) >> 5) > 5)
+	if (b && ((v.flags & ~known) || ((v.flags & N48N_VM_MTYPE_MASK) >> 5) > 5))
 		return kBadArgument;
-	Map *slot = nullptr;
-	for (Map &m : maps) {
-		if (!m.bytes) {
-			if (!slot)
-				slot = &m;
-		} else if (va < m.va + m.bytes && m.va < va + v.map_size) {
-			return kBadArgument;   // over a mapping that is there
-		}
-	}
-	if (!slot)
+	if (op == N48N_VA_OP_MAP)
+		for (const Map &m : maps)
+			if (m.bytes && va < m.va + m.bytes && m.va < va + v.map_size)
+				return kBadArgument;   // over a mapping that is there
+	if (!carve(va, v.map_size, true))
 		return kNoMemory;
 
 	const Map m { va, v.map_size, v.offset_in_bo, v.handle, v.flags };
-	const uint64_t leaf = leafFlags(v.flags, b->uncached, b->memory.system);
-	const uint64_t pages = v.map_size / kPage, first = v.offset_in_bo / kPage;
 	bool ok = true;
-	if (!b->memory.system) {
-		ok = VmTree::map(be.tables, rootPage, va, b->memory.physical + v.offset_in_bo, pages, leaf);
+	if (!b) {
+		constexpr uint64_t leaf = GpuVm::kPrt | GpuVm::kSnooped | GpuVm::kSystem;
+		for (uint64_t i = 0; ok && i < pages; i++)
+			ok = VmTree::map(be.tables, rootPage, va + i * kPage, 0, 1, leaf);
+	} else if (!b->memory.system) {
+		ok = VmTree::map(be.tables, rootPage, va, b->memory.physical + v.offset_in_bo, pages,
+		                 leafFlags(v.flags, b->uncached, false));
 	} else {
+		const uint64_t leaf = leafFlags(v.flags, b->uncached, true), first = v.offset_in_bo / kPage;
 		for (uint64_t i = 0; ok && i < pages; i++)
 			ok = VmTree::map(be.tables, rootPage, va + i * kPage, be.systemPage(be.context, b->memory, first + i), 1, leaf);
 	}
 	if (!ok) {
+		// The range is empty now, as after a CLEAR.
 		unmapTable(m);
 		be.flush(be.context);
 		return kNoMemory;
 	}
-	*slot = m;
+	record(m, prt || op == N48N_VA_OP_REPLACE);
 	be.flush(be.context);
 	return kSuccess;
 }

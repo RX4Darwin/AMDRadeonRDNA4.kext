@@ -11,9 +11,7 @@
 // A format that the driver's texture table lacks makes no texture: that case is skipped. (The signed R8, R16, RG8, RG16, RGBA8, RGBA16 and
 // RGBA32 rows are a change of their own; R32 and RG32 are in the table.)
 //
-// Not covered: integer buffer textures (texture_buffer<uint> and <int>, read_texture_buffer_1d). A kernel compiled from source by this
-// macOS's compiler gives that call a sampler operand before the coordinate, which the translator does not take yet (float buffer textures
-// included), so such a kernel reads zeros past its first texel.
+// Not covered here: buffer textures (read_texture_buffer_1d), which test/texture-buffer-probe.m reads.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <objc/message.h>

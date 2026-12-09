@@ -30,3 +30,8 @@
 	url = https://github.com/FFmpeg/FFmpeg.git
 	shallow = true
 	update = none
+[submodule "lib/wine"]
+	path = lib/wine
+	url = https://github.com/ValveSoftware/wine.git
+	shallow = true
+	update = none

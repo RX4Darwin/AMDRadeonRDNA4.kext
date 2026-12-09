@@ -2410,6 +2410,18 @@ void RDNA4Compute::checkPresentationTimeoutLocked() {
 		(void)restorePresentationLocked("timeout");
 }
 
+// The Metal driver's held-surface settings for the info call (RDNA4_FLAG_HELD): each on unless its boot-arg is 0.
+static uint64_t heldFlags() {
+	uint32_t v = 1;
+	uint64_t flags = RDNA4_FLAG_HELD;
+	if (!PE_parse_boot_argn("rdna4-appheld", &v, sizeof(v)) || v)
+		flags |= RDNA4_FLAG_APPHELD;
+	v = 1;
+	if (!PE_parse_boot_argn("rdna4-nativeheld", &v, sizeof(v)) || v)
+		flags |= RDNA4_FLAG_NATIVEHELD;
+	return flags;
+}
+
 IOReturn RDNA4Compute::rtInfo(const void *owner, uint64_t out[9]) {
 	rdna4Step("rtInfo");
 	Locked g(rtLock);
@@ -2420,7 +2432,7 @@ IOReturn RDNA4Compute::rtInfo(const void *owner, uint64_t out[9]) {
 	out[0] = RDNA4_COMPUTE_ABI;
 	out[1] = rtStage;
 	out[2] = (rtReady ? RDNA4_FLAG_READY : 0) | (rtWedged ? RDNA4_FLAG_WEDGED : 0) |
-	         (dmaReady ? RDNA4_FLAG_DMA : 0);
+	         (dmaReady ? RDNA4_FLAG_DMA : 0) | heldFlags();
 	const bool dev = dmaReady && devHeap.size();          // where buffers come from
 	const GpuHeap::Heap &h = dev ? devHeap : heap;
 	out[3] = h.size();
@@ -2605,6 +2617,18 @@ void RDNA4Compute::vaGive(RtClient &c, uint64_t va, uint64_t bytes)
 		bits[g / 64] &= ~(1ull << (g % 64));
 }
 
+// The caller gets kIOReturnNoMemory, which says nothing of why: with no line here, an app that had used up its page-table quota looked like
+// any other failed allocation.
+void RDNA4Compute::reportNotMapped(RtClient &c, uint64_t bytes, uint64_t va)
+{
+	uint64_t repeats;
+
+	if (reportHostRefusal(c.hostRefusals.gpuMapping, repeats))
+		RLOG("buffer not mapped: unix_us=%llu pid %d (%s) %llu bytes at VA 0x%llx (0: no free addresses), table pages %u of %u, "
+		     "%u shadow pages of %u in all, repeats=%llu", hostFailureTimeUs(), c.pid, c.proc, bytes, va, c.sp ? c.sp->s.pages() : 0,
+		     c.sp ? c.sp->s.quota() : 0, sparseShadowPages, kSparseShadowMax, repeats);
+}
+
 // rtAlloc under rtLock: a buffer of the owner's, mapped into its VM.
 IOReturn RDNA4Compute::allocLocked(const void *owner, uint64_t bytes, uint64_t &handle, uint64_t &gpu) {
 	RtClient *c = vmClientFor(owner);
@@ -2620,8 +2644,13 @@ IOReturn RDNA4Compute::allocLocked(const void *owner, uint64_t bytes, uint64_t &
 	if (slot == bufferCap() || clientOverQuota(owner, false))
 		return kIOReturnNoResources;
 	uint64_t off;
-	if (!h.alloc(bytes, off))
+	if (!h.alloc(bytes, off)) {
+		uint64_t repeats;
+		if (c && reportHostRefusal(c->hostRefusals.videoMemory, repeats))
+			RLOG("no video memory: unix_us=%llu pid %d (%s) %llu bytes, %llu of %llu MiB free repeats=%llu",
+			     hostFailureTimeUs(), c->pid, c->proc, bytes, h.freeBytes() >> 20, h.size() >> 20, repeats);
 		return kIOReturnNoMemory;
+	}
 
 	// Zeroed: the heaps hand out what other clients left. Without the copy engine the CPU zeroes the pool it reaches.
 	const uint64_t length = h.lengthOf(off);
@@ -2649,6 +2678,7 @@ IOReturn RDNA4Compute::allocLocked(const void *owner, uint64_t bytes, uint64_t &
 	if (c) {
 		b.va = vaTake(*c, bytes);
 		if (!b.va || !vmMap(*c, b.va, b.mc, bytes, true)) {   /* IBs live in user buffers: R|W|X like Mesa (ac_linux_drm.c:235) */
+			reportNotMapped(*c, bytes, b.va);
 			if (b.va)
 				vaGive(*c, b.va, bytes);
 			h.free(b.offset); b.owner = nullptr;
@@ -2865,6 +2895,7 @@ IOReturn RDNA4Compute::mapHostUnlocked(const void *owner, IOMemoryDescriptor *me
 			    b.va + rounded < b.va || b.va + rounded > GpuVm::kVaEnd ||
 			    !vmMapHost(*c, b.va, pageBuses, rounded,
 			               (flags & RDNA4_HOST_EXECUTABLE) != 0, (flags & RDNA4_HOST_READ_ONLY) != 0)) {
+				reportNotMapped(*c, rounded, b.va);
 				if (b.va) {
 					vmUnmap(*c, b.va, rounded);
 					vaGive(*c, b.va, rounded);
@@ -4412,7 +4443,9 @@ bool RDNA4Compute::pauseUnlocked(const RtClient &c, const void *owner) {
 bool RDNA4Compute::gfxClientWait(RtClient &c, uint32_t fence, uint32_t timeoutMs, uint64_t &ns, const char *why, bool pause, uint32_t firstPoll) {
 	// Slow is not hung: past the timeout the wait goes on while the CP still moves (another IB, less of it left, or fences coming), up to
 	// kMovingMs in all, and ends only once nothing moved for kStillMs. Copies of 4K targets from the guest's memory took longer than the
-	// host's 50 ms in a batch, and the ring was ended under them (2026-11-07).
+	// host's 50 ms in a batch, and the ring was ended under them (2026-11-07). A Vulkan client's unfinished work counts as moving too: its
+	// one long IB ends with its fence alone, and the CP, already in this client's IB, waits on it without moving. coopprobe's 0.3 s rounds
+	// had address space 2's work taken for hung and reset five times (2026-12-08); a real hang is still ended at kMovingMs.
 	static constexpr uint32_t kMovingMs = 2000, kStillMs = 30;
 	const void *owner = c.owner;
 	const uint64_t t0 = mach_absolute_time();
@@ -4433,7 +4466,7 @@ bool RDNA4Compute::gfxClientWait(RtClient &c, uint32_t fence, uint32_t timeoutMs
 		if (now - t0 > span) {
 			const uint64_t at = static_cast<uint64_t>(rdGc(CpIb1BaseLo)) << 32 | rdGc(CpIb1Bufsz);
 
-			if (at != where || *c.gfxFenceCpu != seen || !movedAt) {
+			if (at != where || *c.gfxFenceCpu != seen || !movedAt || n48nRingBusy()) {
 				where = at;
 				seen = *c.gfxFenceCpu;
 				movedAt = now;
@@ -5180,7 +5213,7 @@ void RDNA4Compute::powerWillSleep() {
 	wr(IpDiscovery::HwGc, CpMeCntl, rdGc(CpMeCntl) | kCpMePfpHalt | kCpMeMeHalt);
 	wr(IpDiscovery::HwGc, CpMecRs64Cntl, rdGc(CpMecRs64Cntl) | kRs64Halt);
 	sleepKept = sleepSaveLocked();   // while the copy engine still runs
-	dmaTeardown("system sleep");
+	dmaTeardown("system sleep", true);
 	RLOG("power: quiesce complete; compute engines halted");
 }
 
@@ -5583,30 +5616,34 @@ bool RDNA4Compute::dmaInit() {
 		RLOG("dma: not set up: %s", !sdmaRing.sizeBytes() ? "no SDMA queue" : "no compute pool");
 		return false;
 	}
-	// 1. Pinned (buffer memory is wired), physically contiguous, 40-bit.
-	bounce = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-		kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous, kBounceBytes,
-		0x000000fffffff000ull);
-	if (!bounce) {
-		dmaTeardown("no contiguous 16 MiB bounce buffer");
-		return false;
-	}
-	bounceVa = static_cast<uint8_t *>(bounce->getBytesNoCopy());
+	// 1-2 only when the buffer is not kept from before a sleep: a contiguous 16 MiB may not be had again at the wake
+	// (with gigabytes of saved clients in host memory), and without it the kept clients cannot go back.
+	if (!bounceBus) {
+		// 1. Pinned (buffer memory is wired), physically contiguous, 40-bit.
+		bounce = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+			kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous, kBounceBytes,
+			0x000000fffffff000ull);
+		if (!bounce) {
+			dmaTeardown("no contiguous 16 MiB bounce buffer");
+			return false;
+		}
+		bounceVa = static_cast<uint8_t *>(bounce->getBytesNoCopy());
 
-	// 2. The address the device uses for it: an IOMapper's, if the system
-	//    has one, else the physical one. One segment, or no DMA.
-	bounceDma = IODMACommand::withSpecification(kIODMACommandOutputHost64, 40, 0,
-	                                            IODMACommand::kMapped, 0, 1);
-	UInt64 off = 0;
-	IODMACommand::Segment64 seg {};
-	UInt32 nseg = 1;
-	if (!bounceVa || !bounceDma || bounceDma->setMemoryDescriptor(bounce) != kIOReturnSuccess ||
-	    bounceDma->gen64IOVMSegments(&off, &seg, &nseg) != kIOReturnSuccess || nseg != 1 ||
-	    seg.fLength < kBounceBytes) {
-		dmaTeardown("the bounce buffer has no single DMA segment");
-		return false;
+		// 2. The address the device uses for it: an IOMapper's, if the system
+		//    has one, else the physical one. One segment, or no DMA.
+		bounceDma = IODMACommand::withSpecification(kIODMACommandOutputHost64, 40, 0,
+		                                            IODMACommand::kMapped, 0, 1);
+		UInt64 off = 0;
+		IODMACommand::Segment64 seg {};
+		UInt32 nseg = 1;
+		if (!bounceVa || !bounceDma || bounceDma->setMemoryDescriptor(bounce) != kIOReturnSuccess ||
+		    bounceDma->gen64IOVMSegments(&off, &seg, &nseg) != kIOReturnSuccess || nseg != 1 ||
+		    seg.fLength < kBounceBytes) {
+			dmaTeardown("the bounce buffer has no single DMA segment");
+			return false;
+		}
+		bounceBus = seg.fIOVMAddr;
 	}
-	bounceBus = seg.fIOVMAddr;
 
 	// 3. amdgpu's AGP layout (amdgpu_gmc_agp_location, amdgpu_gmc_agp_addr,
 	//    gfxhub_v12_0_init_system_aperture_regs): AGP_BASE 0, the aperture
@@ -5730,8 +5767,8 @@ bool RDNA4Compute::dmaInit() {
 	return true;
 }
 
-void RDNA4Compute::dmaTeardown(const char *why) {
-	RLOG("dma: off — %s; transfers stay on the CPU through the BAR", why);
+void RDNA4Compute::dmaTeardown(const char *why, bool keepBounce) {
+	RLOG("dma: off — %s; transfers stay on the CPU through the BAR%s", why, keepBounce ? " (bounce buffer kept)" : "");
 	dmaReady = false;
 	wr(IpDiscovery::HwGc, GcAgpBase, 0);
 	wr(IpDiscovery::HwGc, GcAgpBot, 0xffffff);                 // aperture closed
@@ -5741,6 +5778,8 @@ void RDNA4Compute::dmaTeardown(const char *why) {
 		env.pci->setBusMasterEnable(busMasterWas);
 		busMasterSet = false;
 	}
+	if (keepBounce)
+		return;
 	if (bounceDma) {
 		bounceDma->clearMemoryDescriptor();
 		bounceDma->release();
@@ -5751,15 +5790,23 @@ void RDNA4Compute::dmaTeardown(const char *why) {
 	bounceBus = 0;
 }
 
-// VRAM past the BAR and the compute pool: from the pool's end up to half
-// of the card's VRAM (at most 8 GiB), always below the DMUB memory the
-// display keeps near the top; the firmware's reservations (TMR, discovery)
-// sit above that too.
+// VRAM past the BAR and the compute pool: from the pool's end up to 256 MiB
+// below the DMUB mailbox the display firmware keeps near the top, in whole
+// 256 MiB (the mailbox need not be the lowest of the DMUB's windows; the
+// firmware's reservations, TMR and discovery, sit above it). Without the
+// DMUB's address, or if that gives less, half of the card's VRAM (at most
+// 8 GiB), as it was for every card before.
 void RDNA4Compute::devHeapInit() {
+	constexpr uint64_t kDmubGap = 256ull << 20;
 	const uint64_t base = pool.offset + pool.size;
 	uint64_t top = static_cast<uint64_t>(sv.vramMiB) << 19;
 	if (top > (8ull << 30))
 		top = 8ull << 30;
+	if (dmubVram > kDmubGap && dmubVram < vramBytes()) {
+		const uint64_t below = (dmubVram - kDmubGap) & ~(kDmubGap - 1);
+		if (below > top)
+			top = below;
+	}
 	if (dmubVram && dmubVram < top)
 		top = dmubVram;
 	top &= ~static_cast<uint64_t>(kDevHeapGranule - 1);

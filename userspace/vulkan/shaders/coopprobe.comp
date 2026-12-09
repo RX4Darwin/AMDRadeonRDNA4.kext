@@ -1,0 +1,26 @@
+#version 450
+// A 16x16 by 16x16 multiply through VK_KHR_cooperative_matrix (userspace/vulkan/coopprobe.c): A and B in fp16, or with
+// -DFP8 in FP8 E4M3 (VK_EXT_shader_float8), summed in fp32. One subgroup of 32. Made into coopprobe_f16.h and
+// coopprobe_f8.h with glslangValidator --target-env vulkan1.3 -V [-DFP8] --vn coopprobe_f16|coopprobe_f8.
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#ifdef FP8
+#extension GL_EXT_float_e4m3 : require
+#define ELEM floate4m3_t
+#else
+#define ELEM float16_t
+#endif
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+layout(local_size_x = 32) in;
+layout(binding = 0) readonly buffer A { ELEM a[]; };
+layout(binding = 1) readonly buffer B { ELEM b[]; };
+layout(binding = 2) writeonly buffer C { float c[]; };
+void main() {
+	coopmat<ELEM, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ma;
+	coopmat<ELEM, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mb;
+	coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> mc = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+	coopMatLoad(ma, a, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+	coopMatLoad(mb, b, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+	mc = coopMatMulAdd(ma, mb, mc);
+	coopMatStore(mc, c, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+}

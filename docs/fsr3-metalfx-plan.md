@@ -7,8 +7,9 @@ Status: steps 2 (spatial, FSR 1), 3 (temporal, FSR 3.1) and 4 (the Gadget switch
 FSR 1 in the driver (Super Resolution) upscales only the finished frame. Temporal upscaling (FSR 2/3, DLSS, MetalFX's temporal scaler)
 is much better, but needs what only the game has: its depth, motion vectors and camera jitter. A driver cannot add it to a game; it can
 serve a game that asks for it. On macOS games ask through **MetalFX** (`MTLFXSpatialScaler`, `MTLFXTemporalScaler`). Answering those on our
-device with AMD's FSR gives every MetalFX game FSR-quality upscaling on the card. FSR 4 is not an option: AMD ships it only as signed
-Windows DLLs, and the macOS port that exists extracts its model from that DLL (see the FSR 1 plan and fsr-and-submodules notes).
+device with AMD's FSR gives every MetalFX game FSR-quality upscaling on the card. FSR 4 is not an option for MetalFX: AMD ships it only as signed
+Windows DLLs, which run under Wine (docs/fsr2-fsr4-evaluation.md) but cannot be loaded by a Metal program, and the macOS port that
+exists extracts its model from that DLL (see the FSR 1 plan and fsr-and-submodules notes).
 
 ## What there is (checked on the rig, 2026-11-24)
 

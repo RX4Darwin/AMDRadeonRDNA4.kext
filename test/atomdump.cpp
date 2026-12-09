@@ -2615,8 +2615,13 @@ static int testN48N() {
 	failures += check(create(0x4000, 0, N48N_GEM_DOMAIN_GTT, N48N_GEM_UNCACHED) == N48N::kSuccess && out[0] == 2 &&
 	                  out[2] == N48N_GEM_DOMAIN_GTT && out[3] == N48N_PLACED_ZEROED, "n48n: a system-memory buffer");
 	const uint32_t sys = 2;
-	failures += check(create(HostBackend::kVisible, 0, N48N_GEM_DOMAIN_VRAM, 0) == N48N::kNoMemory &&
-	                  create(HostBackend::kVisible, 0, N48N_GEM_DOMAIN_VRAM, N48N_GEM_NO_CPU_ACCESS) == N48N::kSuccess &&
+	// One the CPU must reach goes to system memory instead, as amdgpu retries VRAM in GTT (and is let go again here).
+	const uint64_t freeSpill[1] = { 3 };
+	failures += check(create(HostBackend::kVisible, 0, N48N_GEM_DOMAIN_VRAM, 0) == N48N::kSuccess && out[0] == 3 &&
+	                  out[2] == N48N_GEM_DOMAIN_GTT && call(N48N_SEL_BOFREE, freeSpill, 1, nullptr, 0, 0, nullptr, 0) == N48N::kSuccess &&
+	                  create(N48N::kSystemMaxBuffer + 4096, 0, N48N_GEM_DOMAIN_VRAM, 0) == N48N::kNoMemory,
+	                  "n48n: a VRAM buffer the CPU must reach and the visible pool cannot hold goes to system memory, within its caps");
+	failures += check(create(HostBackend::kVisible, 0, N48N_GEM_DOMAIN_VRAM, N48N_GEM_NO_CPU_ACCESS) == N48N::kSuccess &&
 	                  out[3] == N48N_PLACED_HI_POOL && !c.buffer(3)->memory.cpuVisible,
 	                  "n48n: a buffer too large for the visible pool goes to the other only if the CPU need not reach it");
 	failures += check(create(0, 0, N48N_GEM_DOMAIN_VRAM, 0) == N48N::kBadArgument &&
@@ -2666,13 +2671,60 @@ static int testN48N() {
 	                  mapping(N48N_VA_OP_MAP, vram, 0x200000, 0x2000, 0x2000, rw) == N48N::kBadArgument &&        // past the buffer's end
 	                  mapping(N48N_VA_OP_MAP, vram, 0x200800, 0, 0x1000, rw) == N48N::kBadArgument &&             // not page aligned
 	                  mapping(N48N_VA_OP_MAP, 77, 0x200000, 0, 0x1000, rw) == N48N::kNotFound &&
-	                  mapping(N48N_VA_OP_MAP, vram, 0x200000, 0, 0x1000, N48N_VM_PAGE_PRT) == N48N::kUnsupported &&
-	                  mapping(N48N_VA_OP_CLEAR, vram, 0x200000, 0, 0x1000, 0) == N48N::kUnsupported &&
+	                  mapping(N48N_VA_OP_MAP, vram, 0x200000, 0, 0x1000, N48N_VM_PAGE_PRT) == N48N::kBadArgument &&   // PRT of a buffer
+	                  mapping(N48N_VA_OP_CLEAR, vram, 0x200000, 0, 0x1000, 0) == N48N::kBadArgument &&             // CLEAR of a buffer
+	                  mapping(N48N_VA_OP_MAP, 0, 0x200000, 0x1000, 0x1000, N48N_VM_PAGE_PRT) == N48N::kBadArgument &&  // PRT at an offset
+	                  mapping(N48N_VA_OP_UNMAP, 0, 0x200000, 0, 0x1000, N48N_VM_PAGE_PRT) == N48N::kBadArgument &&
+	                  mapping(N48N_VA_OP_CLEAR, 0, 0x200000, 0, 0x1000, rw) == N48N::kBadArgument &&
+	                  mapping(N48N_VA_OP_REPLACE, vram, 0x200000, 0x2000, 0x2000, rw) == N48N::kBadArgument &&     // past the buffer's end
+	                  mapping(5, vram, 0x200000, 0, 0x1000, rw) == N48N::kBadArgument &&
 	                  mapping(N48N_VA_OP_UNMAP, vram, low, 0x1000, 0x1000, 0) == N48N::kBadArgument,              // not the mapping that is there
 	                  "n48n: a mapping request that must be refused was accepted");
 	failures += check(mapping(N48N_VA_OP_UNMAP, vram, low, 0x1000, 0x2000, 0) == N48N::kSuccess && !walk(low, phys, flags) &&
 	                  mapping(N48N_VA_OP_MAP, vram, low, 0, 0x3000, rw) == N48N::kSuccess && walk(low + 0x2000, phys, flags),
 	                  "n48n: unmap, then the range mapped again");
+	// Sparse binding: a PRT range, buffers put over parts of it and taken off again, a hole cleared in it.
+	auto leaf = [&](uint64_t va) {
+		uint64_t table = c.root(), entry = 0;
+		for (uint32_t level = 0; level < GpuVm::kLevels; level++) {
+			if (!readEntry(&host, table + GpuVm::index(va, level) * 8, entry))
+				return 0ull;
+			if (level + 1 < GpuVm::kLevels)
+				table = GpuVm::entryPhysical(entry);
+		}
+		return entry;
+	};
+	const uint64_t prtLeaf = GpuVm::kPrt | GpuVm::kSnooped | GpuVm::kSystem | GpuVm::kIsPte, sp = 0x500000000ull;
+	const uint32_t prt = N48N_VM_PAGE_PRT;
+	failures += check(mapping(N48N_VA_OP_MAP, 0, sp, 0, 0x10000, prt) == N48N::kSuccess && leaf(sp + 0x3000) == prtLeaf &&
+	                  !walk(sp + 0x3000, phys, flags) && mapping(N48N_VA_OP_MAP, 0, sp + 0xf000, 0, 0x2000, prt) == N48N::kBadArgument &&
+	                  mapping(N48N_VA_OP_REPLACE, vram, sp + 0x4000, 0x1000, 0x2000, rw) == N48N::kSuccess &&
+	                  walk(sp + 0x5008, phys, flags) && phys == c.buffer(vram)->memory.physical + 0x2008 &&
+	                  leaf(sp + 0x3000) == prtLeaf && leaf(sp + 0x6000) == prtLeaf,
+	                  "n48n: a PRT range (leaf 0x%llx) and a buffer bound inside it", (unsigned long long)leaf(sp + 0x3000));
+	failures += check(mapping(N48N_VA_OP_REPLACE, 0, sp + 0x4000, 0, 0x2000, prt) == N48N::kSuccess && leaf(sp + 0x4000) == prtLeaf &&
+	                  mapping(N48N_VA_OP_CLEAR, 0, sp + 0x2000, 0, 0x1000, 0) == N48N::kSuccess && leaf(sp + 0x2000) == 0 &&
+	                  leaf(sp + 0x1000) == prtLeaf && leaf(sp + 0x3000) == prtLeaf &&
+	                  mapping(N48N_VA_OP_MAP, sys, sp + 0x2000, 0, 0x1000, rw) == N48N::kSuccess &&      // the hole is free
+	                  mapping(N48N_VA_OP_MAP, sys, sp + 0x3000, 0, 0x1000, rw) == N48N::kBadArgument &&  // its sides are not
+	                  mapping(N48N_VA_OP_MAP, sys, sp + 0x1000, 0, 0x1000, rw) == N48N::kBadArgument &&
+	                  mapping(N48N_VA_OP_CLEAR, 0, sp, 0, 0x10000, 0) == N48N::kSuccess && leaf(sp + 0x2000) == 0 &&
+	                  leaf(sp + 0x8000) == 0 && mapping(N48N_VA_OP_MAP, sys, sp, 0, 0x4000, rw) == N48N::kSuccess &&
+	                  mapping(N48N_VA_OP_UNMAP, sys, sp, 0, 0x4000, 0) == N48N::kSuccess,
+	                  "n48n: unbinding, a hole cleared in a PRT range, the range cleared");
+	// Every slot taken by PRT ranges with gaps between: a bind that would need one more is refused with nothing
+	// changed; one over a range, the gap and the next range joins them and frees a slot for it.
+	uint32_t ranges = 0;
+	while (mapping(N48N_VA_OP_MAP, 0, sp + ranges * 0x3000ull, 0, 0x2000, prt) == N48N::kSuccess)
+		ranges++;
+	failures += check(ranges > 4000 && mapping(N48N_VA_OP_REPLACE, sys, sp + 0x1000, 0, 0x1000, rw) == N48N::kNoMemory &&
+	                  leaf(sp + 0x1000) == prtLeaf && mapping(N48N_VA_OP_REPLACE, 0, sp + 0x1000, 0, 0x4000, prt) == N48N::kSuccess &&
+	                  mapping(N48N_VA_OP_REPLACE, sys, sp + 0x4000, 0, 0x1000, rw) == N48N::kSuccess &&
+	                  walk(sp + 0x4000, phys, flags) && phys == c.buffer(sys)->memory.token &&
+	                  mapping(N48N_VA_OP_CLEAR, 0, sp, 0, ranges * 0x3000ull, 0) == N48N::kSuccess && leaf(sp) == 0 &&
+	                  mapping(N48N_VA_OP_MAP, 0, sp, 0, 0x2000, prt) == N48N::kSuccess &&
+	                  mapping(N48N_VA_OP_CLEAR, 0, sp, 0, 0x2000, 0) == N48N::kSuccess,
+	                  "n48n: %u PRT ranges fill the slots; binds refused and joined as room allows", ranges);
 	// Freeing a buffer takes its mappings with it, and the GPU is told before the memory is reused.
 	const uint64_t flushes = host.flushes;
 	const uint64_t free1[1] = { vram }, free9[1] = { 9 };
@@ -5957,6 +6009,34 @@ static int testSparseTree() {
 		           page.phys == TreeEnv::kBase + 0x2001000,
 		           "tree: creating a sparse page performs one physical-address lookup and cannot fail on a redundant second lookup");
 		lookup.sp.releaseAll(lookup.host, true);
+	}
+	// A full client: every page is found again under its own id, and the dirty scan, which steps over eight clean pages at a time,
+	// returns what was marked and nothing else, at both ends of a byte of the bitmap and at the last page.
+	{
+		static TreeEnv full;
+		full = TreeEnv {};
+		full.open(PtPages::kMaxPages);      // the root, id 0
+		PtPages::Page page;
+		bool found = true;
+		for (uint32_t i = 1; found && i < PtPages::kMaxPages; i++)
+			found = full.sp.get(full.host, 3, i, true, page) && page.id == i;
+		for (uint32_t i = 1; found && i < PtPages::kMaxPages; i++)
+			found = full.sp.get(full.host, 3, i, false, page) && page.id == i;
+		f += check(found && !full.sp.get(full.host, 3, PtPages::kMaxPages, false, page),
+		           "tree: a client with every page backed finds each under its own id and none it never made");
+		full.sync();
+		const uint32_t marked[] = { 0, 7, 8, 9, 23, 4096, PtPages::kMaxPages - 8, PtPages::kMaxPages - 1 };
+		for (uint32_t id : marked)
+			full.sp.markDirty(id);
+		uint32_t id, seen = 0;
+		uint64_t *shadow, off;
+		bool same = true;
+		while (same && full.sp.nextDirty(id, shadow, off)) {
+			same = seen < 8 && id == marked[seen++];
+			full.sp.clean(id);
+		}
+		f += check(same && seen == 8, "tree: the dirty scan returns the marked pages in order, across clean bytes of the bitmap");
+		full.close();
 	}
 	const uint64_t MC = kFbMcBase + 0x1000000;
 	static TreeEnv e;

@@ -3,6 +3,201 @@
 What each version adds, and what of it has run on the card (RX 9070 XT, macOS Big Sur 11.6.6 unless a line says
 otherwise). The newest version is on top. How versions and branches work is in `CONTRIBUTING.md`.
 
+## 0.5.3 (2026-12-09)
+
+**In short** (on the RX 9070 XT, macOS Tahoe 26.6.2, Samsung 4K144 over DSC and Lenovo 1080p144, unless a line says otherwise; the
+entries below and the commits have the details). Every change ran on the card installed, in batches against the build before it:
+Metal probes, vkQuake, vkQuake2, MetalQuake, Quake 2 (Metal), OpenMW, OpenMW RTX, Daggerfall Unity and Safari, with no hangs or
+crashes.
+- **Video memory** (mostly rndllb): a 16 GB card hands out about 15 GiB, not 8; 256 GPU client slots instead of 64; page table lookups stay
+  fast in large clients; a buffer refused or not mapped is logged with the program and the size. Clients kept across a system sleep
+  come back when gigabytes were saved (a sleep still keeps none above about 4 GiB).
+- **Shaders that hung the card or failed their pipeline** (rndllb): a load through a null pointer in a vertex or fragment shader no
+  longer hangs the card, a shader too long for its slot leaves its draws out, and neither change costs vkQuake its models.
+- **Metal and OpenGL fixes** (rndllb): programs without vertex attributes, signed normalized formats, `RG11B10Float` clears, buffer
+  textures from newer compilers, a draw into several attachments as one draw, cheaper explicit-level sampling (shader packs), OpenGL
+  views of some widths without a CPU copy, a surface handed to Core Animation drawn before it is shown, sandboxed apps following
+  `rdna4-appheld=0`, and the iOS Simulator's home screen.
+- **Vulkan and FSR 4**: sparse resources in RADV; AMD's FSR 4 runs on the card through RADV, in Vulkan and in D3D12 under Wine; RDNA4
+  Gadget installs FSR 4 into a Wine prefix (AMD's DLL is downloaded from AMD, never shipped).
+- **Display** (b4rightnow): IOSurface is found even when Lilu misses its load (a black desktop with only the cursor before), and a
+  boot display the GOP lit in an unlisted mode can switch back to it; notes for passing the card through to a Proxmox VM.
+
+- **IOSurface found without Lilu's notice**: on boots where Lilu missed IOSurface's load, every pipe transaction lacked a
+  surface and the displays stayed black but for the cursor (seen on an R9700 under Sequoia 15.8.1, and on our rig on
+  2026-12-06). Its functions are now solved from the kernel's kext list when first needed. `debug.rdna4_accelpipes` counts
+  transactions per pipe: performed, with a surface, shown. (b4rightnow, from #46.)
+- **The boot display can switch back to its boot mode** when the GOP lit it in a mode Linux's request-timing table lacks
+  (3440x1440@60 on an LG ULTRAGEAR): the plane's request timing as the GOP set it is kept and written back. 3440x1440@60 ->
+  1600x900 -> 3440x1440 measured 60.002 Hz on the R9700; it was refused for good before. (b4rightnow, from #46.)
+- **Passing the card through to a Proxmox VM**: `docs/passthrough-proxmox.md` and `tools/vm/proxmox/rdna4-passthrough.sh`
+  (the VM's settings, a small VRAM BAR, a cold card, and the host freeze on the second VM start that a cycle through the
+  host's amdgpu prevents). (b4rightnow, from #46.)
+
+  On an RX 9070 XT, macOS Tahoe 26.6.2, the three together: boot normal (Lilu reported IOSurface, so the fallback did not
+  run; it cannot be made to here), every transaction on both displays with a surface and shown; the Samsung's switches
+  between 4K144 DSC, 4K60 and 1080p went through the DSC path, so the boot-mode code did not run; the suite as before.
+
+- **A buffer refused for lack of video memory is logged.** The caller only got `kIOReturnNoMemory`, with no line in the kext
+  log to say why. The log now names the process, the size asked for and how much of the heap is free, rate limited like the
+  other refusals. (rndllb). Builds and passes `make test`; a kext from this branch has not been booted, and the line has not
+  been seen printing.
+- **RDNA4 Gadget installs FSR 4 into a Wine prefix.** A new section in the Tweaks tab (above Anti-Lag; the tab now scrolls) puts Proton's
+  `amdxc64.dll` (shipped in the app when `tools/build/amdxc64.sh` has built it) and AMD's `amdxcffx64.dll` 4.0.0 (downloaded from
+  AMD, checked by size and SHA-256, never shipped) into the chosen prefix's `system32`, and sets `FSR4_UPGRADE=1` in its
+  `HKCU\Environment`, which Wine hands to every program. Remove takes them out again. It refuses while `wineserver` runs, which
+  would write the registry back. `RDNA4Gadget --fsr4 install|remove <prefix>` does the same from a terminal. On an RX 9070 XT,
+  macOS Tahoe 26.6.2, Wine 11.23: install from the command line, then `fsr4probe12` with nothing set in its launcher is offered
+  FSR 4.0.0 (0.94 ms a frame); after remove it gets 3.1.4 and the registry key is as before. The tab's scrolling and the new
+  section were looked at on the card; the buttons themselves were not clicked.
+
+- **AMD's FSR 4 upscaler runs on the card through RADV.** FSR 4 asks for a 500 MiB descriptor pool, which RADV puts in video
+  memory the CPU can write. That part of VRAM is 96 MiB, and the kext refused a buffer that did not fit, where amdgpu tries again
+  in system memory. The kext now does the same, and its per-client system memory caps rose from 512 MiB (64 MiB a buffer) to
+  2 GiB (1 GiB a buffer). `userspace/vulkan/fsr4probe.cpp` (Vulkan) and `fsr4probe12.cpp` (D3D12 through vkd3d-proton) are
+  Windows test programs for Wine with AMD's FidelityFX SDK 2.4.0 DLLs, which are not in this repository. On an RX 9070 XT, macOS Tahoe
+  26.6.2, Wine 11.23: the SDK's Vulkan DLL offers FSR 4.1.2 and it upscales 960x540 to 1920x1080 in 0.97 ms a frame (FSR 3.1.6:
+  0.41 ms). Through D3D12 as games use it (FSR 3.1's SDK 1.1.4 DLL, Proton's `amdxc64` shim, built by `tools/build/amdxc64.sh` from the new `lib/wine` submodule (ValveSoftware/wine, sparse, LGPL), and AMD's
+  `amdxcffx64.dll` 4.0.0, which each user fetches from AMD) FSR 4.0.0 is offered and upscales in 0.94 ms a frame;
+  `FSR4PROBE_DLL` picks the DLL. The probes' test is a moving 3D scene with exact depth and motion vectors, compared with a
+  supersampled render: FSR 4 scores 26.9 dB (4.1.2) and 27.4 dB (4.0.0) against FSR 3.1's 25.7 dB and a bilinear stretch's
+  22.6 dB, keeps thin wires whole that FSR 3.1 breaks up, and takes 0.55 to 0.62 ms at 1080p, 2.25 ms at 4K performance
+  (FSR 3.1: 0.32 and 1.02 ms); details in docs/fsr2-fsr4-evaluation.md. The suite after the change: no hangs, no crashes,
+  the game numbers as before.
+
+- **Clients kept across a sleep come back at the wake when gigabytes were saved.** The sleep released the copy engine's 16 MiB
+  physically contiguous bounce buffer, and with a few GiB of saved clients in host memory the wake could not get one again: the
+  kept clients were then thrown away (`could not go back (no copy engine)`) and WindowServer crashed or vanished. The buffer is now
+  kept through the sleep. Saving still stops at about 4 GiB, the most pageable kernel memory macOS gives on x86_64. On an RX 9070 XT,
+  macOS Tahoe 26.6.2: 3561 MiB in 23 clients saved in 1068 ms and back in 422 ms, 2 GiB of render targets read back right, new
+  clients and mtlprobe after the wake (two wakes like that, one more with nothing extra held); the first hung a gfx job about 45 s later, when a sleep request came during a
+  2 GiB allocation, and that did not happen again.
+
+- **Page table lookups stay fast in a client with more than about 4000 table pages.** `PtPages::dirHash` took 12 bits of its product
+  whatever the directory's size, so with `kMaxPages` 8192 every search started in the first quarter of the 16384 slots: on the host,
+  the four lookups of a 2 MiB mapping went from 14 ns to 700 ns at 6000 pages and 1.5 us at 8000. It takes as many bits as the table
+  has now (14 ns throughout). The dirty-page scan also steps over eight clean pages at once (5 us to 0.8 us at 8000 pages), likely
+  small next to the SDMA job each dirty page then costs. (rndllb). Timed on the host only. The change runs in a local 0.5.1 kext on
+  an RX 9070 XT, macOS Tahoe 26.7.3, where no difference was measured; this branch's kext has not been booted.
+- **A buffer that cannot be mapped into its program's GPU addresses is logged** (`buffer not mapped: ...`, with the program, the size,
+  the address and the page table counts), for video memory buffers and mapped host memory. The caller only got `kIOReturnNoMemory`.
+  Rate limited as the other refusals. (rndllb). A 0.5.1 version of this runs in a local kext on an RX 9070 XT; the line has not been
+  seen printed there, and this branch's kext has not been booted.
+- **A 16 GB card hands out about 15 GiB of video memory, not 8.** The kext's device heap stopped at half of VRAM and at most 8 GiB, which
+  left half of an RX 9070 XT unused. It now runs from the pool's end up to 256 MiB below the DMUB mailbox, in whole 256 MiB; without the
+  DMUB's address, or if that gives less, the old limit stays. A sleep still keeps no client when more video memory is in use than the kext can
+  save: about 4 GiB, the most pageable kernel memory macOS gives on x86_64. (rndllb). On an RX 9070 XT, macOS Tahoe 26.7.3, with this
+  change in a local 0.5.1 build (this branch's kext has not been booted): the heap is 15104 MiB (7896 by the old rule),
+  `test/vram-heap-probe` held 40 render targets of 256 MiB (12247 MiB in use) and read every texel back right, with no new kext errors.
+  The heap past about 12 GiB, a sleep, other cards and Vulkan have not been tried.
+  Also booted on an RX 9070 XT, macOS Tahoe 26.6.2, as this branch's kext: heap 15104 MiB, the test suite as without it.
+- **A load through a null pointer in a vertex or fragment shader no longer hangs the card.** A load through an address below 4 GiB (a
+  null pointer or a small offset from one; Apple's GPUs read zeros there) did not come back on this card: the wave waited for ever and
+  the gfx ring could not be reset before a power cycle. A vertex shader of Firefox's WebRender did that on Home Assistant's settings page:
+  the registers in the hang dump show a float4x4 read through a null pointer. The translator now gives such a load zeros. Every vertex stage is guarded, fragment stages
+  up to 20000 IR instructions; kernels, stores and atomics are not. `RDNA4_AIR2AMDGPU_NOGUARD=1` turns the guard off,
+  `RDNA4_AIR2AMDGPU_FRAGCAP` moves the fragment limit, `RDNA4_AIR2AMDGPU_GUARDLOG=1` says what was done.
+- **A shader too long for its slot leaves its pipeline's draws out instead of failing the pipeline**, which Core Animation answers by
+  aborting WindowServer: with the guard on every stage its Xgc fragment shader grew from 489944 to 546520 bytes, past the slot's 523264,
+  and WindowServer died at every start. A guarded shader that comes out near its slot's size is also compiled again without the guard.
+- **A guarded shader whose local array would go to scratch is compiled again without the guard** instead of failing the pipeline: the
+  guard's instructions can take a loop past what LLVM unrolls, which leaves the array's indices to run time (vkQuake's MD5 vertex shader
+  quit the game this way). Run on the card: `test/null-load-probe.m` without `draw` has such a shader, refused before this for 336 bytes
+  of scratch, now drawing the colour the CPU computes. Offline, of 329 shaders (195 captured from Firefox) 268 come out byte for byte as
+  before and 59 are refused as before; only the other 2, which failed this way, now translate. The two null-load shaders come out byte for
+  byte as in the build their draws ran on. Not run: vkQuake.
+- Run on the card (RX 9070 XT, macOS Tahoe 26.7.3), driver loaded by path: `test/null-load-probe.m draw` passes (the vertex and fragment
+  null loads finish and read zeros, valid pointers draw as before), and a vertex shader over its slot gives a pipeline whose draw is left
+  out (`next`: `not a vertex shader that fits its slot`). Offline: the 167 render functions of QuartzCore's, SkyLight's and CoreDisplay's
+  libraries that translate, and 29 shaders Core Animation built in an offscreen render, all fit their slots; Xgc is 489856 bytes, as on
+  `next`. Not run: the null loads without the guard, Home Assistant or WindowServer on this branch.
+
+- **Sparse resources in Vulkan.** The kext's mapping call takes PRT ranges (pages that read zero and drop writes instead of
+  faulting), REPLACE and CLEAR, as amdgpu's does (ABI 1.12), and RADV turns on sparse binding and residency when the kext reports
+  it (Mesa patch 0015). An empty submission with semaphores to wait for, which sparse binding sends, no longer loses the device:
+  RADV waits for them on the CPU (patch 0016). Through Wine and vkd3d-proton, D3D12 now reports tiled resources tier 4 and
+  feature level 12_1 (was 11_1, the level FSR 4's path stopped at). On the RX 9070 XT, Tahoe 26.6.2: `d3d12probe` copies
+  through a reserved buffer with two of four tiles backed, and the backed tiles hold the data, the others read zero; coopprobe
+  unchanged; the new RADV on the old kext keeps sparse off. The installed driver bundle still carries the old RADV.
+
+- **OpenGL programs that read no vertex attribute get their uniforms and textures.** A program that takes its corners from `gl_VertexID`
+  has an empty vertex descriptor, which Metal serializes to nothing. The driver then gave Apple's GL renderer no reflection for the
+  program, and GL bound it no uniform and no texture: they read 0 (Minecraft's clouds, and full-screen passes written this way). Such a
+  program is now reflected with one attribute that the shader does not read. (rndllb). On an RX 9070 XT, macOS Tahoe 26.7.3, the driver
+  built from this change and loaded by path: `test/gl-no-attribute-probe.c` fails 4 of 5 cases without it (the fifth, a control with an
+  attribute, passes) and passes 5 of 5 with it. Minecraft was not run with this change alone.
+- **Signed normalized textures and render targets** (R8, RG8, RGBA8, R16, RG16, RGBA16 snorm). The driver had no row for them: an OpenGL
+  framebuffer with one was incomplete (`GL_FRAMEBUFFER_UNSUPPORTED`) and the texture sampled as zero. Shader packs keep normals in such a
+  buffer (Minecraft with Iris, RGBA8 snorm the size of the screen). They are now textures, colour attachments and clear targets.
+  (rndllb). On an RX 9070 XT, macOS Tahoe 26.7.3, the driver built from this change and loaded by path: `test/gl-snorm-probe.c` fails
+  6 of 6 formats without it and passes 6 of 6 with it (clear, draw, read back and sample). `make test` covers the clear patterns.
+- **Clearing an `RG11B10Float` target gives the colour, not black.** The driver had no clear value for the format, so a clear it filled in
+  itself came out zero (OpenGL's `R11F_G11F_B10F`, a shader pack's colour buffers: Minecraft with Iris cleared its fog colour to black).
+  (rndllb). On an RX 9070 XT, macOS Tahoe 26.7.3, the driver built from this change and loaded by path:
+  `test/gl-rg11b10-clear-probe.c` fails 7 of 16 clears without it (the 64x64 ones; the 3440x1440 ones the card draws were right) and
+  passes 16 of 16 with it. `make test` covers the value.
+- **Buffer textures read the right texel in kernels built by newer compilers.** `texture_buffer<...>.read(i)` in a shader compiled from
+  source on macOS Tahoe 26.7 (AIR 2.8) passes a sampler before the coordinate. The translator took the sampler as the coordinate, so
+  reads past the first texel came back wrong, mostly zero: float, half, uint and int buffer textures alike. (rndllb). On an RX 9070 XT, macOS Tahoe 26.7.3:
+  `test/texture-buffer-probe.m` fails 9 of 9 cases with `next`'s translator and passes 9 of 9 with this one.
+- **256 GPU client slots instead of 64** (`kClientSlots`, `rdna4-vmshared=2`). A process holds one from opening a Metal device until it
+  exits, and after a day of desktop use all 64 were taken: every program started after that got no Metal device. 256 is what the 12 KiB
+  per-client pool areas fit below the gfx region, and a `static_assert` now holds the two together; the runtime's client records grow by
+  192 KiB. Run on the card (RX 9070 XT, macOS Tahoe 26.7.3) as the same change in a 0.5.1 build: `test/client-slots-probe.m 100` got the
+  card 100 times of 100, 145 clients open at once, and a Metal test passed from above them. This branch's kext builds and imports the
+  same symbols as that one; it has not been booted.
+- **OpenGL views of some widths no longer copy every frame through the CPU.** A flushed frame goes into AppKit's front buffer, an
+  IOSurface from an `NSIOSurfacePool` that names no row size, so IOSurface rounds the row to 64 bytes. The card walks rows of a
+  multiple of 128 only: at widths like 2241 or 3440 pixels the driver drew a copy and wrote the whole frame back with the CPU at
+  every flush. In a GL process the driver now asks the pool for rows of a multiple of 256 bytes. This hooks a private AppKit
+  selector; without it nothing changes. On an RX 9070 XT, macOS Tahoe 26.7.3: `test/gl-front-buffer-probe.m` fails 6 of its 8
+  widths on `next` and none with this, and the driver's counter of bytes copied to such shadows goes from gigabytes to zero. Not run
+  in a game from this change.
+
+- **Sandboxed apps follow `rdna4-appheld=0` and `rdna4-nativeheld=0`.** The Metal driver read `kern.bootargs` with `sysctlbyname` and took
+  a failed read as "on". An Electron app's GPU process (the Claude app, Cursor) is not allowed that sysctl, so it kept its drawables in
+  VRAM although the boot-args said not to; with `rdna4-nativeheld=0` WindowServer then read only the surface's memory, which the app writes
+  back after 100 ms without a command buffer: flicker and late text. The kext now reports both settings in the info call's flags
+  (`RDNA4_FLAG_HELD`, `_APPHELD`, `_NATIVEHELD`; ABI unchanged) and the driver uses them, so a sandboxed app on default settings keeps
+  the held path. `rdna4-nativeheld=0` also turns apps' held drawables off. With a kext that reports nothing the driver reads the
+  boot-args as before, and holds nothing if it cannot. #58 (rndllb). On an RX 9070 XT, macOS Tahoe 26.7.3, with the installed kext
+  (which reports nothing): `surfstale` (from #58) under `sandbox-exec` denying `kern.bootargs` had 20 of 20 frames stale with the
+  `next` 0.6.0 driver, 0 of 20 with this one; unsandboxed 0 of 20 in both. The kext's answer was a stand-in there. The maintainer has since
+  booted the kext's half on default settings, in a combined build (flags `0x3ed`, RX 9070 XT, Tahoe 26.6.2); neither setting at 0,
+  and no sandboxed `surfstale`, has run with the kext answering.
+- **The iOS Simulator's graphics helper waits for its draws before a command buffer counts as scheduled.** `SimMetalHost` hands a frame to
+  the display at that point, and another process reads it on another queue, which nothing keeps behind the draws: the home screen showed
+  black. In that helper, known by its path, a command buffer now ends by waiting for its draws, held surfaces written back, before it counts
+  as scheduled. No other process changes. `RDNA4_DRAWNFIRST=1` does it everywhere, `0` nowhere. (rndllb). On an RX 9070 XT, macOS Tahoe
+  26.7.3, driver loaded by path: `test/scheduled-drawn-probe.m` had every frame unfinished on `next` and none with this, with held surfaces
+  on and off. This branch has not run in the Simulator, which loads the installed driver. The same step, added at run time to 0.5.0 with
+  other Simulator fixes, made the home screen of the iOS 26.5 Simulator draw (macOS 26.6, `rdna4-appheld=0 rdna4-nativeheld=0`).
+
+- **An OpenGL draw into several colour attachments is one draw.** The driver drew it once for each attachment, running the shaders each time
+  and waiting between them, so a shader pack's g-buffer (Minecraft with Iris, two to five attachments) cost many times a one-attachment
+  draw. For OpenGL pipelines the translator now exports every attachment when attachments 0..n-1 are written and none is read (record
+  `MRTS`, asked for with `RDNA4_AIR2AMDGPU_MRT`), and the driver programs CB_COLOR1..7 and their blending. A draw a target as before:
+  Metal's own pipelines, layered and depth-only passes, a hole in the written attachments, targets of different sizes or sample counts,
+  a draw that samples one of its targets, and a process whose shaders are translated through the kext. `RDNA4_MRT=0` turns it off.
+  On an RX 9070 XT, macOS Tahoe 26.7.3, driver loaded by path: `test/gl-mrt-probe.c` passes all 64 checks. 6 fail on `next`: in five an
+  attachment after the first took a later fragment at the same depth, which GL_LESS rejects; in one attachment 0 lost its alpha with
+  colour and alpha blended apart under GL_LESS (a one-target draw still does: not fixed here). 1500 draws a frame into 1, 2 and 3
+  attachments of 1920x1080 took 3.5, 3.9 and 4.3 ms, on `next` 3.5, 21 and 31 ms (three runs each). Not run in a game with this branch.
+- **Cheaper draws for shaders that sample at explicit levels** (GLSL's `textureLod`, which shader packs use, Metal's `level()`). Such
+  a draw made and zeroed a 7 KB buffer when recorded and built and copied its whole 22 KB table page when run, however few textures
+  it bound. The level tables now stay in the page and are updated for the textures the draw binds, and for those an earlier draw
+  left there. For every draw, the two shader RSRC2 registers are set with the others instead of searched for in the stream, and the
+  spare texel's descriptor is made once. On an RX 9070 XT, macOS Tahoe 26.7.3, `test/gl-level-table-probe.c`: 4.2 to 4.6 us of CPU a
+  draw with explicit levels before, 3.0 to 3.2 after; 2.5 to 2.9 without them before, 2.2 to 2.4 after. Every pixel as before, there
+  and in `test/level-table-probe.m`. Not run in a game from this change.
+- **A surface handed to Core Animation is drawn first.** An app may set a layer's contents to an IOSurface right after committing the
+  command buffer that draws it; nothing made the window server's reads wait for those draws, and it composed the surface unfinished.
+  `-[CALayer setContents:]` and `-setContentsChanged` now wait, at most 250 ms, for the committed command buffers that write that surface.
+  Not in WindowServer, not in an OpenGL app. `RDNA4_HANDOVERWAIT=0`: no wait. (rndllb). On an RX 9070 XT, macOS Tahoe 26.7.3, driver loaded
+  by path: `test/layer-contents-probe.m` showed unfinished frames on `next` and none with this, with held surfaces on and off. No
+  application is known to be fixed by it: the flicker in an Electron app that led to it was #58 (fixed by #67), and that app's GPU process
+  was not seen to block in this wait. What the wait costs an app has not been measured.
+
 ## 0.5.2 (2026-12-08)
 
 **In short** (on the RX 9070 XT, macOS Tahoe 26.6.2, Samsung 4K144 over DSC and Lenovo 1080p144 over DisplayPort, unless a line
