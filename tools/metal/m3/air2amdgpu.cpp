@@ -1849,6 +1849,44 @@ static void returnAfterDiscards(Module &m) {
 		}
 }
 
+// The bytes of scratch a lane of a shader object's hardware stages reserves (PAL metadata); 0 for none, or an object that cannot be read.
+static uint64_t shaderScratch(ArrayRef<char> object) {
+	uint64_t scratch = 0;
+	auto obj = object::ObjectFile::createObjectFile(MemoryBufferRef(StringRef(object.data(), object.size()), "shader"));
+	if (!obj) {
+		consumeError(obj.takeError());
+		return 0;
+	}
+	auto *elf = dyn_cast<object::ELF64LEObjectFile>(obj->get());
+	if (!elf)
+		return 0;
+	const auto &ef = elf->getELFFile();
+	auto shdrs = ef.sections();
+	if (!shdrs) {
+		consumeError(shdrs.takeError());
+		return 0;
+	}
+	for (const auto &sh : *shdrs) {
+		if (sh.sh_type != ELF::SHT_NOTE)
+			continue;
+		Error err = Error::success();
+		for (const auto &note : ef.notes(sh, err)) {
+			msgpack::Document doc;
+			if (note.getName() != "AMDGPU" || note.getType() != ELF::NT_AMDGPU_METADATA || !doc.readFromBlob(toStringRef(note.getDesc(4)), false))
+				continue;
+			msgpack::DocNode &pipes = doc.getRoot().getMap(true)["amdpal.pipelines"];
+			if (!pipes.isArray() || pipes.getArray().size() < 1)
+				continue;
+			for (auto &stage : pipes.getArray()[0].getMap(true)[".hardware_stages"].getMap(true))
+				if (stage.second.isMap())
+					if (auto &size = stage.second.getMap(true)[".scratch_memory_size"]; size.getKind() == msgpack::Type::UInt)
+						scratch = std::max<uint64_t>(scratch, size.getUInt());
+		}
+		consumeError(std::move(err));
+	}
+	return scratch;
+}
+
 // A vertex or fragment function as a gfx12 shader with the hardware ABI of the kext's hand-written triangle shaders, for the host's draws
 // (src/pvgpu.cpp), as an RGFX blob: {char[4] "RGFX", u32 stage (1 vertex, 2 fragment), u32 code bytes, u32 SPI_SHADER_PGM_RSRC1, u32 RSRC2,
 // u32 SPI_PS_INPUT_ENA, u32 SPI_PS_INPUT_ADDR, u32 attributes (bits 0-15 the values between the stages; bit 16 its textures' levels read
@@ -2565,8 +2603,10 @@ static std::string translateShader(Module &m, Function *air, const MDNode *md, b
 	unsigned fragmentCap = 20000;   // IR instructions after inlining; Xgc has 30120
 	if (const char *e = getenv("RDNA4_AIR2AMDGPU_FRAGCAP"))
 		fragmentCap = static_cast<unsigned>(strtoul(e, nullptr, 10));
-	// A guarded shader that comes out near its slot's size (130048 bytes of vertex code, 523264 of fragment code) is compiled again without
-	// the guard, from a copy made before the first compile: the guard must never be what overflows a slot.
+	// A guarded shader that comes out near its slot's size (130048 bytes of vertex code, 523264 of fragment code), or with a local array in
+	// scratch (the guard's instructions can take a loop past what LLVM unrolls, which leaves the array's indices to run time: vkQuake's MD5
+	// vertex shader), is compiled again without the guard, from a copy made before the first compile: the guard must never be what keeps a
+	// shader from drawing.
 	const std::string entryName = f->getName().str(), airName = air->getName().str();
 	std::unique_ptr<Module> pristine;
 	if (!getenv("RDNA4_AIR2AMDGPU_NOGUARD"))
@@ -2574,9 +2614,15 @@ static std::string translateShader(Module &m, Function *air, const MDNode *md, b
 	bool guarded = false;
 	if (std::string why = compile(m, f, air, true, object, &localArrays, kTable, vertex ? ~0u : fragmentCap, &guarded); !why.empty())
 		return why;
-	if (guarded && object.size() > (vertex ? 100000u : 480000u)) {
-		if (getenv("RDNA4_AIR2AMDGPU_GUARDLOG"))
-			errs() << "guard: " << object.size() << " bytes with it, too near the slot: compiled again without\n";
+	const bool tooLong = guarded && object.size() > (vertex ? 100000u : 480000u);
+	const bool arrayInScratch = guarded && !tooLong && localArrays && shaderScratch(object);
+	if (tooLong || arrayInScratch) {
+		if (getenv("RDNA4_AIR2AMDGPU_GUARDLOG")) {
+			if (tooLong)
+				errs() << "guard: " << object.size() << " bytes with it, too near the slot: compiled again without\n";
+			else
+				errs() << "guard: a local array in scratch with it: compiled again without\n";
+		}
 		Function *pf = pristine->getFunction(entryName), *pa = pristine->getFunction(airName);
 		if (!pf || !pa)
 			return "the unguarded copy of the shader has lost its functions";
@@ -2608,7 +2654,7 @@ static std::string translateShader(Module &m, Function *air, const MDNode *md, b
 			if (auto v = sym.getValue(); !v || *v != 0)
 				return "the shader's entry is not at the start of its code";
 	uint32_t regs[4] = {};   // RSRC1, RSRC2, SPI_PS_INPUT_ENA, SPI_PS_INPUT_ADDR
-	uint64_t scratch = 0;    // the bytes of scratch a lane of its stages reserves
+	const uint64_t scratch = shaderScratch(object);   // the bytes of scratch a lane of its stages reserves
 	const uint64_t want[4] = {vertex ? 0x2c8au : 0x2c0au, vertex ? 0x2c8bu : 0x2c0bu, 0xa1b3, 0xa1b4};
 	const auto &ef = elf->getELFFile();
 	if (auto shdrs = ef.sections())
@@ -2623,10 +2669,6 @@ static std::string translateShader(Module &m, Function *air, const MDNode *md, b
 				msgpack::DocNode &pipes = doc.getRoot().getMap(true)["amdpal.pipelines"];
 				if (!pipes.isArray() || pipes.getArray().size() < 1)
 					continue;
-				for (auto &stage : pipes.getArray()[0].getMap(true)[".hardware_stages"].getMap(true))
-					if (stage.second.isMap())
-						if (auto &size = stage.second.getMap(true)[".scratch_memory_size"]; size.getKind() == msgpack::Type::UInt)
-							scratch = std::max<uint64_t>(scratch, size.getUInt());
 				for (auto &kv : pipes.getArray()[0].getMap(true)[".registers"].getMap(true))
 					for (unsigned k = 0; k < 4; k++)
 						if (kv.first.getKind() == msgpack::Type::UInt && kv.first.getUInt() == want[k])

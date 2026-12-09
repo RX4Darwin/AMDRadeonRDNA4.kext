@@ -12,7 +12,8 @@
 // without it the probe runs on Metal's default device.
 //
 // Without "draw": a vertex shader longer than its 130048 byte slot gives a pipeline whose draws are left out, not an error (safe on any
-// driver: an older one fails the pipeline), and the translator reports both null-load shaders guarded.
+// driver: an older one fails the pipeline), a shader whose local array would need scratch with the guard draws what it computes, and the
+// translator reports both null-load shaders guarded.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <IOKit/IOKitLib.h>
@@ -79,6 +80,30 @@ static NSString *longSource(int lines)
 	     "fragment float4 fgreen2() { return float4(0, 1, 0, 1); }\n"];
 	return s;
 }
+
+// A local array filled and read by loops. LLVM unrolls both and keeps the array in registers; with the guard's instructions on the three
+// loads the first loop is past what it unrolls, and the array would go to scratch (as in vkQuake's MD5 vertex shader). Reads no null.
+static NSString *const kArraySource =
+    @"#include <metal_stdlib>\nusing namespace metal;\n"
+     "struct V { float4 position [[position]]; float4 colour; };\n"
+     "vertex V varray(uint v [[vertex_id]], const device float4 *j [[buffer(0)]]) {\n"
+     "  float4 t[20];\n"
+     "  for (uint i = 0; i < 20; i++) {\n"
+     "    float4 q = 0;\n"
+     "    q += j[uint(j[v].w) + i];\n"
+     "    q += j[uint(j[v + 1].w) + i];\n"
+     "    q += j[uint(j[v + 2].w) + i];\n"
+     "    t[i] = q;\n"
+     "  }\n"
+     "  float4 p = 0;\n"
+     "  for (uint i = 0; i < 20; i++)\n"
+     "    p = p * t[(i * 7) % 20] + t[i];\n"
+     "  V o;\n"
+     "  o.position = float4(v == 1 || v == 3 ? 1 : -1, v >= 2 ? 1 : -1, 0, 1);\n"
+     "  o.colour = float4(p.xyz, 1);\n"
+     "  return o;\n"
+     "}\n"
+     "fragment float4 fvary(V in [[stage_in]]) { return in.colour; }\n";
 
 static id<MTLRenderPipelineState> pipeline(id<MTLDevice> device, id<MTLLibrary> lib, NSString *vertex, NSString *fragment)
 {
@@ -190,6 +215,34 @@ int main(int argc, char **argv)
 			id<MTLBuffer> constants = [device newBufferWithBytes:k length:sizeof k options:MTLResourceStorageModeShared];
 			check(draw(device, tooLong, constants, nil, &middle) && middle == 0xff0000ffu,
 			      [NSString stringWithFormat:@"its draw completes and is left out (pixel 0x%08x, cleared 0xff0000ff)", middle]);
+		}
+
+		// A shader that needs scratch only with the guard on: compiled without it, not refused, and it computes what the CPU does
+		id<MTLLibrary> arrayLib = [device newLibraryWithSource:kArraySource options:nil error:&error];
+		if (!arrayLib) {
+			fprintf(stderr, "library: %s\n", error.localizedDescription.UTF8String);
+			return 2;
+		}
+		id<MTLRenderPipelineState> array = pipeline(device, arrayLib, @"varray", @"fvary");
+		check(array != nil, @"a vertex shader whose local array would need scratch with the guard gives a pipeline");
+		if (array) {
+			float values[32][4] = { { 0 } }, t[20][3], p[3] = { 0 };
+			for (int i = 0; i < 20; i++) {
+				values[i][0] = 0.1f * (i % 3), values[i][1] = 0.12f * (i % 2), values[i][2] = 0.05f * (i % 5);
+				for (int c = 0; c < 3; c++)
+					t[i][c] = 3 * values[i][c];
+			}
+			for (int i = 0; i < 20; i++)
+				for (int c = 0; c < 3; c++)
+					p[c] = p[c] * t[(i * 7) % 20][c] + t[i][c];
+			uint32_t middle = 0;
+			id<MTLBuffer> buffer = [device newBufferWithBytes:values length:sizeof values options:MTLResourceStorageModeShared];
+			BOOL right = draw(device, array, buffer, nil, &middle);
+			for (int c = 0; c < 3; c++)   // (the pixel is BGRA: red in bits 16-23)
+				right = right && fabsf((float)((middle >> (16 - 8 * c)) & 0xff) - 255 * fminf(p[c], 1)) <= 2;
+			check(right, [NSString stringWithFormat:@"its draw gives the colour the CPU computes (pixel 0x%08x, wanted %.0f %.0f %.0f)",
+			                                       middle, 255 * fminf(p[0], 1), 255 * fminf(p[1], 1), 255 * fminf(p[2], 1)]);
+			printf("     (the translator %s this one)\n", guarded(helper, @"varray") ? "guards" : "does not guard");
 		}
 
 		// The two shaders that load through a pointer: built, and the translator asked whether it guards them
