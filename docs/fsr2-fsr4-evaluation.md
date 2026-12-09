@@ -1,8 +1,9 @@
 # FSR 2 and FSR 4: are they worth adding? (2026-11-26)
 
-Asked for in the work queue: evaluate FSR 2 and FSR 4 as `lib/` submodules. Short answer: neither is worth adding. FSR 2
-adds nothing the FSR 3.1 upscaler we already run does not do, and none of the FSR 4 sources can be shipped. Only the
-repos' GitHub pages were read (nothing downloaded or cloned).
+Asked for in the work queue: evaluate FSR 2 and FSR 4 as `lib/` submodules. Short answer: neither is a `lib/` submodule.
+FSR 2 adds nothing the FSR 3.1 upscaler we already run does not do. FSR 4 has no source to build from, but AMD's own
+FidelityFX SDK 2.4.0 ships it as DLLs that may be passed on, and since 2026-12-09 it runs on the card for Windows
+programs under Wine (see "FSR 4, revisited" below). The first reading (2026-11-26) looked only at the repos' GitHub pages.
 
 ## What we have
 
@@ -36,5 +37,31 @@ changes that:
   "Copyright AMD. All rights reserved.", so the repo's MIT licence does not cover them. DX12 only. Not usable: the FSR 4
   part is not licensed for redistribution.
 
-Verdict: FSR 4 stays out until AMD publishes it under a licence that allows it. Our temporal path (MetalFX → FSR 3.1)
-remains the legitimate one.
+Verdict at the time: FSR 4 stays out until AMD publishes it under a licence that allows it. Superseded below.
+
+## FSR 4, revisited (2026-12-09)
+
+The verdict above came from third-party copies. AMD's own FidelityFX SDK (GPUOpen-LibrariesAndSDKs/FidelityFX-SDK, tag
+v2.4.0) has FSR 4.1.2 in `Kits/FidelityFX/signedbin`: `amd_fidelityfx_upscaler_vk.dll` (36 MB) and `..._dx12.dll` (58 MB),
+each with a small `amd_fidelityfx_loader_*.dll`. They hold the FP8 model for RDNA 4 and an INT8 one for older cards. The
+SDK's `LICENSE.md` lists these DLLs among the files under its MIT section; its main licence, which covers the rest of the
+SDK, also allows passing them on in binary form, with AMD's notice kept and no reverse engineering. So the unchanged DLLs
+may be shipped beside a program, or fetched by the user.
+
+They are Windows DLLs, so only Windows programs can load them: on macOS that means Wine.
+
+- **Vulkan: runs on the card.** `userspace/vulkan/fsr4probe.cpp` under Wine 11.23 (winevulkan onto our RADV) is offered
+  FSR 4.1.2, 3.1.6 and 2.3.4, and FSR 4.1.2 upscales 960x540 to 1920x1080 in 0.97 ms a frame (3.1.6: 0.41 ms). It needed
+  the kext to put a video memory buffer the CPU writes into system memory when the CPU's 96 MiB window of VRAM cannot hold
+  it, as amdgpu does (FSR 4's descriptor pool is 500 MiB). The probe's synthetic scene does not show a quality difference
+  between 4.1.2 and 3.1.6; that needs a real scene.
+- **D3D12: FSR 3.1 only, so far.** `fsr4probe12.cpp` through vkd3d-proton gets 3.1.6 at most. The SDK's D3D12 DLL asks
+  the driver for FSR 4 through `amdxc64.dll`'s `IAmdExtFfxApi`, and AMD's Windows driver answers with its own
+  `amdxcffx64.dll`. Proton has an `amdxc64` shim (LGPL) that passes the call on to `amdxcffx64.dll` when `FSR4_UPGRADE=1`;
+  a mingw build of it loads and is asked as expected, but without `amdxcffx64.dll` it can only decline. Most games
+  with FSR use the D3D12 version, so this is the route that matters for games.
+- **Native macOS (MetalFX): still no.** A Metal program cannot load a Windows DLL, and taking the shaders or the model out
+  of one is the reverse engineering the licence forbids. MetalFX on our device keeps FSR 1 and FSR 3.1.
+
+Verdict: no `lib/` submodule (there is no source). FSR 4 is for Windows games under Wine: Vulkan works now; D3D12 needs
+`amdxcffx64.dll`, which comes with AMD's Windows driver and is not in the SDK.
