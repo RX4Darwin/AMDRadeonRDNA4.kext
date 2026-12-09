@@ -135,12 +135,12 @@ uint32_t Client::create(const n48n_gem_create_in &in, uint64_t *out) {
 		return kNoResources;
 
 	Buffer b {};
-	if (in.domains & N48N_GEM_DOMAIN_VRAM) {
-		// The pool the CPU can reach first; the other only for a buffer the CPU will not touch.
-		const bool highAllowed = (flags & N48N_GEM_NO_CPU_ACCESS) && !(flags & N48N_GEM_CPU_ACCESS_REQUIRED);
-		if (!be.allocVram(be.context, bytes, align, highAllowed, b.memory))
-			return kNoMemory;
-	} else {
+	// The pool the CPU can reach first; the other only for a buffer the CPU will not touch.
+	const bool highAllowed = (flags & N48N_GEM_NO_CPU_ACCESS) && !(flags & N48N_GEM_CPU_ACCESS_REQUIRED);
+	const bool inVram = (in.domains & N48N_GEM_DOMAIN_VRAM) && be.allocVram(be.context, bytes, align, highAllowed, b.memory);
+	// Video memory that cannot be had goes to system memory, as amdgpu_gem_object_create retries a VRAM-only buffer
+	// in GTT: the pool the CPU reaches is small (a CPU-written descriptor pool of FSR 4's is 500 MiB).
+	if (!inVram) {
 		if (bytes > kSystemMaxBuffer || systemUsed + bytes > kSystemCap || !be.allocSystem(be.context, bytes, b.memory))
 			return kNoMemory;
 		systemUsed += bytes;
