@@ -22,7 +22,11 @@ otherwise). The newest version is on top. How versions and branches work is in `
   26.6.2, Wine 11.23: the SDK's Vulkan DLL offers FSR 4.1.2 and it upscales 960x540 to 1920x1080 in 0.97 ms a frame (FSR 3.1.6:
   0.41 ms). Through D3D12 as games use it (FSR 3.1's SDK 1.1.4 DLL, Proton's `amdxc64` shim, built by `tools/build/amdxc64.sh` from the new `lib/wine` submodule (ValveSoftware/wine, sparse, LGPL), and AMD's
   `amdxcffx64.dll` 4.0.0, which each user fetches from AMD) FSR 4.0.0 is offered and upscales in 0.94 ms a frame;
-  `FSR4PROBE_DLL` picks the DLL. The suite after the change: no hangs, no crashes, the game numbers as before.
+  `FSR4PROBE_DLL` picks the DLL. The probes' test is a moving 3D scene with exact depth and motion vectors, compared with a
+  supersampled render: FSR 4 scores 26.9 dB (4.1.2) and 27.4 dB (4.0.0) against FSR 3.1's 25.7 dB and a bilinear stretch's
+  22.6 dB, keeps thin wires whole that FSR 3.1 breaks up, and takes 0.55 to 0.62 ms at 1080p, 2.25 ms at 4K performance
+  (FSR 3.1: 0.32 and 1.02 ms); details in docs/fsr2-fsr4-evaluation.md. The suite after the change: no hangs, no crashes,
+  the game numbers as before.
 
 - **Clients kept across a sleep come back at the wake when gigabytes were saved.** The sleep released the copy engine's 16 MiB
   physically contiguous bounce buffer, and with a few GiB of saved clients in host memory the wake could not get one again: the

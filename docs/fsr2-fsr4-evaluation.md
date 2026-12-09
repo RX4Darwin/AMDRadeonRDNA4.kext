@@ -64,6 +64,22 @@ They are Windows DLLs, so only Windows programs can load them: on macOS that mea
   `amdxcffx64.dll` 4.0.0 refuses their requests (E_INVALIDARG), and newer builds come only with AMD's driver package.
   RDNA4 Gadget's Tweaks tab installs both DLLs into a chosen Wine prefix and sets `FSR4_UPGRADE=1` in its registry
   (`userspace/gadget/Fsr4.swift`).
+- **Measured on the card (2026-12-09).** `fsr4common.h`'s test: a camera panning over a checkered ground with thin poles,
+  thinner wires and moving spheres, rendered one sample a pixel with exact depth and motion vectors, 960x540 -> 1920x1080;
+  PSNR (sRGB) of frames 55 to 95 against a 4x4-supersampled render, then GPU time with the GPU kept busy (8 dispatches a
+  submit; waiting after each let the clock drop and gave 0.92 ms for FSR 4 at 1080p):
+
+  | upscaler | PSNR, frame | PSNR, poles and wires | 1080p perf. | 4K perf. | 4K quality |
+  |---|---|---|---|---|---|
+  | FSR 4.1.2, Vulkan | 26.92 dB | 22.99 dB | 0.62 ms | 2.25 ms | 2.42 ms |
+  | FSR 4.0.0, D3D12 (`amdxcffx64.dll`) | 27.43 dB | 22.81 dB | 0.55 ms | 2.26 ms | 2.48 ms |
+  | FSR 3.1.6 / 3.1.4 | 25.72 dB | 21.61 dB | 0.32 ms | 1.02 ms | 1.46 ms |
+  | bilinear stretch | 22.59 dB | 19.64 dB | | | |
+
+  By eye, FSR 4 keeps the thin wires whole and dark where FSR 3.1 breaks them up, and draws the far poles solid. All of
+  them leave streaks on the ground just uncovered behind a pole as the camera pans (FSR 3.1's blotchier) and none recovers
+  the far checker. FSR 4 costs about twice FSR 3.1 here. AMD gives 352 us for FSR 4.1.2 at 1080p performance on this card
+  under Windows; 0.55 to 0.62 ms here, not looked into.
 - **Native macOS (MetalFX): still no.** A Metal program cannot load a Windows DLL, and taking the shaders or the model out
   of one is the reverse engineering the licence forbids. MetalFX on our device keeps FSR 1 and FSR 3.1.
 
