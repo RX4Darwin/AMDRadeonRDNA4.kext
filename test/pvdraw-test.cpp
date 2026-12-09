@@ -144,6 +144,19 @@ int main() {
 		CHECK(colourInfo(65, true) == 0x00020705u && colourInfo(80, true) == 0x0002880au && colourInfo(0, false) == 0x0002800au);
 		CHECK(colourInfo(103, false) == 0x0003040bu && colourInfo(104, true) == 0x0003050bu);   // RG32Uint, RG32Sint: 32_32, BLEND_BYPASS
 		CHECK(colourInfo(63, false) == 0x00030405u);   // RG16Uint: 16_16 UINT, BLEND_BYPASS
+		{   // signed normalized: clamped to [-1, 1] and rounded, two's complement; 8 NUMBER_SNORM formats (a shader pack's normals)
+			CHECK(snormN(bitsOf(1.0), 8) == 127 && snormN(bitsOf(-1.0), 8) == 0x81 && snormN(bitsOf(-2.0), 16) == 0x8001 && snormN(bitsOf(100.0), 16) == 32767);
+			CHECK(snormN(bitsOf(0.5), 8) == 64 && snormN(bitsOf(-0.5), 8) == 0xc0 && snormN(0, 16) == 0 && snormN(0x7ff8000000000000ull, 8) == 0);
+			const uint64_t s4[4] = {bitsOf(-0.5), bitsOf(0.25), bitsOf(-1.0), bitsOf(1.0)};
+			CHECK(clearPattern(12, s4, p) && p == 0xc0c0c0c0u);
+			CHECK(clearPattern(32, s4, p) && p == 0x20c020c0u);
+			CHECK(clearPattern(72, s4, p) && p == (0xc0u | 0x20u << 8 | 0x81u << 16 | 0x7fu << 24));
+			CHECK(clearPattern(22, s4, p) && p == 0xc000c000u);
+			CHECK(clearPattern(62, s4, p) && p == (0xc000u | 0x2000u << 16));
+			CHECK(!clearPattern(112, s4, p));   // eight bytes a pixel: the Metal driver packs it itself
+			CHECK(colourInfo(12, false) == 0x00028101u && colourInfo(72, true) == 0x0002810au && colourInfo(112, false) == 0x0002810cu);
+			CHECK(textureFormat(72) && textureFormat(72)->gfx == 43 && textureFormat(112) && textureFormat(112)->bpp == 8);
+		}
 		{
 			const uint64_t two[4] = {bitsOf(5.0), bitsOf(9.0), 0, 0}, big[4] = {bitsOf(65536.0), 0, 0, 0};
 			CHECK(clearPattern(63, two, p) && p == (5u | 9u << 16) && !clearPattern(63, big, p) && !clearPattern(63, minus, p));
@@ -154,6 +167,16 @@ int main() {
 			uint32_t p81 = 0, p71 = 0;
 			CHECK(clearPattern(81, half, p81) && p81 == (255u | 0u << 8 | 188u << 16 | 128u << 24));
 			CHECK(clearPattern(71, half, p71) && p71 == (188u | 0u << 8 | 255u << 16 | 128u << 24));
+		}
+		{   // RG11B10Float: 11, 11 and 10 bit unsigned floats (6, 6, 5 bits of mantissa), a shader pack's colour buffers
+			CHECK(smallFloat(bitsOf(1.0), 6) == 0x3c0 && smallFloat(bitsOf(1.0), 5) == 0x1e0 && smallFloat(bitsOf(0.0), 6) == 0 && smallFloat(bitsOf(-2.0), 6) == 0);
+			CHECK(smallFloat(bitsOf(65024.0), 6) == 0x7bf && smallFloat(bitsOf(64512.0), 5) == 0x3df && smallFloat(bitsOf(1e9), 6) == 0x7bf);
+			CHECK(smallFloat(0x7ff0000000000000ull, 6) == 0x7c0 && smallFloat(0x7ff8000000000000ull, 6) == 0x7c1 && smallFloat(0xfff0000000000000ull, 6) == 0);
+			// the smallest normal value 2^-14, the largest denormal below it, the smallest denormal 2^-20, and what rounds to nothing
+			CHECK(smallFloat(bitsOf(1.0 / 16384), 6) == 0x040 && smallFloat(bitsOf(63.0 / 1048576), 6) == 0x03f);
+			CHECK(smallFloat(bitsOf(1.0 / 1048576), 6) == 1 && smallFloat(bitsOf(1.0 / 4194304), 6) == 0);
+			const uint64_t colour[4] = {bitsOf(1.0), bitsOf(0.5), bitsOf(2.0), bitsOf(1.0)};
+			CHECK(clearPattern(92, colour, p) && p == (0x3c0u | 0x380u << 11 | 0x200u << 22));
 		}
 		{   // a 4x multisampled image: MAX_MIP and LAST_LEVEL 2, SW_MODE 64KB_2D, TYPE 2D_MSAA, DEPTH 0
 			uint32_t t[8];

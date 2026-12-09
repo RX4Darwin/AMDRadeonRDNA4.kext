@@ -2615,8 +2615,13 @@ static int testN48N() {
 	failures += check(create(0x4000, 0, N48N_GEM_DOMAIN_GTT, N48N_GEM_UNCACHED) == N48N::kSuccess && out[0] == 2 &&
 	                  out[2] == N48N_GEM_DOMAIN_GTT && out[3] == N48N_PLACED_ZEROED, "n48n: a system-memory buffer");
 	const uint32_t sys = 2;
-	failures += check(create(HostBackend::kVisible, 0, N48N_GEM_DOMAIN_VRAM, 0) == N48N::kNoMemory &&
-	                  create(HostBackend::kVisible, 0, N48N_GEM_DOMAIN_VRAM, N48N_GEM_NO_CPU_ACCESS) == N48N::kSuccess &&
+	// One the CPU must reach goes to system memory instead, as amdgpu retries VRAM in GTT (and is let go again here).
+	const uint64_t freeSpill[1] = { 3 };
+	failures += check(create(HostBackend::kVisible, 0, N48N_GEM_DOMAIN_VRAM, 0) == N48N::kSuccess && out[0] == 3 &&
+	                  out[2] == N48N_GEM_DOMAIN_GTT && call(N48N_SEL_BOFREE, freeSpill, 1, nullptr, 0, 0, nullptr, 0) == N48N::kSuccess &&
+	                  create(N48N::kSystemMaxBuffer + 4096, 0, N48N_GEM_DOMAIN_VRAM, 0) == N48N::kNoMemory,
+	                  "n48n: a VRAM buffer the CPU must reach and the visible pool cannot hold goes to system memory, within its caps");
+	failures += check(create(HostBackend::kVisible, 0, N48N_GEM_DOMAIN_VRAM, N48N_GEM_NO_CPU_ACCESS) == N48N::kSuccess &&
 	                  out[3] == N48N_PLACED_HI_POOL && !c.buffer(3)->memory.cpuVisible,
 	                  "n48n: a buffer too large for the visible pool goes to the other only if the CPU need not reach it");
 	failures += check(create(0, 0, N48N_GEM_DOMAIN_VRAM, 0) == N48N::kBadArgument &&
@@ -6004,6 +6009,34 @@ static int testSparseTree() {
 		           page.phys == TreeEnv::kBase + 0x2001000,
 		           "tree: creating a sparse page performs one physical-address lookup and cannot fail on a redundant second lookup");
 		lookup.sp.releaseAll(lookup.host, true);
+	}
+	// A full client: every page is found again under its own id, and the dirty scan, which steps over eight clean pages at a time,
+	// returns what was marked and nothing else, at both ends of a byte of the bitmap and at the last page.
+	{
+		static TreeEnv full;
+		full = TreeEnv {};
+		full.open(PtPages::kMaxPages);      // the root, id 0
+		PtPages::Page page;
+		bool found = true;
+		for (uint32_t i = 1; found && i < PtPages::kMaxPages; i++)
+			found = full.sp.get(full.host, 3, i, true, page) && page.id == i;
+		for (uint32_t i = 1; found && i < PtPages::kMaxPages; i++)
+			found = full.sp.get(full.host, 3, i, false, page) && page.id == i;
+		f += check(found && !full.sp.get(full.host, 3, PtPages::kMaxPages, false, page),
+		           "tree: a client with every page backed finds each under its own id and none it never made");
+		full.sync();
+		const uint32_t marked[] = { 0, 7, 8, 9, 23, 4096, PtPages::kMaxPages - 8, PtPages::kMaxPages - 1 };
+		for (uint32_t id : marked)
+			full.sp.markDirty(id);
+		uint32_t id, seen = 0;
+		uint64_t *shadow, off;
+		bool same = true;
+		while (same && full.sp.nextDirty(id, shadow, off)) {
+			same = seen < 8 && id == marked[seen++];
+			full.sp.clean(id);
+		}
+		f += check(same && seen == 8, "tree: the dirty scan returns the marked pages in order, across clean bytes of the bitmap");
+		full.close();
 	}
 	const uint64_t MC = kFbMcBase + 0x1000000;
 	static TreeEnv e;
