@@ -1295,7 +1295,9 @@ static std::string legalize(Function &k) {
 			// acos(|x|) = sqrt(1 - |x|) * p(|x|), Abramowitz and Stegun 4.4.46 (error 2e-8), pi minus it for x < 0; asin = pi/2 - acos (Dawn's)
 			static const double a[] = {1.5707963050, -0.2145988016, 0.0889789874, -0.0501743046, 0.0308918810, -0.0170881256, 0.0066700901, -0.0012624911};
 			Type *t = c->getType();
-			Value *x = c->getArgOperand(0), *ax = b.CreateUnaryIntrinsic(Intrinsic::fabs, x), *p = ConstantFP::get(t, a[7]);
+			Value *x = c->getArgOperand(0);
+			Value *ax = b.CreateIntrinsic(Intrinsic::minnum, {t}, {b.CreateUnaryIntrinsic(Intrinsic::fabs, x), ConstantFP::get(t, 1.0)});
+			Value *p = ConstantFP::get(t, a[7]);
 			for (int k = 6; k >= 0; k--)
 				p = b.CreateFAdd(b.CreateFMul(p, ax), ConstantFP::get(t, a[k]));
 			Value *pos = b.CreateFMul(b.CreateUnaryIntrinsic(Intrinsic::sqrt, b.CreateFSub(ConstantFP::get(t, 1.0), ax)), p);
@@ -1445,9 +1447,36 @@ static std::string legalize(Function &k) {
 		} else if (op == "sincos") {   // (x, ptr cos): the sine returned, the cosine stored (the Sequoia wallpaper's drawVertex)
 			b.CreateStore(b.CreateIntrinsic(Intrinsic::cos, {c->getType()}, {c->getArgOperand(0)}), c->getArgOperand(1));
 			r = b.CreateIntrinsic(Intrinsic::sin, {c->getType()}, {c->getArgOperand(0)});
-		} else if (op == "pow" || op == "powr") {   // fast math's x^y = 2^(y log2 x)
-			r = b.CreateIntrinsic(Intrinsic::exp2, {c->getType()},
-			                      {b.CreateFMul(c->getArgOperand(1), b.CreateIntrinsic(Intrinsic::log2, {c->getType()}, {c->getArgOperand(0)}))});
+		} else if (op == "pow" || op == "powr") {   // fast math's x^y = 2^(y log2 x); integer pow exact & safe for negative/zero bases
+			Value *base = c->getArgOperand(0), *exp = c->getArgOperand(1);
+			Type *t = c->getType();
+			ConstantFP *cfp = dyn_cast<ConstantFP>(exp);
+			if (!cfp)
+				if (auto *cv = dyn_cast<Constant>(exp))
+					cfp = dyn_cast_or_null<ConstantFP>(cv->getSplatValue());
+			int intExp = 0;
+			if (op == "pow" && cfp) {
+				APFloat ap = cfp->getValueAPF();
+				bool ignored = false;
+				ap.convert(APFloat::IEEEdouble(), APFloat::rmNearestTiesToEven, &ignored);
+				const double d = ap.convertToDouble();
+				if (d >= 1.0 && d <= 8.0 && d == static_cast<double>(static_cast<int>(d)))
+					intExp = static_cast<int>(d);
+			}
+			if (intExp > 0) {
+				Value *acc = nullptr, *cur = base;
+				for (unsigned e = static_cast<unsigned>(intExp); e; e >>= 1) {
+					if (e & 1)
+						acc = acc ? b.CreateFMul(acc, cur) : cur;
+					if (e > 1)
+						cur = b.CreateFMul(cur, cur);
+				}
+				r = acc;
+			} else {
+				Value *posBase = b.CreateIntrinsic(Intrinsic::maxnum, {t}, {base, ConstantFP::get(t, 0.0)});
+				r = b.CreateIntrinsic(Intrinsic::exp2, {t},
+				                      {b.CreateFMul(exp, b.CreateIntrinsic(Intrinsic::log2, {t}, {posBase}))});
+			}
 		} else if (op == "fmax3" || op == "fmin3") {   // (a, b, c): the largest or smallest of the three
 			const Intrinsic::ID id = op == "fmax3" ? Intrinsic::maxnum : Intrinsic::minnum;
 			Type *t = c->getType();
