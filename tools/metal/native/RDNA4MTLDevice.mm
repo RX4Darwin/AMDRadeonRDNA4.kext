@@ -4903,6 +4903,7 @@ struct DispatchStep { uint8_t args[8 * kMaxBufferIndex + 32]; uint32_t argsLengt
 // (WindowServer ran the kext's runtime out of buffers); returns the chunk, the data at *offset in it
 - (void)stage:(const void *)bytes length:(NSUInteger)length into:(id<MTLBuffer> __unsafe_unretained *)buffer offset:(NSUInteger *)offset;
 - (void)recordDraw:(RDNA4Op)op;   // a draw: submitted behind the draws before it, not waited for
+@property (nonatomic) BOOL leavesOutFailures;   // (encoding) a step recorded now that fails is traced and left undone
 - (void)hold:(__unsafe_unretained id)object;        // `object` kept until the command buffer has run (a draw's buffers and textures)
 - (void)keepSlot;                 // it holds one of its queue's places for uncompleted command buffers
 // Shadowed textures over buffers made current now, once a command buffer (a window's many draws: one copy): Core Animation unmaps that
@@ -6407,12 +6408,14 @@ static BOOL pairedLevels(id<MTLTexture> from, id<MTLTexture> to, NSUInteger *fro
 	}];
 }
 
-// Whole images of a range of slices and levels (RDNA4_ANSWER_MISSING took this, and nothing was copied).
+// Whole images of a range of slices and levels (RDNA4_ANSWER_MISSING took this, and nothing was copied). An image that cannot be copied,
+// or whose copy fails when it runs, is left out and the command buffer goes on.
 - (void)copyFromTexture:(id<MTLTexture>)from sourceSlice:(NSUInteger)fromSlice sourceLevel:(NSUInteger)fromLevel
               toTexture:(id<MTLTexture>)to destinationSlice:(NSUInteger)toSlice destinationLevel:(NSUInteger)toLevel
              sliceCount:(NSUInteger)slices levelCount:(NSUInteger)levels
 {
 	[_commandBuffer writesTo:to];
+	_commandBuffer.leavesOutFailures = YES;
 	const BOOL depth = copiesDepth(from, to);
 	for (NSUInteger l = 0; l < levels && fromLevel + l < from.mipmapLevelCount && toLevel + l < to.mipmapLevelCount; l++) {
 		const MTLSize size = MTLSizeMake(MIN(levelSide(from.width, fromLevel + l), levelSide(to.width, toLevel + l)),
@@ -6433,6 +6436,7 @@ static BOOL pairedLevels(id<MTLTexture> from, id<MTLTexture> to, NSUInteger *fro
 			    destinationOrigin:MTLOriginMake(0, 0, 0)];
 		}
 	}
+	_commandBuffer.leavesOutFailures = NO;
 }
 
 // Every level and slice the two have in common (level 0 of slice 0 was all that arrived).
@@ -6747,7 +6751,16 @@ static BOOL drawnBeforeScheduled(void)
 	}
 }
 - (uint64_t)globalTraceObjectID { return (uint64_t)(uintptr_t)self; }
-- (void)record:(RDNA4Op)op { [_ops addObject:op]; }
+static RDNA4Op leftOutIfFails(RDNA4Op op)
+{
+	RDNA4Op kept = [op copy];
+	return ^NSError * {
+		if (NSError *why = kept())
+			RTRACE(20, @"a texture copy left undone: %@", why.localizedDescription);
+		return nil;
+	};
+}
+- (void)record:(RDNA4Op)op { [_ops addObject:_leavesOutFailures ? leftOutIfFails(op) : op]; }
 
 - (void)stage:(const void *)bytes length:(NSUInteger)length into:(id<MTLBuffer> __unsafe_unretained *)buffer offset:(NSUInteger *)offset
 {
@@ -6824,7 +6837,7 @@ static BOOL drawnBeforeScheduled(void)
 - (void)recordDraw:(RDNA4Op)op
 {
 	[_draws addIndex:_ops.count];
-	[_ops addObject:op];
+	[_ops addObject:_leavesOutFailures ? leftOutIfFails(op) : op];
 }
 - (void)addCompletedHandler:(MTLCommandBufferHandler)block { [_completed addObject:block]; }
 // Events: what Core Animation synchronises WindowServer's frames with its clients' drawing by (IOSurfaceSharedEvent-backed MTLSharedEvents,
