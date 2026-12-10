@@ -1,0 +1,90 @@
+From d898e8c812732b710922df1396dbebf969fe4ec1 Mon Sep 17 00:00:00 2001
+From: "Sunneva N. Mariu" <sunnevanattsol@gmail.com>
+Date: Thu, 10 Dec 2026 01:16:14 +0000
+Subject: [PATCH] darwin: take a Metal surface's drawable in the present thread
+
+The images of a Metal-surface swapchain on our device are rendered into
+host memory and copied into a CAMetalLayer drawable by the present
+thread. Acquire took the drawable, so each one stayed held through the
+application's frames in flight, the fence wait and the copy. With the
+window on screen the layer then ran out of drawables: OpenMW RTX spent
+about 39 % of its main thread in -[CAMetalLayer nextDrawable], with
+~24 ms stalls at the p95 of its present time.
+
+Acquire now waits only for the swapchain image to be free. The present
+thread takes the drawable after the image's fence, right before the
+copy, and adds the present-wait handler to it there.
+
+Generated-by: LLM
+---
+ src/vulkan/wsi/wsi_common_metal.c | 26 +++++++++++++++++++++++---
+ 1 file changed, 23 insertions(+), 3 deletions(-)
+
+diff --git a/src/vulkan/wsi/wsi_common_metal.c b/src/vulkan/wsi/wsi_common_metal.c
+index 1bda217..2d2157b 100644
+--- a/src/vulkan/wsi/wsi_common_metal.c
++++ b/src/vulkan/wsi/wsi_common_metal.c
+@@ -345,6 +345,7 @@ struct wsi_metal_image {
+    struct wsi_image base;
+    CAMetalDrawable *drawable;
+    CAMetalDrawable *pending;
++   uint64_t present_id;
+    bool busy;
+ };
+ 
+@@ -626,6 +627,12 @@ wsi_metal_swapchain_acquire_next_image(struct wsi_swapchain *wsi_chain,
+       while (chain->images[next].busy)
+          cnd_wait(&chain->present_cond, &chain->present_mutex);
+       mtx_unlock(&chain->present_mutex);
++      /* The image is rendered into host memory and copied into a drawable by the present thread, which takes the drawable
++       * itself once the image's work is done: a drawable taken here was held through the frames in flight, and with the
++       * window on screen the layer ran out of them (OpenMW RTX: ~24 ms stalls in nextDrawable). */
++      chain->current_image_index++;
++      *image_index = next;
++      return VK_SUCCESS;
+    }
+ 
+    while (1) {
+@@ -725,7 +732,7 @@ wsi_metal_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
+ 
+    struct wsi_metal_image *image = &chain->images[image_index];
+ 
+-   if (present_id && wsi_chain->present_wait_enabled) {
++   if (present_id && wsi_chain->present_wait_enabled && !chain->present_thread_running) {
+       wsi_metal_retain_present_info(chain->present_info);
+       wsi_metal_layer_add_presented_handler(
+          image->drawable, wsi_metal_present_complete, chain->present_info,
+@@ -735,8 +742,7 @@ wsi_metal_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
+    if (chain->present_thread_running) {
+       mtx_lock(&chain->present_mutex);
+       image->busy = true;
+-      image->pending = image->drawable;
+-      image->drawable = NULL;
++      image->present_id = wsi_chain->present_wait_enabled ? present_id : 0;
+       chain->present_queue[(chain->present_head + chain->present_count) % chain->base.image_count] = image_index;
+       chain->present_count++;
+       cnd_broadcast(&chain->present_cond);
+@@ -779,6 +785,20 @@ wsi_metal_present_thread(void *data)
+       mtx_unlock(&chain->present_mutex);
+ 
+       chain->base.wsi->WaitForFences(chain->base.device, 1, &chain->base.fences[index], true, ~0ull);
++      /* (nil after the layer's 1 s timeout: try again, unless the swapchain is going away) */
++      while (!(image->pending = wsi_metal_layer_acquire_drawable(chain->surface->pLayer)) && !chain->present_stop)
++         ;
++      if (!image->pending) {
++         mtx_lock(&chain->present_mutex);
++         image->busy = false;
++         cnd_broadcast(&chain->present_cond);
++         continue;
++      }
++      if (image->present_id) {
++         wsi_metal_retain_present_info(chain->present_info);
++         wsi_metal_layer_add_presented_handler(image->pending, wsi_metal_present_complete, chain->present_info,
++                                               image->present_id);
++      }
+       wsi_metal_layer_blit_and_present(chain->blit_context, &image->pending, image->base.cpu_map,
+                                        chain->extent.width, chain->extent.height,
+                                        image->base.row_pitches[0]);
+-- 
+2.55.0
+

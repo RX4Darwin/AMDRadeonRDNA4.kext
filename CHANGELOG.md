@@ -5,6 +5,14 @@ otherwise). The newest version is on top. How versions and branches work is in `
 
 ## After 0.5.4 (on `next`, no number yet)
 
+- **Vulkan windows stall less while on screen** (Mesa patch 0017): a RADV window's frame now takes its Metal drawable in the
+  present thread, after the frame's GPU work, instead of at acquire, so the layer no longer runs out of drawables. OpenMW RTX
+  with its window visible: 720 frames in 8.4 s instead of 9.05 s, the present time's p95 24 -> 16 ms; covered, unchanged
+  (7.9 s). Its 1% low stays about 27 fps while visible: WindowServer's compositing then waits behind the game's GPU work
+  (23 ms from commit to done on average, up to 98 ms), which needs gfx preemption. The suite's OpenMW RTX numbers were never
+  a regression: the steady runs (about 92 fps, 1% low near 60) were the ones where Safari's window happened to cover the
+  game.
+
 ## 0.5.4 (2026-12-10)
 
 **In short** (on the RX 9070 XT, macOS Tahoe 26.6.2, Samsung 4K144 over DSC and Lenovo 1080p144). One fix: GFXOFF works again
