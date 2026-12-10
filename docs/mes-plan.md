@@ -283,3 +283,22 @@ But nothing was preempted: on its own queue a RADV job that is running when Wind
 WindowServer's wait only moved from "behind later work" to "behind running work". Likely reason (not proven): OpenMW RTX's frames are
 long path-tracing dispatches on the gfx pipe, and a dispatch is only interrupted with wave save/restore (CWSR: trap handler and a save
 area per queue), which no queue here has. That is the next step for real preemption; until then the ring 0 cap stays the default.
+
+## Real preemption: what Linux does on GFX 12 (2026-12-10, reading only)
+
+Read from Linux master (`mes_userqueue.c`, `mes_v12_0.c`, `gfx_v12_0.c`, `amdgpu_device.c`, `kfd_mqd_manager_v12.c`) and Mesa's
+user-queue winsys; nothing run on the card.
+
+- **No mid-IB preemption of gfx queues on GFX 12.** `gfx_v12_0_ring_emit_ib_gfx` sets no PRE_ENB, there is no DE metadata or frame
+  control, and `adev->gfx.mcbp` is off on bare metal (`amdgpu_mcbp = -1`, on only by request or SR-IOV). Mesa's user-queue IBs carry
+  INHERIT_VMID and no PRE_ENA, no CONTEXT_CONTROL.
+- **Wave save/restore (CWSR) is for KFD compute queues only** (`ctx_save_base_addr`, control stack, `QSWITCH_MODE` in
+  `kfd_mqd_manager_v12.c`). No gfx MQD has it.
+- **Priority between gfx queues** is left to MES's own band preemption at firmware defaults (Linux never sends
+  SET_SCHEDULING_CONFIG); `cp_gfx_hqd_queue_priority` is 0 for every queue, quantum the register default (0xa01). Every gfx user
+  queue gets a 72 KiB shadow and a 484-byte firmware work area.
+
+So a long Vulkan job on a graphics queue is not preemptible on this hardware by any path Linux uses: the CP can switch gfx queues
+only between IBs. CWSR would need the work on a compute queue, and the workload that showed the stutter (OpenMW RTX) uses one
+graphics+compute queue for everything, as vkQuake does. What remains is keeping RADV's ring-0 jobs short (the cap above), which
+already bounds WindowServer's wait to about one RADV job. Not pursued further.
