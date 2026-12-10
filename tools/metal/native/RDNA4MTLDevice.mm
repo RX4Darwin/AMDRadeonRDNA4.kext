@@ -1708,6 +1708,7 @@ static void bcBlock(const uint8_t *b, uint32_t bytes, bool explicitAlpha, uint8_
 - (void)wroteBackOnCard:(uint32_t)generation;
 - (NSError *)generateMipmaps;
 - (BOOL)mipInVram:(NSUInteger)level;
+- (BOOL)vramTarget;
 - (BOOL)managedInVram;   // a managed texture that moveToVram: moved to the card's memory: the CPU reaches it through the kext (transferTarget)
 - (BOOL)copyVideoPlaneToMipBase:(RDNA4MTLTexture *)dst size:(MTLSize)size error:(NSError * __autoreleasing *)error;
 - (NSError *)transferMip:(MTLRegion)region level:(NSUInteger)level bytes:(void *)bytes
@@ -3166,7 +3167,8 @@ static char gCopyKey;
 	return (_memory || _nativeMipChain) ? _memory.allocatedSize + self.root->_mipTail.bytes : (NSUInteger)_vram.bytes;
 }
 - (BOOL)isFramebufferOnly { return NO; }
-- (BOOL)managedInVram { return _vramTarget && _managed && !_memory && _vram.handle; }
+- (BOOL)vramTarget { return _vramTarget && !_isDepth && _samples <= 1 && !_memory && _vram.handle; }
+- (BOOL)managedInVram { return _managed && [self vramTarget]; }
 - (BOOL)mipInVram:(NSUInteger)level
 {
 	return _nativeMipChain || (_mipTailStart && _offset + _levelOffset[level] >= _mipTailStart);
@@ -3345,10 +3347,16 @@ static char gCopyKey;
 	if (!upload && !dispatch_get_specific(&kWorkQueueKey))
 		deviceIdle(_device);
 
-	for (NSUInteger y = 0; y < r.size.height && !kr; y++) {
-		uint8_t *at = (uint8_t *)bytes + y * bpr;
+	if (r.size.height == 1 || (row == _rowBytes && bpr == _rowBytes)) {
+		kr = upload ? rdna4_write(gpu, &vram, offset, bytes, r.size.height * row)
+		            : rdna4_read(gpu, &vram, offset, bytes, r.size.height * row);
+	} else {
+		for (NSUInteger y = 0; y < r.size.height && !kr; y++) {
+			uint8_t *at = (uint8_t *)bytes + y * bpr;
 
-		kr = upload ? rdna4_write(gpu, &vram, offset + y * _rowBytes, at, row) : rdna4_read(gpu, &vram, offset + y * _rowBytes, at, row);
+			kr = upload ? rdna4_write(gpu, &vram, offset + y * _rowBytes, at, row)
+			            : rdna4_read(gpu, &vram, offset + y * _rowBytes, at, row);
+		}
 	}
 
 	if (!kr && upload)
@@ -3526,6 +3534,25 @@ static char gCopyKey;
 	return nil;
 }
 
+static void downsampleMipRow(uint8_t *out, const uint8_t *top, const uint8_t *bottom, NSUInteger w, NSUInteger pw, uint32_t bpp)
+{
+	const NSUInteger right = pw > 1 ? bpp : 0;
+	if (bpp != 4) {   // nearest for formats of other than four 8-bit channels
+		for (NSUInteger x = 0; x < w; x++)
+			memcpy(out + x * bpp, top + 2 * x * bpp, bpp);
+		return;
+	}
+	for (NSUInteger x = 0; x < w; x++) {
+		const uint8_t *a = top + 8 * x;
+		const uint8_t *b = bottom + 8 * x;
+		uint8_t *pixel = out + 4 * x;
+		for (NSUInteger c = 0; c < 4; c++) {
+			const unsigned sum = a[c] + a[right + c] + b[c] + b[right + c];
+			pixel[c] = (uint8_t)((sum + 2) / 4);
+		}
+	}
+}
+
 - (NSError *)generateMipmaps
 {
 	if (_levels < 2)
@@ -3533,39 +3560,47 @@ static char gCopyKey;
 	if (_mipTailStart || _nativeMipChain)
 		return [self generateMipmapsInVram];
 
-	[self wroteAll];
 	const uint32_t bpp = self.bpp;
-	uint8_t *const base = self.bytes;
 	const NSUInteger slices = MAX(_slices, (NSUInteger)1);
+	if ([self vramTarget]) {
+		for (NSUInteger z = 0; z < slices; z++) {
+			for (NSUInteger l = 1; l < _levels; l++) {
+				const NSUInteger w = MAX(_width >> l, (NSUInteger)1), h = MAX(_height >> l, (NSUInteger)1);
+				const NSUInteger pw = MAX(_width >> (l - 1), (NSUInteger)1), ph = MAX(_height >> (l - 1), (NSUInteger)1);
+				const NSUInteger srcRow = pw * bpp, dstRow = w * bpp;
+				RDNA4MTLTexture *prev = [self level:l - 1 slice:z], *cur = [self level:l slice:z];
+				if (!prev || !cur)
+					return rdna4Error(@"a VRAM mipmap level", 0);
+				NSMutableData *srcData = [NSMutableData dataWithLength:srcRow * ph];
+				NSMutableData *dstData = [NSMutableData dataWithLength:dstRow * h];
+				if (!srcData || !dstData)
+					return rdna4Error(@"staging a VRAM mipmap generation", kIOReturnNoMemory);
+				if (NSError *err = [prev transferTarget:MTLRegionMake2D(0, 0, pw, ph) bytes:srcData.mutableBytes rowBytes:srcRow upload:NO])
+					return err;
+				const uint8_t *src = (const uint8_t *)srcData.bytes;
+				uint8_t *dst = (uint8_t *)dstData.mutableBytes;
+				for (NSUInteger y = 0; y < h; y++)
+					downsampleMipRow(dst + y * dstRow, src + 2 * y * srcRow, src + MIN(2 * y + 1, ph - 1) * srcRow, w, pw, bpp);
+				if (NSError *err = [cur transferTarget:MTLRegionMake2D(0, 0, w, h) bytes:dst rowBytes:dstRow upload:YES])
+					return err;
+			}
+		}
+		return nil;
+	}
+
+	[self wroteAll];
+	uint8_t *const base = self.bytes;
 	for (NSUInteger l = 1; l < _levels; l++) {
 		const NSUInteger w = MAX(_width >> l, (NSUInteger)1), h = MAX(_height >> l, (NSUInteger)1);
 		const NSUInteger pw = MAX(_width >> (l - 1), (NSUInteger)1), ph = MAX(_height >> (l - 1), (NSUInteger)1);
 		const NSUInteger srcRow = l == 1 ? _rowBytes : _levelRow[l - 1];
 		const NSUInteger srcSlice = l == 1 ? _slicePitch : _levelSlice[l - 1];
 		const NSUInteger dstRow = _levelRow[l];
-		const NSUInteger right = pw > 1 ? bpp : 0;
 		for (NSUInteger z = 0; z < slices; z++) {
 			const uint8_t *src = base + _levelOffset[l - 1] + z * srcSlice;
 			uint8_t *dst = base + _levelOffset[l] + z * _levelSlice[l];
-			for (NSUInteger y = 0; y < h; y++) {
-				const uint8_t *top = src + 2 * y * srcRow;
-				uint8_t *out = dst + y * dstRow;
-				if (bpp != 4) {   // nearest for formats of other than four 8-bit channels
-					for (NSUInteger x = 0; x < w; x++)
-						memcpy(out + x * bpp, top + 2 * x * bpp, bpp);
-					continue;
-				}
-				const uint8_t *bottom = src + MIN(2 * y + 1, ph - 1) * srcRow;
-				for (NSUInteger x = 0; x < w; x++) {
-					const uint8_t *a = top + 8 * x;
-					const uint8_t *b = bottom + 8 * x;
-					uint8_t *pixel = out + 4 * x;
-					for (NSUInteger c = 0; c < 4; c++) {
-						const unsigned sum = a[c] + a[right + c] + b[c] + b[right + c];
-						pixel[c] = (uint8_t)((sum + 2) / 4);
-					}
-				}
-			}
+			for (NSUInteger y = 0; y < h; y++)
+				downsampleMipRow(dst + y * dstRow, src + 2 * y * srcRow, src + MIN(2 * y + 1, ph - 1) * srcRow, w, pw, bpp);
 		}
 	}
 	return nil;
@@ -7435,9 +7470,9 @@ RDNA4_ANSWER_MISSING
 
 static NSError *colourOnly(id<MTLTexture> t)
 {
-	// (the CPU's: not one in the card's memory only, a multisampled one; a managed one a pass moved there is the kext's to read and write)
-	return [(id)t isKindOfClass:[RDNA4MTLTexture class]] && !((RDNA4MTLTexture *)t).isDepth &&
-	               (((RDNA4MTLTexture *)t).memory || [(RDNA4MTLTexture *)t mipInVram:0] || [(RDNA4MTLTexture *)t managedInVram]) ? nil
+	// (the CPU's, or in the card's memory via the kext — mipInVram / vramTarget — not depth or multisampled)
+	RDNA4MTLTexture *r = [(id)t isKindOfClass:[RDNA4MTLTexture class]] ? (RDNA4MTLTexture *)t : nil;
+	return r && !r.isDepth && r.samples <= 1 && (r.memory || [r mipInVram:0] || [r vramTarget]) ? nil
 	       : rdna4Error(@"a blit of a texture that is not a colour texture of this device in the CPU's memory", 0);
 }
 
@@ -7548,8 +7583,8 @@ static BOOL canCopyImage(id<MTLTexture> from, NSUInteger fromSlice, NSUInteger f
 		return NO;
 	if (cardOnly(from) || cardOnly(to))
 		return f.gpuBase && t.gpuBase && !f.shadowed && !t.shadowed && wholeRowBytes(f, t, width);
-	return (((RDNA4MTLTexture *)from).memory || [(RDNA4MTLTexture *)from mipInVram:0]) &&   // (the CPU's: colourOnly)
-	       (((RDNA4MTLTexture *)to).memory || [(RDNA4MTLTexture *)to mipInVram:0]);
+	return (((RDNA4MTLTexture *)from).memory || [(RDNA4MTLTexture *)from mipInVram:0] || [(RDNA4MTLTexture *)from vramTarget]) &&   // (the CPU's: colourOnly)
+	       (((RDNA4MTLTexture *)to).memory || [(RDNA4MTLTexture *)to mipInVram:0] || [(RDNA4MTLTexture *)to vramTarget]);
 }
 
 // The first pair of levels of one size, one of them level 0 (how Metal pairs the levels of a whole-texture copy).
@@ -7677,7 +7712,7 @@ static BOOL pairedLevels(id<MTLTexture> from, id<MTLTexture> to, NSUInteger *fro
 	if (RDNA4MTLTexture *t = size.depth <= 1 ? cardOnly([cardOnly(to) level:level slice:slice]) : nil) {
 		const uint64_t srcAddr = from.gpuAddress + offset, dstAddr = t.gpuBase + origin.y * t.rowBytes + origin.x * t.bpp;
 		const NSUInteger rowBytes = size.width * t.bpp;
-		if (!t.memory || !((srcAddr | dstAddr | bpr | t.rowBytes | rowBytes) & 3)) {
+		if (!((srcAddr | dstAddr | bpr | t.rowBytes | rowBytes) & 3)) {
 			[_commandBuffer hold:from];
 			[_commandBuffer hold:to];
 			cardRowCopy(_commandBuffer, srcAddr, bpr, dstAddr, t.rowBytes, rowBytes, size.height);
@@ -7705,6 +7740,11 @@ static BOOL pairedLevels(id<MTLTexture> from, id<MTLTexture> to, NSUInteger *fro
 		const MTLRegion region = MTLRegionMake2D(origin.x, origin.y, size.width, size.height);
 		if (!slice && level < to.mipmapLevelCount && [(RDNA4MTLTexture *)to mipInVram:level])
 			return [(RDNA4MTLTexture *)to transferMip:region level:level bytes:src rowBytes:bpr upload:YES];
+		RDNA4MTLTexture *dst = [(RDNA4MTLTexture *)to level:level slice:slice];
+		if (!dst)
+			return rdna4Error(@"the destination level of a buffer-to-texture copy", 0);
+		if ([dst vramTarget])
+			return [dst transferTarget:region bytes:src rowBytes:bpr upload:YES];
 		[to replaceRegion:region mipmapLevel:level slice:slice withBytes:src bytesPerRow:bpr bytesPerImage:bpi];
 		return nil;
 	}];
@@ -7728,7 +7768,7 @@ static BOOL pairedLevels(id<MTLTexture> from, id<MTLTexture> to, NSUInteger *fro
 	if (RDNA4MTLTexture *t = size.depth <= 1 ? cardOnly([cardOnly(from) level:level slice:slice]) : nil) {
 		const uint64_t srcAddr = t.gpuBase + origin.y * t.rowBytes + origin.x * t.bpp, dstAddr = to.gpuAddress + offset;
 		const NSUInteger rowBytes = size.width * t.bpp;
-		if (!t.memory || !((srcAddr | dstAddr | t.rowBytes | bpr | rowBytes) & 3)) {
+		if (!((srcAddr | dstAddr | t.rowBytes | bpr | rowBytes) & 3)) {
 			[_commandBuffer hold:from];
 			[_commandBuffer hold:to];
 			cardRowCopy(_commandBuffer, srcAddr, t.rowBytes, dstAddr, bpr, rowBytes, size.height);
@@ -7752,8 +7792,14 @@ static BOOL pairedLevels(id<MTLTexture> from, id<MTLTexture> to, NSUInteger *fro
 			dst = staged.data();
 		}
 		const MTLRegion region = MTLRegionMake2D(origin.x, origin.y, size.width, size.height);
+		RDNA4MTLTexture *src = !slice && level < from.mipmapLevelCount && [(RDNA4MTLTexture *)from mipInVram:level]
+		                           ? nil : [(RDNA4MTLTexture *)from level:level slice:slice];
 		if (!slice && level < from.mipmapLevelCount && [(RDNA4MTLTexture *)from mipInVram:level])
 			why = [(RDNA4MTLTexture *)from transferMip:region level:level bytes:dst rowBytes:bpr upload:NO];
+		else if (!src)
+			why = rdna4Error(@"the source level of a texture-to-buffer copy", 0);
+		else if ([src vramTarget])
+			why = [src transferTarget:region bytes:dst rowBytes:bpr upload:NO];
 		else
 			[from getBytes:dst bytesPerRow:bpr bytesPerImage:bpi fromRegion:region mipmapLevel:level slice:slice];
 		if (why)
@@ -7790,7 +7836,7 @@ static BOOL pairedLevels(id<MTLTexture> from, id<MTLTexture> to, NSUInteger *fro
 			const uint64_t srcAddr = f.gpuBase + fromOrigin.y * f.rowBytes + fromOrigin.x * f.bpp;
 			const uint64_t dstAddr = t.gpuBase + toOrigin.y * t.rowBytes + toOrigin.x * t.bpp;
 			const NSUInteger copyBytes = words ?: size.width * t.bpp;
-			if (!((srcAddr | dstAddr | f.rowBytes | t.rowBytes | copyBytes) & 3) || !f.memory || !t.memory) {
+			if (!((srcAddr | dstAddr | f.rowBytes | t.rowBytes | copyBytes) & 3)) {
 				[_commandBuffer hold:from];
 				[_commandBuffer hold:to];
 				cardRowCopy(_commandBuffer, srcAddr, f.rowBytes, dstAddr, t.rowBytes, copyBytes, size.height);
@@ -7804,25 +7850,31 @@ static BOOL pairedLevels(id<MTLTexture> from, id<MTLTexture> to, NSUInteger *fro
 		if (why)
 			return why;
 		RDNA4MTLTexture *f = [(RDNA4MTLTexture *)from level:fromLevel slice:fromSlice];
+		RDNA4MTLTexture *t = [(RDNA4MTLTexture *)to level:toLevel slice:toSlice];
 		if (!f)
 			return rdna4Error(@"the source level of a texture copy", 0);
+		if (!t)
+			return rdna4Error(@"the destination level of a texture copy", 0);
 		if (!fromLevel && !fromSlice && !toLevel && !toSlice &&
 		    !fromOrigin.x && !fromOrigin.y && !fromOrigin.z && !toOrigin.x && !toOrigin.y && !toOrigin.z &&
 		    [f copyVideoPlaneToMipBase:(RDNA4MTLTexture *)to size:size error:&why])
 			return why;
 		[f refresh];   // (a shadowed surface's copy current)
+		if (RDNA4Held *held = f.held)
+			heldReadBack(held, (RDNA4MTLDevice *)f.device);
 		const MTLRegion dstRegion = MTLRegionMake2D(toOrigin.x, toOrigin.y, size.width, size.height);
-		const BOOL fromVram = [f mipInVram:0], fromManaged = [f managedInVram];   // (managed: moved there after this copy was recorded)
+		const BOOL fromVram = [f mipInVram:0], fromTarget = [f vramTarget];
 		const BOOL toVram = !toSlice && toLevel < to.mipmapLevelCount && [(RDNA4MTLTexture *)to mipInVram:toLevel];
+		const BOOL toTarget = [t vramTarget];
 		const MTLRegion srcRegion = MTLRegionMake2D(fromOrigin.x, fromOrigin.y, size.width, size.height);
-		if ((fromVram || toVram) && ![f fits:srcRegion level:0])
-			return rdna4Error(@"a VRAM mip copy past the source texture", 0);
-		if ((fromVram || fromManaged || toVram) && f.bpp != ((RDNA4MTLTexture *)to).bpp)
-			return rdna4Error(@"a VRAM mip copy with different pixel sizes", 0);
+		if ((fromVram || fromTarget || toVram || toTarget) && (![f fits:srcRegion level:0] || ![t fits:dstRegion level:0]))
+			return rdna4Error(@"a VRAM texture copy past the texture's end", 0);
+		if ((fromVram || fromTarget || toVram || toTarget) && f.bpp != t.bpp)
+			return rdna4Error(@"a VRAM texture copy with different pixel sizes", 0);
 		__attribute__((objc_precise_lifetime)) NSMutableData *sourceData = nil;
 		const uint8_t *source;
 		NSUInteger pitch;
-		if (fromVram || fromManaged) {
+		if (fromVram || fromTarget) {
 			pitch = size.width * f.bpp;
 			sourceData = [NSMutableData dataWithLength:pitch * size.height];
 			if (!sourceData)
@@ -7833,10 +7885,15 @@ static BOOL pairedLevels(id<MTLTexture> from, id<MTLTexture> to, NSUInteger *fro
 			source = (const uint8_t *)sourceData.bytes;
 		} else {
 			pitch = f.rowBytes;
+			if (f.memory.vram && size.width && size.height)
+				[f loadVramFrom:f.bytes + fromOrigin.y * pitch + f.bpp * fromOrigin.x
+				             to:f.bytes + (fromOrigin.y + size.height - 1) * pitch + f.bpp * (fromOrigin.x + size.width)];
 			source = f.bytes + fromOrigin.y * pitch + f.bpp * fromOrigin.x;
 		}
 		if (toVram)
 			return [(RDNA4MTLTexture *)to transferMip:dstRegion level:toLevel bytes:(void *)source rowBytes:pitch upload:YES];
+		if (toTarget)
+			return [t transferTarget:dstRegion bytes:(void *)source rowBytes:pitch upload:YES];
 		[to replaceRegion:dstRegion mipmapLevel:toLevel slice:toSlice withBytes:source bytesPerRow:pitch bytesPerImage:0];
 		return nil;
 	}];
