@@ -462,7 +462,7 @@ static void lowerTables(Function &k) {
 				auto *at = dyn_cast<ArrayType>(GetElementPtrInst::getIndexedType(gep->getSourceElementType(), head));
 
 				n = at ? at->getNumElements() : 0;
-				ok = n && n <= 64;
+				ok = n && n <= 256;
 			}
 			if (!ok)
 				continue;
@@ -1386,6 +1386,17 @@ static std::string legalize(Function &k) {
 			r = b.CreateIntrinsic(Intrinsic::minnum, {c->getType()},
 			                      {b.CreateIntrinsic(Intrinsic::maxnum, {c->getType()}, {c->getArgOperand(0), ConstantFP::get(c->getType(), 0.0)}),
 			                       ConstantFP::get(c->getType(), 1.0)});
+		} else if (op == "mul_hi.u" || op == "mul_hi.s") {
+			Type *t = c->getType();
+			const unsigned bits = t->getScalarSizeInBits();
+			Type *wideScalar = b.getIntNTy(bits * 2);
+			Type *wide = t->isVectorTy()
+			    ? static_cast<Type *>(FixedVectorType::get(wideScalar, cast<FixedVectorType>(t)->getNumElements()))
+			    : wideScalar;
+			const bool isSigned = op == "mul_hi.s";
+			Value *a = isSigned ? b.CreateSExt(c->getArgOperand(0), wide) : b.CreateZExt(c->getArgOperand(0), wide);
+			Value *v = isSigned ? b.CreateSExt(c->getArgOperand(1), wide) : b.CreateZExt(c->getArgOperand(1), wide);
+			r = b.CreateTrunc(b.CreateLShr(b.CreateMul(a, v), ConstantInt::get(wide, bits)), t);
 		} else if (op == "sign") {   // 1, -1 or 0 (NaN: 0)
 			Value *x = c->getArgOperand(0), *zero = ConstantFP::get(c->getType(), 0.0);
 			r = b.CreateSelect(b.CreateFCmpOGT(x, zero), ConstantFP::get(c->getType(), 1.0),
@@ -1644,7 +1655,8 @@ static std::string compile(Module &m, Function *entry, Function *air, bool pal, 
 	const Target *target = TargetRegistry::lookupTarget(triple, err);
 	if (!target)
 		return "no AMDGPU target in this LLVM: " + err;
-	std::unique_ptr<TargetMachine> tm(target->createTargetMachine(triple, "gfx1201", "", TargetOptions(), std::nullopt));
+	std::unique_ptr<TargetMachine> tm(target->createTargetMachine(triple, "gfx1201", "", TargetOptions(), std::nullopt, std::nullopt,
+	                                                              pal ? CodeGenOptLevel::Default : CodeGenOptLevel::Aggressive));
 	m.setTargetTriple(triple);
 	m.setDataLayout(tm->createDataLayout());
 	if (std::string why = linkRayQueries(m); !why.empty())
@@ -1758,7 +1770,7 @@ static std::string compile(Module &m, Function *entry, Function *air, bool pal, 
 	pb.registerFunctionAnalyses(fam);
 	pb.registerLoopAnalyses(lam);
 	pb.crossRegisterProxies(lam, fam, cam, mam);
-	pb.buildPerModuleDefaultPipeline(OptimizationLevel::O2).run(m, mam);
+	pb.buildPerModuleDefaultPipeline(pal ? OptimizationLevel::O2 : OptimizationLevel::O3).run(m, mam);
 
 	// A local array read at an index known only at run time (a shader's table of colours) stays an alloca, reached through flat pointers
 	// (legalize's casts) that keep AMDGPU from promoting it into registers: for a shader, the pointers are made private again and the
@@ -2858,8 +2870,8 @@ static std::string translate(StringRef input, StringRef requested, Kernel &out) 
 		return "no AIR kernel named " + fname.str();
 
 	// What each argument of the AIR function is.
-	enum Role { Buffer, PosInGrid, PosInGroup, GroupInGrid, GroupSize, GridSize, IndexInGroup, Lane, SimdInGroup, SimdWidth, SimdsInGroup, Texture, Sampler, GroupsInGrid,
-	            GroupBuffer };
+	enum Role { Buffer, PosInGrid, PosInGroup, GroupInGrid, GroupSize, EnqueuedGroupSize, GridSize, IndexInGroup, Lane, SimdInGroup, SimdWidth,
+	            SimdsInGroup, Texture, Sampler, GroupsInGrid, GroupBuffer };
 	struct Arg { Role role; int location; };
 	std::map<unsigned, Arg> roles;
 	int maxLocation = -1;
@@ -2869,7 +2881,16 @@ static std::string translate(StringRef input, StringRef requested, Kernel &out) 
 		const unsigned index = static_cast<unsigned>(mdInt(a, 0));
 		const std::string kind = mdString(a, 1);
 		if (kind == "air.buffer" && index < air->arg_size() && air->getArg(index)->getType() == PointerType::get(ctx, 3)) {
-			roles[index] = {GroupBuffer, -1};   // threadgroup memory the app sizes at dispatch (setThreadgroupMemoryLength): LDS below
+			int location = -1;
+			for (unsigned k = 2; k + 1 < a->getNumOperands(); k++) {
+				if (mdString(a, k) == "air.location_index")
+					location = static_cast<int>(mdInt(a, k + 1));
+			}
+			if (location < 0)
+				location = static_cast<int>(groupBuffers);
+			if (location < 0 || location > 15)
+				return "argument " + std::to_string(index) + ": threadgroup buffer only at indices 0-15 so far";
+			roles[index] = {GroupBuffer, location};
 			groupBuffers++;
 		} else if (kind == "air.buffer" || kind == "air.indirect_buffer" || kind == "air.primitive_acceleration_structure" ||
 		           kind == "air.instance_acceleration_structure") {   // the structures: their address, as a buffer's
@@ -2906,6 +2927,8 @@ static std::string translate(StringRef input, StringRef requested, Kernel &out) 
 			roles[index] = {GroupInGrid, -1};
 		} else if (kind == "air.threads_per_threadgroup") {
 			roles[index] = {GroupSize, -1};
+		} else if (kind == "air.dispatch_threads_per_threadgroup") {
+			roles[index] = {EnqueuedGroupSize, -1};
 		} else if (kind == "air.threads_per_grid") {
 			roles[index] = {GridSize, -1};
 		} else if (kind == "air.threadgroups_per_grid") {
@@ -2966,22 +2989,19 @@ static std::string translate(StringRef input, StringRef requested, Kernel &out) 
 	b.CreateCondBr(inside, run, done);
 	b.SetInsertPoint(run);
 	SmallVector<Value *, 16> callArgs;
-	// Threadgroup buffers (WindowServer's glass luminance kernels on Tahoe: a float4 a thread, 16 KiB for 1024): each a block of LDS of the
-	// kernel's own, 32 KiB shared out among them. ponytail: a fixed size, not the dispatch's length; a kernel asking for more overruns it,
-	// and the length would have to reach the host's dispatch (Compute.setThreadgroupMemoryLength) as LDS beyond the code object's.
-	const uint64_t groupBufferBytes = groupBuffers ? (32768 / groupBuffers) & ~15ull : 0;
+	// Threadgroup buffers (metal [[threadgroup(n)]] / OpenCL __local): each slot's 32-bit LDS byte offset is written into table[4 * slot]
+	// by the host encoder (bytes 0..63 of the compute table are unused by textures/samplers).
 	for (unsigned i = 0; i < air->arg_size(); i++) {
 		const Arg &a = roles[i];
+		Value *table = kernel->getArg(nBuffers + 6);
 		if (a.role == GroupBuffer) {
-			auto *type = ArrayType::get(b.getInt8Ty(), groupBufferBytes);
-			auto *lds = new GlobalVariable(*m, type, false, GlobalValue::InternalLinkage, PoisonValue::get(type), "threadgroup_buffer", nullptr,
-			                               GlobalValue::NotThreadLocal, 3);
-			lds->setAlignment(Align(16));
-			callArgs.push_back(lds);
+			const unsigned slot = static_cast<unsigned>(a.location);
+			Value *offPtr = b.CreateIntToPtr(b.CreateAdd(table, b.getInt64(4ull * slot)), PointerType::get(ctx, 1));
+			Value *off = b.CreateLoad(b.getInt32Ty(), offPtr);
+			callArgs.push_back(b.CreateIntToPtr(off, air->getArg(i)->getType()));
 			continue;
 		}
 		// A constant buffer (AIR's address space 2) is cast here and made global memory again by legalize().
-		Value *table = kernel->getArg(nBuffers + 6);
 		const unsigned slot = static_cast<unsigned>(a.location);   // a texture's or sampler's index (0-15)
 		// An array of textures or samplers (array<texture2d, n>: AIR passes a pointer to n handles, byval) as such an array, made here as
 		// translateShader's resource() does: with the first T#'s address in its place, vkQuake's lightmap kernel (three textures) read the
@@ -3006,7 +3026,8 @@ static std::string translate(StringRef input, StringRef requested, Kernel &out) 
 		         : a.role == PosInGrid   ? asType(b, air->getArg(i)->getType(), pos)
 		         : a.role == PosInGroup  ? asType(b, air->getArg(i)->getType(), item)
 		         : a.role == GroupInGrid ? asType(b, air->getArg(i)->getType(), group)
-		         : a.role == GroupSize   ? asType(b, air->getArg(i)->getType(), actual)
+		         : a.role == GroupSize         ? asType(b, air->getArg(i)->getType(), actual)
+		         : a.role == EnqueuedGroupSize ? asType(b, air->getArg(i)->getType(), size)
 		         : a.role == GridSize    ? asType(b, air->getArg(i)->getType(), grid)
 		         : a.role == GroupsInGrid ? asType(b, air->getArg(i)->getType(), groups)
 		         : a.role == IndexInGroup ? linear
