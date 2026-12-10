@@ -303,6 +303,8 @@ struct HeapPiece { rdna4_buffer_t buf; void *cpu; size_t chunk; uint64_t at, off
 - (uint64_t)syncHostGpu;
 - (BOOL)takeDirtyVramLo:(uint64_t *)lo hi:(uint64_t *)hi;
 - (void)flushDirtyVramSync;
+- (void)markGpuDirty;
+- (BOOL)consumeGpuDirty;
 - (void)ensureImported;
 @end
 
@@ -1108,6 +1110,7 @@ static bool vramPoolPurge(rdna4_t *gpu)
 	BOOL _syncHostFailed;
 	uint64_t _dirtyLo, _dirtyHi;
 	std::atomic<bool> _hasDirty;
+	std::atomic<bool> _gpuDirty;
 	BOOL _inDirtyList;
 }
 - (BOOL)isComplete { deviceIdle(_device); return YES; }
@@ -1543,10 +1546,21 @@ static bool vramPoolPurge(rdna4_t *gpu)
 			[self writeVramAt:clamped.location from:(const uint8_t *)_cpu + clamped.location length:clamped.length];
 	}
 }
+- (void)markGpuDirty { _gpuDirty.store(true, std::memory_order_release); }
+- (BOOL)consumeGpuDirty { return _gpuDirty.exchange(false, std::memory_order_acq_rel); }
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state { return MTLPurgeableStateNonVolatile; }
 
 RDNA4_ANSWER_MISSING
 @end
+
+static inline void markVramBufferGpuDirty(id resource)
+{
+	if ([resource isKindOfClass:[RDNA4MTLBuffer class]]) {
+		RDNA4MTLBuffer *b = (RDNA4MTLBuffer *)resource;
+		if (b.vram)
+			[b markGpuDirty];
+	}
+}
 
 // ---- textures
 
@@ -6154,6 +6168,8 @@ struct DispatchStep { uint8_t args[8 * kMaxBufferIndex + 32]; uint32_t argsLengt
 
 - (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)usage
 {
+	if (usage & MTLResourceUsageWrite)
+		markVramBufferGpuDirty(r);
 	if (![(id)r isKindOfClass:[RDNA4MTLTexture class]] || ((RDNA4MTLTexture *)r).isDepth || [_used containsObject:(RDNA4MTLTexture *)r])
 		return;
 	if (!_used)
@@ -6262,6 +6278,8 @@ struct DispatchStep { uint8_t args[8 * kMaxBufferIndex + 32]; uint32_t argsLengt
 			RLOG(@"RDNA4MTL: a dispatch of a kernel with %u buffer arguments, left out", n);
 			return;
 		}
+		for (uint32_t i = 0; i < n; i++)
+			markVramBufferGpuDirty(_bound[i]);
 		const std::shared_ptr<DispatchStep> step = std::make_shared<DispatchStep>();   // (zeroed; shared with the step that runs it)
 		step->argsLength = 8 * n + 24 + 8;
 		uint8_t *p = step->args;
@@ -6532,8 +6550,16 @@ struct DrawStep { RDNA4Draw d; DrawReads reads; std::vector<uint32_t> levels; };
 
 // Resources in argument buffers: memory of the process, as any, and kept alive by their owner (MoltenVK's descriptor sets).
 // ponytail: a texture a draw writes through one is not written back to a shadowed IOSurface (the compute encoder's are).
-- (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages { }
-- (void)useResources:(const id<MTLResource> __unsafe_unretained[])r count:(NSUInteger)count usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages { }
+- (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages
+{
+	if (usage & MTLResourceUsageWrite)
+		markVramBufferGpuDirty(r);
+}
+- (void)useResources:(const id<MTLResource> __unsafe_unretained[])r count:(NSUInteger)count usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages
+{
+	for (NSUInteger i = 0; i < count; i++)
+		[self useResource:r[i] usage:usage stages:stages];
+}
 - (void)useHeap:(id<MTLHeap>)heap stages:(MTLRenderStages)stages { }
 - (void)useHeaps:(const id<MTLHeap> __unsafe_unretained[])heaps count:(NSUInteger)count stages:(MTLRenderStages)stages { }
 
@@ -6987,6 +7013,14 @@ struct DrawStep { RDNA4Draw d; DrawReads reads; std::vector<uint32_t> levels; };
 				}
 			}
 		}
+		if (pipelineVs && ((pipelineVs[7] >> 17) & 1)) {
+			for (int i = 0; i < kTableBuffers; i++)
+				markVramBufferGpuDirty(_bound[0][i]);
+		}
+		if (pipelinePs && ((pipelinePs[7] >> 17) & 1)) {
+			for (int i = 0; i < kTableBuffers; i++)
+				markVramBufferGpuDirty(_bound[1][i]);
+		}
 		if (indexBuffer) {
 			d.indexGpu = indexBuffer.gpuAddress + indexOffset;
 			d.indexBytes = indexType == MTLIndexTypeUInt32 ? 4 : 2;
@@ -7342,6 +7376,9 @@ RDNA4_ANSWER_MISSING
 - (void)buildAccelerationStructure:(id<MTLAccelerationStructure>)as descriptor:(MTLAccelerationStructureDescriptor *)descriptor
                      scratchBuffer:(id<MTLBuffer>)scratch scratchBufferOffset:(NSUInteger)offset
 {
+	markVramBufferGpuDirty(scratch);
+	if ([(id)as isKindOfClass:[RDNA4MTLAccelerationStructure class]])
+		markVramBufferGpuDirty(structureMemory(as));
 	MTLAccelerationStructureDescriptor *d = [descriptor copy];   // as it is now: the app may change it before the commit
 	[_commandBuffer record:^NSError * {
 		if (![(id)as isKindOfClass:[RDNA4MTLAccelerationStructure class]])
@@ -7535,6 +7572,8 @@ static BOOL pairedLevels(id<MTLTexture> from, id<MTLTexture> to, NSUInteger *fro
 	RDNA4MTLDevice *device = (RDNA4MTLDevice *)self.device;
 	const BOOL fromVram = [(id)from isKindOfClass:[RDNA4MTLBuffer class]] && ((RDNA4MTLBuffer *)from).vram;
 	const BOOL toVram = [(id)to isKindOfClass:[RDNA4MTLBuffer class]] && ((RDNA4MTLBuffer *)to).vram;
+	if (size && toVram)
+		[(RDNA4MTLBuffer *)to markGpuDirty];
 	if ((env ? atoi(env) == 1 : (gGlPrograms.load() || (!isWindowServer() && fromVram && toVram))) && device.gfx &&
 	    [(id)to isKindOfClass:[RDNA4MTLBuffer class]] && !((RDNA4MTLBuffer *)to).readOnly &&
 	    !((fromOffset | toOffset | size | from.gpuAddress | to.gpuAddress) & 3)) {
@@ -7585,6 +7624,8 @@ static BOOL pairedLevels(id<MTLTexture> from, id<MTLTexture> to, NSUInteger *fro
 
 - (void)fillBuffer:(id<MTLBuffer>)buffer range:(NSRange)range value:(uint8_t)value
 {
+	if (range.length)
+		markVramBufferGpuDirty(buffer);
 	RDNA4MTLDevice *device = (RDNA4MTLDevice *)self.device;
 	if ([(id)buffer isKindOfClass:[RDNA4MTLBuffer class]] && ((RDNA4MTLBuffer *)buffer).vram &&
 	    device.gfx && range.length && NSMaxRange(range) <= buffer.length &&
@@ -7677,6 +7718,8 @@ static BOOL pairedLevels(id<MTLTexture> from, id<MTLTexture> to, NSUInteger *fro
              sourceSize:(MTLSize)size toBuffer:(id<MTLBuffer>)to destinationOffset:(NSUInteger)offset
  destinationBytesPerRow:(NSUInteger)bpr destinationBytesPerImage:(NSUInteger)bpi
 {
+	if (size.width && size.height && size.depth)
+		markVramBufferGpuDirty(to);
 	if (RDNA4MTLTexture *t = size.depth <= 1 ? cardOnly([cardOnly(from) level:level slice:slice]) : nil) {
 		const uint64_t srcAddr = t.gpuBase + origin.y * t.rowBytes + origin.x * t.bpp, dstAddr = to.gpuAddress + offset;
 		const NSUInteger rowBytes = size.width * t.bpp;
@@ -7854,6 +7897,8 @@ static BOOL pairedLevels(id<MTLTexture> from, id<MTLTexture> to, NSUInteger *fro
 	else if ([(id)resource isKindOfClass:[RDNA4MTLTexture class]])
 		b = ((RDNA4MTLTexture *)resource).memory;
 	if (b && b.vram && b.contents && b.length) {
+		if ([(id)resource isKindOfClass:[RDNA4MTLBuffer class]] && ![b consumeGpuDirty])
+			return;
 		RDNA4MTLDevice *device = (RDNA4MTLDevice *)_commandBuffer.device;
 		const uint64_t dstGpu = (device.gfx && (b.length & 3) == 0) ? [b syncHostGpu] : 0;
 		[_commandBuffer hold:resource];
