@@ -6,7 +6,7 @@
 # the driver's DisplayPort code against: test/ref/dp_retime_linux.inc (a mode
 # switch on a trained link) and test/ref/dp_train_linux.inc (link training).
 #
-#   tools/gen/pipegen/run.sh <linux tree> [pipe dig link hpd  hactive hfront hsync hback
+#   tools/gen/pipegen/run.sh <linux tree> [init | drr | audio | bootdp | pipe dig link hpd  hactive hfront hsync hback
 #                                      vactive vfront vsync vback  khz hpositive vpositive vic]
 #
 # Without a configuration it writes the tables for this project's card: pipe 1
@@ -174,6 +174,12 @@ table() {
 	cp -f "$B/$out" "$repo/src/$out"
 	echo "wrote src/$out ($(grep -c "^	{ '" "$repo/src/$out") entries)"
 }
+
+# "bootdp": only the boot display's table, pipe2_linux_p0_dp1_uhd.inc (after an edit of modes-boot-dp.txt).
+if [ "${1:-}" = bootdp ]; then
+	MODES_MORE=modes-boot-dp.txt table pipe2_linux_p0_dp1_uhd.inc   dplink a 0 0  0 0 0 1  3840 48 32 80  2160 3 5 54  533250 1 0 0
+	exit 0
+fi
 
 # Without a configuration: one table for each connector of this project's card (two HDMI, two DisplayPort, and the
 # DisplayPort ones again for an HDMI monitor behind a passive DP++ adapter), all for pipe 1 at CEA 1920x1080@60. src/pipe2.cpp picks the one for the connector the second display is on.
