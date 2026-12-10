@@ -45,6 +45,13 @@ cp "$C" "$T/original.plist"
 sh "$EFISH" install --efi "$E" --kext "$T/new/AMDRadeonRDNA4.kext" --dry-run > /dev/null
 cmp -s "$C" "$T/original.plist" && [ ! -e "$E/EFI/OC/Kexts/AMDRadeonRDNA4.kext" ] && [ ! -e "$E/rdna4-backups" ] || fail "the dry run wrote something"; pass
 
+# A full EFI: refused before anything is written, the dry run included
+for d in "" --dry-run; do
+	if EFI_FREE_KB=100 sh "$EFISH" install --efi "$E" --kext "$T/new/AMDRadeonRDNA4.kext" $d > /dev/null 2> "$T/err"; then fail "install on a full EFI$d"; fi
+	grep -q "KB free" "$T/err" || fail "no space message: $(cat "$T/err")"
+	cmp -s "$C" "$T/original.plist" && [ ! -e "$E/EFI/OC/Kexts/AMDRadeonRDNA4.kext" ] && [ ! -e "$E/rdna4-backups" ] || fail "a full EFI got written to"; pass
+done
+
 # check on the untouched config fails
 if sh "$EFISH" check --efi "$E" > /dev/null; then fail "check passed without the kext"; fi; pass
 
@@ -65,6 +72,9 @@ sleep 1
 sh "$EFISH" install --efi "$E" --kext "$T/newer/AMDRadeonRDNA4.kext" > /dev/null
 [ "$("$PB" -c 'Print :Kernel:Add' "$C" | grep -c 'BundlePath = AMDRadeonRDNA4.kext')" = 1 ] || fail "a second entry"; pass
 [ "$(cat "$E/EFI/OC/Kexts/AMDRadeonRDNA4.kext/Contents/MacOS/AMDRadeonRDNA4")" = 2.0 ] || fail "the kext was not replaced"; pass
+cp "$C" "$T/before-full.plist"
+if EFI_FREE_KB=10 sh "$EFISH" remove --efi "$E" > /dev/null 2>&1; then fail "remove on a full EFI"; fi
+cmp -s "$C" "$T/before-full.plist" && [ -e "$E/rdna4-backups/latest" ] || fail "remove on a full EFI changed something"; pass
 sh "$EFISH" remove --efi "$E" > /dev/null
 cmp -s "$C" "$T/installed.plist" || fail "remove did not restore the first install's config"; pass
 [ "$(cat "$E/EFI/OC/Kexts/AMDRadeonRDNA4.kext/Contents/MacOS/AMDRadeonRDNA4")" = 1.0 ] || fail "remove did not put the old kext back"; pass

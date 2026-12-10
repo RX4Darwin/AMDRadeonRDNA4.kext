@@ -5,6 +5,10 @@ otherwise). The newest version is on top. How versions and branches work is in `
 
 ## After 0.5.4 (on `next`, no number yet)
 
+- **`efi.sh install` and `remove` check the EFI's free space first**: on a full EFI they stop before writing anything and say what
+  usually takes the room (OpenCore's `opencore-*.txt` logs, the old kexts kept in `rdna4-backups`). A full EFI had stopped an install
+  halfway (issue 77, lico88888). A kext copy that fails anyway is cleaned up, and the config is left as it was. Tested on 4 MB and
+  24 MB FAT volumes and in `test/test-efi.sh`.
 - **The desktop waits less behind a Vulkan game's GPU work**: a RADV client keeps at most one submission on the graphics ring
   at a time (`rdna4-n48ndepth=1`, built in; `sysctl debug.rdna4_n48ndepth` changes it live, 0 = no limit). The rest wait in
   the kext, which feeds them in as the ring drains, so the app's submit still returns at once. The command processor runs the
