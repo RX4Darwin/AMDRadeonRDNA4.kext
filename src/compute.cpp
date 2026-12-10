@@ -3295,6 +3295,24 @@ int mesDepthSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
 	return 0;
 }
 }
+// debug.rdna4_n48ndepth (root): a Vulkan client's submissions kept to this many on ring 0 (0: not kept)
+namespace {
+int n48nDepthSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
+	int d = gTimelineSysctl ? gTimelineSysctl->n48nDepth : 0;
+	const int err = sysctl_handle_int(oidp, &d, 0, req);
+	if (err || !req->newptr)
+		return err;
+	if (!rdna4Root())
+		return EPERM;
+	if (d < 0 || d > 16)
+		return EINVAL;
+	if (gTimelineSysctl)
+		gTimelineSysctl->n48nDepth = static_cast<uint8_t>(d);
+	return 0;
+}
+}
+SYSCTL_PROC(_debug, OID_AUTO, rdna4_n48ndepth, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, n48nDepthSysctl, "I",
+            "AMDRadeonRDNA4: a Vulkan client's submissions on ring 0 at once (root; 0 = not kept)");
 // debug.rdna4_mesgfxoff (root): 0 holds GFXOFF off while MES runs (as before 2026-12-09), 1 allows it (the default)
 namespace {
 int mesGfxOffSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
@@ -3327,6 +3345,7 @@ void RDNA4Compute::registerTimelineSysctl() {
 		gTimelineSysctl = this;
 		sysctl_register_oid(&sysctl__debug_rdna4_gputimeline);
 		sysctl_register_oid(&sysctl__debug_rdna4_gputimeline_read);
+		sysctl_register_oid(&sysctl__debug_rdna4_n48ndepth);
 		sysctl_register_oid(&sysctl__debug_rdna4_gfxq1);
 		sysctl_register_oid(&sysctl__debug_rdna4_gfxq0depth);
 		sysctl_register_oid(&sysctl__debug_rdna4_mes);

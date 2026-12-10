@@ -554,7 +554,8 @@ uint32_t Client::submit(const void *structIn, size_t structInSize, uint64_t *out
 		return r;
 	const uint32_t sequence = static_cast<uint32_t>(emitted + 1);
 	r = be.submit(be.context, queue, ibs, h.num_ibs, sequence);
-	if (r == kBusy && (r = waitFor(emitted, ~0ull)) == kSuccess)
+	// busy: room once the oldest job is done (a capped client keeps the rest of its work in flight)
+	while (r == kBusy && jobCount && (r = waitFor(jobs[0].sequence, ~0ull)) == kSuccess)
 		r = be.submit(be.context, queue, ibs, h.num_ibs, sequence);
 	if (r != kSuccess)
 		return r;

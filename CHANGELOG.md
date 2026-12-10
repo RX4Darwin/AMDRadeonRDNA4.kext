@@ -5,6 +5,13 @@ otherwise). The newest version is on top. How versions and branches work is in `
 
 ## After 0.5.4 (on `next`, no number yet)
 
+- **The desktop waits less behind a Vulkan game's GPU work**: a RADV client keeps at most one submission on the graphics ring
+  at a time (`rdna4-n48ndepth=1`, built in; `sysctl debug.rdna4_n48ndepth` changes it live, 0 = no limit). The rest wait in
+  the kext, which feeds them in as the ring drains, so the app's submit still returns at once. The command processor runs the
+  ring while it has work, and 83 % of WindowServer's wait behind OpenMW RTX was behind the game's work queued there, not
+  behind the job already running. OpenMW RTX with its window visible: 720 frames in 8.6 s instead of 9.2 s, frame p95 35 ->
+  19 ms, 1% low 27 -> 32-41 fps; WindowServer's time a submission 14 -> 5.5-9 ms. A Vulkan client's fence waits now look
+  every 100 us instead of every 1 ms. What is left of the wait is behind the job already running: preemption.
 - **Vulkan windows stall less while on screen** (Mesa patch 0017): a RADV window's frame now takes its Metal drawable in the
   present thread, after the frame's GPU work, instead of at acquire, so the layer no longer runs out of drawables. OpenMW RTX
   with its window visible: 720 frames in 8.4 s instead of 9.05 s, the present time's p95 24 -> 16 ms; covered, unchanged

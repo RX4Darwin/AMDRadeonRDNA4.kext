@@ -223,3 +223,33 @@ Card (rig, both displays, MES mode 6, kext a1b3bc4e): socket power with the disp
 no register wakes); at a still desktop roughly 49 W against 45-50 W, GFX off about half the time. The suite (Metal probes, vkQuake,
 vkQuake2, MetalQuake, Quake 2 Metal, OpenMW, OpenMW RTX, Daggerfall Unity, Safari) matches 0.5.3 with no hangs; OpenMW RTX the same with
 it on or off; a system sleep with 2 GiB held comes back intact, GFXOFF re-arming after it.
+
+## A Vulkan client's ring 0 work kept short (2026-12-10)
+
+What was left of OpenMW RTX's stutter with its window visible (1% low ~27 fps): WindowServer's compositing waiting behind the game. The
+timeline over one bench (`capbench.sh`-style: `debug.rdna4_gputimeline` read once a second): WindowServer queued 11.4 s behind
+openmw-rtxtool, of that 2.0 s behind the job already running at its doorbell and **9.5 s behind RADV work queued in ring 0 that started
+later**. RADV (n48nkext) puts its submissions straight onto ring 0, as deep as its fence slots allow, and the CP keeps running ring 0
+while it has work, so WindowServer's MES queue got the pipe only when ring 0 drained.
+
+`debug.rdna4_n48ndepth` / `rdna4-n48ndepth` (built in 1): a client's submissions on ring 0 kept to that many; the rest held in the kext
+(`N48nState::held`, 8 deep) and fed in by `gfxPump` (`n48nPump`, the 100 us thread call) and by the engine's own fence waits. Two
+things the card showed on the way:
+- **Blocking the submit instead** (kBusy, the engine waiting for the oldest job) halved the game's frame rate (122 -> 65 fps on the
+  bench's own count): its CPU no longer ran ahead of the GPU. It also waited with rtLock held, keeping WindowServer's submits out.
+- **The engine's waits run with rtLock held** (a buffer's release or unmap quiesces the client): held work was never fed in, the wait
+  ran into kLostAfterNs, the work was declared lost (device lost in frame 2 of the bench, no waves on the card) and the ring reset.
+  `N48nBackend::pause` feeds the held work in now.
+
+Card, OpenMW RTX bench, window visible, two runs each:
+
+| `n48ndepth` | 720 frames | frame median / p95 / p99 | 1% low | WindowServer a submission (held + queued + GPU) |
+|---|---|---|---|---|
+| 0 (as before) | 9.20 s | 8.2 / 34.6 / 36.7 ms | 27.3 fps | 14.1 ms |
+| 1 | 8.60, 8.66 s | 11.6 / 18.6 / 31.6 ms, 11.8 / 19.3 / 24.4 ms | 31.6, 41.0 fps | 9.0, 5.5 ms |
+| 2 | 8.44 s | 11.2 / 23.7 / 34.3 ms | 29.2 fps | 10.9 ms |
+
+The median frame is slower and the slow ones are much rarer: the frames even out. Only RADV clients are affected (vkQuake and vkQuake2
+run through MoltenVK on the Metal driver). What is left is behind the RADV job already running: preemption (RADV on an MES queue of its
+own, with a register shadow that works).
+

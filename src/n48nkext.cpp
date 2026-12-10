@@ -145,6 +145,10 @@ struct RDNA4Compute::N48nState {
 	uint32_t     jpegSequence;   // the last sequence it put on the JPEG queue (reported at fencePage + 16)
 	bool         scanTaken;      // the client has the display's plane; scanSurface is what it showed before
 	Flip::Surface scanSurface;
+	// debug.rdna4_n48ndepth: submissions held while ring 0 has that many of this client's, fed in by gfxPump (n48nPump) as they finish
+	static constexpr uint32_t kHeld = 8;
+	struct Held { uint64_t asked; uint32_t sequence, count, pid; char name[16]; N48N::Ib ibs[N48N_MAX_IBS]; } held[kHeld];
+	uint32_t     heldHead, heldCount;
 	N48N::Client client;         // a few hundred KiB
 };
 
@@ -289,6 +293,26 @@ struct N48nBackend {
 		// clients leave (kMaxGfxOutstanding submissions of at most 22 dwords). Counted back only once all of a client's work had
 		// finished, a client that keeps frames in flight (openmw-rtx) never got it back: every ~10 frames its submit found the share
 		// used up and waited for all of its work, a frame of 32 ms in ten (2026-12-03).
+		ringRetire(c, s);
+		// debug.rdna4_n48ndepth: ring 0 kept to that many of this client's submissions, so the CP reaches WindowServer's MES queue
+		// between them (it runs ring 0 while ring 0 has work: 83 % of WindowServer's wait behind openmw-rtx, 2026-12-10). The rest
+		// is held here and the call returns: blocking it halved openmw-rtx's frame rate (its CPU no longer ran ahead).
+		if (s.heldCount || (c.n48nDepth && s.ringUseCount >= c.n48nDepth)) {
+			if (s.heldCount == RDNA4Compute::N48nState::kHeld)
+				return N48N::kBusy;
+			auto &h = s.held[(s.heldHead + s.heldCount++) % RDNA4Compute::N48nState::kHeld];
+			h.asked = mach_absolute_time();
+			h.pid = static_cast<uint32_t>(proc_selfpid());
+			proc_selfname(h.name, sizeof(h.name));
+			h.sequence = sequence;
+			h.count = count;
+			memcpy(h.ibs, ibs, count * sizeof(*ibs));
+			c.gfxPumpArm();
+			return N48N::kSuccess;
+		}
+		return emit(c, s, ibs, count, sequence, nullptr);
+	}
+	static void ringRetire(RDNA4Compute &c, RDNA4Compute::N48nState &s) {
 		const uint32_t reached = *c.poolDw(static_cast<uint32_t>(s.fencePage));
 		while (s.ringUseCount) {
 			const auto &use = s.ringUse[s.ringUseHead];
@@ -299,6 +323,10 @@ struct N48nBackend {
 			s.ringUseHead = (s.ringUseHead + 1) % N48N_FENCE_SLOTS;
 			s.ringUseCount--;
 		}
+	}
+	// The submission onto ring 0 now (`held`: its holding, when it was held: who submitted it and when). kBusy if the ring has no room.
+	static uint32_t emit(RDNA4Compute &c, RDNA4Compute::N48nState &s, const N48N::Ib *ibs, uint32_t count, uint32_t sequence,
+	                     const RDNA4Compute::N48nState::Held *held) {
 		const uint32_t need = 3 + 4 * count + 8 + 6 + 8;   // (+ the timeline's two stamps, debug.rdna4_gputimeline)
 		if (s.ringUseCount == N48N_FENCE_SLOTS || c.n48nRingDwords + need > c.gfxRing.sizeDwords() - RDNA4Compute::kMaxGfxOutstanding * 22)
 			return N48N::kBusy;
@@ -327,9 +355,13 @@ struct N48nBackend {
 			return N48N::kNoResources;
 		}
 		if (rec) {
-			rec->entered = rec->locked = rec->kicked = mach_absolute_time();
-			rec->pid = static_cast<uint32_t>(proc_selfpid());
-			proc_selfname(rec->name, sizeof(rec->name));
+			rec->kicked = mach_absolute_time();
+			rec->entered = rec->locked = held ? held->asked : rec->kicked;
+			rec->pid = held ? held->pid : static_cast<uint32_t>(proc_selfpid());
+			if (held)
+				memcpy(rec->name, held->name, sizeof(rec->name));
+			else
+				proc_selfname(rec->name, sizeof(rec->name));
 			rec->fence = sequence;
 			rec->dwords = dwords;
 			rec->vmid = static_cast<uint8_t>(s.vmid);
@@ -404,9 +436,15 @@ struct N48nBackend {
 		return ns;
 	}
 	// The waits that can last (WAITSEQ, a closing client's work) sleep with rtLock released (n48nCall, n48nClose); this one is left
-	// for a submission waiting for a free fence slot, with rtLock held. ponytail: a slot frees within a job's time, unless the job is
+	// for a submission waiting for a free fence slot and a buffer's release or unmap (quiesce), with rtLock held. ponytail: a slot frees within a job's time, unless the job is
 	// lost (up to N48N's 10 s): release it there too if that shows.
-	static void pause(void *) { IOSleep(1); }
+	static void pause(void *context) {   // 100 us: a fence wait's granularity (IOSleep(1) left the ring idle up to 1 ms behind a capped client)
+		// The held submissions fed in here too: the waits run with rtLock held, which keeps gfxPump's thread call out (a buffer's release
+		// waits for all of the client's work: held work never went in and was declared lost, 2026-12-10)
+		(void)of(context).n48nPump();
+		(void)assert_wait_timeout(reinterpret_cast<event_t>(&pause), THREAD_UNINT, 100, NSEC_PER_USEC);
+		(void)thread_block(THREAD_CONTINUE_NULL);
+	}
 	static void store(void *context, const N48N::Memory &m, uint64_t offset, uint64_t value) {
 		if (m.system) {
 			auto *s = reinterpret_cast<SystemMemory *>(m.token);
@@ -586,6 +624,34 @@ void RDNA4Compute::n48nKeep() {
 		v.memory->release();
 		v = N48nView {};
 	}
+}
+
+// (rtLock held, from gfxPump) Held Vulkan submissions onto ring 0 while their client has fewer than debug.rdna4_n48ndepth there; true if
+// any are left.
+bool RDNA4Compute::n48nPump() {
+	bool any = false;
+	for (N48nState *s : n48n)
+		any |= s && s->heldCount;
+	if (!any)
+		return false;
+	(void)gcEnsureAwake(0xfffffff4u);   // GFXOFF: the wake rebuilds the gfx ring, so before this writes to it
+	if (gfxClientReady() != kIOReturnSuccess)
+		return true;
+	bool left = false;
+	for (N48nState *s : n48n) {
+		if (!s || !s->heldCount)
+			continue;
+		N48nBackend::ringRetire(*this, *s);
+		while (s->heldCount && !(n48nDepth && s->ringUseCount >= n48nDepth)) {
+			const N48nState::Held &h = s->held[s->heldHead];
+			if (N48nBackend::emit(*this, *s, h.ibs, h.count, h.sequence, &h) != N48N::kSuccess)
+				break;
+			s->heldHead = (s->heldHead + 1) % N48nState::kHeld;
+			s->heldCount--;
+		}
+		left |= s->heldCount != 0;
+	}
+	return left;
 }
 
 // The session's address space back: to the pool it was pinned from (rdna4-vmshared=2), else free for the runtime's clients. With rtLock.

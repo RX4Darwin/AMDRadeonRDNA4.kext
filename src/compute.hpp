@@ -420,6 +420,7 @@ public:   // (debug.rdna4_fan's handler)
 	uint8_t     mesClients { 0 };
 	uint32_t    mesUnmappedDoorbellBefore { 0 };
 	bool        mesUnmappedDoorbellTaken { false };
+	uint8_t     n48nDepth { 0 };       // debug.rdna4_n48ndepth: a Vulkan client's submissions on ring 0 at once (0: not kept)
 	uint8_t     mesShadow { 0 };       // debug.rdna4_messhadow: the clients' MES gfx queues get a register shadow
 	uint8_t     mesQuantum { 10 };     // debug.rdna4_mesquantum: CP_GFX_HQD_QUANTUM DURATION of clients' MES gfx queues (0: off)
 	uint8_t     mesDepth { 0 };        // debug.rdna4_mesdepth (M4c, runtime.cpp mesHolding)
@@ -1064,6 +1065,7 @@ private:
 	uint32_t   n48nRingDwords { 0 };   // what all of them have on the graphics ring (N48nBackend::submit)
 	N48nState *n48nOf(const void *owner) const;
 	bool       n48nRingBusy() const;   // a Vulkan client's work on the graphics ring not finished yet
+	bool       n48nPump();             // held Vulkan submissions onto ring 0 (debug.rdna4_n48ndepth); true if any are left
 	void n48nReleaseVmid(N48nState *s);
 	void     n48nDiscard();        // the card lost its memory under the clients (sleep): forget them, write nothing
 	void     n48nResume();         // the heaps kept across a sleep: each client's address space set up again
