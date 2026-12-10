@@ -319,8 +319,8 @@ constexpr size_t kPoolCount = 1024;
 // The kext enforces 4 GiB of host memory per client (RDNA4Compute::kHostMaxClient). Leave headroom for new
 // textures while the compositor still holds the previous frame's resources.
 constexpr uint64_t kHostWorkingSet = 3ull << 30;
-std::mutex gPoolLock;
-std::vector<Pooled> gPool;
+std::mutex &gPoolLock = *new std::mutex;
+std::vector<Pooled> &gPool = *new std::vector<Pooled>;
 uint64_t gPooledBytes;
 
 uint64_t hostLiveBytes()
@@ -460,8 +460,8 @@ bool poolPurge(rdna4_t *gpu)
 // kept for the process's life; a piece is handed out zeroed, as new memory is.
 struct SlabPiece { rdna4_t *gpu; uint64_t at; void *cpu; };
 constexpr uint64_t kSlabBytes = 1ull << 20, kSlabMax = 16384;
-std::mutex gSlabLock;
-std::map<uint64_t, std::vector<SlabPiece>> gSlabFree;   // by the pieces' size
+std::mutex &gSlabLock = *new std::mutex;
+std::map<uint64_t, std::vector<SlabPiece>> &gSlabFree = *new std::map<uint64_t, std::vector<SlabPiece>>;   // by the pieces' size
 
 bool slabTake(rdna4_t *gpu, uint64_t bytes, rdna4_buffer_t *buf, void **cpu, bool zero = true)
 {
@@ -544,7 +544,7 @@ kern_return_t allocHostBuffer(rdna4_t *gpu, uint64_t bytes, rdna4_buffer_t *buf,
 // 573723936 bytes (2026-12-05).
 constexpr uint64_t kPieceMax = 256ull << 20, kLargeMax = 2ull << 30, kLargeTotal = 4ull << 30;
 constexpr size_t kPiecesAside = 32;
-std::mutex gLargeLock;   // one buffer's pieces at a time: made at the same time, two take each other's next addresses
+std::mutex &gLargeLock = *new std::mutex;   // one buffer's pieces at a time: made at the same time, two take each other's next addresses
 std::atomic<uint64_t> gLargeBytes;
 
 void largeFree(rdna4_t *gpu, std::vector<rdna4_buffer_t> &pieces, void *cpu, uint64_t span)
@@ -774,8 +774,8 @@ struct CachedImport {
 constexpr size_t kClImportCacheCount = 256;
 constexpr uint64_t kClImportCacheBytes = 2048ull << 20;
 constexpr double kClImportCacheTtl = 10.0;
-static std::mutex gClImportCacheLock;
-static std::vector<CachedImport> gClImportCache;
+static std::mutex &gClImportCacheLock = *new std::mutex;
+static std::vector<CachedImport> &gClImportCache = *new std::vector<CachedImport>;
 static uint64_t gClImportCacheBytes;
 
 static bool clImportCacheTake(RDNA4MTLDevice *device, void *cpu, uint64_t bytes, uint64_t objId,
@@ -935,8 +935,8 @@ constexpr size_t kVramPoolCount = 64;
 constexpr uint64_t kVramPoolBytes = 1024ull << 20;
 constexpr uint64_t kVramPoolHostBytes = 256ull << 20;
 constexpr double kVramPoolTtl = 5.0;
-static std::mutex gVramPoolLock;
-static std::vector<PooledVram> gVramPool;
+static std::mutex &gVramPoolLock = *new std::mutex;
+static std::vector<PooledVram> &gVramPool = *new std::vector<PooledVram>;
 static uint64_t gVramPoolBytes;
 static uint64_t gVramPoolHostBytes;
 
@@ -4679,8 +4679,8 @@ struct RingCodeEntry {
 	rdna4_buffer_t codeBuf;
 };
 constexpr size_t kRingCodeCacheMax = 128;
-static std::mutex gRingCodeLock;
-static std::vector<RingCodeEntry> gRingCodeCache;
+static std::mutex &gRingCodeLock = *new std::mutex;
+static std::vector<RingCodeEntry> &gRingCodeCache = *new std::vector<RingCodeEntry>;
 
 static void ringCodeCachePurge(rdna4_t *gpu)
 {
@@ -4702,8 +4702,9 @@ static void ringCodeCachePurge(rdna4_t *gpu)
 			rdna4_free(e.gpu, &e.codeBuf);
 }
 
-static std::mutex gComputeProgLock;
-static std::vector<__unsafe_unretained RDNA4MTLComputePipeline *> gLoadedCompute;
+static std::mutex &gComputeProgLock = *new std::mutex;
+static std::vector<__unsafe_unretained RDNA4MTLComputePipeline *> &gLoadedCompute =
+    *new std::vector<__unsafe_unretained RDNA4MTLComputePipeline *>;
 
 @implementation RDNA4MTLComputePipeline {
 	RDNA4MTLDevice *_device;
