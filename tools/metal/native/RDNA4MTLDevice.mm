@@ -3646,7 +3646,12 @@ static void downsampleMipRow(uint8_t *out, const uint8_t *top, const uint8_t *bo
 	}
 	if (self.vramOnly || bcBlockBytes(_format))   // (a BC texture's CPU reads give nothing: see the 2D getBytes)
 		return;
-	if (_slices && slice < _slices && [self fits:r level:level]) {
+	if (_type == MTLTextureType1DArray && slice < _layers && !level && r.origin.x + r.size.width <= _width) {   // a layer is a row
+		uint8_t *src = self.bytes + slice * _rowBytes + r.origin.x * self.bpp;
+		if (r.size.width)
+			[self loadVramFrom:src to:src + r.size.width * self.bpp];
+		memcpy(bytes, src, r.size.width * self.bpp);
+	} else if (_slices && slice < _slices && [self fits:r level:level]) {
 		if (r.size.width && r.size.height)
 			[self loadVramFrom:[self at:level x:r.origin.x y:r.origin.y z:slice]
 			                to:[self at:level x:r.origin.x y:r.origin.y + r.size.height - 1 z:slice] + r.size.width * self.bpp];
@@ -7740,11 +7745,12 @@ static BOOL pairedLevels(id<MTLTexture> from, id<MTLTexture> to, NSUInteger *fro
 		const MTLRegion region = MTLRegionMake2D(origin.x, origin.y, size.width, size.height);
 		if (!slice && level < to.mipmapLevelCount && [(RDNA4MTLTexture *)to mipInVram:level])
 			return [(RDNA4MTLTexture *)to transferMip:region level:level bytes:src rowBytes:bpr upload:YES];
-		RDNA4MTLTexture *dst = [(RDNA4MTLTexture *)to level:level slice:slice];
-		if (!dst)
-			return rdna4Error(@"the destination level of a buffer-to-texture copy", 0);
-		if ([dst vramTarget])
+		if ([(RDNA4MTLTexture *)to vramTarget]) {
+			RDNA4MTLTexture *dst = [(RDNA4MTLTexture *)to level:level slice:slice];
+			if (!dst)
+				return rdna4Error(@"the destination level of a buffer-to-texture copy", 0);
 			return [dst transferTarget:region bytes:src rowBytes:bpr upload:YES];
+		}
 		[to replaceRegion:region mipmapLevel:level slice:slice withBytes:src bytesPerRow:bpr bytesPerImage:bpi];
 		return nil;
 	}];
@@ -7792,15 +7798,13 @@ static BOOL pairedLevels(id<MTLTexture> from, id<MTLTexture> to, NSUInteger *fro
 			dst = staged.data();
 		}
 		const MTLRegion region = MTLRegionMake2D(origin.x, origin.y, size.width, size.height);
-		RDNA4MTLTexture *src = !slice && level < from.mipmapLevelCount && [(RDNA4MTLTexture *)from mipInVram:level]
-		                           ? nil : [(RDNA4MTLTexture *)from level:level slice:slice];
 		if (!slice && level < from.mipmapLevelCount && [(RDNA4MTLTexture *)from mipInVram:level])
 			why = [(RDNA4MTLTexture *)from transferMip:region level:level bytes:dst rowBytes:bpr upload:NO];
-		else if (!src)
-			why = rdna4Error(@"the source level of a texture-to-buffer copy", 0);
-		else if ([src vramTarget])
-			why = [src transferTarget:region bytes:dst rowBytes:bpr upload:NO];
-		else
+		else if ([(RDNA4MTLTexture *)from vramTarget]) {
+			RDNA4MTLTexture *src = [(RDNA4MTLTexture *)from level:level slice:slice];
+			why = src ? [src transferTarget:region bytes:dst rowBytes:bpr upload:NO]
+			          : rdna4Error(@"the source level of a texture-to-buffer copy", 0);
+		} else
 			[from getBytes:dst bytesPerRow:bpr bytesPerImage:bpi fromRegion:region mipmapLevel:level slice:slice];
 		if (why)
 			return why;
@@ -7849,8 +7853,11 @@ static BOOL pairedLevels(id<MTLTexture> from, id<MTLTexture> to, NSUInteger *fro
 		NSError *why = colourOnly(from) ?: colourOnly(to);
 		if (why)
 			return why;
-		RDNA4MTLTexture *f = [(RDNA4MTLTexture *)from level:fromLevel slice:fromSlice];
-		RDNA4MTLTexture *t = [(RDNA4MTLTexture *)to level:toLevel slice:toSlice];
+		const BOOL from1DArray = from.textureType == MTLTextureType1DArray;
+		RDNA4MTLTexture *f = from1DArray ? (!fromLevel && fromSlice < from.arrayLength ? (RDNA4MTLTexture *)from : nil)
+		                                 : [(RDNA4MTLTexture *)from level:fromLevel slice:fromSlice];
+		const BOOL toTarget = [(RDNA4MTLTexture *)to vramTarget];
+		RDNA4MTLTexture *t = toTarget ? [(RDNA4MTLTexture *)to level:toLevel slice:toSlice] : (RDNA4MTLTexture *)to;
 		if (!f)
 			return rdna4Error(@"the source level of a texture copy", 0);
 		if (!t)
@@ -7865,9 +7872,8 @@ static BOOL pairedLevels(id<MTLTexture> from, id<MTLTexture> to, NSUInteger *fro
 		const MTLRegion dstRegion = MTLRegionMake2D(toOrigin.x, toOrigin.y, size.width, size.height);
 		const BOOL fromVram = [f mipInVram:0], fromTarget = [f vramTarget];
 		const BOOL toVram = !toSlice && toLevel < to.mipmapLevelCount && [(RDNA4MTLTexture *)to mipInVram:toLevel];
-		const BOOL toTarget = [t vramTarget];
 		const MTLRegion srcRegion = MTLRegionMake2D(fromOrigin.x, fromOrigin.y, size.width, size.height);
-		if ((fromVram || fromTarget || toVram || toTarget) && (![f fits:srcRegion level:0] || ![t fits:dstRegion level:0]))
+		if ((fromVram || fromTarget || toVram || toTarget) && (![f fits:srcRegion level:0] || ![t fits:dstRegion level:toTarget ? 0 : toLevel]))
 			return rdna4Error(@"a VRAM texture copy past the texture's end", 0);
 		if ((fromVram || fromTarget || toVram || toTarget) && f.bpp != t.bpp)
 			return rdna4Error(@"a VRAM texture copy with different pixel sizes", 0);
@@ -7885,10 +7891,12 @@ static BOOL pairedLevels(id<MTLTexture> from, id<MTLTexture> to, NSUInteger *fro
 			source = (const uint8_t *)sourceData.bytes;
 		} else {
 			pitch = f.rowBytes;
+			const NSUInteger rowOff = from1DArray ? fromSlice * pitch : fromOrigin.y * pitch;
+			uint8_t *srcPtr = f.bytes + rowOff + f.bpp * fromOrigin.x;
 			if (f.memory.vram && size.width && size.height)
-				[f loadVramFrom:f.bytes + fromOrigin.y * pitch + f.bpp * fromOrigin.x
-				             to:f.bytes + (fromOrigin.y + size.height - 1) * pitch + f.bpp * (fromOrigin.x + size.width)];
-			source = f.bytes + fromOrigin.y * pitch + f.bpp * fromOrigin.x;
+				[f loadVramFrom:srcPtr
+				             to:srcPtr + (from1DArray ? f.bpp * size.width : (size.height - 1) * pitch + f.bpp * size.width)];
+			source = srcPtr;
 		}
 		if (toVram)
 			return [(RDNA4MTLTexture *)to transferMip:dstRegion level:toLevel bytes:(void *)source rowBytes:pitch upload:YES];
