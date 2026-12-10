@@ -314,3 +314,18 @@ its own MES queue (`rdna4-n48nmes=1`, LOW), OpenMW RTX bench with the window vis
 
 No hang, picture and the queue's add and removal as before. The wait behind running work did not move: MES does not take a running gfx
 job off for a higher band. Both runs are inside the ring 0 cap's spread (1% low 31.6-41.0), so the cap stays the default.
+
+## MES SUSPEND of a running RADV job (2026-12-10, card)
+
+Test build (stash "messuspend-test"): `debug.rdna4_messuspend=<ms>` sent MES SUSPEND for the Vulkan session's gang (its own gang context,
+a suspend fence), held it, then RESUME, timing the fence. RADV on its own queue with a register shadow and PRE_ENA
+(`rdna4-n48nmes=2`), ten 20 ms suspends 0.5 s apart during the OpenMW RTX bench (a frame is about 10 ms of GPU work in 1-2 ms
+dispatches):
+
+- Suspend to fence: 0.07, 1.8, 9.4, 0.6, 9.4, 0.8, 0.9, 4.2 ms (two of the ten lines were cut from the log). Each time the CP had
+  already read the job's IB (the ring's read pointer past it), so this is the time to the end of the job in flight: up to a whole
+  frame, not a dispatch.
+- Safe: every suspend and resume completed, the bench finished (8.66 s, 1% low 41.5), no fault or hang, the queue removed cleanly.
+
+So MES suspends a gfx queue only between its jobs, as with priority bands: no mid-IB preemption on GFX 12 through MES either, even
+with the shadow and PRE_ENA. Nothing more to try that Linux uses; the ring 0 cap stays what bounds WindowServer's wait.
