@@ -239,6 +239,7 @@ public:
 	uint32_t detShare(uint32_t plan, uint32_t others) const;
 	uint32_t shrinkCompbuf(const Pipe2::Config &c, uint32_t others, uint32_t want = 0);
 	void logUnderflow(const char *when);
+	uint32_t underflowFlags(bool clear);   // debug.rdna4_underflow
 	// rdna4-wakediff=1: snapshot after lighting, compared after each wake.
 	void snapAfterLight(const Pipe2::Plan &plan);
 	void diffAfterWake();

@@ -2313,6 +2313,18 @@ int otgHzSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
 	gOtgHz = static_cast<int>(gSleepTestDev->otgFramesInASecond(static_cast<uint8_t>(value)));
 	return 0;
 }
+// debug.rdna4_underflow: read = HUBP0..3's sticky underflow flags (3 bits a plane, HUBP0 lowest), write anything = clear them (issue 104)
+int underflowSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
+	int value = gSleepTestDev ? static_cast<int>(gSleepTestDev->underflowFlags(false)) : 0;
+	const int err = sysctl_handle_int(oidp, &value, 0, req);
+	if (err || !req->newptr)
+		return err;
+	if (gSleepTestDev)
+		(void)gSleepTestDev->underflowFlags(true);
+	return 0;
+}
+SYSCTL_PROC(_debug, OID_AUTO, rdna4_underflow, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, underflowSysctl, "I",
+	    "AMDRadeonRDNA4: the display planes' sticky underflow flags (3 bits each, HUBP0 lowest); write to clear");
 SYSCTL_PROC(_debug, OID_AUTO, rdna4_otghz, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, otgHzSysctl, "I",
 	    "AMDRadeonRDNA4: write a pipe number, read the frames its OTG made in the following second");
 
@@ -2863,6 +2875,7 @@ bool RDNA4Device::init(IOPCIDevice *pci, IOService *ownerService) {
 		gSleepTestDev = this;
 		sysctl_register_oid(&sysctl__debug_rdna4_head2sleep);
 		sysctl_register_oid(&sysctl__debug_rdna4_otghz);
+		sysctl_register_oid(&sysctl__debug_rdna4_underflow);
 		sysctl_register_oid(&sysctl__debug_rdna4_hpdmask);
 		sysctl_register_oid(&sysctl__debug_rdna4_rot180);
 	}
@@ -5127,30 +5140,35 @@ bool RDNA4Device::lightSecondPipe(uint32_t level, IOPhysicalAddress64 surfacePhy
  * plane whose DET share or clocks are too small for its mode keeps
  * underflowing.
  */
-void RDNA4Device::logUnderflow(const char *when)
+// HUBP0..3's sticky underflow status (DCHUBP_CNTL [30:28]) as 3 bits per plane, HUBP0 lowest; cleared after the read when asked
+uint32_t RDNA4Device::underflowFlags(bool clear)
 {
 	constexpr uint32_t kDchubpCntl = 0x05f4;
 	constexpr uint32_t kClear = 1u << 31;
-	uint32_t before[4], after[4];
-
-	IOSleep(200);
+	uint32_t flags = 0;
 
 	for (uint32_t i = 0; i < 4; i++) {
 		const uint32_t reg = kDchubpCntl + i * Pipe::Reg::kHubpStride;
 		const uint32_t v = regReadDmu(2, reg);
 
-		before[i] = v >> 28 & 0x7;
-		regWriteDmu(2, reg, v | kClear);
-		regWriteDmu(2, reg, v & ~kClear);
+		flags |= (v >> 28 & 0x7) << (3 * i);
+		if (clear) {
+			regWriteDmu(2, reg, v | kClear);
+			regWriteDmu(2, reg, v & ~kClear);
+		}
 	}
+	return flags;
+}
 
+void RDNA4Device::logUnderflow(const char *when)
+{
+	IOSleep(200);
+	const uint32_t before = underflowFlags(true);
 	IOSleep(500);
+	const uint32_t after = underflowFlags(false);
 
-	for (uint32_t i = 0; i < 4; i++)
-		after[i] = regReadDmu(2, kDchubpCntl + i * Pipe::Reg::kHubpStride) >> 28 & 0x7;
-
-	FBLOG("%s: underflow HUBP0..3 %u %u %u %u, then in 0.5 s %u %u %u %u", when, before[0], before[1],
-	      before[2], before[3], after[0], after[1], after[2], after[3]);
+	FBLOG("%s: underflow HUBP0..3 %u %u %u %u, then in 0.5 s %u %u %u %u", when, before & 7, before >> 3 & 7,
+	      before >> 6 & 7, before >> 9 & 7, after & 7, after >> 3 & 7, after >> 6 & 7, after >> 9 & 7);
 }
 
 // One pipe was programmed by the firmware and one by Linux's code: where the
