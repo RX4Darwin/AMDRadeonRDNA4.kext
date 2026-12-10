@@ -5,6 +5,10 @@ otherwise). The newest version is on top. How versions and branches work is in `
 
 ## After 0.5.4 (on `next`, no number yet)
 
+- **OpenCL compute fixes and speed-ups** (AizawaHikaru233, #102): `__local` and threadgroup memory laid out from a table, scratch for
+  private arrays, ring chaining, an import cache and `-O3` code for compute kernels in the translator; OpenCL processes keep their
+  Managed buffers in VRAM (`RDNA4_VRAM_MANAGED=0` turns that off, `=1` turns it on elsewhere too, which vkQuake2 does not draw right
+  with). On an RX 9070 XT: OpenCL work-groups up to 256 compute right; vkQuake2 draws right by default; the rest of the suite unchanged.
 - **`efi.sh install` and `remove` check the EFI's free space first**: on a full EFI they stop before writing anything and say what
   usually takes the room (OpenCore's `opencore-*.txt` logs, the old kexts kept in `rdna4-backups`). A full EFI had stopped an install
   halfway (issue 77, lico88888). A kext copy that fails anyway is cleaned up, and the config is left as it was. Tested on 4 MB and
