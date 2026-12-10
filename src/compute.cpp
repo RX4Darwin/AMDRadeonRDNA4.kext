@@ -1223,15 +1223,8 @@ bool RDNA4Compute::readMetricsTable(RDNA4Sensors *basic, RDNA4SensorsEx *ex, uin
 			*ex = sx;
 		return true;
 	};
-	// For runtime/periodic telemetry (allowCached), keep GC awake across TransferTableSmu2Dram
-	// so GFXOFF entry/exit cannot race with the SMU->VRAM DMA; diagnostic callers (e.g. gfxOffProbe)
-	// pass allowCached=false and intentionally sample without waking GC.
-	if (allowCached) {
-		GcAccess gc(*this, 0x00000012u);
-		if (!gc.ok)
-			return false;
-		return transferAndParse();
-	}
+	// No GC wake around the transfer: the SMU copies its table to memory without GFX, as amdgpu reads metrics during GFXOFF (and
+	// gfxOffProbe does). Waking for it, Activity Monitor's statistics ended GFXOFF once a second (2026-12-09).
 	return transferAndParse();
 }
 
@@ -1489,6 +1482,8 @@ void RDNA4Compute::gcWake(uint32_t what) const {
 			gfxOffLastWake = mach_absolute_time();
 			gfxOffBy[what == 0xfffffff1u ? 0 : what == 0xfffffff2u ? 1 : what == 0xfffffff3u ? 2 : what == 0xfffffff4u ? 3 :
 			         (what >> 24) == 0xdb ? 4 : what < 0xfffffff0u ? 5 : 6]++;
+			if ((what >> 24) != 0xdb && what < 0xfffffff0u)
+				gfxOffLastReg = what;
 			if (gfxOffSince) {
 				uint64_t ns = 0;
 				absolutetime_to_nanoseconds(mach_absolute_time() - gfxOffSince, &ns);
@@ -1550,6 +1545,52 @@ void RDNA4Compute::gfxOffSnapshot() {
 	gfxOffSnapshotQueues();
 }
 
+// What the power-up restored with MES running, for the first wakes (and debug.rdna4_mesgfxoff writes): ring 0, MES's control
+// register, both pipes' instruction pointers and queues (me 3 queue 0), which gfx queues are active (me 0 pipe 0; MES has 2-7), and
+// the MEC's queues with their poll memory
+void RDNA4Compute::mesGfxOffLog(const char *when) {
+	if (!mesUp || mesGfxOffLogs >= 4)
+		return;
+	mesGfxOffLogs++;
+	uint32_t pc[2], act[2], rptr[2], wptr[2], gfx = 0;
+	for (uint32_t pipe = 0; pipe < 2; pipe++) {
+		grbmSelect(3, pipe, 0, 0);
+		pc[pipe] = rdGc(CpMesInstrPntr), act[pipe] = rdGc(CpHqdActive), rptr[pipe] = rdGc(CpHqdPqRptr), wptr[pipe] = rdGc(CpHqdPqWptrLo);
+	}
+	for (uint32_t q = 0; q < 8; q++) {
+		grbmSelect(0, 0, q, 0);
+		gfx |= (rdGc(CpGfxHqdActive) & 1) << q;
+	}
+	char mec[768] = "", *o = mec;   // (8 queues of at most 80 characters)
+	for (uint32_t pipe = 0; pipe < 2; pipe++)
+		for (uint32_t queue = 0; queue < 4; queue++) {
+			grbmSelect(1, pipe, queue, 0);
+			if (rdGc(CpHqdActive) & 1) {
+				const uint64_t poll = (static_cast<uint64_t>(rdGc(CpHqdPqWptrPollHi) & 0xffff) << 32) | (rdGc(CpHqdPqWptrPoll) & ~7u);
+				const bool in = poll >= pool.mcAddress && poll + 8 <= pool.mcAddress + pool.size;
+				o += snprintf(o, sizeof(mec) - static_cast<size_t>(o - mec), " %u/%u rptr 0x%x wptr 0x%x eop 0x%x poll 0x%llx;", pipe, queue,
+				              rdGc(CpHqdPqRptr), rdGc(CpHqdPqWptrLo), rdGc(CpHqdEopRptr), in ? static_cast<unsigned long long>(
+				              *reinterpret_cast<volatile uint64_t *>(poolDw(static_cast<uint32_t>(poll - pool.mcAddress)))) : ~0ull);
+			}
+		}
+	grbmSelect(0, 0, 0, 0);
+	CLOG("mes: %s (wake %u): ring 0 HQD ACTIVE %u RPTR 0x%x ours 0x%llx CP_RB0_WPTR 0x%x", when, gfxOffWakes, rdGc(CpGfxHqdActive) & 1,
+	     rdGc(CpRb0Rptr), static_cast<unsigned long long>(gfxRing.wptr()), rdGc(CpRb0Wptr));
+	CLOG("mes: %s (wake %u): CP_MES_CNTL 0x%08x, RLC_CP_SCHEDULERS 0x%08x, GRBM 0x%08x CPC_BUSY 0x%08x; scheduler pc 0x%x ACTIVE %u "
+	     "RPTR 0x%x WPTR 0x%x (ours 0x%llx); KIQ pc 0x%x ACTIVE %u RPTR 0x%x WPTR 0x%x (ours 0x%llx); gfx queues active 0x%02x; MEC:%s", when,
+	     gfxOffWakes, rdGc(CpMesCntl), rdGc(RlcCpSchedulers), rdGc(GrbmStatus), rdGc(CpCpcBusyStat), pc[0], act[0] & 1, rptr[0], wptr[0],
+	     static_cast<unsigned long long>(mesWptr[0]), pc[1], act[1] & 1, rptr[1], wptr[1], static_cast<unsigned long long>(mesWptr[1]), gfx,
+	     mec);
+}
+
+void RDNA4Compute::mesGfxOffSet(bool on) {
+	mesGfxOffLogs = 0;
+	mesGfxOff = on;
+	GcAccess g(*this, 0xfffffff5u);
+	if (g.ok)
+		mesGfxOffLog("on request (debug.rdna4_mesgfxoff written)");
+}
+
 // An HQD's registers in the order hqdInitFor writes them (ACTIVE last): what the restore replays.
 static const Reg kHqdSnapList[] = {
 	CpHqdEopBase, CpHqdEopBaseHi, CpHqdEopControl, CpHqdPqDoorbell, CpHqdPqRptr, CpMqdBaseAddr, CpMqdBaseAddrHi,
@@ -1570,6 +1611,8 @@ void RDNA4Compute::gfxOffSnapshotQueues() {
 			for (uint32_t i = 0; h.active && i < kHqdSnapRegs; i++)
 				h.v[i] = rdGc(kHqdSnapList[i]);
 			n += h.active;
+			if (h.active && mesUp)
+				hqdWptrToPoll();
 		}
 	for (uint32_t vmid = 0; vmid < 16; vmid++) {
 		grbmSelect(0, 0, 0, vmid);
@@ -1577,10 +1620,27 @@ void RDNA4Compute::gfxOffSnapshotQueues() {
 		shMemSnap[vmid][1] = rdGc(ShMemBases);
 	}
 	grbmSelect(0, 0, 0, 0);
+	flushHdp();   // (hqdWptrToPoll's writes)
 	schedSnap = rdGc(RlcCpSchedulers);
 	queueSnapValid = true;
 	if (gfxOffWakes <= 3)
 		CLOG("gfxoff: %u active compute queue(s) and 16 VMIDs' SH_MEM state saved for the wake", n);
+}
+
+// (the selected HQD, GC awake) Its write pointer into the memory it polls, as amdgpu writes it before every doorbell
+// (gfx_v12_0_ring_set_wptr_compute). With MES named in RLC_CP_SCHEDULERS the power-up restores every active queue itself and takes the
+// write pointer from there; the shared queues' kicks never wrote it, so they came back with write pointer 0 behind their read pointer and
+// ran their rings' old packets again, GFX 100 % busy at 3.3 GHz (2026-12-09; the boot queue, whose kick writes it, came back right).
+// Without MES nothing restores them and gfxOffRestoreQueues programs them again.
+void RDNA4Compute::hqdWptrToPoll() {
+	const uint64_t poll = (static_cast<uint64_t>(rdGc(CpHqdPqWptrPollHi) & 0xffff) << 32) | (rdGc(CpHqdPqWptrPoll) & ~7u);
+	if (poll < pool.mcAddress || poll + 8 > pool.mcAddress + pool.size) {
+		CLOG("gfxoff: an HQD's write pointer poll address 0x%llx is outside the pool: not written before GFXOFF",
+		     static_cast<unsigned long long>(poll));
+		return;
+	}
+	*reinterpret_cast<volatile uint64_t *>(poolDw(static_cast<uint32_t>(poll - pool.mcAddress))) =
+		(static_cast<uint64_t>(rdGc(CpHqdPqWptrHi)) << 32) | rdGc(CpHqdPqWptrLo);
 }
 
 // After the wake (gcOwner): each saved queue that is no longer active programmed again from its saved registers,
@@ -1757,9 +1817,10 @@ void RDNA4Compute::gfxOffAfterWake(uint32_t what) {
 	if (us >= 200000 || gfxOffWakes <= 3)
 		CLOG("gfxoff: after the wake RLC_GPM_STAT 0x%08x after %u us (%s)", stat, us,
 		     us >= 200000 ? "NOT settled within 200 ms, continuing" : "settled");
+	mesGfxOffLog("after the wake, before any restore");   // (with MES the power-up restores the compute queues itself: hqdWptrToPoll)
 	gfxOffRestoreRegs();
 	gfxOffRestoreQueues();
-	if (gfxMode && !gfxRingRestoreAfterWake())
+	if (gfxMode && !gfxRingRestoreAfterWake())   // (with MES too: ring 0 comes back active at read and write pointer 0)
 		CLOG("gfxoff: the gfx ring did not come back after the wake (wake %u)", gfxOffWakes);
 	if (!bootQueueLive || bootQueueGen != bringupGen || gfxOffWakes > 3)
 		return;                                     // no boot queue in THIS bring-up (and its proof only on the first wakes)
@@ -1853,20 +1914,28 @@ bool RDNA4Compute::gfxOffAllow() {
 
 // Nothing running on GC and nothing queued (the re-arm's condition, read by the allowing thread as gcOwner): the GUI idle,
 // the CP and compute engines idle, the gfx ring consumed up to what was written, no client gfx work outstanding.
-void RDNA4Compute::gfxOffDescribe(char *out, size_t size) const {
+void RDNA4Compute::gfxOffDescribe(char *out, size_t size) {
 	uint64_t ns = gfxOffNs, since = gfxOffSince, now = 0;
 	if (since && gcState == kGcOff)
 		absolutetime_to_nanoseconds(mach_absolute_time() - since, &now), ns += now;
 	snprintf(out, size, "%s; allows %u, wakes %u (compute %u, gfx %u, copy %u, vulkan %u, doorbell %u, register %u, other %u), "
-	         "refusals %u (last: %s), allowed %llu ms in all", gfxOffRearm ? "re-arming" : gcState == kGcOff ? "allowed once" : "off",
+	         "refusals %u (last: %s), allowed %llu ms in all, last register wake 0x%x", gfxOffRearm ? "re-arming" : gcState == kGcOff ? "allowed once" : "off",
 	         gfxOffAllows, gfxOffWakes, gfxOffBy[0], gfxOffBy[1], gfxOffBy[2], gfxOffBy[3], gfxOffBy[4], gfxOffBy[5], gfxOffBy[6],
-	         gfxOffRefusals, gfxOffLastWhy[0] ? gfxOffLastWhy : "none", ns / 1000000);
+	         gfxOffRefusals, gfxOffLastWhy[0] ? gfxOffLastWhy : "none", ns / 1000000, gfxOffLastReg);
+	RDNA4SensorsEx sx;   // (the SMU's table only: no GC access, GFXOFF stays)
+	if (readSensorsEx(sx)) {
+		const size_t n = strlen(out);
+		snprintf(out + n, size - n, "; SMU now: socket %u W, avg GFXCLK %u MHz, GFX activity %u %%", sx.socketPowerW, sx.avgGfxclkPostDsMHz,
+		         sx.gfxActivity);
+	}
 }
 
 bool RDNA4Compute::gfxOffIdle(const char **why) {
 	if (rdGc(GrbmStatus) >> 31)
 		return *why = "GFX is busy (GRBM GUI_ACTIVE)", false;
-	if (rdGc(CpStat) || rdGc(CpCpcStatus) >> 31)
+	// While MES runs CP_STAT reads 0x80000000 at a still desktop: its top bit alone, with every unit's bit, CP_BUSY_STAT, CPC, CPF and
+	// GRBM's CP bit clear (2026-12-09). Only the units' bits count then; the RLC still powers nothing down that is busy.
+	if ((rdGc(CpStat) & (mesUp ? 0x7fffffffu : ~0u)) || rdGc(CpCpcStatus) >> 31)
 		return *why = "the CP is busy", false;
 	if (gfxMode && (rdGc(CpRb0Rptr) & (gfxRing.sizeDwords() - 1)) != (gfxRing.wptr() & (gfxRing.sizeDwords() - 1)))
 		return *why = "the gfx ring has unread packets", false;
@@ -1896,7 +1965,7 @@ void RDNA4Compute::gfxOffTick(thread_call_param_t self, thread_call_param_t) {
 	uint64_t idle = 0;
 	absolutetime_to_nanoseconds(mach_absolute_time() - c->gcLastUse, &idle);
 	if (c->gcState == kGcOn && c->gcBusy == 0 && idle >= 100000000ull && !c->powerSleeping && !c->shutdownQuiesced &&
-	    !c->bringupRunning && c->gfxOffLate < kGfxOffLateMax && !c->gfxQ1Up && !c->mesUp && c->rtLock && IOLockTryLock(c->rtLock)) {
+	    !c->bringupRunning && c->gfxOffLate < kGfxOffLateMax && !c->gfxQ1Up && (!c->mesUp || c->mesGfxOff) && c->rtLock && IOLockTryLock(c->rtLock)) {
 		if (c->gcState == kGcOn)
 			c->gfxOffAllow();
 		IOLockUnlock(c->rtLock);
@@ -3047,7 +3116,7 @@ int pmSurveySysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
 	return sysctl_handle_int(oidp, &done, 0, req);
 }
 int gfxOffSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
-	char value[320] = "";
+	char value[448] = "";
 	if (gFanCompute)
 		gFanCompute->gfxOffDescribe(value, sizeof(value));
 	return sysctl_handle_string(oidp, value, sizeof(value), req);
@@ -3226,8 +3295,24 @@ int mesDepthSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
 	return 0;
 }
 }
+// debug.rdna4_mesgfxoff (root): 0 holds GFXOFF off while MES runs (as before 2026-12-09), 1 allows it (the default)
+namespace {
+int mesGfxOffSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
+	int on = gTimelineSysctl && gTimelineSysctl->mesGfxOff;
+	const int err = sysctl_handle_int(oidp, &on, 0, req);
+	if (err || !req->newptr)
+		return err;
+	if (!rdna4Root())
+		return EPERM;
+	if (gTimelineSysctl)
+		gTimelineSysctl->mesGfxOffSet(on != 0);
+	return 0;
+}
+}
 SYSCTL_PROC(_debug, OID_AUTO, rdna4_mesdepth, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, mesDepthSysctl, "I",
             "AMDRadeonRDNA4: IBs WindowServer's MES gfx queue is kept to (root; 0 = not kept)");
+SYSCTL_PROC(_debug, OID_AUTO, rdna4_mesgfxoff, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, mesGfxOffSysctl, "I",
+            "AMDRadeonRDNA4: GFXOFF allowed while MES runs (root; 0 off, 1 on, the default)");
 
 SYSCTL_PROC(_debug, OID_AUTO, rdna4_mesquantum, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, mesQuantumSysctl, "I",
             "AMDRadeonRDNA4: quantum duration of clients' MES gfx queues (root; 0 off, 10 default)");
@@ -3249,6 +3334,7 @@ void RDNA4Compute::registerTimelineSysctl() {
 		sysctl_register_oid(&sysctl__debug_rdna4_mesquantum);
 		sysctl_register_oid(&sysctl__debug_rdna4_mesdepth);
 		sysctl_register_oid(&sysctl__debug_rdna4_messhadow);
+		sysctl_register_oid(&sysctl__debug_rdna4_mesgfxoff);
 	}
 }
 

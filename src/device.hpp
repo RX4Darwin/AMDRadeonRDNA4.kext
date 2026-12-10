@@ -581,6 +581,10 @@ private:
 	// The mode whose request timing (HUBP DLG/TTU) the boot plane has: the GOP's, until a switch with Linux's values.
 	Edid::DetailedTiming reqTiming {};
 	bool reqTimingValid { false };
+	// The boot plane's request timing as the GOP left it (the registers a switch with Linux's values writes), read before the
+	// first such switch replaces it: written back on a switch to the boot timing, which has no Linux values of its own.
+	ModeSet::Step bootReqSteps[Pipe2::kMaxModeSteps] {};
+	size_t bootReqCount { 0 };
 	ModeSet::Plan modePlan {}, surfaceReturn {};
 	uint64_t dpPlaneMc {}, dpConsoleMc {};
 	uint32_t dpActiveId {};

@@ -21,5 +21,5 @@ struct HostRefusals {
 		}
 	};
 
-	Window bufferSize, clientBytes, totalBytes, tableSlots, clientSlots, dmaMapping, gpuMapping;
+	Window bufferSize, clientBytes, totalBytes, tableSlots, clientSlots, dmaMapping, gpuMapping, videoMemory;
 };
