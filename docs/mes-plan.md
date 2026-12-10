@@ -203,3 +203,23 @@ The hung queue holds the pipe, WindowServer's queue and the kext's own ring-0 wo
 (reboot). amdgpu's next step would be a gfx pipe reset, which upstream leaves off for GC 12.0.x ("verify CP warm-reset support before
 enabling PER_PIPE"); per the earlier notes no further register sequences for hung draws without asking. The reset path stays in (it
 fails without harm and may end hangs the CP can release).
+
+## GFXOFF with MES running (2026-12-09, devel/mes-gfxoff)
+
+GFXOFF used to be held off whenever MES was up (`mesUp`). It now re-arms as without MES; `debug.rdna4_mesgfxoff=0` (root) holds it off
+again. Four things stood in the way, each found on the card:
+- **CP_STAT reads 0x80000000 at a still desktop while MES runs**: its top bit alone, with every unit's bit, CP_BUSY_STAT, CPC, CPF and
+  GRBM's CP bit clear. The idle check (`gfxOffIdle`) and ring 0's idle wait (`gfxRingResume`, 100 ms each wake) mask it off with MES up.
+- **With MES named in RLC_CP_SCHEDULERS the power-up restores every active compute queue itself**, taking the write pointer from the
+  memory the queue polls. The kext's shared queues' kicks never wrote it, so they came back at write pointer 0 behind their read pointer
+  and ran their rings' old packets again (GFX 100 % busy at 3.3 GHz). `hqdWptrToPoll` writes each active queue's write pointer there
+  before the Allow, as `gfx_v12_0_ring_set_wptr_compute` does before every doorbell. (Copying it into the MQD did nothing: the restore
+  does not read the pointers from there.)
+- **Ring 0 comes back active at read and write pointer 0** and is set up again after each wake as without MES.
+- **The SMU metrics read woke GFX** (a GcAccess around TransferTableSmu2Dram, added 2026-12-08): Activity Monitor's statistics ended
+  GFXOFF once a second. The SMU copies its table without GFX, so the guard is gone.
+
+Card (rig, both displays, MES mode 6, kext a1b3bc4e): socket power with the displays asleep 47-50 W without, 44-47 W with (GFXCLK 0,
+no register wakes); at a still desktop roughly 49 W against 45-50 W, GFX off about half the time. The suite (Metal probes, vkQuake,
+vkQuake2, MetalQuake, Quake 2 Metal, OpenMW, OpenMW RTX, Daggerfall Unity, Safari) matches 0.5.3 with no hangs; OpenMW RTX the same with
+it on or off; a system sleep with 2 GiB held comes back intact, GFXOFF re-arming after it.

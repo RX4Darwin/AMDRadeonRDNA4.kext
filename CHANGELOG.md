@@ -3,6 +3,19 @@
 What each version adds, and what of it has run on the card (RX 9070 XT, macOS Big Sur 11.6.6 unless a line says
 otherwise). The newest version is on top. How versions and branches work is in `CONTRIBUTING.md`.
 
+## 0.5.4 (2026-12-10)
+
+**In short** (on the RX 9070 XT, macOS Tahoe 26.6.2, Samsung 4K144 over DSC and Lenovo 1080p144). One fix: GFXOFF works again
+while MES runs, so an idle desktop draws less power. Ran on the card installed: the suite (Metal probes, vkQuake, vkQuake2,
+MetalQuake, Quake 2 (Metal), OpenMW, OpenMW RTX, Daggerfall Unity, Safari) with no hangs or crashes, a system sleep and wake,
+and two idle soaks of about 4 hours each, one with GFXOFF and one without, with no freeze.
+
+- **GFXOFF with MES running**: GFX powers down when idle on the default desktop again (MES had held it off since 0.5.0): about 3 W
+  less with the displays asleep. The compute queues' write pointers go where the power-up restore reads them, CP_STAT's top bit (set
+  while MES runs) no longer counts as busy, and reading the SMU's metrics no longer wakes GFX. `debug.rdna4_mesgfxoff=0` turns it off.
+  The rig froze once while idle with this change in (no panic, cause unknown); the two idle soaks after it did not reproduce
+  the freeze, with or without GFXOFF.
+
 ## 0.5.3 (2026-12-09)
 
 **In short** (on the RX 9070 XT, macOS Tahoe 26.6.2, Samsung 4K144 over DSC and Lenovo 1080p144, unless a line says otherwise; the

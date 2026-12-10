@@ -106,3 +106,8 @@ no hang, 299 GFXOFF cycles in 4 minutes. `rdna4-gfxoff=1` is back on the rig.
 
 - A display that underflows at every UCLK switch looks like flicker under load changes; worst case a blank display until the mode is
   set again. Recovery: reboot without `rdna4-uclk=0`. No firmware or NVRAM change in step 1.
+
+## GFXOFF while MES runs (2026-12-09)
+
+MES (mode 6, the default) used to hold GFXOFF off for the whole boot. It re-arms now (docs/mes-plan.md, "GFXOFF with MES running");
+`debug.rdna4_mesgfxoff=0` holds it off again. About 3 W less with the displays asleep, a little at a still desktop.
