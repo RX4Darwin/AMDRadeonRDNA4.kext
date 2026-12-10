@@ -253,3 +253,33 @@ The median frame is slower and the slow ones are much rarer: the frames even out
 run through MoltenVK on the Metal driver). What is left is behind the RADV job already running: preemption (RADV on an MES queue of its
 own, with a register shadow that works).
 
+
+## A Vulkan session on an MES queue of its own (M5a, 2026-12-10)
+
+`rdna4-n48nmes=<n>` / `debug.rdna4_n48nmes` (off by default) puts a RADV session's gfx work on an MES gfx queue of its own instead of
+ring 0, from its first submission with nothing outstanding:
+
+- The queue's pages (ring, pointers, CSA, shadow) and the session's fence page are mapped at the top of the low half of the session's own
+  address space (`N48N::kVaKextFirst`, 0x7fffff000000); the engine refuses client mappings there. Its IBs carry INHERIT_VMID; its PASID is
+  0x200 + session.
+- One of MES's three VMIDs is kept free for it while the option is on (runtime clients take at most two).
+- `2` adds a register shadow on its queue and PRE_ENA (IB_CONTROL bit 21, `pkt3.json`) on its IBs; while the option is on at boot,
+  WindowServer's queue gets HQD priority 1 (RADV's stays 0).
+- MES halt waits up to 2 s for its work and takes the queue off; close takes it off before the page tables go; a job that never ends
+  takes the queue off (no ring 0 recovery involved).
+
+Card runs, OpenMW RTX bench with the window visible, timeline on (WindowServer's wait split: behind work already running / behind later):
+
+| setting | 720 frames | 1% low | WindowServer behind running / later |
+|---|---|---|---|
+| ring 0, cap 1 (the default) | 8.60-8.66 s | 31.6-41.0 | ~2.0 s / (most of the rest) |
+| `n48nmes=1` | 8.74 s | 30.1 | 8113 / 2045 ms |
+| `n48nmes=1` set to 2 at run time (shadow) | 8.62 s | 31.3 | 8193 / 1752 ms |
+| `n48nmes=2` at boot (shadow, PRE_ENA, WindowServer HQD priority 1) | 8.82 s | 33.3 | 8174 / 1687 ms |
+| same, `debug.rdna4_mesquantum=1` | 8.67 s | 39.2 | 8486 / 1265 ms |
+
+The picture was right in every run (screenshot of the `n48nmes=2` run), no hang, no crash report, the queue added and removed cleanly.
+But nothing was preempted: on its own queue a RADV job that is running when WindowServer's doorbell rings is always finished first, so
+WindowServer's wait only moved from "behind later work" to "behind running work". Likely reason (not proven): OpenMW RTX's frames are
+long path-tracing dispatches on the gfx pipe, and a dispatch is only interrupted with wave save/restore (CWSR: trap handler and a save
+area per queue), which no queue here has. That is the next step for real preemption; until then the ring 0 cap stays the default.

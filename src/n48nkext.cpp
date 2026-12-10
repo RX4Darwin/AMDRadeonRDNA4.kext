@@ -68,6 +68,9 @@ constexpr uint32_t kBad = 0xffffffff;        // what RDNA4Compute::rd gives for 
 // HUBPREQ0_DCSURF_PRIMARY_SURFACE_ADDRESS and _HIGH (DMU segment 2), as src/flip.cpp has them.
 constexpr uint32_t kHubpSurfaceAddress = 0x060a, kHubpSurfaceAddressHigh = 0x060b;
 constexpr uint64_t kCopyTestVa = 0x1000;
+// A Vulkan session's MES queue (debug.rdna4_n48nmes): its pages at the top of the low half of the session's address space, which N48N keeps
+// out of the client's reach (kVaKextFirst); RADV puts its buffers in the high half. The fence page after them.
+constexpr uint64_t kN48nMesVa = N48N::kVaKextFirst, kN48nFenceVa = kN48nMesVa + 0x100000;
 static_assert(kCopyTestVa + kPage <= N48N::kVaFirst, "the copy test's page is outside the client's range");
 
 struct Locked {
@@ -139,7 +142,7 @@ struct RDNA4Compute::N48nState {
 	uint64_t     fencePage;      // pool offset of the dword the graphics queue reports finished work in
 	uint32_t     ringDwords;     // what this client has on the graphics ring (part of n48nRingDwords), its submissions not yet finished
 	uint32_t     ringSequence;   // the last sequence it put there
-	struct { uint32_t sequence, dwords; } ringUse[N48N_FENCE_SLOTS];   // those submissions, oldest at ringUseHead (N48N keeps at most
+	struct { uint32_t sequence, dwords; bool mes; } ringUse[N48N_FENCE_SLOTS];   // those submissions (mes: on its MES queue), oldest at ringUseHead (N48N keeps at most
 	uint32_t     ringUseHead, ringUseCount;                           // N48N_FENCE_SLOTS a client in flight)
 	uint32_t     vcnSequence;    // the last sequence it put on the video queue (reported at fencePage + 8)
 	uint32_t     jpegSequence;   // the last sequence it put on the JPEG queue (reported at fencePage + 16)
@@ -149,6 +152,9 @@ struct RDNA4Compute::N48nState {
 	static constexpr uint32_t kHeld = 8;
 	struct Held { uint64_t asked; uint32_t sequence, count, pid; char name[16]; N48N::Ib ibs[N48N_MAX_IBS]; } held[kHeld];
 	uint32_t     heldHead, heldCount;
+	// debug.rdna4_n48nmes: its gfx work on an MES queue of its own (slot, -1 none); its pages at kN48nMesVa of its address space
+	int8_t       mesSlot;
+	uint32_t     mesDwords;      // what it has on that queue's ring, its submissions not yet finished
 	N48N::Client client;         // a few hundred KiB
 };
 
@@ -249,6 +255,8 @@ struct N48nBackend {
 		RDNA4Compute &c = of(context);
 		c.flushHdp();
 		(void)c.vmInvalidate(me(context).vmid, "vulkan client");
+		if (me(context).mesSlot >= 0)
+			c.mesTlbFlushLocked();   // (the VMID MES gave it is one of its three)
 		if (c.vcnReady)
 			(void)c.mmHubFlush(me(context).vmid);   // the video queue reads the same tables through the MM hub
 	}
@@ -294,6 +302,8 @@ struct N48nBackend {
 		// finished, a client that keeps frames in flight (openmw-rtx) never got it back: every ~10 frames its submit found the share
 		// used up and waited for all of its work, a frame of 32 ms in ten (2026-12-03).
 		ringRetire(c, s);
+		if (c.n48nMes && c.mesClients && s.mesSlot < 0 && !s.ringUseCount && !s.heldCount)   // (nothing of it outstanding: its order kept)
+			(void)c.n48nMesOn(s);
 		// debug.rdna4_n48ndepth: ring 0 kept to that many of this client's submissions, so the CP reaches WindowServer's MES queue
 		// between them (it runs ring 0 while ring 0 has work: 83 % of WindowServer's wait behind openmw-rtx, 2026-12-10). The rest
 		// is held here and the call returns: blocking it halved openmw-rtx's frame rate (its CPU no longer ran ahead).
@@ -318,38 +328,55 @@ struct N48nBackend {
 			const auto &use = s.ringUse[s.ringUseHead];
 			if (static_cast<int32_t>(reached - use.sequence) < 0)
 				break;
-			c.n48nRingDwords -= use.dwords;
-			s.ringDwords -= use.dwords;
+			if (use.mes) {
+				s.mesDwords -= use.dwords;
+			} else {
+				c.n48nRingDwords -= use.dwords;
+				s.ringDwords -= use.dwords;
+			}
 			s.ringUseHead = (s.ringUseHead + 1) % N48N_FENCE_SLOTS;
 			s.ringUseCount--;
 		}
 	}
-	// The submission onto ring 0 now (`held`: its holding, when it was held: who submitted it and when). kBusy if the ring has no room.
+	// The submission onto ring 0, or the session's MES queue, now (`held`: its holding, when it was held: who submitted it and when). kBusy
+	// if the ring has no room.
 	static uint32_t emit(RDNA4Compute &c, RDNA4Compute::N48nState &s, const N48N::Ib *ibs, uint32_t count, uint32_t sequence,
 	                     const RDNA4Compute::N48nState::Held *held) {
+		const bool onMes = s.mesSlot >= 0;
+		Pm4::Queue &ring = onMes ? c.mesRing[s.mesSlot] : c.gfxRing;
 		const uint32_t need = 3 + 4 * count + 8 + 6 + 8;   // (+ the timeline's two stamps, debug.rdna4_gputimeline)
-		if (s.ringUseCount == N48N_FENCE_SLOTS || c.n48nRingDwords + need > c.gfxRing.sizeDwords() - RDNA4Compute::kMaxGfxOutstanding * 22)
+		if (s.ringUseCount == N48N_FENCE_SLOTS ||
+		    (onMes ? s.mesDwords + need > RDNA4Compute::kMesUqRingSize / 4 - 64
+		           : c.n48nRingDwords + need > c.gfxRing.sizeDwords() - RDNA4Compute::kMaxGfxOutstanding * 22))
 			return N48N::kBusy;
-		c.grbmSelect(0, 0, 0, s.vmid);     // the address space's shader memory setup, as gfx_v12_0_init_compute_vmid has it
-		c.wr(IpDiscovery::HwGc, ShMemConfig, kShMemConfigDefault);
-		c.wr(IpDiscovery::HwGc, ShMemBases, kShMemBasesDefault);
-		c.grbmSelect(0, 0, 0, 0);
+		if (!onMes) {   // (MES's VMIDs got the kext's shader memory setup when it started)
+			c.grbmSelect(0, 0, 0, s.vmid);     // the address space's shader memory setup, as gfx_v12_0_init_compute_vmid has it
+			c.wr(IpDiscovery::HwGc, ShMemConfig, kShMemConfigDefault);
+			c.wr(IpDiscovery::HwGc, ShMemBases, kShMemBasesDefault);
+			c.grbmSelect(0, 0, 0, 0);
+		}
 		uint32_t pkt[8];
-		// The timeline (debug.rdna4_gputimeline): its GPU start and end, as gfxEmitNow stamps the runtime's clients'
+		// The timeline (debug.rdna4_gputimeline): its GPU start and end, as gfxEmitNow stamps the runtime's clients'. On the MES queue every
+		// address is one of the session's (kN48nMesVa).
 		uint32_t slot = 0, dwords = 0;
 		GpuTimeline::Record *rec = c.timelineOn ? c.timeline.beginSubmit(slot) : nullptr;
-		const uint64_t stamps = c.poolMc(RDNA4Compute::kGfxTimelineOffset + slot * GpuTimeline::kSlotBytes);
-		bool ok = !rec || c.gfxRing.emit(pkt, Pm4::copyDataTimestamp(pkt, stamps));
+		const uint64_t stamps = onMes ? kN48nMesVa + RDNA4Compute::kMesUqMqd + slot * GpuTimeline::kSlotBytes
+		                              : c.poolMc(RDNA4Compute::kGfxTimelineOffset + slot * GpuTimeline::kSlotBytes);
+		const uint64_t fence = onMes ? kN48nFenceVa : c.poolMc(static_cast<uint32_t>(s.fencePage));
+		bool ok = !rec || ring.emit(pkt, Pm4::copyDataTimestamp(pkt, stamps));
 		// Load enable alone and no shadow word: what Navi48-MacOS puts on its ring for this driver, and Linux's
 		// third dword (Linux adds load bits for a context switch, 0x81018003; the driver's own command buffers
 		// start with their own CONTEXT_CONTROL).
-		ok = ok && c.gfxRing.emit(pkt, Pm4::contextControl(pkt, 0x80000000u, 0));
+		ok = ok && ring.emit(pkt, Pm4::contextControl(pkt, 0x80000000u, 0));
 		for (uint32_t i = 0; i < count; i++) {
-			ok = ok && c.gfxRing.emit(pkt, Pm4::indirectBufferGfx(pkt, ibs[i].va, ibs[i].dwords, s.vmid));
+			const uint32_t n = Pm4::indirectBufferGfx(pkt, ibs[i].va, ibs[i].dwords, onMes ? 0 : s.vmid);
+			if (onMes)   // INHERIT_VMID: the queue's VMID (as gfxEmitNow's MES path); PRE_ENA with the register shadow (n48nmes=2): may be preempted
+				pkt[3] |= 1u << 22 | (c.n48nMes >= 2 ? 1u << 21 : 0);
+			ok = ok && ring.emit(pkt, n);
 			dwords += ibs[i].dwords;
 		}
-		ok = ok && c.gfxRing.emit(pkt, Pm4::releaseMem(pkt, c.poolMc(static_cast<uint32_t>(s.fencePage)), sequence));
-		ok = ok && (!rec || c.gfxRing.emit(pkt, Pm4::releaseMemTimestamp(pkt, stamps + 8)));
+		ok = ok && ring.emit(pkt, Pm4::releaseMem(pkt, fence, sequence));
+		ok = ok && (!rec || ring.emit(pkt, Pm4::releaseMemTimestamp(pkt, stamps + 8)));
 		if (!ok) {
 			c.timeline.abandon(rec);
 			return N48N::kNoResources;
@@ -365,14 +392,19 @@ struct N48nBackend {
 			rec->fence = sequence;
 			rec->dwords = dwords;
 			rec->vmid = static_cast<uint8_t>(s.vmid);
-			rec->flags |= GpuTimeline::kN48n;
+			rec->flags |= GpuTimeline::kN48n | (onMes ? GpuTimeline::kMes : 0);
 		}
 		c.flushHdp();                      // what the CPU wrote through the BAR, command buffers included
-		c.gfxKick(c.gfxRing.wptr());
-		s.ringDwords += need;
-		c.n48nRingDwords += need;
+		if (onMes) {
+			c.mesQueueKickSlotLocked(static_cast<uint32_t>(s.mesSlot));   // (its own HDP flush, then the doorbell)
+			s.mesDwords += need;
+		} else {
+			c.gfxKick(c.gfxRing.wptr());
+			s.ringDwords += need;
+			c.n48nRingDwords += need;
+		}
 		s.ringSequence = sequence;
-		s.ringUse[(s.ringUseHead + s.ringUseCount++) % N48N_FENCE_SLOTS] = { sequence, need };
+		s.ringUse[(s.ringUseHead + s.ringUseCount++) % N48N_FENCE_SLOTS] = { sequence, need, onMes };
 		return N48N::kSuccess;
 	}
 	static uint32_t finished(void *context, uint32_t queue) {
@@ -425,6 +457,12 @@ struct N48nBackend {
 			     *c.poolDw(static_cast<uint32_t>(s.fencePage) + 16), s.jpegSequence);
 			if (!c.jpegIdle())   // (else a reset already took the job away; another client's picture may be decoding now)
 				c.jpegReset("a job did not finish");
+			return;
+		}
+		if (s.mesSlot >= 0) {   // its own MES queue: taken off (REMOVE_QUEUE, else the reset amdgpu does for a user queue); ring 0 is not involved
+			c.mesQueueRemoveSlotLocked(static_cast<uint32_t>(s.mesSlot), c.n48nPasid(s), s.ringUseCount, "vulkan client: work did not finish");
+			s.mesSlot = -1;
+			s.mesDwords = 0;
 			return;
 		}
 		if (!c.gfxRingRelease(s.vmid, c.poolDw(static_cast<uint32_t>(s.fencePage)), s.ringSequence, "vulkan client"))
@@ -638,20 +676,94 @@ bool RDNA4Compute::n48nPump() {
 	if (gfxClientReady() != kIOReturnSuccess)
 		return true;
 	bool left = false;
-	for (N48nState *s : n48n) {
-		if (!s || !s->heldCount)
-			continue;
-		N48nBackend::ringRetire(*this, *s);
-		while (s->heldCount && !(n48nDepth && s->ringUseCount >= n48nDepth)) {
-			const N48nState::Held &h = s->held[s->heldHead];
-			if (N48nBackend::emit(*this, *s, h.ibs, h.count, h.sequence, &h) != N48N::kSuccess)
-				break;
-			s->heldHead = (s->heldHead + 1) % N48nState::kHeld;
-			s->heldCount--;
-		}
-		left |= s->heldCount != 0;
-	}
+	for (N48nState *s : n48n)
+		left |= s && n48nPumpOne(*s);
 	return left;
+}
+
+// (rtLock held, GFX awake, the ring ready) One session's held submissions in; true if any are left
+bool RDNA4Compute::n48nPumpOne(N48nState &s) {
+	if (!s.heldCount)
+		return false;
+	N48nBackend::ringRetire(*this, s);
+	while (s.heldCount && !(n48nDepth && s.ringUseCount >= n48nDepth)) {
+		const N48nState::Held &h = s.held[s.heldHead];
+		if (N48nBackend::emit(*this, s, h.ibs, h.count, h.sequence, &h) != N48N::kSuccess)
+			break;
+		s.heldHead = (s.heldHead + 1) % N48nState::kHeld;
+		s.heldCount--;
+	}
+	return s.heldCount != 0;
+}
+
+bool RDNA4Compute::n48nAnyOnMes() const {
+	for (const N48nState *s : n48n)
+		if (s && s->mesSlot >= 0)
+			return true;
+	return false;
+}
+
+// A Vulkan session's PASID for MES: apart from the runtime's clients' (their slot + 1)
+uint32_t RDNA4Compute::n48nPasid(const N48nState &s) const {
+	for (uint32_t i = 0; i < kN48nSessions; i++)
+		if (n48n[i] == &s)
+			return 0x200 + i;
+	return 0x2ff;   // (a closing session, out of the table)
+}
+
+/* (rtLock held, nothing of the session outstanding) Step M5a: the session's gfx work onto an MES queue of its own, as M4b's runtime clients:
+ * the queue's pages and its fence page mapped at kN48nMesVa of its address space, then the queue added (low priority, so WindowServer's goes
+ * first; a register shadow with debug.rdna4_n48nmes=2, which RADV's own preamble fills on each submission). False: it stays on ring 0. */
+bool RDNA4Compute::n48nMesOn(N48nState &s) {
+	uint32_t used = 0;
+	int free = -1;
+	for (uint32_t slot = 1; slot < kMesUqSlots; slot++) {   // (slot 0: M4a's test)
+		used += mesSlotOwner[slot] != nullptr;
+		if (free < 0 && mesSlotReady(slot))
+			free = static_cast<int>(slot);
+	}
+	if (free < 0 || used >= static_cast<uint32_t>(__builtin_popcount(mesVmidMask))) {
+		static uint32_t logged;
+		if (logged++ < 4)
+			VLOG("MES queue: none free (%u of %d VMIDs in use): ring 0", used, __builtin_popcount(mesVmidMask));
+		return false;
+	}
+	const uint32_t slot = static_cast<uint32_t>(free), area = mesUqArea(slot);
+	mesSlotClear(slot);
+	const N48N::Backend be = N48nBackend::make(&s);
+	const uint64_t root = s.client.root(), flags = GpuVm::kValid | GpuVm::kReadable | GpuVm::kWritable | GpuVm::kExecutable;
+	auto map = [&](uint64_t va, uint32_t offset, uint64_t bytes) {
+		return VmTree::map(be.tables, root, va, N48nBackend::poolPhysical(*this, offset), bytes / kPage, flags);
+	};
+	if (!map(kN48nMesVa, area, kMesUqMqd) ||   // ring, pointers, work area, fence, shadow
+	    !map(kN48nMesVa + kMesUqMqd, kGfxTimelineOffset, GpuTimeline::kSlots * GpuTimeline::kSlotBytes) ||
+	    !map(kN48nFenceVa, static_cast<uint32_t>(s.fencePage), kPage)) {
+		VLOG("MES queue: mapping its pages failed: ring 0");
+		return false;
+	}
+	N48nBackend::flush(&s);
+	char name[16] = {};
+	proc_selfname(name, sizeof(name));
+	const MesQueueFor q { &s, n48nPasid(s), root, kN48nMesVa, n48nMes >= 2, 0 /* AMD_PRIORITY_LEVEL_LOW */, false, name };
+	if (!mesQueueAddSlotLocked(q, slot))
+		return false;
+	s.mesSlot = static_cast<int8_t>(slot);
+	s.mesDwords = 0;
+	return true;
+}
+
+// (rtLock held, mesHaltLocked) Every Vulkan session's MES queue taken off, its work waited for first (up to 2 s): its next work goes to ring 0
+void RDNA4Compute::n48nMesOff(const char *why) {
+	for (N48nState *s : n48n) {
+		if (!s || s->mesSlot < 0)
+			continue;
+		const uint32_t want = s->ringSequence;
+		for (uint32_t ms = 0; ms < 2000 && static_cast<int32_t>(*poolDw(static_cast<uint32_t>(s->fencePage)) - want) < 0; ms++)
+			IODelay(1000);
+		N48nBackend::ringRetire(*this, *s);
+		mesQueueRemoveSlotLocked(static_cast<uint32_t>(s->mesSlot), n48nPasid(*s), s->ringUseCount, why);
+		s->mesSlot = -1;
+	}
 }
 
 // The session's address space back: to the pool it was pinned from (rdna4-vmshared=2), else free for the runtime's clients. With rtLock.
@@ -701,6 +813,7 @@ IOReturn RDNA4Compute::n48nOpen(const void *owner) {
 	if (!s)
 		return kIOReturnNoMemory;
 	bzero(s, sizeof(*s));
+	s->mesSlot = -1;
 	uint32_t vmid = 8;
 	if (vmShared == 2) {
 		// The runtime hands address spaces out per job from its pool (vmPool, the default): one pinned for the session, never stolen,
@@ -768,7 +881,14 @@ void RDNA4Compute::n48nClose(const void *owner) {
 	// session is out of the table already, so no other thread reaches it meanwhile.
 	const uint32_t gen = bringupGen;
 	uint32_t left;
-	while ((left = s->client.settle()) == N48N::kBusy && !powerSleeping) {
+	for (;;) {
+		if (s->heldCount) {   // fed in here: out of the table, gfxPump no longer sees them
+			(void)gcEnsureAwake(0xfffffff4u);
+			if (gfxClientReady() == kIOReturnSuccess)
+				(void)n48nPumpOne(*s);
+		}
+		if ((left = s->client.settle()) != N48N::kBusy || powerSleeping)
+			break;
 		IOLockUnlock(rtLock);
 		IOSleep(1);
 		IOLockLock(rtLock);
@@ -781,6 +901,8 @@ void RDNA4Compute::n48nClose(const void *owner) {
 	}
 	if (left != N48N::kSuccess)
 		VLOG("client closes with work that did not finish");
+	if (s->mesSlot >= 0)   // its MES queue off before its page table goes
+		mesQueueRemoveSlotLocked(static_cast<uint32_t>(s->mesSlot), n48nPasid(*s), left == N48N::kSuccess ? 0 : 1, "vulkan client close");
 	n48nRingDwords -= s->ringDwords;
 	wr(IpDiscovery::HwGc, Reg { 0, static_cast<uint16_t>(GcCtx1Cntl.dword + s->vmid - 1) }, 0);   // the context goes off before its table does
 	if (vcnReady)

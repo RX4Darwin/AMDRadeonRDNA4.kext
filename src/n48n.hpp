@@ -42,6 +42,7 @@ constexpr uint32_t kSuccess = 0, kNoMemory = 0xe00002bd, kNoResources = 0xe00002
 constexpr uint64_t kSystemCap = 2048ull << 20, kSystemMaxBuffer = 1024ull << 20;
 constexpr uint32_t kMaxMaps = 4096;
 constexpr uint64_t kVaFirst = 0x10000, kVaBits = 48;
+constexpr uint64_t kVaKextFirst = 0x7fffff000000ull;   // [this, 2^47): the kext's (a session's MES queue pages), never the client's
 // Work that makes no progress for this long is lost (amdgpu gives its graphics queue the same 10 s): the call
 // that notices answers "timeout", every later submit and wait "aborted". The client is finished; whether the
 // queue is, is the backend's (Backend::lost: the kext gets its ring back after a shader's fault).

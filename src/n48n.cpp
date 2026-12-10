@@ -286,6 +286,8 @@ uint32_t Client::mapping(const n48n_gem_va &v) {
 	// Inside one half of the address space: never across the seam at bit 47.
 	if (va < kVaFirst || v.map_size > kVaMask + 1 - va || (va >> 47) != ((va + v.map_size - 1) >> 47))
 		return kBadArgument;
+	if (va < (1ull << 47) && va + v.map_size > kVaKextFirst)   // the kext's own pages there
+		return kBadArgument;
 	if (b && (v.offset_in_bo > b->bytes || v.map_size > b->bytes - v.offset_in_bo))
 		return kBadArgument;
 

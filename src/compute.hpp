@@ -420,6 +420,7 @@ public:   // (debug.rdna4_fan's handler)
 	uint8_t     mesClients { 0 };
 	uint32_t    mesUnmappedDoorbellBefore { 0 };
 	bool        mesUnmappedDoorbellTaken { false };
+	uint8_t     n48nMes { 0 };         // debug.rdna4_n48nmes: Vulkan sessions' gfx work on MES queues of their own (1; 2 with a register shadow)
 	uint8_t     n48nDepth { 0 };       // debug.rdna4_n48ndepth: a Vulkan client's submissions on ring 0 at once (0: not kept)
 	uint8_t     mesShadow { 0 };       // debug.rdna4_messhadow: the clients' MES gfx queues get a register shadow
 	uint8_t     mesQuantum { 10 };     // debug.rdna4_mesquantum: CP_GFX_HQD_QUANTUM DURATION of clients' MES gfx queues (0: off)
@@ -1066,6 +1067,10 @@ private:
 	N48nState *n48nOf(const void *owner) const;
 	bool       n48nRingBusy() const;   // a Vulkan client's work on the graphics ring not finished yet
 	bool       n48nPump();             // held Vulkan submissions onto ring 0 (debug.rdna4_n48ndepth); true if any are left
+	bool       n48nPumpOne(N48nState &s);
+	bool       n48nMesOn(N48nState &s);            // debug.rdna4_n48nmes: the session's gfx work onto an MES queue of its own
+	uint32_t   n48nPasid(const N48nState &s) const;
+	bool       n48nAnyOnMes() const;
 	void n48nReleaseVmid(N48nState *s);
 	void     n48nDiscard();        // the card lost its memory under the clients (sleep): forget them, write nothing
 	void     n48nResume();         // the heaps kept across a sleep: each client's address space set up again
@@ -1476,6 +1481,15 @@ private:
 	bool mesQueueAddLocked(RtClient &c, uint32_t slot);
 	void mesQueueRemoveLocked(RtClient &c, const char *why);
 	void mesQueueKickLocked(RtClient &c);
+	// The same by slot, for whoever owns the queue (a runtime client above, a Vulkan session in n48nkext.cpp): who it is for, its pages
+	// mapped at `va` of its address space
+	struct MesQueueFor { const void *owner; uint32_t pasid; uint64_t rootPhys, va; bool shadow; uint8_t priority; bool hqdHigh; const char *name; };
+	bool mesSlotReady(uint32_t slot) const;
+	void mesSlotClear(uint32_t slot);
+	bool mesQueueAddSlotLocked(const MesQueueFor &q, uint32_t slot);
+	void mesQueueRemoveSlotLocked(uint32_t slot, uint32_t pasid, uint32_t outstanding, const char *why);
+	void mesQueueKickSlotLocked(uint32_t slot);
+	void n48nMesOff(const char *why);   // (n48nkext.cpp) the Vulkan sessions' MES queues taken off (MES halt)
 	void     gfxPump();
 	void     gfxPumpArm();
 	static void gfxPumpTick(thread_call_param_t self, thread_call_param_t);

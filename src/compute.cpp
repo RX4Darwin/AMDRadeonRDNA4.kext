@@ -3313,6 +3313,26 @@ int n48nDepthSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req
 }
 SYSCTL_PROC(_debug, OID_AUTO, rdna4_n48ndepth, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, n48nDepthSysctl, "I",
             "AMDRadeonRDNA4: a Vulkan client's submissions on ring 0 at once (root; 0 = not kept)");
+// debug.rdna4_n48nmes (root, M5a): 1 puts Vulkan sessions' gfx work on an MES queue of their own from their next idle submission, 2 the same
+// with a register shadow and PRE_ENA on their IBs; 0 = ring 0 (queues already made stay until the session closes or MES halts). WindowServer's
+// queue gets the higher HQD priority when this is on as its queue is made (rdna4-n48nmes at boot). No preemption seen on the card (2026-12-10).
+namespace {
+int n48nMesSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
+	int m = gTimelineSysctl ? gTimelineSysctl->n48nMes : 0;
+	const int err = sysctl_handle_int(oidp, &m, 0, req);
+	if (err || !req->newptr)
+		return err;
+	if (!rdna4Root())
+		return EPERM;
+	if (m < 0 || m > 2)
+		return EINVAL;
+	if (gTimelineSysctl)
+		gTimelineSysctl->n48nMes = static_cast<uint8_t>(m);
+	return 0;
+}
+}
+SYSCTL_PROC(_debug, OID_AUTO, rdna4_n48nmes, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, n48nMesSysctl, "I",
+            "AMDRadeonRDNA4: Vulkan sessions on MES queues of their own (root; 0 off, 1 on, 2 with a register shadow)");
 // debug.rdna4_mesgfxoff (root): 0 holds GFXOFF off while MES runs (as before 2026-12-09), 1 allows it (the default)
 namespace {
 int mesGfxOffSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
@@ -3346,6 +3366,7 @@ void RDNA4Compute::registerTimelineSysctl() {
 		sysctl_register_oid(&sysctl__debug_rdna4_gputimeline);
 		sysctl_register_oid(&sysctl__debug_rdna4_gputimeline_read);
 		sysctl_register_oid(&sysctl__debug_rdna4_n48ndepth);
+		sysctl_register_oid(&sysctl__debug_rdna4_n48nmes);
 		sysctl_register_oid(&sysctl__debug_rdna4_gfxq1);
 		sysctl_register_oid(&sysctl__debug_rdna4_gfxq0depth);
 		sysctl_register_oid(&sysctl__debug_rdna4_mes);

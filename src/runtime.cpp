@@ -4187,7 +4187,9 @@ IOReturn RDNA4Compute::gfxClientEmit(RtClient &c, uint64_t ibVa, uint32_t dwords
 		uint32_t onMes = 0;
 		for (uint32_t slot = 1; slot < kMesUqSlots; slot++)
 			onMes += mesSlotOwner[slot] != nullptr;
-		for (uint32_t slot = 1; slot < kMesUqSlots && onMes < static_cast<uint32_t>(__builtin_popcount(mesVmidMask)); slot++)   // (slot 0: M4a's test)
+		// one kept for a Vulkan session while debug.rdna4_n48nmes is on and none has one yet
+		const uint32_t cap = static_cast<uint32_t>(__builtin_popcount(mesVmidMask)) - (n48nMes && !n48nAnyOnMes() ? 1 : 0);
+		for (uint32_t slot = 1; slot < kMesUqSlots && onMes < cap; slot++)   // (slot 0: M4a's test)
 			if (!mesSlotOwner[slot]) {
 				(void)mesQueueAddLocked(c, slot);
 				break;
@@ -4415,6 +4417,8 @@ void RDNA4Compute::mesBootTick(thread_call_param_t self, thread_call_param_t) {
 	uint32_t n48n = 0;
 	if (!r && Trial::bootArg("rdna4-n48ndepth", n48n))
 		me->n48nDepth = static_cast<uint8_t>(n48n > 16 ? 16 : n48n);
+	if (!r && Trial::bootArg("rdna4-n48nmes", n48n))   // (M5a, opt-in)
+		me->n48nMes = static_cast<uint8_t>(n48n > 2 ? 2 : n48n);
 	RLOG("mes: rdna4-mes=%u at runtime start: %s (rc %d), WindowServer's queue kept to %u IBs, a Vulkan client's ring 0 work to %u", mode,
 	     r ? "NOT started" : "started", r, depth, static_cast<unsigned>(me->n48nDepth));
 }
