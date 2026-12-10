@@ -302,3 +302,15 @@ So a long Vulkan job on a graphics queue is not preemptible on this hardware by 
 only between IBs. CWSR would need the work on a compute queue, and the workload that showed the stutter (OpenMW RTX) uses one
 graphics+compute queue for everything, as vkQuake does. What remains is keeping RADV's ring-0 jobs short (the cap above), which
 already bounds WindowServer's wait to about one RADV job. Not pursued further.
+
+Card check of MES's band preemption (test build, boot-arg `rdna4-meswsprio` for WindowServer's MES priority, not kept): RADV's session on
+its own MES queue (`rdna4-n48nmes=1`, LOW), OpenMW RTX bench with the window visible, timeline on:
+
+| WindowServer's priority | 720 frames | 1% low | WindowServer behind running / later |
+|---|---|---|---|
+| NORMAL (above) | 8.74 s | 30.1 | 8113 / 2045 ms |
+| HIGH | 8.55 s | 42.4 | 8081 / 1866 ms |
+| REALTIME | 8.64 s | 41.2 | 7970 / 2113 ms |
+
+No hang, picture and the queue's add and removal as before. The wait behind running work did not move: MES does not take a running gfx
+job off for a higher band. Both runs are inside the ring 0 cap's spread (1% low 31.6-41.0), so the cap stays the default.
