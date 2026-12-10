@@ -1588,6 +1588,7 @@ static BOOL isTargetFormat(MTLPixelFormat f)
 - (BOOL)writeBack:(NSError **)why;    // (work queue) the drawn bytes into the surface (on the card, not waited for): whether any were
 - (void)present:(BOOL)on;             // the kext presents the surface's frames from the VRAM copy (or from its memory again)
 @property (readonly) uint32_t surfaceID;
+@property (readonly) IOSurfaceRef surface;
 @property (readonly) BOOL drawn;       // (work queue) bytes drawn in VRAM are not written back yet
 @property (readonly) BOOL presented;   // the kext presents it from VRAM (WindowServer's), or WindowServer reads it there (an app's)
 @property (readonly) BOOL scanoutName; // WindowServer's internal CoreDisplay Scanout staging surface (kept idle-written only)
@@ -2544,12 +2545,21 @@ static char gCopyKey;
 
 	return !*why;
 }
+static void bumpPlanarSurfaceSeed(IOSurfaceRef surface)
+{
+	if (surface && IOSurfaceGetPlaneCount(surface) > 0) {
+		IOSurfaceLock(surface, 0, NULL);
+		IOSurfaceUnlock(surface, 0, NULL);
+	}
+}
 - (void)wroteBackOnCard:(uint32_t)generation
 {
 	RDNA4MTLTexture *r = self.root;
 
-	if (r->_shadowGeneration == generation)
+	if (r->_shadowGeneration == generation) {
 		r->_shadowAhead = NO;
+		bumpPlanarSurfaceSeed(r->_surface);
+	}
 }
 - (void)writeBack
 {
@@ -2559,6 +2569,7 @@ static char gCopyKey;
 	for (NSUInteger y = 0; y < r->_height; y++)
 		memcpy((uint8_t *)r->_surfaceRows + y * r->_surfaceRowBytes, r.bytes + y * r->_rowBytes, r->_width * r.bpp);
 	r->_shadowAhead = NO;
+	bumpPlanarSurfaceSeed(r->_surface);
 }
 
 // A CPU write into a shadowed surface's copy (replaceRegion, and the blits through it) put into the surface at once. Left to the next draw's
@@ -2570,6 +2581,7 @@ static char gCopyKey;
 	RDNA4MTLTexture *r = self.root;
 	for (NSUInteger y = 0; r->_surfaceRows && y < r->_height; y++)
 		memcpy((uint8_t *)r->_surfaceRows + y * r->_surfaceRowBytes, r.bytes + y * r->_rowBytes, r->_width * r.bpp);
+	bumpPlanarSurfaceSeed(r->_surface);
 }
 
 - (BOOL)refresh
@@ -2579,7 +2591,8 @@ static char gCopyKey;
 	// A planar surface (video: the wallpaper's 4K 10-bit frame, 25 MB, copied for every command buffer while nothing changed it,
 	// 2026-11-20) again only when its seed moved: its writers are decoders, through the CPU (lock and unlock move the seed).
 	// ponytail: planar only; a surface drawn by the GPU (an app's, through the paravirtual GPU) need not move its seed.
-	if (_surface && IOSurfaceGetPlaneCount(_surface) > 0) {
+	static const BOOL windowServer = !strcmp(getprogname(), "WindowServer");
+	if (windowServer && _surface && IOSurfaceGetPlaneCount(_surface) > 0) {
 		const uint32_t seed = IOSurfaceGetSeed(_surface);
 		if (_shadowSeeded && seed == _shadowSeed)
 			return NO;
@@ -5214,6 +5227,7 @@ static void deviceIdle(RDNA4MTLDevice *device)
 - (uint64_t)bytes { return _bytes; }
 - (uint64_t)gpu { return _vram.gpu; }
 - (uint32_t)surfaceID { return IOSurfaceGetID(_surface); }
+- (IOSurfaceRef)surface { return _surface; }
 - (BOOL)presented { return _presented; }
 - (BOOL)scanoutName { return _scanoutName; }
 
@@ -5609,13 +5623,17 @@ static NSError *heldWriteBackAll(RDNA4MTLDevice *device, BOOL shownToo = YES)
 		all = heldReadElsewhere();
 	}
 	NSError *why = nil;
-	BOOL any = NO;
+	NSMutableArray<RDNA4Held *> *wroteBack = nil;
 	for (RDNA4Held *h in all)
-		if (!why)
-			any |= [h writeBack:&why];
-	if (any && !why)
+		if (!why && [h writeBack:&why])
+			[wroteBack ?: (wroteBack = [NSMutableArray array]) addObject:h];
+	if (wroteBack.count && !why)
 		why = [device gpuBarrier:NULL count:0];   // the L2 written back (RELEASE_MEM) after the copies
-	return why ?: any ? [device drainGfx] : nil;
+	NSError *err = why ?: wroteBack.count ? [device drainGfx] : nil;
+	if (!err)
+		for (RDNA4Held *h in wroteBack)
+			bumpPlanarSurfaceSeed(h.surface);
+	return err;
 }
 
 // What the card drew into `held` written back into its surface, waited for (a CPU read of it next).
@@ -7848,6 +7866,15 @@ static BOOL pairedLevels(id<MTLTexture> from, id<MTLTexture> to, NSUInteger *fro
 			if (!((srcAddr | dstAddr | f.rowBytes | t.rowBytes | copyBytes) & 3)) {
 				[_commandBuffer hold:from];
 				[_commandBuffer hold:to];
+				if (f.held || t.held) {
+					[_commandBuffer recordDraw:^NSError * {
+						NSError *why = [f.held sync] ?: [t.held sync];
+						if (!why && t.held && size.height && size.width)
+							[t heldRows:(uint32_t)toOrigin.y to:(uint32_t)(toOrigin.y + size.height)
+							       width:(uint32_t)(toOrigin.x + size.width)];
+						return why;
+					}];
+				}
 				cardRowCopy(_commandBuffer, srcAddr, f.rowBytes, dstAddr, t.rowBytes, copyBytes, size.height);
 				[_commandBuffer drewInto:t];
 				return;
@@ -8740,7 +8767,9 @@ static int64_t earlyBacklog(void)
 		for (RDNA4Held *h in heldOn() ? @[] : self->_writtenHeld.allObjects)
 			unsharedDrawn = unsharedDrawn || !h.presented;
 		const BOOL heldBack = heldOn() ? heldDrawnElsewhere() : unsharedDrawn;
-		const BOOL delayScheduled = shadowsDrawn || heldBack || gClPrograms.load();
+		static const BOOL windowServer = !strcmp(getprogname(), "WindowServer");
+		const BOOL unheldSurface = windowServer && self->_writesUnheld;
+		const BOOL delayScheduled = shadowsDrawn || heldBack || unheldSurface || gClPrograms.load();
 		if (!delayScheduled)
 			scheduledNow();
 		// The rest once its draws are done. A GL app's next command buffer need not wait for that: the ring keeps them in order with its
@@ -8751,7 +8780,7 @@ static int64_t earlyBacklog(void)
 		// An app's too, when it drew into a held surface WindowServer cannot read in VRAM (its share refused: the kext's table of shared
 		// sources was full of a Chromium app's window surfaces, each kept 5 s): written back now, not at the idle write-back, or WindowServer
 		// composed the surface's old pixels between current frames and the window flickered (2026-12-04).
-		const BOOL canOverlap = !shadowsDrawn && !self->_drawables.count && !heldBack && !gClPrograms.load();
+		const BOOL canOverlap = !shadowsDrawn && !self->_drawables.count && !heldBack && !unheldSurface && !gClPrograms.load();
 		void (^finish)(NSError *) = ^(NSError *drained) {
 			self->_error = why ?: drained;
 			for (RDNA4MTLTexture *t in shadowsDrawn ? self->_drawnShadows.allObjects : @[])   // the draws done: their pixels into the surfaces
