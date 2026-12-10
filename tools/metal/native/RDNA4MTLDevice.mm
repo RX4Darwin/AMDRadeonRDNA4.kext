@@ -601,6 +601,28 @@ static void deviceIdle(RDNA4MTLDevice *device);   // (below: the device's work q
 static BOOL dropKept(rdna4_t *gpu, BOOL syncEvict = NO);
 static std::atomic<bool> gClPrograms;    // this process runs OpenCL compute kernels via compiler plugin (canDispatchOnRing)
 
+static BOOL isOpenCLProcess(void)
+{
+	if (gClPrograms.load(std::memory_order_acquire))
+		return YES;
+	static std::atomic<bool> gClLoaded{false};
+	if (gClLoaded.load(std::memory_order_acquire))
+		return YES;
+	static std::atomic<uint32_t> gClCheckedCount{0};
+	const uint32_t count = _dyld_image_count();
+	if (count == gClCheckedCount.load(std::memory_order_acquire))
+		return NO;
+	for (uint32_t i = 0; i < count; i++) {
+		const char *name = _dyld_get_image_name(i);
+		if (name && strstr(name, "/OpenCL.framework/Versions/A/Libraries/")) {
+			gClLoaded.store(true, std::memory_order_release);
+			return YES;
+		}
+	}
+	gClCheckedCount.store(count, std::memory_order_release);
+	return NO;
+}
+
 static bool outOfMemory(kern_return_t kr)
 {
 	return kr == kIOReturnNoMemory || kr == kIOReturnNoResources;
@@ -609,7 +631,9 @@ static bool outOfMemory(kern_return_t kr)
 static BOOL vramManagedOn(void)
 {
 	static const char *const env = getenv("RDNA4_VRAM_MANAGED");
-	return !env || atoi(env) != 0;
+	if (env)
+		return atoi(env) != 0;
+	return isOpenCLProcess();
 }
 
 static BOOL asyncImportFreeOn(void)
