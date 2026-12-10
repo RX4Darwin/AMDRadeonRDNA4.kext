@@ -264,7 +264,7 @@ static void missingCall(id obj, NSInvocation *inv)
 - (uint64_t)spareHandle;              // a T# slot holding that T# (an unbound texture handle)
 - (BOOL)dropStandIns;
 - (BOOL)registerDirtyVramBuffer:(RDNA4MTLBuffer *)buf;
-- (NSError *)flushDirtyVramForCommandBuffer:(RDNA4MTLCommandBuffer *)cb;
+- (void)snapshotDirtyVramForCommandBuffer:(RDNA4MTLCommandBuffer *)cb inPlace:(BOOL)inPlace;
 @end
 
 static NSError *rdna4Error(NSString *what, kern_return_t kr)
@@ -649,7 +649,7 @@ static BOOL vramManagedOn(void)
 	static const char *const env = getenv("RDNA4_VRAM_MANAGED");
 	if (env)
 		return atoi(env) != 0;
-	return isOpenCLProcess();
+	return !isWindowServer();
 }
 
 static BOOL deferredVramUploadOn(void)
@@ -1153,7 +1153,7 @@ static bool vramPoolPurge(rdna4_t *gpu)
 	_importLock = OS_UNFAIR_LOCK_INIT;
 	const uint64_t bytes = ((length ?: 1) + 4095) & ~4095ull;
 	const MTLStorageMode sm = (MTLStorageMode)((options & MTLResourceStorageModeMask) >> MTLResourceStorageModeShift);
-	if (sm == MTLStorageModeManaged && length >= 2048 && vramManagedOn()) {
+	if (sm == MTLStorageModeManaged && length >= 2048 && isOpenCLProcess() && vramManagedOn()) {
 		kern_return_t kr = vramPoolTake(device.gpu, bytes, &_buf) ? KERN_SUCCESS : rdna4_alloc(device.gpu, bytes, &_buf);
 		if (outOfMemory(kr) && dropKept(device.gpu))
 			kr = rdna4_alloc(device.gpu, bytes, &_buf);
@@ -1471,11 +1471,12 @@ static bool vramPoolPurge(rdna4_t *gpu)
 }
 - (BOOL)deferVramUploadRange:(NSRange)range
 {
-	if (!deferredVramUploadOn() || !_vram || !_cpu || _heap || !range.length || NSMaxRange(range) > _length ||
+	if (!deferredVramUploadOn() || !_vram || !_cpu || _heap || !range.length || range.location >= _length ||
 	    ((uintptr_t)_cpu & 4095) != 0 || _length > kPieceMax || (_length & 3) != 0 || !_device.gfx)
 		return NO;
+	const NSUInteger clampedLen = MIN(range.length, _length - range.location);
 	const uint64_t lo = (uint64_t)range.location & ~3ull;
-	const uint64_t hi = MIN((uint64_t)_length, ((uint64_t)NSMaxRange(range) + 3ull) & ~3ull);
+	const uint64_t hi = MIN((uint64_t)_length, ((uint64_t)(range.location + clampedLen) + 3ull) & ~3ull);
 	if (lo >= hi)
 		return YES;
 	os_unfair_lock_lock(&_importLock);
@@ -1536,9 +1537,10 @@ static bool vramPoolPurge(rdna4_t *gpu)
 }
 - (void)didModifyRange:(NSRange)range
 {
-	if (_vram && _cpu && range.length && NSMaxRange(range) <= _length) {
-		if (![self deferVramUploadRange:range])
-			[self writeVramAt:range.location from:(const uint8_t *)_cpu + range.location length:range.length];
+	if (_vram && _cpu && range.length && range.location < _length) {
+		const NSRange clamped = NSMakeRange(range.location, MIN(range.length, _length - range.location));
+		if (![self deferVramUploadRange:clamped])
+			[self writeVramAt:clamped.location from:(const uint8_t *)_cpu + clamped.location length:clamped.length];
 	}
 }
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state { return MTLPurgeableStateNonVolatile; }
@@ -5049,6 +5051,32 @@ typedef struct { uint64_t src, dst, bytes; uint32_t pattern; } RDNA4Copy;   // G
 - (NSError *)learnIndices:(RDNA4MTLComputePipeline *)k job:(const RDNA4IndexJob &)j;
 @end
 
+static NSError *submitVramUploadCopies(RDNA4MTLDevice *device, const std::vector<RDNA4Copy> &copies)
+{
+	if (copies.empty())
+		return nil;
+	size_t idx = 0;
+	while (idx < copies.size()) {
+		uint32_t batchCount = 0;
+		uint64_t batchBytes = 0;
+		uint32_t batchPackets = 0;
+		while (idx + batchCount < copies.size() && batchCount < 32) {
+			const uint64_t cBytes = copies[idx + batchCount].bytes;
+			const uint32_t cPackets = (uint32_t)((cBytes + (1ull << 25) - 1) >> 25) ?: 1;
+			if (batchCount && (batchBytes + cBytes > (512ull << 20) || batchPackets + cPackets > 96))
+				break;
+			batchBytes += cBytes;
+			batchPackets += cPackets;
+			batchCount++;
+		}
+		NSError *why = [device gpuBarrier:&copies[idx] count:batchCount fresh:YES];
+		if (why)
+			return why;
+		idx += batchCount;
+	}
+	return nil;
+}
+
 static NSError *copyRowsOnCard(RDNA4MTLDevice *device, uint64_t from, uint64_t fromPitch, uint64_t to, uint64_t toPitch, uint64_t rowBytes,
                                NSUInteger rows)
 {
@@ -6102,6 +6130,9 @@ struct DispatchStep { uint8_t args[8 * kMaxBufferIndex + 32]; uint32_t argsLengt
 - (BOOL)refreshLate:(NSArray<RDNA4MTLTexture *> *)late;   // those, when the step runs (work queue), once a command buffer each; YES if any copied
 - (void)writesTo:(id<MTLTexture>)texture;   // (encoding) it may write `texture`: commitAndWaitUntilSubmitted waits if an IOSurface's
 - (void)drewInto:(RDNA4MTLTexture *)target;   // (work queue) a shadowed IOSurface's copy drawn: written back to it at the end
+- (void)addStagedVramCopy:(RDNA4Copy)copy;
+- (void)recordStagedVramError:(NSError *)error;
+- (NSError *)flushStagedVramCopies:(RDNA4MTLDevice *)device;
 @end
 
 @interface RDNA4MTLComputeEncoder : NSObject <MTLComputeCommandEncoder>
@@ -6324,8 +6355,12 @@ struct DispatchStep { uint8_t args[8 * kMaxBufferIndex + 32]; uint32_t argsLengt
 			// fixIndexBuffer's memory: buffer 0 the indices in (if any), 1 those out, buffer 2's first word how many go in. Each thread is one
 			// primitive and writes at most 6 indices of at most 4 bytes (a quad's two triangles). A triangle list writes 3; 2 threads over
 			// 6 indices could also be a quad strip, so they count as 6 each.
+			auto isVramBuf = [](id<MTLBuffer> b) {
+				return [(id)b isKindOfClass:[RDNA4MTLBuffer class]] && ((RDNA4MTLBuffer *)b).vram;
+			};
 			RDNA4IndexJob &job = step->job;
-			if (pipeline.indicesOnly && _bound[1] && _bound[2].contents && _addresses[2] + 4 <= _bound[2].gpuAddress + _bound[2].length) {
+			if (pipeline.indicesOnly && _bound[1] && !isVramBuf(_bound[2]) && _bound[2].contents &&
+			    _addresses[2] + 4 <= _bound[2].gpuAddress + _bound[2].length) {
 				const uint64_t in = *(const uint32_t *)((const uint8_t *)_bound[2].contents + (_addresses[2] - _bound[2].gpuAddress));
 				const uint64_t threads = grid.width * grid.height * grid.depth, out = (in == 3 * threads && threads != 2 ? 3 : 6) * threads;
 				job = { _bound[0] ? _addresses[0] : 0, _bound[0] ? 4 * in : 0, _addresses[1], 4 * out };
@@ -6333,7 +6368,8 @@ struct DispatchStep { uint8_t args[8 * kMaxBufferIndex + 32]; uint32_t argsLengt
 					const uint64_t at = _addresses[b] - _bound[b].gpuAddress;
 					return at < _bound[b].length ? _bound[b].length - at : 0;
 				};
-				if (cpuIndexMode() && _bound[1].contents && room(1) && (!_bound[0] || (_bound[0].contents && room(0))) && !kernelTextures.count) {
+				if (cpuIndexMode() && !isVramBuf(_bound[1]) && _bound[1].contents && room(1) &&
+				    (!_bound[0] || (!isVramBuf(_bound[0]) && _bound[0].contents && room(0))) && !kernelTextures.count) {
 					job.inCpu = _bound[0] ? (const uint8_t *)_bound[0].contents + (_addresses[0] - _bound[0].gpuAddress) : NULL;
 					job.outCpu = (uint8_t *)_bound[1].contents + (_addresses[1] - _bound[1].gpuAddress);
 					job.count = (const uint32_t *)((const uint8_t *)_bound[2].contents + (_addresses[2] - _bound[2].gpuAddress));
@@ -6751,6 +6787,11 @@ struct DrawStep { RDNA4Draw d; DrawReads reads; std::vector<uint32_t> levels; };
 	if (kind || comps < 2 || comps > 4 || (rec[2] >> 16 & 0xff) != MTLVertexStepFunctionPerVertex || bi >= kTableBuffers)
 		return;
 	id<MTLBuffer> vb = _bound[0][bi], mb = _bound[0][m];
+	auto isVram = [](id<MTLBuffer> b) {
+		return [(id)b isKindOfClass:[RDNA4MTLBuffer class]] && ((RDNA4MTLBuffer *)b).vram;
+	};
+	if (isVram(vb) || isVram(mb) || isVram(ib))
+		return;
 	const uint8_t *vp = (const uint8_t *)vb.contents, *mp = (const uint8_t *)mb.contents, *ix = (const uint8_t *)ib.contents;
 	const NSUInteger vo = (NSUInteger)(_addresses[0][bi] - vb.gpuAddress), mo = (NSUInteger)(_addresses[0][m] - mb.gpuAddress);
 	const NSUInteger ixBytes = it == MTLIndexTypeUInt32 ? 4 : 2;
@@ -6867,6 +6908,8 @@ struct DrawStep { RDNA4Draw d; DrawReads reads; std::vector<uint32_t> levels; };
 		const StatTime timed { kStatRecordUs };
 		id<MTLBuffer> indirect = _indirect;   // an indirect draw's arguments: read when it runs (written on the card by then, below)
 		const NSUInteger indirectOffset = _indirectOffset;
+		if (indirect)
+			[_commandBuffer hold:indirect];
 		// Made once, zeroed, and shared with the step that runs it (not built on the stack and copied into the block, 3 KB twice a draw).
 		// One allocation: kept in a command buffer's store of 16-step blocks (53 KB each, outside malloc's small zone) instead, OpenMW ran
 		// 8 % slower (2026-12-03).
@@ -7069,9 +7112,23 @@ struct DrawStep { RDNA4Draw d; DrawReads reads; std::vector<uint32_t> levels; };
 			// An indirect draw's arguments, as the PV host's: what wrote them (MoltenVK's culling kernels in vkQuake) ran before this step,
 			// dispatches being waited for. MTLDraw(Indexed)PrimitivesIndirectArguments.
 			if (indirect) {
-				const uint32_t *a = (const uint32_t *)((const uint8_t *)indirect.contents + indirectOffset);
-				if (!indirect.contents || indirectOffset + 20 > indirect.length)
+				const NSUInteger argsBytes = dd.indexGpu ? 20 : 16;
+				if (indirectOffset + argsBytes > indirect.length)
 					return rdna4Error(@"an indirect draw's arguments outside its buffer", 0);
+				uint32_t argsBuf[5] = {};
+				const uint32_t *a = NULL;
+				if ([(id)indirect isKindOfClass:[RDNA4MTLBuffer class]] && ((RDNA4MTLBuffer *)indirect).vram) {
+					if (NSError *drainErr = [device drainGfx])
+						return drainErr;
+					const kern_return_t kr = [(RDNA4MTLBuffer *)indirect readVramAt:indirectOffset into:argsBuf length:argsBytes];
+					if (kr)
+						return rdna4Error(@"reading an indirect draw's arguments from VRAM", kr);
+					a = argsBuf;
+				} else {
+					if (!indirect.contents)
+						return rdna4Error(@"an indirect draw's arguments outside its buffer", 0);
+					a = (const uint32_t *)((const uint8_t *)indirect.contents + indirectOffset);
+				}
 				dd.count = a[0], dd.instances = a[1];
 				if (dd.indexGpu) {
 					dd.indexGpu += (uint64_t)a[2] * dd.indexBytes;
@@ -7575,6 +7632,8 @@ static BOOL pairedLevels(id<MTLTexture> from, id<MTLTexture> to, NSUInteger *fro
 		const uint64_t srcAddr = from.gpuAddress + offset, dstAddr = t.gpuBase + origin.y * t.rowBytes + origin.x * t.bpp;
 		const NSUInteger rowBytes = size.width * t.bpp;
 		if (!t.memory || !((srcAddr | dstAddr | bpr | t.rowBytes | rowBytes) & 3)) {
+			[_commandBuffer hold:from];
+			[_commandBuffer hold:to];
 			cardRowCopy(_commandBuffer, srcAddr, bpr, dstAddr, t.rowBytes, rowBytes, size.height);
 			return;
 		}
@@ -7622,6 +7681,8 @@ static BOOL pairedLevels(id<MTLTexture> from, id<MTLTexture> to, NSUInteger *fro
 		const uint64_t srcAddr = t.gpuBase + origin.y * t.rowBytes + origin.x * t.bpp, dstAddr = to.gpuAddress + offset;
 		const NSUInteger rowBytes = size.width * t.bpp;
 		if (!t.memory || !((srcAddr | dstAddr | t.rowBytes | bpr | rowBytes) & 3)) {
+			[_commandBuffer hold:from];
+			[_commandBuffer hold:to];
 			cardRowCopy(_commandBuffer, srcAddr, t.rowBytes, dstAddr, bpr, rowBytes, size.height);
 			return;
 		}
@@ -7682,6 +7743,8 @@ static BOOL pairedLevels(id<MTLTexture> from, id<MTLTexture> to, NSUInteger *fro
 			const uint64_t dstAddr = t.gpuBase + toOrigin.y * t.rowBytes + toOrigin.x * t.bpp;
 			const NSUInteger copyBytes = words ?: size.width * t.bpp;
 			if (!((srcAddr | dstAddr | f.rowBytes | t.rowBytes | copyBytes) & 3) || !f.memory || !t.memory) {
+				[_commandBuffer hold:from];
+				[_commandBuffer hold:to];
 				cardRowCopy(_commandBuffer, srcAddr, f.rowBytes, dstAddr, t.rowBytes, copyBytes, size.height);
 				[_commandBuffer drewInto:t];
 				return;
@@ -7977,6 +8040,8 @@ static BOOL drawnBeforeScheduled(void)
 	uint64_t _createdUs, _committedUs;   // (the stats)
 	uint64_t _startedUs, _doneUs;        // when the work queue began and finished it: GPUStartTime / GPUEndTime
 	NSError *_error;
+	std::vector<RDNA4Copy> _stagedVramCopies;
+	NSError *_stagedVramError;
 }
 + (instancetype)allocWithZone:(NSZone *)zone
 {
@@ -8033,6 +8098,28 @@ static BOOL drawnBeforeScheduled(void)
 		CFRelease(holds);
 	_chunk = nil, _chunkCpu = NULL, _chunkUsed = 0;
 	_refreshed = nil, _refreshedLate = nil;
+	_stagedVramCopies.clear();
+	_stagedVramError = nil;
+}
+- (void)addStagedVramCopy:(RDNA4Copy)copy { _stagedVramCopies.push_back(copy); }
+- (void)recordStagedVramError:(NSError *)error
+{
+	if (!_stagedVramError && error)
+		_stagedVramError = error;
+}
+- (NSError *)flushStagedVramCopies:(RDNA4MTLDevice *)device
+{
+	if (_stagedVramError) {
+		NSError *err = _stagedVramError;
+		_stagedVramError = nil;
+		_stagedVramCopies.clear();
+		return err;
+	}
+	if (_stagedVramCopies.empty())
+		return nil;
+	std::vector<RDNA4Copy> copies;
+	copies.swap(_stagedVramCopies);
+	return submitVramUploadCopies(device, copies);
 }
 @synthesize label;
 
@@ -8424,6 +8511,8 @@ static int64_t earlyBacklog(void)
 	static const BOOL inPlaceOn = !getenv("RDNA4_INPLACE") || atoi(getenv("RDNA4_INPLACE"));
 	const BOOL inPlace = inPlaceOn && dispatch_get_specific(&kWorkQueueKey) == NULL &&
 	                     (_waitsScheduled || (!isWindowServer() && !_drawables.count && !waits.count && !gClPrograms.load()));
+	if (self->_ops.count)
+		[device snapshotDirtyVramForCommandBuffer:self inPlace:inPlace];
 	dispatch_block_t run = ^{
 		const uint64_t started = nowUs();
 		self->_startedUs = started;
@@ -8440,7 +8529,7 @@ static int64_t earlyBacklog(void)
 			RLOG(@"RDNA4MTL timeline: cb %u (%@) starts, %lu ops, %lu draws, %.2f ms after commit", cbNumber, self.label ?: @"-",
 			     (unsigned long)self->_ops.count, (unsigned long)self->_draws.count, (started - self->_committedUs) / 1e3);
 		if (self->_ops.count)
-			why = [device flushDirtyVramForCommandBuffer:self];
+			why = [self flushStagedVramCopies:device];
 		for (NSUInteger i = 0; i < self->_ops.count && !why; i++) {
 			const BOOL draw = [self->_draws containsIndex:i];
 			const uint64_t t0 = nowUs();
@@ -9385,56 +9474,47 @@ static void abortStack(int sig)
 	return YES;
 }
 
-- (NSError *)flushDirtyVramForCommandBuffer:(RDNA4MTLCommandBuffer *)cb
+- (void)snapshotDirtyVramForCommandBuffer:(RDNA4MTLCommandBuffer *)cb inPlace:(BOOL)inPlace
 {
 	if (!_dirtyVramCount.load(std::memory_order_acquire))
-		return nil;
+		return;
 	os_unfair_lock_lock(&_dirtyVramLock);
 	NSArray<RDNA4MTLBuffer *> *list = _dirtyVramBuffers;
 	_dirtyVramBuffers = [NSMutableArray array];
 	_dirtyVramCount.store(0, std::memory_order_release);
 	os_unfair_lock_unlock(&_dirtyVramLock);
 	if (!list.count)
-		return nil;
-	std::vector<RDNA4Copy> copies;
-	copies.reserve(list.count);
+		return;
+	const uint64_t stageMax = inPlace ? (256u << 10) : (4u << 20);
 	for (RDNA4MTLBuffer *b in list) {
 		uint64_t lo = 0, hi = 0;
 		if (![b takeDirtyVramLo:&lo hi:&hi] || lo >= hi)
 			continue;
 		const uint64_t len = hi - lo;
-		const uint64_t hostGpu = [b syncHostGpu];
-		if (hostGpu) {
-			[cb hold:b];
-			copies.push_back(RDNA4Copy { hostGpu + lo, b.gpuAddress + lo, len, 0 });
-		} else {
-			const kern_return_t kr = [b writeVramAt:lo from:(const uint8_t *)b.contents + lo length:len];
-			if (kr != KERN_SUCCESS)
-				return rdna4Error(@"deferred VRAM upload fallback", kr);
+		const uint8_t *src = (const uint8_t *)b.contents + lo;
+		if (len <= stageMax && (lo & 3) == 0 && (len & 3) == 0 && self.gfx) {
+			__unsafe_unretained id<MTLBuffer> staged = nil;
+			NSUInteger off = 0;
+			[cb stage:src length:(NSUInteger)len into:&staged offset:&off];
+			if (staged && (staged.gpuAddress & 3) == 0 && (off & 3) == 0) {
+				[cb hold:staged];
+				[cb hold:b];
+				[cb addStagedVramCopy:(RDNA4Copy){ staged.gpuAddress + off, b.gpuAddress + lo, len, 0 }];
+				continue;
+			}
 		}
-	}
-	if (copies.empty())
-		return nil;
-	size_t idx = 0;
-	while (idx < copies.size()) {
-		uint32_t batchCount = 0;
-		uint64_t batchBytes = 0;
-		uint32_t batchPackets = 0;
-		while (idx + batchCount < copies.size() && batchCount < 32) {
-			const uint64_t cBytes = copies[idx + batchCount].bytes;
-			const uint32_t cPackets = (uint32_t)((cBytes + (1ull << 25) - 1) >> 25) ?: 1;
-			if (batchCount && (batchBytes + cBytes > (512ull << 20) || batchPackets + cPackets > 96))
-				break;
-			batchBytes += cBytes;
-			batchPackets += cPackets;
-			batchCount++;
+		if (inPlace) {
+			const uint64_t hostGpu = [b syncHostGpu];
+			if (hostGpu) {
+				[cb hold:b];
+				[cb addStagedVramCopy:(RDNA4Copy){ hostGpu + lo, b.gpuAddress + lo, len, 0 }];
+				continue;
+			}
 		}
-		NSError *why = [self gpuBarrier:&copies[idx] count:batchCount fresh:YES];
-		if (why)
-			return why;
-		idx += batchCount;
+		const kern_return_t kr = [b writeVramAt:lo from:src length:len];
+		if (kr != KERN_SUCCESS)
+			[cb recordStagedVramError:rdna4Error(@"deferred VRAM snapshot upload fallback", kr)];
 	}
-	return nil;
 }
 
 // A wave's slot in the draws' scratch ring: 64 lanes of 256 bytes (an odd count of 256s spreads the channels)
@@ -9773,6 +9853,14 @@ static void padSlot(uint32_t *page, uint32_t n)
 		memcpy(ib + n, dma, sizeof dma);
 		n += 7;
 		at += len;
+	}
+	if (count && !flushAfter) {
+		if (n + 8 > sizeof ib / 4 - 1)
+			return rdna4Error([NSString stringWithFormat:@"%u copies on the card: no room for post-DMA cache invalidation", count], 0);
+		// Invalidate shader L0/L1/GL1 (GLI/GLM/GLK/GLV/GL1) after CP_DMA writes through L2 so subsequent draws/dispatches do not read stale L1 lines.
+		const uint32_t postAcquire[8] = { 0xc0065800u, 0, 0xffffffffu, 0x00ffffffu, 0, 0, 0x0000000au, 0x000003b1u };
+		memcpy(ib + n, postAcquire, sizeof postAcquire);
+		n += 8;
 	}
 	if (flushAfter && count) {
 		if (n + 15 > sizeof ib / 4 - 1)
