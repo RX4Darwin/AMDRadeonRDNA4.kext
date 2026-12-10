@@ -529,6 +529,7 @@ private:
 	uint32_t topDpmLevel(uint32_t clk);
 	void memoryClockFollowDisplaysLocked();
 	void memoryPstateFollowDisplays();   // memory clock changes allowed while the lit modes' blanks hide them (clk.cpp)
+	bool litBlankTooShort() const;       // a lit mode's vertical blank too short to hide a memory clock switch (clk.cpp)
 	void logDisplayClocks();
 	uint32_t dpmLevelCount(const SmuMailbox &mb, uint32_t clk);
 	void logDpmLevels(const SmuMailbox &mb, uint32_t clk, const char *name);

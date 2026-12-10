@@ -5,6 +5,10 @@ otherwise). The newest version is on top. How versions and branches work is in `
 
 ## After 0.5.4 (on `next`, no number yet)
 
+- **Memory clock held for modes with a short vertical blank** (#104): a blank under 600 us (was 450) cannot hide a memory clock
+  switch, and such a mode now holds the memory clock at its top level instead of leaving it free with switches refused. 2560x1440 at
+  59.951 Hz (a 462 us blank) flickered thin lines across the screen during video with the memory clock free, and ran clean held.
+  Costs idle power on those modes (most high-refresh modes); `rdna4-uclk=<MHz>` still overrides.
 - **OpenCL compute fixes and speed-ups** (AizawaHikaru233, #102): `__local` and threadgroup memory laid out from a table, scratch for
   private arrays, ring chaining, an import cache and `-O3` code for compute kernels in the translator; OpenCL processes keep their
   Managed buffers in VRAM (`RDNA4_VRAM_MANAGED=0` turns that off, `=1` turns it on elsewhere too, which vkQuake2 does not draw right
