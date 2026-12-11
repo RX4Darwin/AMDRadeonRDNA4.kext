@@ -72,6 +72,9 @@ bool RDNA4ComputeClient::initWithTask(task_t owningTask, void *securityToken, UI
 		return false;
 	gate = IOLockAlloc();
 	task = owningTask;
+	char name[32] = {};
+	proc_selfname(name, sizeof(name));
+	isWindowServer = (strcmp(name, "WindowServer") == 0);
 
 	return gate != nullptr;
 }
@@ -291,6 +294,8 @@ IOReturn RDNA4ComputeClient::sUnload(OSObject *t, void *, IOExternalMethodArgume
 IOReturn RDNA4ComputeClient::sDispatch(OSObject *t, void *, IOExternalMethodArguments *a) {
 	if (!a->structureInput || a->structureInputSize != sizeof(RDNA4Dispatch))
 		return kIOReturnBadArgument;
+	if (!self(t)->isWindowServer)
+		self(t)->compute->noteClientWork();
 	return self(t)->compute->rtDispatch(t, *static_cast<const RDNA4Dispatch *>(a->structureInput),
 	                                    a->scalarOutput[0]);
 }
@@ -332,6 +337,8 @@ IOReturn RDNA4ComputeClient::sWaitPresent(OSObject *t, void *, IOExternalMethodA
 }
 
 IOReturn RDNA4ComputeClient::sSubmitIb(OSObject *t, void *, IOExternalMethodArguments *a) {
+	if (!self(t)->isWindowServer)
+		self(t)->compute->noteClientWork();
 	return self(t)->compute->rtSubmitIb(t, a->scalarInput[0], a->scalarInput[1],
 	                                    a->scalarInput[2], a->scalarOutput[0]);
 }
@@ -343,6 +350,8 @@ IOReturn RDNA4ComputeClient::sWaitFence(OSObject *t, void *, IOExternalMethodArg
 }
 
 IOReturn RDNA4ComputeClient::sSubmitGfxIb(OSObject *t, void *, IOExternalMethodArguments *a) {
+	if (!self(t)->isWindowServer)
+		self(t)->compute->noteClientWork();
 	return self(t)->compute->rtSubmitGfxIb(t, a->scalarInput[0], a->scalarInput[1],
 	                                       a->scalarInput[2], a->scalarOutput[0]);
 }
