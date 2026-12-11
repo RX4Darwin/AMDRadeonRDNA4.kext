@@ -15,6 +15,12 @@ command buffer (rndllb, #96). This release was not run on the card as one build 
 merged with #105 and #110 passed the suite (Metal probes, vkQuake, vkQuake2, MetalQuake, Quake 2 (Metal), OpenMW, OpenMW RTX,
 Daggerfall Unity, Safari) with no hangs or crashes, and each other change ran on the card as its entry says.
 
+- **The SMU runs the COMPUTE workload, and GFXOFF stays off while a client works**: the power manager was told the 3D_FULL_SCREEN
+  workload (0x21 by default) and let GFXOFF park the shader arrays between submissions, which cost a wake-up on every dispatch.
+  It now asks for COMPUTE, and holds GFXOFF while a client has work in flight (`sysctl debug.rdna4_workload`, `debug.rdna4_gfxoff_ms`
+  change both live). On an RX 9070 XT: Geekbench 7 Metal's Particle Physics and the image filters stopped dipping to 6 W of board
+  power between kernels, and the score moved from 137,460 to 178,477 with the rest of that round; idle power on the desktop is
+  unchanged once the card is left alone.
 - **Memory clock held for modes with a short vertical blank** (#104): a blank under 600 us (was 450) cannot hide a memory clock
   switch, and such a mode now holds the memory clock at its top level instead of leaving it free with switches refused. 2560x1440 at
   59.951 Hz (a 462 us blank) flickered thin lines across the screen during video with the memory clock free, and ran clean held.
