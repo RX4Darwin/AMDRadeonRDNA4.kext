@@ -1558,15 +1558,6 @@ static bool vramPoolPurge(rdna4_t *gpu)
 RDNA4_ANSWER_MISSING
 @end
 
-static inline void markVramBufferGpuDirty(id resource)
-{
-	if ([resource isKindOfClass:[RDNA4MTLBuffer class]]) {
-		RDNA4MTLBuffer *b = (RDNA4MTLBuffer *)resource;
-		if (b.vram)
-			[b markGpuDirty];
-	}
-}
-
 // ---- textures
 
 static BOOL isBgra(MTLPixelFormat f) { return f == MTLPixelFormatBGRA8Unorm || f == MTLPixelFormatBGRA8Unorm_sRGB; }
@@ -1747,6 +1738,19 @@ enum { kWrittenRanges = 8 };   // ranges kept apart (more: the two nearest merge
 @property (readonly) uint8_t *bytes;      // a colour texture's first pixel (the CPU's view)
 @property (readonly) RDNA4MTLBuffer *memory;   // a colour texture's pixels
 @end
+
+static inline void markVramBufferGpuDirty(id resource)
+{
+	if ([resource isKindOfClass:[RDNA4MTLBuffer class]]) {
+		RDNA4MTLBuffer *b = (RDNA4MTLBuffer *)resource;
+		if (b.vram)
+			[b markGpuDirty];
+	} else if ([resource isKindOfClass:[RDNA4MTLTexture class]]) {
+		RDNA4MTLBuffer *m = ((RDNA4MTLTexture *)resource).memory;
+		if (m && m.vram)
+			[m markGpuDirty];
+	}
+}
 
 // The targets whose copies draws read (readCopy), with the range written since each was last copied: the card copies that only. All of a
 // 4K target a pass, the copies were 4.4 GB/s on the bus while windows moved (2026-11-20). Kept by GPU address: views and textures of the
@@ -8408,6 +8412,7 @@ static BOOL drawnBeforeScheduled(void)
 - (void)waitUntilScheduled { if (_status >= MTLCommandBufferStatusCommitted) dispatch_group_wait(_scheduledGroup, DISPATCH_TIME_FOREVER); }
 - (void)writesTo:(id<MTLTexture>)texture
 {
+	markVramBufferGpuDirty(texture);
 	if ([(id)texture isKindOfClass:[RDNA4MTLTexture class]] && ((RDNA4MTLTexture *)texture).onSurface) {
 		_writesSurface = YES;
 		if (handoverOn())
