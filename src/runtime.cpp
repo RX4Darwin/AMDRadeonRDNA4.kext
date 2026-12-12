@@ -4187,7 +4187,9 @@ IOReturn RDNA4Compute::gfxClientEmit(RtClient &c, uint64_t ibVa, uint32_t dwords
 		uint32_t onMes = 0;
 		for (uint32_t slot = 1; slot < kMesUqSlots; slot++)
 			onMes += mesSlotOwner[slot] != nullptr;
-		for (uint32_t slot = 1; slot < kMesUqSlots && onMes < static_cast<uint32_t>(__builtin_popcount(mesVmidMask)); slot++)   // (slot 0: M4a's test)
+		// one kept for a Vulkan session while debug.rdna4_n48nmes is on and none has one yet
+		const uint32_t cap = static_cast<uint32_t>(__builtin_popcount(mesVmidMask)) - (n48nMes && !n48nAnyOnMes() ? 1 : 0);
+		for (uint32_t slot = 1; slot < kMesUqSlots && onMes < cap; slot++)   // (slot 0: M4a's test)
 			if (!mesSlotOwner[slot]) {
 				(void)mesQueueAddLocked(c, slot);
 				break;
@@ -4317,8 +4319,14 @@ IOReturn RDNA4Compute::gfxEmitNow(RtClient &c, uint64_t ibVa, uint32_t dwords, u
 /* (rtLock held) The held IBs into ring 0 while it has fewer than debug.rdna4_gfxq0depth in it, in the order they came: all of them once the
  * holding is off. One that cannot go now (no VMID free) waits at the head; one of a client closed since is dropped. */
 void RDNA4Compute::gfxPump() {
-	if (!gfxHeldCount || gfxWedged || powerSleeping)
+	if (gfxWedged || powerSleeping)
 		return;
+	const bool n48nLeft = n48nPump();
+	if (!gfxHeldCount) {
+		if (n48nLeft)
+			gfxPumpArm();
+		return;
+	}
 
 	(void)gcEnsureAwake(0xfffffff2u);
 	for (RtClient &o : clients)
@@ -4343,7 +4351,7 @@ void RDNA4Compute::gfxPump() {
 		gfxHeldCount--;
 	}
 
-	if (gfxHeldCount)
+	if (gfxHeldCount || n48nLeft)
 		gfxPumpArm();
 }
 
@@ -4404,7 +4412,15 @@ void RDNA4Compute::mesBootTick(thread_call_param_t self, thread_call_param_t) {
 	const int r = me->mesStart(static_cast<int>(mode));
 	if (!r && depth)
 		(void)me->mesDepthSet(static_cast<uint8_t>(depth > 64 ? 64 : depth));
-	RLOG("mes: rdna4-mes=%u at runtime start: %s (rc %d), WindowServer's queue kept to %u IBs", mode, r ? "NOT started" : "started", r, depth);
+	// rdna4-n48ndepth (debug.rdna4_n48ndepth): a Vulkan client's submissions on ring 0 at once, so WindowServer's MES queue gets the pipe
+	// between them; 0 = not kept
+	uint32_t n48n = 0;
+	if (!r && Trial::bootArg("rdna4-n48ndepth", n48n))
+		me->n48nDepth = static_cast<uint8_t>(n48n > 16 ? 16 : n48n);
+	if (!r && Trial::bootArg("rdna4-n48nmes", n48n))   // (M5a, opt-in)
+		me->n48nMes = static_cast<uint8_t>(n48n > 2 ? 2 : n48n);
+	RLOG("mes: rdna4-mes=%u at runtime start: %s (rc %d), WindowServer's queue kept to %u IBs, a Vulkan client's ring 0 work to %u", mode,
+	     r ? "NOT started" : "started", r, depth, static_cast<unsigned>(me->n48nDepth));
 }
 
 int RDNA4Compute::mesDepthSet(uint8_t depth) {

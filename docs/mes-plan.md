@@ -223,3 +223,109 @@ Card (rig, both displays, MES mode 6, kext a1b3bc4e): socket power with the disp
 no register wakes); at a still desktop roughly 49 W against 45-50 W, GFX off about half the time. The suite (Metal probes, vkQuake,
 vkQuake2, MetalQuake, Quake 2 Metal, OpenMW, OpenMW RTX, Daggerfall Unity, Safari) matches 0.5.3 with no hangs; OpenMW RTX the same with
 it on or off; a system sleep with 2 GiB held comes back intact, GFXOFF re-arming after it.
+
+## A Vulkan client's ring 0 work kept short (2026-12-10)
+
+What was left of OpenMW RTX's stutter with its window visible (1% low ~27 fps): WindowServer's compositing waiting behind the game. The
+timeline over one bench (`capbench.sh`-style: `debug.rdna4_gputimeline` read once a second): WindowServer queued 11.4 s behind
+openmw-rtxtool, of that 2.0 s behind the job already running at its doorbell and **9.5 s behind RADV work queued in ring 0 that started
+later**. RADV (n48nkext) puts its submissions straight onto ring 0, as deep as its fence slots allow, and the CP keeps running ring 0
+while it has work, so WindowServer's MES queue got the pipe only when ring 0 drained.
+
+`debug.rdna4_n48ndepth` / `rdna4-n48ndepth` (built in 1): a client's submissions on ring 0 kept to that many; the rest held in the kext
+(`N48nState::held`, 8 deep) and fed in by `gfxPump` (`n48nPump`, the 100 us thread call) and by the engine's own fence waits. Two
+things the card showed on the way:
+- **Blocking the submit instead** (kBusy, the engine waiting for the oldest job) halved the game's frame rate (122 -> 65 fps on the
+  bench's own count): its CPU no longer ran ahead of the GPU. It also waited with rtLock held, keeping WindowServer's submits out.
+- **The engine's waits run with rtLock held** (a buffer's release or unmap quiesces the client): held work was never fed in, the wait
+  ran into kLostAfterNs, the work was declared lost (device lost in frame 2 of the bench, no waves on the card) and the ring reset.
+  `N48nBackend::pause` feeds the held work in now.
+
+Card, OpenMW RTX bench, window visible, two runs each:
+
+| `n48ndepth` | 720 frames | frame median / p95 / p99 | 1% low | WindowServer a submission (held + queued + GPU) |
+|---|---|---|---|---|
+| 0 (as before) | 9.20 s | 8.2 / 34.6 / 36.7 ms | 27.3 fps | 14.1 ms |
+| 1 | 8.60, 8.66 s | 11.6 / 18.6 / 31.6 ms, 11.8 / 19.3 / 24.4 ms | 31.6, 41.0 fps | 9.0, 5.5 ms |
+| 2 | 8.44 s | 11.2 / 23.7 / 34.3 ms | 29.2 fps | 10.9 ms |
+
+The median frame is slower and the slow ones are much rarer: the frames even out. Only RADV clients are affected (vkQuake and vkQuake2
+run through MoltenVK on the Metal driver). What is left is behind the RADV job already running: preemption (RADV on an MES queue of its
+own, with a register shadow that works).
+
+
+## A Vulkan session on an MES queue of its own (M5a, 2026-12-10)
+
+`rdna4-n48nmes=<n>` / `debug.rdna4_n48nmes` (off by default) puts a RADV session's gfx work on an MES gfx queue of its own instead of
+ring 0, from its first submission with nothing outstanding:
+
+- The queue's pages (ring, pointers, CSA, shadow) and the session's fence page are mapped at the top of the low half of the session's own
+  address space (`N48N::kVaKextFirst`, 0x7fffff000000); the engine refuses client mappings there. Its IBs carry INHERIT_VMID; its PASID is
+  0x200 + session.
+- One of MES's three VMIDs is kept free for it while the option is on (runtime clients take at most two).
+- `2` adds a register shadow on its queue and PRE_ENA (IB_CONTROL bit 21, `pkt3.json`) on its IBs; while the option is on at boot,
+  WindowServer's queue gets HQD priority 1 (RADV's stays 0).
+- MES halt waits up to 2 s for its work and takes the queue off; close takes it off before the page tables go; a job that never ends
+  takes the queue off (no ring 0 recovery involved).
+
+Card runs, OpenMW RTX bench with the window visible, timeline on (WindowServer's wait split: behind work already running / behind later):
+
+| setting | 720 frames | 1% low | WindowServer behind running / later |
+|---|---|---|---|
+| ring 0, cap 1 (the default) | 8.60-8.66 s | 31.6-41.0 | ~2.0 s / (most of the rest) |
+| `n48nmes=1` | 8.74 s | 30.1 | 8113 / 2045 ms |
+| `n48nmes=1` set to 2 at run time (shadow) | 8.62 s | 31.3 | 8193 / 1752 ms |
+| `n48nmes=2` at boot (shadow, PRE_ENA, WindowServer HQD priority 1) | 8.82 s | 33.3 | 8174 / 1687 ms |
+| same, `debug.rdna4_mesquantum=1` | 8.67 s | 39.2 | 8486 / 1265 ms |
+
+The picture was right in every run (screenshot of the `n48nmes=2` run), no hang, no crash report, the queue added and removed cleanly.
+But nothing was preempted: on its own queue a RADV job that is running when WindowServer's doorbell rings is always finished first, so
+WindowServer's wait only moved from "behind later work" to "behind running work". Likely reason (not proven): OpenMW RTX's frames are
+long path-tracing dispatches on the gfx pipe, and a dispatch is only interrupted with wave save/restore (CWSR: trap handler and a save
+area per queue), which no queue here has. That is the next step for real preemption; until then the ring 0 cap stays the default.
+
+## Real preemption: what Linux does on GFX 12 (2026-12-10, reading only)
+
+Read from Linux master (`mes_userqueue.c`, `mes_v12_0.c`, `gfx_v12_0.c`, `amdgpu_device.c`, `kfd_mqd_manager_v12.c`) and Mesa's
+user-queue winsys; nothing run on the card.
+
+- **No mid-IB preemption of gfx queues on GFX 12.** `gfx_v12_0_ring_emit_ib_gfx` sets no PRE_ENB, there is no DE metadata or frame
+  control, and `adev->gfx.mcbp` is off on bare metal (`amdgpu_mcbp = -1`, on only by request or SR-IOV). Mesa's user-queue IBs carry
+  INHERIT_VMID and no PRE_ENA, no CONTEXT_CONTROL.
+- **Wave save/restore (CWSR) is for KFD compute queues only** (`ctx_save_base_addr`, control stack, `QSWITCH_MODE` in
+  `kfd_mqd_manager_v12.c`). No gfx MQD has it.
+- **Priority between gfx queues** is left to MES's own band preemption at firmware defaults (Linux never sends
+  SET_SCHEDULING_CONFIG); `cp_gfx_hqd_queue_priority` is 0 for every queue, quantum the register default (0xa01). Every gfx user
+  queue gets a 72 KiB shadow and a 484-byte firmware work area.
+
+So a long Vulkan job on a graphics queue is not preemptible on this hardware by any path Linux uses: the CP can switch gfx queues
+only between IBs. CWSR would need the work on a compute queue, and the workload that showed the stutter (OpenMW RTX) uses one
+graphics+compute queue for everything, as vkQuake does. What remains is keeping RADV's ring-0 jobs short (the cap above), which
+already bounds WindowServer's wait to about one RADV job. Not pursued further.
+
+Card check of MES's band preemption (test build, boot-arg `rdna4-meswsprio` for WindowServer's MES priority, not kept): RADV's session on
+its own MES queue (`rdna4-n48nmes=1`, LOW), OpenMW RTX bench with the window visible, timeline on:
+
+| WindowServer's priority | 720 frames | 1% low | WindowServer behind running / later |
+|---|---|---|---|
+| NORMAL (above) | 8.74 s | 30.1 | 8113 / 2045 ms |
+| HIGH | 8.55 s | 42.4 | 8081 / 1866 ms |
+| REALTIME | 8.64 s | 41.2 | 7970 / 2113 ms |
+
+No hang, picture and the queue's add and removal as before. The wait behind running work did not move: MES does not take a running gfx
+job off for a higher band. Both runs are inside the ring 0 cap's spread (1% low 31.6-41.0), so the cap stays the default.
+
+## MES SUSPEND of a running RADV job (2026-12-10, card)
+
+Test build (stash "messuspend-test"): `debug.rdna4_messuspend=<ms>` sent MES SUSPEND for the Vulkan session's gang (its own gang context,
+a suspend fence), held it, then RESUME, timing the fence. RADV on its own queue with a register shadow and PRE_ENA
+(`rdna4-n48nmes=2`), ten 20 ms suspends 0.5 s apart during the OpenMW RTX bench (a frame is about 10 ms of GPU work in 1-2 ms
+dispatches):
+
+- Suspend to fence: 0.07, 1.8, 9.4, 0.6, 9.4, 0.8, 0.9, 4.2 ms (two of the ten lines were cut from the log). Each time the CP had
+  already read the job's IB (the ring's read pointer past it), so this is the time to the end of the job in flight: up to a whole
+  frame, not a dispatch.
+- Safe: every suspend and resume completed, the bench finished (8.66 s, 1% low 41.5), no fault or hang, the queue removed cleanly.
+
+So MES suspends a gfx queue only between its jobs, as with priority bands: no mid-IB preemption on GFX 12 through MES either, even
+with the shadow and PRE_ENA. Nothing more to try that Linux uses; the ring 0 cap stays what bounds WindowServer's wait.

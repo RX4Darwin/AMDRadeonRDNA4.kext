@@ -506,9 +506,12 @@ constexpr uint32_t kBootUclkFreeKHz = 600000;   // the boot pipe's fastest pixel
  * decides p-state support in the blank (DCN 4's DRAM clock change blackout of
  * about 400 us), with a margin. An LG ULTRAGEAR's 3440x1440 at 99.990 Hz (a
  * 50-line blank of 336 us) showed grey bands with memory free; 4K60's blank
- * (about 740 us) runs clean (#46, 2026-12-04).
+ * (about 740 us) runs clean (#46, 2026-12-04). 2560x1440 at 59.951 Hz (a
+ * 41-line blank of 462 us) flickered lines with memory free and ran clean
+ * held (#104, 2026-12-10): DML also fits the planes' prefetch and the urgent
+ * latency in the blank, so 400 us plus a little is not enough.
  */
-constexpr uint32_t kUclkSwitchBlankUs = 450;
+constexpr uint32_t kUclkSwitchBlankUs = 600;
 
 static bool blankTooShort(const Edid::DetailedTiming &t)
 {
@@ -518,6 +521,17 @@ static bool blankTooShort(const Edid::DetailedTiming &t)
 	const uint64_t blankUs = static_cast<uint64_t>(t.vBlank) * t.hTotal() * 1000 / t.pixelClockKHz;
 
 	return blankUs < kUclkSwitchBlankUs;
+}
+
+// A lit mode (the boot display's or an extra pipe's) whose blank cannot hide a memory clock switch
+bool RDNA4Device::litBlankTooShort() const
+{
+	bool shortBlank = liveTimingValid && blankTooShort(liveTiming);
+
+	for (const ExtraPipe &p : extra)
+		shortBlank = shortBlank || (p.lit && blankTooShort(p.target.now));
+
+	return shortBlank;
 }
 
 void RDNA4Device::memoryClockFollowDisplays()
@@ -544,11 +558,7 @@ void RDNA4Device::memoryClockFollowDisplays()
  */
 void RDNA4Device::memoryPstateFollowDisplays()
 {
-	bool fit = !(liveTimingValid && blankTooShort(liveTiming));
-
-	for (const ExtraPipe &p : extra)
-		fit = fit && !(p.lit && blankTooShort(p.target.now));
-
+	const bool fit = !litBlankTooShort();
 	const bool allow = fit || (uclkKnown && uclkHeld);
 
 	if (pstateAllowed == allow && pstateKnown)
@@ -575,6 +585,10 @@ void RDNA4Device::memoryClockFollowDisplaysLocked()
 	// and ran clean held, as Linux holds it (card, 2026-11-26).
 	// ponytail: a pixel clock line, not DML's p-state check; refine with that if modes between 600 and 1333 MHz underflow.
 	hold = hold || (liveTimingValid && liveTiming.pixelClockKHz > kBootUclkFreeKHz);
+	// A lit mode whose blank is too short for a switch: held, so no switch happens under it and memory clock changes stay allowed
+	// (refused with memory free, the video engine waits 2.7 s on each change, #61). 2560x1440 at 59.951 Hz flickered free and ran
+	// clean held (#104).
+	hold = hold || litBlankTooShort();
 
 	if (uclkHeld == hold && uclkKnown)
 		return;

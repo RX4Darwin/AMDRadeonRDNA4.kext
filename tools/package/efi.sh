@@ -32,6 +32,16 @@ entry() {
 enabled() { _n=$(entry "$1" "$2") && [ "$(pb "$1" "Print :Kernel:Add:$_n:Enabled")" = true ]; }
 in_delete() { pb "$1" "Print :NVRAM:Delete:$GUID" | sed 's/^ *//' | grep -qx "$2"; }
 
+kb() { du -sk "$1" | cut -f1; }
+# Room on the EFI for $1 KB (with a cluster's rounding per file and a margin) before anything is written: a full EFI stopped an install
+# halfway (issue 77). EFI_FREE_KB stands in for df's answer in test/test-efi.sh.
+need_space() {
+	_need=$(($1 + $1 / 10 + 512))
+	_free=${EFI_FREE_KB:-$(df -k "$EFI" | awk 'NR == 2 { print $4 }')}
+	[ -z "$_free" ] || [ "$_free" -ge "$_need" ] || die "the EFI has $_free KB free and $2 needs about $_need KB: nothing was changed.
+  Make room on it first, for example old OpenCore logs ($EFI/opencore-*.txt) or old copies in $EFI/rdna4-backups (each install
+  keeps the kext it replaced there), then run it again."
+}
 ok() { echo "  ok    $*"; }
 warn() { echo "  WARN  $*"; }
 bad() { echo "  FAIL  $*"; FAILS=$((FAILS + 1)); }
@@ -166,6 +176,7 @@ do_install() {
 	echo "Result:"
 	check_config "$work" "$KEXT" "$KEXTS"
 	[ "$FAILS" -eq 0 ] || die "$FAILS problem(s) above: nothing was written"
+	need_space $(($(kb "$CFG") * 2 + $(kb "$KEXT"))) "the install"   # (config.plist's backup and its new copy, the kext)
 	if [ "$DRY" = 1 ]; then echo "Dry run: nothing was written."; return 0; fi
 
 	back=$EFI/rdna4-backups/efi-$(date -u +%Y%m%d-%H%M%S)
@@ -175,7 +186,8 @@ do_install() {
 	cmp -s "$CFG" "$back/config.plist" || die "the backup of config.plist does not match: nothing was changed"
 
 	rm -rf "$KEXTS/.$KEXT_NAME.new"
-	COPYFILE_DISABLE=1 cp -R "$KEXT" "$KEXTS/.$KEXT_NAME.new"
+	COPYFILE_DISABLE=1 cp -R "$KEXT" "$KEXTS/.$KEXT_NAME.new" || { rm -rf "$KEXTS/.$KEXT_NAME.new"; die "copying the kext failed: \
+nothing was changed (config.plist's backup is in $back)"; }
 	if [ -e "$KEXTS/$KEXT_NAME" ]; then mv "$KEXTS/$KEXT_NAME" "$back/$KEXT_NAME"; fi
 	mv "$KEXTS/.$KEXT_NAME.new" "$KEXTS/$KEXT_NAME"
 	cp "$work" "$CFG.new"
@@ -192,6 +204,7 @@ do_remove() {
 	[ -f "$back/config.plist" ] || die "the backup $back has no config.plist"
 	plutil -lint -s "$back/config.plist" > /dev/null || die "the backup config.plist is not valid: nothing was changed"
 
+	need_space $(($(kb "$CFG") * 2)) "the way back"
 	cp "$CFG" "$back/config.plist.replaced"
 	cp "$back/config.plist" "$CFG.new"
 	cmp -s "$back/config.plist" "$CFG.new" || die "could not copy the backup: nothing was changed"

@@ -3,6 +3,54 @@
 What each version adds, and what of it has run on the card (RX 9070 XT, macOS Big Sur 11.6.6 unless a line says
 otherwise). The newest version is on top. How versions and branches work is in `CONTRIBUTING.md`.
 
+## 0.5.5 (2026-12-12)
+
+**In short** (on the RX 9070 XT, macOS Tahoe 26.6.2, Samsung 4K144 over DSC and Lenovo 1080p144, unless a line says otherwise).
+Faster Metal and OpenCL compute from AizawaHikaru233 (#102, #103: Geekbench 7 Metal 23,285 -> 124,195 on the author's card),
+the memory clock held on modes whose blank is too short to hide a switch (the thin flickering lines of #104), a Vulkan game no
+longer starves the desktop of GPU time, `efi.sh` checks the EFI's free space first, and a failing texture copy no longer stops a
+command buffer (rndllb, #96). This release was not run on the card as one build (the rig was unavailable); its parts were: #103
+merged with #105 and #110 passed the suite (Metal probes, vkQuake, vkQuake2, MetalQuake, Quake 2 (Metal), OpenMW, OpenMW RTX,
+Daggerfall Unity, Safari) with no hangs or crashes, and each other change ran on the card as its entry says.
+
+- **Memory clock held for modes with a short vertical blank** (#104): a blank under 600 us (was 450) cannot hide a memory clock
+  switch, and such a mode now holds the memory clock at its top level instead of leaving it free with switches refused. 2560x1440 at
+  59.951 Hz (a 462 us blank) flickered thin lines across the screen during video with the memory clock free, and ran clean held.
+  Costs idle power on those modes (most high-refresh modes); `rdna4-uclk=<MHz>` still overrides.
+- **Metal compute speed and fixes** (AizawaHikaru233, #103): Managed, Private and heap buffers and textures of every process but
+  WindowServer live in VRAM (`RDNA4_VRAM_MANAGED=0` turns that off), synced on the card with CP DMA, and read back to the CPU only
+  after the GPU wrote them; a VRAM pool and a ring code cache, chained and packed compute dispatches, command buffers finished
+  asynchronously outside WindowServer; in the translator `acos`/`asin`/`pow` edge cases, read-only/no-alias and fast-math attributes,
+  and `-O3` for the driver. Geekbench 7 Metal 23,285 -> 124,195 on the author's card (Path Tracer now passes validation). On an
+  RX 9070 XT: vkQuake2 draws right at 64-65.6 fps (60.2 with VRAM off), vkQuake 83-86 fps, the rest of the suite unchanged.
+- **OpenCL compute fixes and speed-ups** (AizawaHikaru233, #102): `__local` and threadgroup memory laid out from a table, scratch for
+  private arrays, ring chaining, an import cache and `-O3` code for compute kernels in the translator; OpenCL processes keep their
+  Managed buffers in VRAM (#103 then extended this to every process but WindowServer). On an RX 9070 XT: OpenCL work-groups up
+  to 256 compute right; vkQuake2 draws right by default; the rest of the suite unchanged.
+- **`efi.sh install` and `remove` check the EFI's free space first**: on a full EFI they stop before writing anything and say what
+  usually takes the room (OpenCore's `opencore-*.txt` logs, the old kexts kept in `rdna4-backups`). A full EFI had stopped an install
+  halfway (issue 77, lico88888). A kext copy that fails anyway is cleaned up, and the config is left as it was. Tested on 4 MB and
+  24 MB FAT volumes and in `test/test-efi.sh`.
+- **The desktop waits less behind a Vulkan game's GPU work**: a RADV client keeps at most one submission on the graphics ring
+  at a time (`rdna4-n48ndepth=1`, built in; `sysctl debug.rdna4_n48ndepth` changes it live, 0 = no limit). The rest wait in
+  the kext, which feeds them in as the ring drains, so the app's submit still returns at once. The command processor runs the
+  ring while it has work, and 83 % of WindowServer's wait behind OpenMW RTX was behind the game's work queued there, not
+  behind the job already running. OpenMW RTX with its window visible: 720 frames in 8.6 s instead of 9.2 s, frame p95 35 ->
+  19 ms, 1% low 27 -> 32-41 fps; WindowServer's time a submission 14 -> 5.5-9 ms. A Vulkan client's fence waits now look
+  every 100 us instead of every 1 ms. What is left of the wait is behind the job already running: preemption.
+- **Vulkan windows stall less while on screen** (Mesa patch 0017): a RADV window's frame now takes its Metal drawable in the
+  present thread, after the frame's GPU work, instead of at acquire, so the layer no longer runs out of drawables. OpenMW RTX
+  with its window visible: 720 frames in 8.4 s instead of 9.05 s, the present time's p95 24 -> 16 ms; covered, unchanged
+  (7.9 s). Its 1% low stays about 27 fps while visible: WindowServer's compositing then waits behind the game's GPU work
+  (23 ms from commit to done on average, up to 98 ms), which needs gfx preemption. The suite's OpenMW RTX numbers were never
+  a regression: the steady runs (about 92 fps, 1% low near 60) were the ones where Safari's window happened to cover the
+  game.
+- **A whole-image texture copy that fails when it runs is left out**, and the command buffer goes on. The slice-and-level form (and
+  `copyFromTexture:toTexture:` where it goes through it) already left out an image it could not copy; a copy that failed later still
+  stopped the command buffer, which the iOS Simulator takes as fatal. No real copy is known to fail this way. (rndllb). On an RX 9070 XT,
+  macOS Tahoe 26.7.3, with the failure put in by `test/blit-failed-copy-probe.mm`: 3 of 7 cases fail without the change, 0 with it;
+  `test/blit-view-probe.mm` passes 230 of 230.
+
 ## 0.5.4 (2026-12-10)
 
 **In short** (on the RX 9070 XT, macOS Tahoe 26.6.2, Samsung 4K144 over DSC and Lenovo 1080p144). One fix: GFXOFF works again
