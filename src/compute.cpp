@@ -1962,8 +1962,8 @@ void RDNA4Compute::gfxOffArm() {
 	}
 }
 
-void RDNA4Compute::noteClientWork() {
-	lastClientWork = mach_absolute_time();
+void RDNA4Compute::noteClientWork(bool compute) {
+	clientWork.note(compute, mach_absolute_time());
 }
 
 bool RDNA4Compute::smuWorkloadSet(uint32_t mask, const char *why) {
@@ -1987,24 +1987,17 @@ void RDNA4Compute::gfxOffTick(thread_call_param_t self, thread_call_param_t) {
 	uint64_t idle = 0;
 	if (now > c->gcLastUse)
 		absolutetime_to_nanoseconds(now - c->gcLastUse, &idle);
-	uint64_t clientIdle = UINT64_MAX;
-	const uint64_t lastWork = c->lastClientWork;
-	if (lastWork) {
-		if (now > lastWork)
-			absolutetime_to_nanoseconds(now - lastWork, &clientIdle);
-		else
-			clientIdle = 0;
-	}
-	const bool clientActive = lastWork != 0 && c->gfxOffClientHoldMs > 0 &&
-	                          clientIdle < static_cast<uint64_t>(c->gfxOffClientHoldMs) * 1000000ull;
 	if (!c->powerSleeping && !c->shutdownQuiesced && !c->bringupRunning && c->poolCpu && c->rtLock && IOLockTryLock(c->rtLock)) {
+		uint64_t span = 0;
+		nanoseconds_to_absolutetime(static_cast<uint64_t>(c->gfxOffClientHoldMs) * 1000000ull, &span);
+		const auto active = c->clientWork.activity(now, span);
 		const uint32_t mode = c->smuWorkloadMode;
 		const uint32_t desired = mode == 0
-			? (clientActive ? ((1u << kWorkloadPplibDefaultBit) | (1u << kWorkloadPplibComputeBit)) : (1u << kWorkloadPplibDefaultBit))
+			? (active.compute ? ((1u << kWorkloadPplibDefaultBit) | (1u << kWorkloadPplibComputeBit)) : (1u << kWorkloadPplibDefaultBit))
 			: mode;
 		if (desired != c->smuWorkloadApplied)
-			c->smuWorkloadSet(desired, mode == 0 ? (clientActive ? "auto-compute" : "auto-idle") : "manual");
-		if (!clientActive && c->gcState == kGcOn && c->gcBusy == 0 && idle >= 100000000ull &&
+			c->smuWorkloadSet(desired, mode == 0 ? (active.compute ? "auto-compute" : "auto-idle") : "manual");
+		if (!active.hold && c->gcState == kGcOn && c->gcBusy == 0 && idle >= 100000000ull &&
 		    c->gfxOffLate < kGfxOffLateMax && !c->gfxQ1Up && (!c->mesUp || c->mesGfxOff))
 			c->gfxOffAllow();
 		IOLockUnlock(c->rtLock);

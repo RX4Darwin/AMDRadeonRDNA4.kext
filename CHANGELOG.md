@@ -5,6 +5,12 @@ otherwise). The newest version is on top. How versions and branches work is in `
 
 ## After 0.5.5 (on `next`, no number yet)
 
+- **SMU compute profile and GFXOFF hold** (#110). Accepted compute submissions request DEFAULT|COMPUTE (0x21).
+  Graphics submissions keep GFXOFF from cycling without extending COMPUTE. Both windows default to two seconds
+  and exclude WindowServer. Metal dispatches on the graphics ring need the matching Metal bundle for the compute hint.
+  Native Vulkan, VCN and JPEG submissions are outside this policy. The earlier combined policy ran on an RX 9070 XT
+  with Tahoe 26.6.2. The split policy has host tests but has not been boot-tested.
+
 ## 0.5.5 (2026-12-12)
 
 **In short** (on the RX 9070 XT, macOS Tahoe 26.6.2, Samsung 4K144 over DSC and Lenovo 1080p144, unless a line says otherwise).
@@ -15,12 +21,6 @@ command buffer (rndllb, #96). This release was not run on the card as one build 
 merged with #105 and #110 passed the suite (Metal probes, vkQuake, vkQuake2, MetalQuake, Quake 2 (Metal), OpenMW, OpenMW RTX,
 Daggerfall Unity, Safari) with no hangs or crashes, and each other change ran on the card as its entry says.
 
-- **The SMU runs the COMPUTE workload, and GFXOFF stays off while a client works**: the power manager was told the 3D_FULL_SCREEN
-  workload (0x21 by default) and let GFXOFF park the shader arrays between submissions, which cost a wake-up on every dispatch.
-  It now asks for COMPUTE, and holds GFXOFF while a client has work in flight (`sysctl debug.rdna4_workload`, `debug.rdna4_gfxoff_ms`
-  change both live). On an RX 9070 XT: Geekbench 7 Metal's Particle Physics and the image filters stopped dipping to 6 W of board
-  power between kernels, and the score moved from 137,460 to 178,477 with the rest of that round; idle power on the desktop is
-  unchanged once the card is left alone.
 - **Memory clock held for modes with a short vertical blank** (#104): a blank under 600 us (was 450) cannot hide a memory clock
   switch, and such a mode now holds the memory clock at its top level instead of leaving it free with switches refused. 2560x1440 at
   59.951 Hz (a 462 us blank) flickered thin lines across the screen during video with the memory clock free, and ran clean held.

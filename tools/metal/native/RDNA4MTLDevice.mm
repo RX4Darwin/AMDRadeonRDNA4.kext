@@ -9434,6 +9434,7 @@ RDNA4_ANSWER_MISSING
 	NSMutableDictionary<NSString *, RDNA4MTLTexture *> *_standIns;   // standInFor:, by size and samples
 	BOOL _drawsInFlight;                       // a draw since the last drainGfx: drainGfx checks _lastSlot's stream fence word
 	uint32_t _slot, _lastSlot;
+	BOOL _gfxWorkloadHint, _batchHasCompute;
 	uint32_t _batchFirst, _batchCount;   // the slots written and not yet submitted (queueSlot, flushBatch): consecutive, from _batchFirst
 	uint32_t _batchTail;                 // dwords in the batch's last slot, before its padding
 	BOOL _overlapRun;                    // draws of a GL app overlapping on the card since the last barrier, in this batch: their caches unflushed
@@ -9696,6 +9697,7 @@ static const uint32_t kGfxScratchWaveBytes = (16u << 10) | 256u;
 			rdna4Error([NSString stringWithFormat:@"no client gfx IBs (flags 0x%llx: a private GPU VM and rdna4-gfx=2 needed)", info.flags], kr);
 			return NO;
 		}
+		_gfxWorkloadHint = (info.flags & RDNA4_FLAG_GFX_WORKLOAD) != 0;
 		const uint64_t ringBytes = rdna4_tri_ring_bytes() + RDNA4_TRIRUN_RING_SLACK;
 		static const uint8_t zeros[65536] = {};
 		if ((kr = rdna4_alloc(&_gpu, ringBytes, &_rings)) || (!_spare.handle && (kr = rdna4_alloc(&_gpu, sizeof zeros, &_spare))) ||
@@ -9924,8 +9926,10 @@ static void padSlot(uint32_t *page, uint32_t n)
 	const uint64_t t0 = nowUs();
 	uint64_t fence = 0;
 	const uint32_t first = _batchFirst, count = _batchCount;
+	const uint64_t flags = _gfxWorkloadHint && _batchHasCompute ? RDNA4_GFX_IB_COMPUTE : 0;
+	_batchHasCompute = NO;
 	_batchCount = 0;
-	const kern_return_t kr = [self submitIb:(uint64_t)first * RDNA4_TRIRUN_PAGE dwords:count * (RDNA4_TRIRUN_PAGE / 4) fence:&fence];
+	const kern_return_t kr = [self submitIb:(uint64_t)first * RDNA4_TRIRUN_PAGE dwords:count * (RDNA4_TRIRUN_PAGE / 4) flags:flags fence:&fence];
 	statAdd(kStatSubmitUs, nowUs() - t0);
 	if (kr) {
 		if (!_batchCount)
@@ -9941,10 +9945,10 @@ static void padSlot(uint32_t *page, uint32_t n)
 	return nil;
 }
 
-- (kern_return_t)submitIb:(uint64_t)offset dwords:(uint32_t)n fence:(uint64_t *)fence
+- (kern_return_t)submitIb:(uint64_t)offset dwords:(uint32_t)n flags:(uint64_t)flags fence:(uint64_t *)fence
 {
 	kern_return_t kr;
-	for (int tries = 0; ((kr = rdna4_submit_gfx_ib(&_gpu, &_ib, offset, n, fence)) == kIOReturnBusy || kr == kIOReturnNoResources) && tries < 20000;
+	for (int tries = 0; ((kr = rdna4_submit_gfx_ib_flags(&_gpu, &_ib, offset, n, flags, fence)) == kIOReturnBusy || kr == kIOReturnNoResources) && tries < 20000;
 	     tries++)
 		usleep(100);
 	return kr;
@@ -10386,6 +10390,8 @@ static void padSlot(uint32_t *page, uint32_t n)
 	}
 	memcpy(_ibCpu + (uint64_t)slot * RDNA4_TRIRUN_PAGE, ib, n * 4);
 	__sync_synchronize();
+	// Packed dispatches append to this batch. Draws and copies do not clear its hint.
+	_batchHasCompute = YES;
 	_slotKind[slot] = drawTimeOn() ? kSlotDispatch : 0;
 	[self queueSlot:slot dwords:n];   // (_lastSlot stays the last draw's: its stream fence is what drainGfx checks)
 	if (!inClChain && !inRun)
