@@ -3922,10 +3922,11 @@ RDNA4_ANSWER_MISSING
 // ---- acceleration structures (gate 5)
 
 // The device's own format, which tools/metal/m3/rtlib.c traverses: a header {'RAS1', nodes, triangles, 0}, the nodes depth first (32 bytes:
-// lo[3], escape, hi[3], tris: 0 for an inner node, else first << 4 | count) and the triangles (48 bytes: v0, v1, v2, primitive id,
-// geometry index, 0). Built by the CPU, as a command buffer's step, from shared vertex (and index) buffers.
+// lo[3], escape, hi[3], tris: 0 for an inner node, else first << 4 | count) and the triangles (48 bytes: v0, e1, e2, primitive id,
+// geometry index, 0; e1 = v1 - v0, e2 = v2 - v0). Built by the CPU, as a command buffer's step, from shared vertex (and index) buffers:
+// rtTriangles() writes the vertices, rtBuild() splits them by their boxes, and -build: then turns each one into its edges in place.
 typedef struct { float lo[3]; uint32_t escape; float hi[3]; uint32_t tris; } RtNode;
-typedef struct { float v[9]; uint32_t prim, geom, zero; } RtTri;
+typedef struct { float v[9]; uint32_t prim, geom, zero; } RtTri;   // v0, e1, e2 once built (rtlib.c reads them so)
 enum { kRtHeader = 16, kRtLeaf = 4 };
 
 static uint64_t rtBytes(uint64_t triangles) { return kRtHeader + sizeof(RtNode) * (2 * triangles + 1) + sizeof(RtTri) * triangles; }
@@ -4128,7 +4129,8 @@ static RDNA4MTLBuffer *structureMemory(id<MTLAccelerationStructure> as);
 {
 	if (!(self = [super init]))
 		return nil;
-	_memory = [[RDNA4MTLBuffer alloc] initWithDevice:device length:MAX(size, (NSUInteger)kRtHeader) options:MTLResourceStorageModeShared];
+	const MTLResourceOptions opts = (size >= 65536 && !isWindowServer() && vramManagedOn()) ? MTLResourceStorageModeManaged : MTLResourceStorageModeShared;
+	_memory = [[RDNA4MTLBuffer alloc] initWithDevice:device length:MAX(size, (NSUInteger)kRtHeader) options:opts];
 	_device = device;
 	return _memory ? self : nil;
 }
@@ -4193,6 +4195,13 @@ static RDNA4MTLBuffer *structureMemory(id<MTLAccelerationStructure> as);
 	head[0] = 0x32534152u;   // 'RAS2'
 	head[1] = (uint32_t)count;
 	head[2] = head[3] = 0;
+	if (_memory.vram) {
+		const uint64_t writtenBytes = kRtHeader + (uint64_t)count * 64ull;
+		const kern_return_t kr = [_memory writeVramAt:0 from:_memory.contents length:writtenBytes];
+		if (kr)
+			return rdna4Error(@"uploading instance acceleration structure to VRAM", kr);
+		wrote(_memory.gpuAddress, _memory.gpuAddress + writtenBytes);
+	}
 	return nil;
 }
 
@@ -4214,13 +4223,28 @@ static RDNA4MTLBuffer *structureMemory(id<MTLAccelerationStructure> as);
 	uint32_t *head = (uint32_t *)_memory.contents;
 	RtNode *nodes = (RtNode *)(head + 4);
 	uint32_t used = 0;
-	if (count)
-		rtBuild((RtTri *)tris.mutableBytes, 0, count, nodes, &used, 0);
+	if (count) {
+		RtTri *rtTris = (RtTri *)tris.mutableBytes;
+		rtBuild(rtTris, 0, count, nodes, &used, 0);
+		for (uint32_t i = 0; i < count; i++) {
+			for (int k = 0; k < 3; k++) {
+				rtTris[i].v[3 + k] -= rtTris[i].v[k];
+				rtTris[i].v[6 + k] -= rtTris[i].v[k];
+			}
+		}
+	}
 	memcpy(nodes + used, tris.bytes, tris.length);
 	head[0] = 0x31534152u;   // 'RAS1'
 	head[1] = used;
 	head[2] = count;
 	head[3] = 0;
+	if (_memory.vram) {
+		const uint64_t writtenBytes = kRtHeader + (uint64_t)used * sizeof(RtNode) + (uint64_t)count * sizeof(RtTri);
+		const kern_return_t kr = [_memory writeVramAt:0 from:_memory.contents length:writtenBytes];
+		if (kr)
+			return rdna4Error(@"uploading primitive acceleration structure to VRAM", kr);
+		wrote(_memory.gpuAddress, _memory.gpuAddress + writtenBytes);
+	}
 	return nil;
 }
 
