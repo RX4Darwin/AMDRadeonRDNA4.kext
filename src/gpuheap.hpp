@@ -57,6 +57,7 @@ private:
 	uint32_t gran { 4096 };
 	uint32_t count { 0 };
 	uint32_t freeCount { 0 };
+	uint32_t firstFree { 0 };
 
 	bool granuleOf(uint64_t offset, uint32_t &g) const;
 };
