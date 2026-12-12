@@ -5,6 +5,10 @@ otherwise). The newest version is on top. How versions and branches work is in `
 
 ## After 0.5.5 (on `next`, no number yet)
 
+- **Metal array reads and 3D dimensions** (AizawaHikaru233). Handle the AIR array read forms with and without a sampler.
+  On an RX 9070 XT with Tahoe 26.6.2 the installed driver returned 17 × 11 × 5 and the three expected slice values
+  in array-volume-probe. The earlier translator rejected the 3D width query.
+
 ## 0.5.5 (2026-12-12)
 
 **In short** (on the RX 9070 XT, macOS Tahoe 26.6.2, Samsung 4K144 over DSC and Lenovo 1080p144, unless a line says otherwise).
