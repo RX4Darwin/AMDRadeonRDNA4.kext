@@ -706,8 +706,12 @@ static std::string legalize(Function &k) {
 		if (!f || !f->getName().starts_with("air."))
 			continue;
 		StringRef name = f->getName().drop_front(4);
-		name.consume_front("fast_");
+		const bool fast = name.consume_front("fast_");
 		IRBuilder<> b(c);
+		FastMathFlags fmf = c->getFastMathFlags();
+		if (fast)
+			fmf.setFast();
+		b.setFastMathFlags(fmf);
 		Value *r = nullptr;
 		const auto [op, type] = name.rsplit('.');   // e.g. "min.s" and "i32", "sqrt" and "f32", "wg" and "barrier"
 		// no intersection functions: rtlib.c's traversal takes none. A null texture: what MPS's depthwise convolution fills the slots of
@@ -1295,7 +1299,9 @@ static std::string legalize(Function &k) {
 			// acos(|x|) = sqrt(1 - |x|) * p(|x|), Abramowitz and Stegun 4.4.46 (error 2e-8), pi minus it for x < 0; asin = pi/2 - acos (Dawn's)
 			static const double a[] = {1.5707963050, -0.2145988016, 0.0889789874, -0.0501743046, 0.0308918810, -0.0170881256, 0.0066700901, -0.0012624911};
 			Type *t = c->getType();
-			Value *x = c->getArgOperand(0), *ax = b.CreateUnaryIntrinsic(Intrinsic::fabs, x), *p = ConstantFP::get(t, a[7]);
+			Value *x = c->getArgOperand(0);
+			Value *ax = b.CreateIntrinsic(Intrinsic::minnum, {t}, {b.CreateUnaryIntrinsic(Intrinsic::fabs, x), ConstantFP::get(t, 1.0)});
+			Value *p = ConstantFP::get(t, a[7]);
 			for (int k = 6; k >= 0; k--)
 				p = b.CreateFAdd(b.CreateFMul(p, ax), ConstantFP::get(t, a[k]));
 			Value *pos = b.CreateFMul(b.CreateUnaryIntrinsic(Intrinsic::sqrt, b.CreateFSub(ConstantFP::get(t, 1.0), ax)), p);
@@ -1445,9 +1451,36 @@ static std::string legalize(Function &k) {
 		} else if (op == "sincos") {   // (x, ptr cos): the sine returned, the cosine stored (the Sequoia wallpaper's drawVertex)
 			b.CreateStore(b.CreateIntrinsic(Intrinsic::cos, {c->getType()}, {c->getArgOperand(0)}), c->getArgOperand(1));
 			r = b.CreateIntrinsic(Intrinsic::sin, {c->getType()}, {c->getArgOperand(0)});
-		} else if (op == "pow" || op == "powr") {   // fast math's x^y = 2^(y log2 x)
-			r = b.CreateIntrinsic(Intrinsic::exp2, {c->getType()},
-			                      {b.CreateFMul(c->getArgOperand(1), b.CreateIntrinsic(Intrinsic::log2, {c->getType()}, {c->getArgOperand(0)}))});
+		} else if (op == "pow" || op == "powr") {   // fast math's x^y = 2^(y log2 x); integer pow exact & safe for negative/zero bases
+			Value *base = c->getArgOperand(0), *exp = c->getArgOperand(1);
+			Type *t = c->getType();
+			ConstantFP *cfp = dyn_cast<ConstantFP>(exp);
+			if (!cfp)
+				if (auto *cv = dyn_cast<Constant>(exp))
+					cfp = dyn_cast_or_null<ConstantFP>(cv->getSplatValue());
+			int intExp = 0;
+			if (op == "pow" && cfp) {
+				APFloat ap = cfp->getValueAPF();
+				bool ignored = false;
+				ap.convert(APFloat::IEEEdouble(), APFloat::rmNearestTiesToEven, &ignored);
+				const double d = ap.convertToDouble();
+				if (d >= 1.0 && d <= 8.0 && d == static_cast<double>(static_cast<int>(d)))
+					intExp = static_cast<int>(d);
+			}
+			if (intExp > 0) {
+				Value *acc = nullptr, *cur = base;
+				for (unsigned e = static_cast<unsigned>(intExp); e; e >>= 1) {
+					if (e & 1)
+						acc = acc ? b.CreateFMul(acc, cur) : cur;
+					if (e > 1)
+						cur = b.CreateFMul(cur, cur);
+				}
+				r = acc;
+			} else {
+				Value *posBase = b.CreateIntrinsic(Intrinsic::maxnum, {t}, {base, ConstantFP::get(t, 0.0)});
+				r = b.CreateIntrinsic(Intrinsic::exp2, {t},
+				                      {b.CreateFMul(exp, b.CreateIntrinsic(Intrinsic::log2, {t}, {posBase}))});
+			}
 		} else if (op == "fmax3" || op == "fmin3") {   // (a, b, c): the largest or smallest of the three
 			const Intrinsic::ID id = op == "fmax3" ? Intrinsic::maxnum : Intrinsic::minnum;
 			Type *t = c->getType();
@@ -1655,8 +1688,32 @@ static std::string compile(Module &m, Function *entry, Function *air, bool pal, 
 	const Target *target = TargetRegistry::lookupTarget(triple, err);
 	if (!target)
 		return "no AMDGPU target in this LLVM: " + err;
-	std::unique_ptr<TargetMachine> tm(target->createTargetMachine(triple, "gfx1201", "", TargetOptions(), std::nullopt, std::nullopt,
+	bool denormsDisable = false, fastMathEnable = false;
+	if (NamedMDNode *opts = m.getNamedMetadata("air.compile_options")) {
+		auto check = [&](const MDString *s) {
+			if (!s)
+				return;
+			if (s->getString() == "air.compile.denorms_disable")
+				denormsDisable = true;
+			else if (s->getString() == "air.compile.fast_math_enable")
+				fastMathEnable = true;
+		};
+		for (const MDNode *n : opts->operands()) {
+			for (const MDOperand &op : n->operands()) {
+				check(dyn_cast<MDString>(op));
+				if (auto *sub = dyn_cast<MDNode>(op))
+					for (const MDOperand &sop : sub->operands())
+						check(dyn_cast<MDString>(sop));
+			}
+		}
+	}
+	TargetOptions topt;
+	if (fastMathEnable)
+		topt.AllowFPOpFusion = FPOpFusion::Fast;
+	std::unique_ptr<TargetMachine> tm(target->createTargetMachine(triple, "gfx1201", "", topt, std::nullopt, std::nullopt,
 	                                                              pal ? CodeGenOptLevel::Default : CodeGenOptLevel::Aggressive));
+	if (!pal && denormsDisable)
+		entry->addFnAttr("denormal-fp-math-f32", "preserve-sign,preserve-sign");
 	m.setTargetTriple(triple);
 	m.setDataLayout(tm->createDataLayout());
 	if (std::string why = linkRayQueries(m); !why.empty())
@@ -2966,6 +3023,25 @@ static std::string translate(StringRef input, StringRef requested, Kernel &out) 
 	                                    m.get());
 	kernel->setCallingConv(CallingConv::AMDGPU_KERNEL);
 	kernel->addFnAttr("amdgpu-flat-work-group-size", "1,1024");
+	for (const char *a : {"amdgpu-no-dispatch-ptr", "amdgpu-no-queue-ptr", "amdgpu-no-dispatch-id", "amdgpu-no-implicitarg-ptr",
+	                      "amdgpu-no-heap-ptr", "amdgpu-no-hostcall-ptr", "amdgpu-no-multigrid-sync-arg", "amdgpu-no-completion-action",
+	                      "amdgpu-no-default-queue", "amdgpu-no-lds-kernel-id"})
+		kernel->addFnAttr(a);
+	for (const auto &[idx, arg] : roles) {
+		if (arg.role != Buffer)
+			continue;
+		const unsigned loc = static_cast<unsigned>(arg.location);
+		Argument *srcArg = air->getArg(idx);
+		if (srcArg->hasAttribute(Attribute::ReadOnly) || !(written & (1u << loc))) {
+			if (!kernel->hasParamAttribute(loc, Attribute::WriteOnly))
+				kernel->addParamAttr(loc, Attribute::ReadOnly);
+		} else if (srcArg->hasAttribute(Attribute::WriteOnly)) {
+			if (!kernel->hasParamAttribute(loc, Attribute::ReadOnly))
+				kernel->addParamAttr(loc, Attribute::WriteOnly);
+		}
+		if (srcArg->hasAttribute("air-buffer-no-alias") || srcArg->getType() == PointerType::get(ctx, 2))
+			kernel->addParamAttr(loc, Attribute::NoAlias);
+	}
 	IRBuilder<> b(BasicBlock::Create(ctx, "entry", kernel));
 	Value *group[3], *item[3], *size[3], *actual[3], *grid[3], *pos[3], *groups[3];
 	const Intrinsic::ID groupId[3] = {Intrinsic::amdgcn_workgroup_id_x, Intrinsic::amdgcn_workgroup_id_y, Intrinsic::amdgcn_workgroup_id_z};
