@@ -5,6 +5,9 @@ otherwise). The newest version is on top. How versions and branches work is in `
 
 ## After 0.5.5 (on `next`, no number yet)
 
+- **OpenGL front-buffer probe on HiDPI** (AizawaHikaru233). Scale the viewport and scissor rectangles to the GL surface's pixel dimensions.
+  On RX 9070 XT with Tahoe 26.6.2 and a 2× display all 8 cases (7 distinct widths) passed the composited pixel check with the installed driver.
+
 ## 0.5.5 (2026-12-12)
 
 **In short** (on the RX 9070 XT, macOS Tahoe 26.6.2, Samsung 4K144 over DSC and Lenovo 1080p144, unless a line says otherwise).

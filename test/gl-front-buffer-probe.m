@@ -13,6 +13,8 @@
 #define GL_SILENCE_DEPRECATION
 #import <Cocoa/Cocoa.h>
 #import <OpenGL/gl3.h>
+#import <OpenGL/OpenGL.h>
+#include <math.h>
 #import <IOSurface/IOSurface.h>
 #import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
@@ -66,7 +68,13 @@ int main(int argc, char **argv) {
 			view.frame = NSMakeRect(0, 0, w, h);
 			[context update];
 			pump();
-			glViewport(0, 0, w, h);
+			// The screenshot uses points. GL viewport and scissor rectangles use backing pixels.
+			GLint backing[2] = { 0, 0 };
+			CGLGetParameter(context.CGLContextObj, kCGLCPSurfaceBackingSize, backing);
+			const int scale = MAX(1, (int)lround(window.backingScaleFactor));
+			const int bw = backing[0] > 0 ? backing[0] : w * scale;
+			const int bh = backing[1] > 0 ? backing[1] : h * scale;
+			glViewport(0, 0, bw, bh);
 			NSDate *end = [NSDate dateWithTimeIntervalSinceNow:seconds];
 			int frames = 0;
 			while (end.timeIntervalSinceNow > 0) @autoreleasepool {
@@ -81,7 +89,9 @@ int main(int argc, char **argv) {
 				for (int j = 0; j * 64 < h; j++)
 					for (int i = 0; i * 64 < w; i++) {
 						const int v = cell(i, j, n);
-						glScissor(i * 64, j * 64, 64, 64);
+						const int sx0 = (i * 64 * bw) / w, sy0 = (j * 64 * bh) / h;
+						const int sx1 = ((i * 64 + 64) * bw) / w, sy1 = ((j * 64 + 64) * bh) / h;
+						glScissor(sx0, sy0, sx1 - sx0, sy1 - sy0);
 						glClearColor(v & 1 ? .86f : .12f, v & 2 ? .86f : .12f, v & 4 ? .86f : .12f, 1);
 						glClear(GL_COLOR_BUFFER_BIT);
 					}
