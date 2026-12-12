@@ -9,6 +9,12 @@ otherwise). The newest version is on top. How versions and branches work is in `
   switch, and such a mode now holds the memory clock at its top level instead of leaving it free with switches refused. 2560x1440 at
   59.951 Hz (a 462 us blank) flickered thin lines across the screen during video with the memory clock free, and ran clean held.
   Costs idle power on those modes (most high-refresh modes); `rdna4-uclk=<MHz>` still overrides.
+- **Metal compute speed and fixes** (AizawaHikaru233, #103): Managed, Private and heap buffers and textures of every process but
+  WindowServer live in VRAM (`RDNA4_VRAM_MANAGED=0` turns that off), synced on the card with CP DMA, and read back to the CPU only
+  after the GPU wrote them; a VRAM pool and a ring code cache, chained and packed compute dispatches, command buffers finished
+  asynchronously outside WindowServer; in the translator `acos`/`asin`/`pow` edge cases, read-only/no-alias and fast-math attributes,
+  and `-O3` for the driver. Geekbench 7 Metal 23,285 -> 124,195 on the author's card (Path Tracer now passes validation). On an
+  RX 9070 XT: vkQuake2 draws right at 64-65.6 fps (60.2 with VRAM off), vkQuake 83-86 fps, the rest of the suite unchanged.
 - **OpenCL compute fixes and speed-ups** (AizawaHikaru233, #102): `__local` and threadgroup memory laid out from a table, scratch for
   private arrays, ring chaining, an import cache and `-O3` code for compute kernels in the translator; OpenCL processes keep their
   Managed buffers in VRAM (`RDNA4_VRAM_MANAGED=0` turns that off, `=1` turns it on elsewhere too, which vkQuake2 does not draw right
