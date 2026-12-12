@@ -5,6 +5,12 @@ otherwise). The newest version is on top. How versions and branches work is in `
 
 ## After 0.5.5 (on `next`, no number yet)
 
+- **SMU compute profile and GFXOFF hold** (#110). Accepted compute submissions request DEFAULT|COMPUTE (0x21).
+  Graphics submissions keep GFXOFF from cycling without extending COMPUTE. Both windows default to two seconds
+  and exclude WindowServer. Metal dispatches on the graphics ring need the matching Metal bundle for the compute hint.
+  Native Vulkan, VCN and JPEG submissions are outside this policy. The earlier combined policy ran on an RX 9070 XT
+  with Tahoe 26.6.2. The split policy has host tests but has not been boot-tested.
+
 ## 0.5.5 (2026-12-12)
 
 **In short** (on the RX 9070 XT, macOS Tahoe 26.6.2, Samsung 4K144 over DSC and Lenovo 1080p144, unless a line says otherwise).

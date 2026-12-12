@@ -69,6 +69,7 @@ namespace N48N { struct Ib; }   // n48n.hpp
 #include "pipe.hpp"
 #include "psp.hpp"
 #include "rdna4compute.h"
+#include "clientwork.hpp"
 #include "sdma.hpp"
 
 // rdna4-steptrace=<ms> (runtime.cpp): a log line and a pause of that many milliseconds after each step of opening and
@@ -374,6 +375,13 @@ public:   // (debug.rdna4_fan's handler)
 	void pmSurveyNow() { gfxPmSurvey("on request (debug.rdna4_pmsurvey)", false); }   // GC power state into the log
 	void gfxOffDescribe(char *out, size_t size);   // debug.rdna4_gfxoff
 	void fanLimits(char *out, size_t size);      // the board's limits, for reading debug.rdna4_fan_limits
+	// SMU Workload Profile switching (SetWorkloadMask) and client-active GFXOFF hold (debug.rdna4_workload, debug.rdna4_gfxoff_ms)
+	ClientWork clientWork;
+	uint32_t gfxOffClientHoldMs { 2000 };
+	uint32_t smuWorkloadMode { 0 };    // 0 = auto (DEFAULT when idle, DEFAULT|COMPUTE after compute), 1..0x7f = explicit SetWorkloadMask
+	uint32_t smuWorkloadApplied { 0 }; // reset to 0 in runStages / powerDidWake
+	void noteClientWork(bool compute);
+	bool smuWorkloadSet(uint32_t mask, const char *why);
 	// debug.rdna4_gputimeline (compute.cpp, docs/gpu-parallel-plan.md): the timeline of the gfx submissions and of rtLock's long waits
 	// and holds. timelineSet allocates the records the first time; timelineRead hands out the complete ones since the last read.
 	int timelineSet(bool on);

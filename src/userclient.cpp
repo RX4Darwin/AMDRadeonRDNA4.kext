@@ -72,6 +72,9 @@ bool RDNA4ComputeClient::initWithTask(task_t owningTask, void *securityToken, UI
 		return false;
 	gate = IOLockAlloc();
 	task = owningTask;
+	char name[32] = {};
+	proc_selfname(name, sizeof(name));
+	isWindowServer = (strcmp(name, "WindowServer") == 0);
 
 	return gate != nullptr;
 }
@@ -291,8 +294,12 @@ IOReturn RDNA4ComputeClient::sUnload(OSObject *t, void *, IOExternalMethodArgume
 IOReturn RDNA4ComputeClient::sDispatch(OSObject *t, void *, IOExternalMethodArguments *a) {
 	if (!a->structureInput || a->structureInputSize != sizeof(RDNA4Dispatch))
 		return kIOReturnBadArgument;
-	return self(t)->compute->rtDispatch(t, *static_cast<const RDNA4Dispatch *>(a->structureInput),
-	                                    a->scalarOutput[0]);
+	auto *client = self(t);
+	const IOReturn kr = client->compute->rtDispatch(t, *static_cast<const RDNA4Dispatch *>(a->structureInput),
+	                                                a->scalarOutput[0]);
+	if (kr == kIOReturnSuccess && !client->isWindowServer)
+		client->compute->noteClientWork(true);
+	return kr;
 }
 
 IOReturn RDNA4ComputeClient::sWaitVBlank(OSObject *t, void *, IOExternalMethodArguments *a) {
@@ -332,8 +339,12 @@ IOReturn RDNA4ComputeClient::sWaitPresent(OSObject *t, void *, IOExternalMethodA
 }
 
 IOReturn RDNA4ComputeClient::sSubmitIb(OSObject *t, void *, IOExternalMethodArguments *a) {
-	return self(t)->compute->rtSubmitIb(t, a->scalarInput[0], a->scalarInput[1],
-	                                    a->scalarInput[2], a->scalarOutput[0]);
+	auto *client = self(t);
+	const IOReturn kr = client->compute->rtSubmitIb(t, a->scalarInput[0], a->scalarInput[1],
+	                                                a->scalarInput[2], a->scalarOutput[0]);
+	if (kr == kIOReturnSuccess && !client->isWindowServer)
+		client->compute->noteClientWork(true);
+	return kr;
 }
 
 IOReturn RDNA4ComputeClient::sWaitFence(OSObject *t, void *, IOExternalMethodArguments *a) {
@@ -343,8 +354,13 @@ IOReturn RDNA4ComputeClient::sWaitFence(OSObject *t, void *, IOExternalMethodArg
 }
 
 IOReturn RDNA4ComputeClient::sSubmitGfxIb(OSObject *t, void *, IOExternalMethodArguments *a) {
-	return self(t)->compute->rtSubmitGfxIb(t, a->scalarInput[0], a->scalarInput[1],
-	                                       a->scalarInput[2], a->scalarOutput[0]);
+	// Consume only the negotiated PM hint. The runtime still rejects every other flag.
+	auto *client = self(t);
+	const IOReturn kr = client->compute->rtSubmitGfxIb(t, a->scalarInput[0], a->scalarInput[1],
+	                                                   a->scalarInput[2] & ~RDNA4_GFX_IB_COMPUTE, a->scalarOutput[0]);
+	if (kr == kIOReturnSuccess && !client->isWindowServer)
+		client->compute->noteClientWork((a->scalarInput[2] & RDNA4_GFX_IB_COMPUTE) != 0);
+	return kr;
 }
 
 // What the displays show comes from the caller's VRAM: WindowServer only (another process could put its own pixels on the screen so).
