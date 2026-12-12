@@ -3,7 +3,15 @@
 What each version adds, and what of it has run on the card (RX 9070 XT, macOS Big Sur 11.6.6 unless a line says
 otherwise). The newest version is on top. How versions and branches work is in `CONTRIBUTING.md`.
 
-## After 0.5.4 (on `next`, no number yet)
+## 0.5.5 (2026-12-12)
+
+**In short** (on the RX 9070 XT, macOS Tahoe 26.6.2, Samsung 4K144 over DSC and Lenovo 1080p144, unless a line says otherwise).
+Faster Metal and OpenCL compute from AizawaHikaru233 (#102, #103: Geekbench 7 Metal 23,285 -> 124,195 on the author's card),
+the memory clock held on modes whose blank is too short to hide a switch (the thin flickering lines of #104), a Vulkan game no
+longer starves the desktop of GPU time, `efi.sh` checks the EFI's free space first, and a failing texture copy no longer stops a
+command buffer (rndllb, #96). This release was not run on the card as one build (the rig was unavailable); its parts were: #103
+merged with #105 and #110 passed the suite (Metal probes, vkQuake, vkQuake2, MetalQuake, Quake 2 (Metal), OpenMW, OpenMW RTX,
+Daggerfall Unity, Safari) with no hangs or crashes, and each other change ran on the card as its entry says.
 
 - **Memory clock held for modes with a short vertical blank** (#104): a blank under 600 us (was 450) cannot hide a memory clock
   switch, and such a mode now holds the memory clock at its top level instead of leaving it free with switches refused. 2560x1440 at
@@ -17,8 +25,8 @@ otherwise). The newest version is on top. How versions and branches work is in `
   RX 9070 XT: vkQuake2 draws right at 64-65.6 fps (60.2 with VRAM off), vkQuake 83-86 fps, the rest of the suite unchanged.
 - **OpenCL compute fixes and speed-ups** (AizawaHikaru233, #102): `__local` and threadgroup memory laid out from a table, scratch for
   private arrays, ring chaining, an import cache and `-O3` code for compute kernels in the translator; OpenCL processes keep their
-  Managed buffers in VRAM (`RDNA4_VRAM_MANAGED=0` turns that off, `=1` turns it on elsewhere too, which vkQuake2 does not draw right
-  with). On an RX 9070 XT: OpenCL work-groups up to 256 compute right; vkQuake2 draws right by default; the rest of the suite unchanged.
+  Managed buffers in VRAM (#103 then extended this to every process but WindowServer). On an RX 9070 XT: OpenCL work-groups up
+  to 256 compute right; vkQuake2 draws right by default; the rest of the suite unchanged.
 - **`efi.sh install` and `remove` check the EFI's free space first**: on a full EFI they stop before writing anything and say what
   usually takes the room (OpenCore's `opencore-*.txt` logs, the old kexts kept in `rdna4-backups`). A full EFI had stopped an install
   halfway (issue 77, lico88888). A kext copy that fails anyway is cleaned up, and the config is left as it was. Tested on 4 MB and
