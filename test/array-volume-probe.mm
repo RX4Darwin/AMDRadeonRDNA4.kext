@@ -1,11 +1,46 @@
-// clang++ -fobjc-arc -std=c++17 test/array-volume-probe.mm -framework Metal -framework Foundation -o /tmp/array-volume
-// Run with the installed Metal driver on the RDNA4 card.
+// clang++ -fobjc-arc -std=c++17 test/array-volume-probe.mm -framework Metal -framework Foundation -framework IOKit -o /tmp/array-volume-probe
+// RDNA4_TEST_DRIVER=<bundle>/Contents/MacOS/AMDRadeonRDNA4MTLDriver /tmp/array-volume-probe
+// Without RDNA4_TEST_DRIVER the probe uses Metal's default device.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <IOKit/IOKitLib.h>
+#include <dlfcn.h>
+#include <objc/runtime.h>
+#include <sys/stat.h>
+
+@protocol ProbeDevice <MTLDevice>
+- (instancetype)initNativeWithAcceleratorPort:(io_service_t)service;
+@end
+
+static id<MTLDevice> openDevice(void) {
+    const char *path = getenv("RDNA4_TEST_DRIVER");
+    if (!path) return MTLCreateSystemDefaultDevice();
+    if (!dlopen(path, RTLD_NOW | RTLD_LOCAL)) {
+        fprintf(stderr, "load: %s\n", dlerror());
+        return nil;
+    }
+    Class cls = NSClassFromString(@"RDNA4MTLDevice");
+    const char *image = cls ? class_getImageName(cls) : NULL;
+    struct stat requested, loaded;
+    if (!image || stat(path, &requested) || stat(image, &loaded) ||
+        requested.st_dev != loaded.st_dev || requested.st_ino != loaded.st_ino) {
+        fprintf(stderr, "the device class did not come from the requested executable\n");
+        return nil;
+    }
+    fprintf(stderr, "driver classes from: %s\n", image);
+    io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("RDNA4Accelerator"));
+    if (!service) {
+        fprintf(stderr, "no RDNA4 accelerator service\n");
+        return nil;
+    }
+    id<MTLDevice> device = [(id<ProbeDevice>)[cls alloc] initNativeWithAcceleratorPort:service];
+    IOObjectRelease(service);
+    return device;
+}
 
 int main() {
     @autoreleasepool {
-        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        id<MTLDevice> dev = openDevice();
         if (!dev) return 1;
         NSLog(@"Metal device %@", dev.name);
         NSError *error = nil;

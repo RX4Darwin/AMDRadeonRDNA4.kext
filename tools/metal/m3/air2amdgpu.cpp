@@ -1346,16 +1346,19 @@ static std::string legalize(Function &k) {
 		           (name.contains("texture_2d") || name.contains("depth_2d") || name.contains("texture_cube") || name.contains("depth_cube") || name.contains("texture_3d")))) {
 			// (texture, lod), a depth or cube texture's too (the same fields): from the T# the host wrote (src/pvgpu.cpp): width - 1 in word1 [31:30]
 			// and word2 [13:0] << 2, height - 1 in word2 [27:14]; then >> lod, at least 1.
-			Value *t = descriptor(c->getArgOperand(0), 8), *w1 = b.CreateExtractElement(t, 1), *w2 = b.CreateExtractElement(t, 2);
-			Value *size = name.starts_with("get_width") ? b.CreateOr(b.CreateLShr(w1, 30), b.CreateShl(b.CreateAnd(w2, 0x3fff), 2))
-			                                            : b.CreateAnd(b.CreateLShr(w2, 14), 0x3fff);
-			if (name == "get_depth_texture_3d")
+			Value *t = descriptor(c->getArgOperand(0), 8), *size;
+			if (name == "get_depth_texture_3d") {
 				size = b.CreateAnd(b.CreateExtractElement(t, 4), 0x3fff);   // depth - 1, see pvdraw.hpp
+			} else {
+				Value *w1 = b.CreateExtractElement(t, 1), *w2 = b.CreateExtractElement(t, 2);
+				size = name.starts_with("get_width") ? b.CreateOr(b.CreateLShr(w1, 30), b.CreateShl(b.CreateAnd(w2, 0x3fff), 2))
+				                                     : b.CreateAnd(b.CreateLShr(w2, 14), 0x3fff);
+			}
 			// a multisampled texture's (get_width_texture_2d_ms) has no LOD: level 0
 			Value *lod = c->arg_size() > 1 ? c->getArgOperand(1) : b.getInt32(0);
 			// A native 2D mip view carries the root extent and its first visible level.
 			if (name.ends_with("_texture_2d"))
-				lod = b.CreateAdd(lod, b.CreateAnd(b.CreateLShr(w1, 25), 31));
+				lod = b.CreateAdd(lod, b.CreateAnd(b.CreateLShr(b.CreateExtractElement(t, 1), 25), 31));
 			r = b.CreateIntrinsic(Intrinsic::umax, {b.getInt32Ty()}, {b.CreateLShr(b.CreateAdd(size, b.getInt32(1)), lod), b.getInt32(1)});
 		} else if (name.starts_with("get_num_mip_levels_")) {
 			// (texture): in a draw's shader, 1 plus the levels of the host's level table whose address differs from the level before
