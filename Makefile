@@ -354,7 +354,7 @@ $(HOST)/test-w12k-pm4: test/test-w12k-pm4.cpp src/pm4.cpp src/pm4.hpp
 
 $(HOST)/test-clientwork: test/test-clientwork.cpp src/clientwork.hpp
 	@mkdir -p $(HOST)
-	$(CXX) -std=c++17 -Wall -Wextra -Werror -Isrc $< -o $@
+	$(CXX) -std=c++17 -Wall -Wextra -Werror -Isrc test/test-clientwork.cpp -o $@
 
 $(HOST)/test-gputimeline: test/test-gputimeline.cpp src/gputimeline.cpp src/gputimeline.hpp
 	@mkdir -p $(HOST)

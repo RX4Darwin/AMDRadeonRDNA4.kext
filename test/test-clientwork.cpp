@@ -16,10 +16,16 @@ int main() {
 	check(149, 2000, true, true);
 	check(150, 0, false, false);
 	for (unsigned t = 200; t <= 12000; t += 50) {
+		if (t == 2150)
+			check(2149, 2000, true, true);
 		work.note(false, t);
 		check(t, 2000, t < 2150, true);
 	}
+	work.note(false, 11000);   // late graphics completion must not shorten the window
 	check(13999, 2000, false, true);
 	check(14000, 2000, false, false);
+	work.note(true, 15000);    // compute alone keeps hold active after graphics expires
+	check(16999, 2000, true, true);
+	check(17000, 2000, false, false);
 	puts("client work: compute expires under continuous graphics, hold expires after graphics");
 }
