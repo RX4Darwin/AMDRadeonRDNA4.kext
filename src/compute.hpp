@@ -1172,6 +1172,7 @@ private:
 		uint64_t queueVa { 0 }, mqdMc { 0 }, eopVa { 0 }, rptrVa { 0 }, wpollVa { 0 };
 		volatile uint32_t *queueCpu { nullptr };
 		uint64_t hostBytes { 0 };
+		uint32_t importLogCount { 0 }, unmapLogCount { 0 };
 		HostRefusals hostRefusals {};
 		volatile uint32_t *kernargCpu { nullptr };
 		volatile uint32_t *fenceCpu { nullptr };

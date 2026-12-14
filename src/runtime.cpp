@@ -3019,8 +3019,9 @@ IOReturn RDNA4Compute::mapHostUnlocked(const void *owner, IOMemoryDescriptor *me
 				handle = makeHandle(slot, b.gen);
 				gpu = b.va;
 				user = b.hostUser;
-				RLOG("vmid %u: host buffer %llu bytes %s at GPU VA 0x%llx, user 0x%llx, %llu pages",
-				     c->vmid, bytes, imported ? "imported from the client and mapped" : "mapped", b.va, b.hostUser, pageCount);
+				if (!imported || c->importLogCount++ < 8)
+					RLOG("vmid %u: host buffer %llu bytes %s at GPU VA 0x%llx, user 0x%llx, %llu pages",
+					     c->vmid, bytes, imported ? "imported from the client and mapped" : "mapped", b.va, b.hostUser, pageCount);
 			}
 		}
 	}
@@ -3104,7 +3105,7 @@ IOReturn RDNA4Compute::freeBufferLocked(const void *owner, uint64_t handle, RtBu
 			if (hostBytesTotal >= rounded)
 				hostBytesTotal -= rounded;
 		}
-		if (b->hostMemory)   // rtMapPages' mappings come and go with every paravirtual draw
+		if (b->hostMemory && (!b->hostImported || !c || c->unmapLogCount++ < 8))
 			RLOG("vmid %u: host buffer handle 0x%llx unmapped", c ? c->vmid : 0, handle);
 		if (forgotten)
 			detached = detachHost(*b);
