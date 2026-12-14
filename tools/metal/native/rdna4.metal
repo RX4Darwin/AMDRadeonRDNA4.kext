@@ -22,3 +22,9 @@ struct rdna4_clear2 { float4 c [[color(2)]]; };
 fragment rdna4_clear2 rdna4_clear_fragment2(constant float4 &colour [[buffer(0)]]) { return { colour }; }
 struct rdna4_clear3 { float4 c [[color(3)]]; };
 fragment rdna4_clear3 rdna4_clear_fragment3(constant float4 &colour [[buffer(0)]]) { return { colour }; }
+
+// A 2D self-read copy as a draw (RDNA4MTLRenderEncoder self-read): copies pixels inside the scissor from texture 0 into the readCopy target.
+fragment float4 rdna4_copy_fragment(rdna4_clear_position in [[stage_in]], texture2d<float> src [[texture(0)]])
+{
+	return src.read(uint2(in.position.xy));
+}

@@ -14,6 +14,7 @@ otherwise). The newest version is on top. How versions and branches work is in `
 - **Metal ray queries** (AizawaHikaru233). Build triangle edges once, load nodes and edges in vectors and keep
   structures smaller than 64 KiB in shared memory. On the RX 9070 XT with Tahoe 26.6.2 the installed driver agreed
   with the CPU for 1,024 direct and 1,024 instanced rays, including a 1,024-triangle instance.
+- **Metal desktop render pipeline** (AizawaHikaru233). Enable draw overlap for native Metal apps, strip redundant batch preambles, reuse batch GE ring setup, raise `kBatchSlots` to 128, and copy 2D self-read dirty rects via shader draw. On RX 9070 XT, Tahoe 26.6.2, passed 10/10 byte-exact `verify`/`verify_extra`/`verify_reg` comparisons against all-off, 3/3 `shadow`, and `check` IOSurface roundtrips (2.2x median frame-time speedup on `bench` and `compositor`).
 
 ## 0.5.5 (2026-12-12)
 
