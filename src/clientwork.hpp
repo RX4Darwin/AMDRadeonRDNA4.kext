@@ -16,11 +16,12 @@ struct ClientWork {
 
 	struct Activity { bool compute, hold; };
 
-	Activity activity(uint64_t now, uint64_t span) const {
-		auto recent = [=](uint64_t last) { return span && last && (last >= now || now - last < span); };
-		const bool compute = recent(__atomic_load_n(&lastCompute, __ATOMIC_RELAXED));
-		return { compute, compute || recent(__atomic_load_n(&lastGraphics, __ATOMIC_RELAXED)) };
+	Activity activity(uint64_t now, uint64_t computeSpan, uint64_t gfxSpan) const {
+		auto recent = [now](uint64_t last, uint64_t span) { return span && last && (last >= now || now - last < span); };
+		const bool compute = recent(__atomic_load_n(&lastCompute, __ATOMIC_RELAXED), computeSpan);
+		return { compute, compute || recent(__atomic_load_n(&lastGraphics, __ATOMIC_RELAXED), gfxSpan) };
 	}
+	Activity activity(uint64_t now, uint64_t span) const { return activity(now, span, span); }
 };
 
 #endif

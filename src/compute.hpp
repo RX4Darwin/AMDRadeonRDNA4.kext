@@ -378,6 +378,7 @@ public:   // (debug.rdna4_fan's handler)
 	// SMU Workload Profile switching (SetWorkloadMask) and client-active GFXOFF hold (debug.rdna4_workload, debug.rdna4_gfxoff_ms)
 	ClientWork clientWork;
 	uint32_t gfxOffClientHoldMs { 2000 };
+	uint32_t gfxOffGfxHoldMs { 250 };
 	uint32_t smuWorkloadMode { 0 };    // 0 = auto (DEFAULT when idle, DEFAULT|COMPUTE after compute), 1..0x7f = explicit SetWorkloadMask
 	uint32_t smuWorkloadApplied { 0 }; // reset to 0 in runStages / powerDidWake
 	void noteClientWork(bool compute);

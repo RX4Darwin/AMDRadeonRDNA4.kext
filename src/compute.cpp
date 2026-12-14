@@ -1990,7 +1990,10 @@ void RDNA4Compute::gfxOffTick(thread_call_param_t self, thread_call_param_t) {
 	if (!c->powerSleeping && !c->shutdownQuiesced && !c->bringupRunning && c->poolCpu && c->rtLock && IOLockTryLock(c->rtLock)) {
 		uint64_t span = 0;
 		nanoseconds_to_absolutetime(static_cast<uint64_t>(c->gfxOffClientHoldMs) * 1000000ull, &span);
-		const auto active = c->clientWork.activity(now, span);
+		const uint32_t gfxMs = c->gfxOffGfxHoldMs < c->gfxOffClientHoldMs ? c->gfxOffGfxHoldMs : c->gfxOffClientHoldMs;
+		uint64_t gfxSpan = 0;
+		nanoseconds_to_absolutetime(static_cast<uint64_t>(gfxMs) * 1000000ull, &gfxSpan);
+		const auto active = c->clientWork.activity(now, span, gfxSpan);
 		const uint32_t mode = c->smuWorkloadMode;
 		const uint32_t desired = mode == 0
 			? (active.compute ? ((1u << kWorkloadPplibDefaultBit) | (1u << kWorkloadPplibComputeBit)) : (1u << kWorkloadPplibDefaultBit))
@@ -3184,8 +3187,10 @@ int workloadSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
 SYSCTL_PROC(_debug, OID_AUTO, rdna4_workload, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, workloadSysctl, "I",
             "AMDRadeonRDNA4: SMU workload profile mask (root; 0 auto, 1..0x7f SetWorkloadMask)");
 
-int gfxOffMsSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
-	int ms = gFanCompute ? static_cast<int>(gFanCompute->gfxOffClientHoldMs) : 2000;
+int gfxOffMsSysctl(struct sysctl_oid *oidp, void *, int graphics, struct sysctl_req *req) {
+	int ms = graphics ? 250 : 2000;
+	if (gFanCompute)
+		ms = graphics ? gFanCompute->gfxOffGfxHoldMs : gFanCompute->gfxOffClientHoldMs;
 	const int err = sysctl_handle_int(oidp, &ms, 0, req);
 	if (err || !req->newptr)
 		return err;
@@ -3197,13 +3202,15 @@ int gfxOffMsSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
 		return ENODEV;
 	if (IOLock *lock = gFanCompute->runtimeLock())
 		IOLockLock(lock);
-	gFanCompute->gfxOffClientHoldMs = static_cast<uint32_t>(ms);
+	(graphics ? gFanCompute->gfxOffGfxHoldMs : gFanCompute->gfxOffClientHoldMs) = static_cast<uint32_t>(ms);
 	if (IOLock *lock = gFanCompute->runtimeLock())
 		IOLockUnlock(lock);
 	return 0;
 }
 SYSCTL_PROC(_debug, OID_AUTO, rdna4_gfxoff_ms, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, gfxOffMsSysctl, "I",
-            "AMDRadeonRDNA4: ms to hold GFXOFF off after non-WindowServer client work (root; 0..60000)");
+            "AMDRadeonRDNA4: compute hold and maximum graphics hold in ms (root; 0..60000)");
+SYSCTL_PROC(_debug, OID_AUTO, rdna4_gfxoff_gfx_ms, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 1, gfxOffMsSysctl, "I",
+            "AMDRadeonRDNA4: graphics hold in ms, capped by rdna4_gfxoff_ms (root; 0..60000)");
 }
 
 // debug.rdna4_gputimeline: 1 turns the timeline of gfx submissions and rtLock waits on (root), 0 off; debug.rdna4_gputimeline_read hands out
@@ -3466,6 +3473,7 @@ void RDNA4Compute::registerFanSysctl() {
 		sysctl_register_oid(&sysctl__debug_rdna4_gfxoff);
 		sysctl_register_oid(&sysctl__debug_rdna4_workload);
 		sysctl_register_oid(&sysctl__debug_rdna4_gfxoff_ms);
+		sysctl_register_oid(&sysctl__debug_rdna4_gfxoff_gfx_ms);
 	}
 }
 

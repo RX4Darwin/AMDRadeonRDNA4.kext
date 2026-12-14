@@ -27,5 +27,17 @@ int main() {
 	work.note(true, 15000);    // compute alone keeps hold active after graphics expires
 	check(16999, 2000, true, true);
 	check(17000, 2000, false, false);
+	ClientWork split;
+	assert(!split.activity(10, 2000, 250).hold);
+	split.note(false, 100);
+	assert(split.activity(99, 2000, 250).hold);
+	assert(!split.activity(100, 2000, 0).hold);
+	assert(split.activity(349, 0, 250).hold);
+	assert(!split.activity(350, 2000, 250).hold);
+	split.note(true, 400);
+	assert(!split.activity(400, 0, 250).hold);
+	const auto active = split.activity(2399, 2000, 0);
+	assert(active.compute && active.hold);
+	assert(!split.activity(2400, 2000, 250).hold);
 	puts("client work: compute expires under continuous graphics, hold expires after graphics");
 }
