@@ -6711,8 +6711,12 @@ void RDNA4PvHost::runDraw(uint32_t task, uint32_t target, uint32_t pipeline, con
 
 		while (slot < outs && out[2 * slot] != in[0])
 			slot++;
-		if (slot == outs)
-			why = "a fragment input the vertex function does not write";
+
+		if (slot == outs) {   // not written by the vertex function: (0, 0, 0, 0), OFFSET 0x20 and DEFAULT_VAL 0 (as RADV and radeonsi)
+			inputCntl[k] = 0x20;
+			continue;
+		}
+
 		inputCntl[k] = slot | (in[1] & 1) << 10;   // OFFSET, FLAT_SHADE
 	}
 	const uint64_t targetAt = nowNs();

@@ -5927,8 +5927,16 @@ static BOOL integerFormat(MTLPixelFormat f)
 		}
 		while (slot < _outs && outTable[2 * slot] != in[0])
 			slot++;
-		if (slot == _outs)
-			return rdna4Error([NSString stringWithFormat:@"fragment input %u is not written by %@", k, fn[0].name], 0);
+
+		// One the vertex function does not write reads (0, 0, 0, 0), as RADV and radeonsi give it (OFFSET 0x20, DEFAULT_VAL 0), not a
+		// refused pipeline: SDL3's SDL_Solid_fragment declares a position its vertex function never writes and never reads it, and Steam's
+		// GPU process, left without the pipeline, restarted in a loop (2026-12-15).
+		if (slot == _outs) {
+			RLOG(@"RDNA4MTL: fragment input %u is not written by %@: it reads zeros", k, fn[0].name);
+			_cntl[k] = 0x20;
+			continue;
+		}
+
 		_cntl[k] = slot | (in[1] & 1) << 10;
 	}
 	// The code: VS at +0, PS at +RDNA4_TRI_PS_OFFSET, s_code_end around them (the SQ's prefetch); the VS's attribute ring literals patched
