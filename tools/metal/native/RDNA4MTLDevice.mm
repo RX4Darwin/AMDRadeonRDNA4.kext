@@ -2883,7 +2883,7 @@ static char gCopyKey;
 	if (!r->_shadowAhead || !r->_surfaceRows)
 		return YES;
 
-	if (!r->_surface || r->_height > kRows || (rowBytes & 3) || !r.gpuBase)
+	if (!r->_surface || r->_height > kRows || !r.gpuBase || ((r.gpuBase | r->_rowBytes | r->_surfaceRowBytes | rowBytes) & 3))
 		return NO;
 
 	void *base = IOSurfaceGetBaseAddress(r->_surface);
@@ -2895,6 +2895,8 @@ static char gCopyKey;
 		return NO;
 
 	const uint64_t to = r->_surfaceImport.gpuAddress + (uint64_t)(r->_surfaceRows - (const uint8_t *)base);
+	if (to & 3)
+		return NO;
 
 	*why = copyRowsOnCard(device, r.gpuBase, r->_rowBytes, to, r->_surfaceRowBytes, rowBytes, r->_height);
 
@@ -3829,6 +3831,11 @@ static void bumpPlanarSurfaceSeed(IOSurfaceRef surface)
 	if (!upload && !dispatch_get_specific(&kWorkQueueKey))
 		deviceIdle(_device);
 
+	enum { kMaxStageBytes = 64u << 20 };
+	const uint64_t span = (uint64_t)(r.size.height - 1) * _rowBytes + row;
+	const BOOL fullWidth = r.origin.x == 0 && r.size.width == _width;
+	BOOL drained = NO;
+
 	for (NSUInteger z = 0; z < depth && !kr; z++) {
 		const uint64_t offset = base + (_type == MTLTextureType3D ? (r.origin.z + z) * _slicePitch : 0);
 		uint8_t *image = (uint8_t *)bytes + z * imageStride;
@@ -3836,6 +3843,29 @@ static void bumpPlanarSurfaceSeed(IOSurfaceRef surface)
 		if (r.size.height == 1 || (row == _rowBytes && bpr == _rowBytes)) {
 			kr = upload ? rdna4_write(gpu, &vram, offset, image, r.size.height * row)
 			            : rdna4_read(gpu, &vram, offset, image, r.size.height * row);
+		} else if (!upload && span <= kMaxStageBytes) {
+			std::vector<uint8_t> stage((size_t)span);
+			kr = rdna4_read(gpu, &vram, offset, stage.data(), (uint32_t)span);
+			if (!kr)
+				for (NSUInteger y = 0; y < r.size.height; y++)
+					memcpy(image + y * bpr, stage.data() + y * _rowBytes, row);
+		} else if (upload && fullWidth && span <= kMaxStageBytes) {
+			std::vector<uint8_t> stage((size_t)span, 0);
+			for (NSUInteger y = 0; y < r.size.height; y++)
+				memcpy(stage.data() + y * _rowBytes, image + y * bpr, row);
+			kr = rdna4_write(gpu, &vram, offset, stage.data(), (uint32_t)span);
+		} else if (upload && r.size.height > 4 && span <= kMaxStageBytes) {
+			if (!drained && !dispatch_get_specific(&kWorkQueueKey)) {
+				deviceIdle(_device);
+				drained = YES;
+			}
+			std::vector<uint8_t> stage((size_t)span);
+			kr = rdna4_read(gpu, &vram, offset, stage.data(), (uint32_t)span);
+			if (!kr) {
+				for (NSUInteger y = 0; y < r.size.height; y++)
+					memcpy(stage.data() + y * _rowBytes, image + y * bpr, row);
+				kr = rdna4_write(gpu, &vram, offset, stage.data(), (uint32_t)span);
+			}
 		} else {
 			for (NSUInteger y = 0; y < r.size.height && !kr; y++)
 				kr = upload ? rdna4_write(gpu, &vram, offset + y * _rowBytes, image + y * bpr, row)
@@ -3869,11 +3899,30 @@ static void bumpPlanarSurfaceSeed(IOSurfaceRef surface)
 	if (r.size.height == 1 || (row == pitch && bpr == pitch)) {
 		kr = upload ? rdna4_write(gpu, &tail, offset, bytes, length) : rdna4_read(gpu, &tail, offset, bytes, length);
 	} else if (upload) {
-		// Update only this rectangle, including when another writer owns adjacent texels.
-		for (NSUInteger y = 0; y < r.size.height; y++) {
-			kr = rdna4_write(gpu, &tail, offset + y * pitch, (uint8_t *)bytes + y * bpr, row);
-			if (kr)
-				break;
+		enum { kMaxStageBytes = 64u << 20 };
+		const NSUInteger levelW = MAX(_width >> level, (NSUInteger)1);
+		if (r.origin.x == 0 && r.size.width == levelW && length <= kMaxStageBytes) {
+			std::vector<uint8_t> stage(length, 0);
+			for (NSUInteger y = 0; y < r.size.height; y++)
+				memcpy(stage.data() + y * pitch, (const uint8_t *)bytes + y * bpr, row);
+			kr = rdna4_write(gpu, &tail, offset, stage.data(), length);
+		} else if (r.size.height > 4 && length <= kMaxStageBytes) {
+			if (!dispatch_get_specific(&kWorkQueueKey))
+				deviceIdle(_device);
+			std::vector<uint8_t> stage(length);
+			kr = rdna4_read(gpu, &tail, offset, stage.data(), length);
+			if (!kr) {
+				for (NSUInteger y = 0; y < r.size.height; y++)
+					memcpy(stage.data() + y * pitch, (const uint8_t *)bytes + y * bpr, row);
+				kr = rdna4_write(gpu, &tail, offset, stage.data(), length);
+			}
+		} else {
+			// Update only this rectangle, including when another writer owns adjacent texels.
+			for (NSUInteger y = 0; y < r.size.height; y++) {
+				kr = rdna4_write(gpu, &tail, offset + y * pitch, (uint8_t *)bytes + y * bpr, row);
+				if (kr)
+					break;
+			}
 		}
 	} else {
 		NSMutableData *data = [NSMutableData dataWithLength:length];
@@ -5488,7 +5537,7 @@ enum { kMaxBufferIndex = 31, kTableBuffers = 31 };   // a stage's table holds bu
 // float4x4 times that attribute, {"MRTS", u32 attachment bits} for a fragment shader that exports each to its own target, and last
 // {"SCRT", u32 its bytes of scratch a lane} for a shader that uses scratch (older translations have none: drawn as if it fits the ring).
 enum { kRgfxMagic = 0x58464752u, kHead = 8, kTxrd = 0x44525854u, kTxwr = 0x52575854u, kPosm = 0x4d534f50u, kScrt = 0x54524353u,
-       kMrts = 0x5354524du };
+       kMrts = 0x5354524du, kNkil = 0x4c494b4eu };
 
 @interface RDNA4MTLRenderPipeline : NSObject <MTLRenderPipelineState>
 - (instancetype)initWithDevice:(RDNA4MTLDevice *)device descriptor:(MTLRenderPipelineDescriptor *)descriptor error:(NSError **)error;
@@ -5509,6 +5558,7 @@ enum { kRgfxMagic = 0x58464752u, kHead = 8, kTxrd = 0x44525854u, kTxwr = 0x52575
 // the colour attachments (0..n-1, as bits) the fragment code exports to their own targets (its blob's MRTS record); 0: to target 0 only
 @property (readonly) uint32_t mrtExports;
 @property (readonly) BOOL alphaToCoverage;      // alphaToCoverageEnabled: fragments of alpha below 0.5 discarded (RDNA4_MTLC_TABLE_ALPHA_TO_COVERAGE)
+@property (readonly) BOOL noKill;               // fragment shader never discards (NKIL trailer record): Early-Z safe when !alphaToCoverage
 @property (readonly) uint64_t code;             // GPU address: VS at +0, PS at +RDNA4_TRI_PS_OFFSET
 @property (readonly) MTLPixelFormat format;     // colour attachment 0's
 - (const uint32_t *)blendOf:(NSUInteger)attachment;   // its blend state as the PV host reads it (pvdraw.hpp readBlendStates): [2] on,
@@ -5680,6 +5730,8 @@ static uint32_t readCopyMargin(void)
 - (BOOL)drawnInFlight:(RDNA4MTLTexture *)t;   // a draw not yet waited for draws into it, a view of it or the texture it views
 - (void)trackDrawWrite:(RDNA4MTLTexture *)t;      // (work queue) a draw wrote this texture: later consumers need the same barrier as for colour
 - (id)copyPipelineForFormat:(MTLPixelFormat)format;
+- (id)blitPipelineForFormat:(MTLPixelFormat)format;
+- (id)depthClearPipelineForDepth:(MTLPixelFormat)depthFormat stencil:(MTLPixelFormat)stencilFormat samples:(NSUInteger)samples;
 // On the card, before the next draw: a wait for the draws in flight, then the copies (none: the wait alone)
 - (NSError *)gpuBarrier:(const RDNA4Copy *)copies count:(uint32_t)count;
 - (NSError *)gpuBarrier:(const RDNA4Copy *)copies count:(uint32_t)count fresh:(BOOL)fresh;   // fresh: the caches invalidated before the copies
@@ -6523,6 +6575,8 @@ static BOOL integerFormat(MTLPixelFormat f)
 	MTLRenderPipelineColorAttachmentDescriptor *a = desc.colorAttachments[0];
 	_format = a.pixelFormat;
 	_alphaToCoverage = desc.alphaToCoverageEnabled;
+	if (!desc.fragmentFunction)
+		_noKill = YES;
 	_openGLClip = [desc respondsToSelector:@selector(openGLModeEnabled)] && ((BOOL (*)(id, SEL))objc_msgSend)(desc, @selector(openGLModeEnabled));
 	const MTLPixelFormat zf = desc.depthAttachmentPixelFormat, sf = desc.stencilAttachmentPixelFormat;
 	if ((zf != MTLPixelFormatInvalid && zf != MTLPixelFormatDepth32Float && zf != MTLPixelFormatDepth16Unorm && zf != MTLPixelFormatDepth32Float_Stencil8) ||
@@ -6621,6 +6675,11 @@ static BOOL integerFormat(MTLPixelFormat f)
 			mrts += 1 + kMaxTextures / 32;
 		if (k && txrd && (const uint8_t *)(mrts + 2) <= end && mrts[0] == kMrts && mrts[1] > 1 && mrts[1] < 256 && !(mrts[1] & (mrts[1] + 1)))
 			_mrtExports = mrts[1];
+		const uint32_t *nkil = mrts;
+		if (k && txrd && (const uint8_t *)(nkil + 2) <= end && nkil[0] == kMrts)
+			nkil += 2;
+		if (k && txrd && (const uint8_t *)(nkil + 2) <= end && nkil[0] == kNkil && nkil[1])
+			_noKill = YES;
 
 		const uint32_t *scrt = (const uint32_t *)end - 2;   // (the last record)
 
@@ -7474,6 +7533,7 @@ struct DrawStep { RDNA4Draw d; DrawReads reads; std::vector<uint32_t> levels; };
 	MTLCullMode _cull;
 	MTLWinding _winding;   // (0: clockwise, Metal's default)
 	float _blendColour[4];
+	BOOL _skipTargetRefresh;
 }
 @synthesize label;
 
@@ -7605,15 +7665,86 @@ struct DrawStep { RDNA4Draw d; DrawReads reads; std::vector<uint32_t> levels; };
 		                      (sa.clearStencil & 0xff) * 0x01010101u };
 	if (zfill.bytes || sfill.bytes) {
 		RDNA4MTLDevice *device = (RDNA4MTLDevice *)commandBuffer.device;
-		[commandBuffer recordDraw:^NSError * {
-			RDNA4Copy fills[2];
-			uint32_t n = 0;
-			if (zfill.bytes)
-				fills[n++] = zfill;
-			if (sfill.bytes)
-				fills[n++] = sfill;
-			return [device gpuBarrier:fills count:n];
-		}];
+		const BOOL clearZ = zfill.bytes != 0;
+		const BOOL clearS = sfill.bytes != 0;
+		RDNA4MTLTexture *ds = clearZ ? _depth : _stencil;
+		RDNA4MTLTexture *dsTarget = nil;
+		RDNA4MTLRenderPipeline *dsPipe = nil;
+		if (zfill.bytes + sfill.bytes >= kDrawClearBytes &&
+		    (!clearZ || (isfinite(zf) && zf >= 0.0f && zf <= 1.0f)) &&
+		    ds && ds.width <= 16384 && ds.height <= 16384 &&
+		    (!clearZ || !clearS || (_depth.width == _stencil.width && _depth.height == _stencil.height && _depth.samples == _stencil.samples))) {
+			dsTarget = (_targets[0] && _targets[0].samples == ds.samples && _targets[0].width == ds.width && _targets[0].height == ds.height &&
+			            !(_targets[0].gpuBase & 0xff) && (_targets[0].samples > 1 || !(_targets[0].rowBytes & 0xff)))
+			         ? _targets[0]
+			         : [device standInFor:ds];
+			dsPipe = (RDNA4MTLRenderPipeline *)[device depthClearPipelineForDepth:(clearZ ? _depth.pixelFormat : MTLPixelFormatInvalid)
+			                                                               stencil:(clearS ? _stencil.pixelFormat : MTLPixelFormatInvalid)
+			                                                               samples:ds.samples];
+		}
+		const float clearZVal = clearZ ? zf : 0.0f;
+		__unsafe_unretained id<MTLBuffer> zBuf = nil;
+		NSUInteger zOff = 0;
+		if (dsTarget && dsPipe)
+			[commandBuffer stage:&clearZVal length:sizeof clearZVal into:&zBuf offset:&zOff];
+		if (dsTarget && dsPipe && zBuf && zBuf.gpuAddress) {
+			[commandBuffer hold:dsTarget];
+			if (clearS)
+				[commandBuffer hold:_stencil];
+			const uint64_t zBufGpu = zBuf.gpuAddress + zOff;
+			const uint32_t sRef = (sa.clearStencil & 0xff) * 0x101u;
+			__unsafe_unretained RDNA4MTLDevice *dev = device;
+			RDNA4MTLTexture *depthTex = clearZ ? _depth : nil;
+			RDNA4MTLTexture *stencilTex = clearS ? _stencil : nil;
+			const uint32_t dsW = (uint32_t)ds.width, dsH = (uint32_t)ds.height;
+			[commandBuffer recordDraw:^NSError * {
+				RDNA4Draw cd = {};
+				cd.type = MTLPrimitiveTypeTriangle;
+				cd.count = 3;
+				cd.instances = 1;
+				cd.viewport[2] = (float)dsW;
+				cd.viewport[3] = (float)dsH;
+				cd.depthRange[0] = 0.0f;
+				cd.depthRange[1] = 1.0f;
+				cd.scissor[2] = cd.covered[2] = dsW;
+				cd.scissor[3] = cd.covered[3] = dsH;
+				cd.depthOnly = 1;
+				cd.table[0][0] = zBufGpu;
+				cd.depthWidth = dsW;
+				cd.depthHeight = dsH;
+				if (depthTex) {
+					cd.depthGpu = depthTex.gpuBase;
+					cd.depthCompare = MTLCompareFunctionAlways;
+					cd.depthWrite = YES;
+				}
+				if (stencilTex) {
+					cd.stencilGpu = stencilTex.gpuBase + stencilTex.depthBytes;
+					cd.stencilDepthControl = 1u | (1u << 7) | ((uint32_t)MTLCompareFunctionAlways << 8) | ((uint32_t)MTLCompareFunctionAlways << 20);
+					cd.stencilControl = 0x00333333u;
+					cd.stencilReadMask = 0xffffu;
+					cd.stencilWriteMask = 0xffffu;
+					cd.stencilRef = sRef;
+				}
+				NSError *why = [dev draw:&cd pipeline:dsPipe target:dsTarget beside:NULL];
+				if (!why) {
+					if (depthTex)
+						[dev trackDrawWrite:depthTex];
+					if (stencilTex)
+						[dev trackDrawWrite:stencilTex];
+				}
+				return why;
+			}];
+		} else {
+			[commandBuffer recordDraw:^NSError * {
+				RDNA4Copy fills[2];
+				uint32_t n = 0;
+				if (zfill.bytes)
+					fills[n++] = zfill;
+				if (sfill.bytes)
+					fills[n++] = sfill;
+				return [device gpuBarrier:fills count:n];
+			}];
+		}
 	}
 	// The colour clears no 32-bit fill makes, as draws: before, the CPU's (a drain, then 66 MB of a 4K RGBA16Float target every frame of
 	// MetalQuake's, 4-7 ms with the card idle) or not done at all for a target in the card's memory only (2026-11-24)
@@ -7632,7 +7763,9 @@ struct DrawStep { RDNA4Draw d; DrawReads reads; std::vector<uint32_t> levels; };
 		const float colour[4] = { (float)c.red, (float)c.green, (float)c.blue, (float)c.alpha };
 		[self setRenderPipelineState:p];
 		[self setFragmentBytes:colour length:sizeof colour atIndex:0];
+		_skipTargetRefresh = YES;
 		[self drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+		_skipTargetRefresh = NO;
 	}
 	if (drawClears) {   // as a new pass is: no pipeline, fragment buffer 0 unbound
 		_pipeline = nil;
@@ -8148,7 +8281,7 @@ struct DrawStep { RDNA4Draw d; DrawReads reads; std::vector<uint32_t> levels; };
 		// The target's copy current before it is drawn into, as the textures read: the whole copy goes back into the surface after the command
 		// buffer. A texture of a surface another texture or the CPU had drawn, drawn into with load (Core Animation's partial repaints of
 		// Safari's tiles), put its old copy, zeros, over the surface around what it drew: black under the menus (2026-11-22).
-		if (target.shadowed && target.iosurface && ![shadowed containsObject:target])
+		if (!_skipTargetRefresh && target.shadowed && target.iosurface && ![shadowed containsObject:target])
 			[shadowed ?: (shadowed = [NSMutableArray array]) addObject:target];
 		NSArray<RDNA4MTLTexture *> *late = [_commandBuffer refreshShadows:shadowed];
 		__unsafe_unretained RDNA4MTLCommandBuffer *cb = _commandBuffer;
@@ -8388,6 +8521,36 @@ struct DrawStep { RDNA4Draw d; DrawReads reads; std::vector<uint32_t> levels; };
 		const BOOL srgb = f == MTLPixelFormatRGBA8Unorm_sRGB || f == MTLPixelFormatBGRA8Unorm_sRGB;
 		const uint32_t raw = ms.bpp < 4 ? ms.gfxFormat : f == MTLPixelFormatRGB10A2Unorm || f == MTLPixelFormatBGR10A2Unorm ? 36 : ms.bpp == 8 ? 57 : 42;
 		const uint32_t sel = 4 | 5 << 3 | 6 << 6 | 7 << 9, w = (uint32_t)ms.width, h = (uint32_t)ms.height;
+		const rdna4_program_t *ringProg = (!dst.held && ms.gpuBase && dst.gpuBase) ? [device resolveKernel:srgb] : NULL;
+		if (ringProg && [device canDispatchOnRing:ringProg]) {
+			uint32_t table[0x400 / 4] = {};
+			msaaImage(table + RDNA4_MTLC_TABLE_TEXTURES / 4, ms.gpuBase, raw, sel, w, h, ms.samples == 4 ? 2 : 1);
+			linearImage(table + (RDNA4_MTLC_TABLE_TEXTURES + 32) / 4, dst.gpuBase, raw, sel, w, h, (uint32_t)(dst.rowBytes / dst.bpp));
+			__unsafe_unretained id<MTLBuffer> tb = nil;
+			NSUInteger tbOff = 0;
+			[cb stage:table length:sizeof table into:&tb offset:&tbOff];
+			if (tb && tb.gpuAddress) {
+				[cb hold:ms];
+				[cb hold:dst];
+				[cb hold:tb];
+				const uint64_t tableGpu = tb.gpuAddress + tbOff;
+				__unsafe_unretained RDNA4MTLCommandBuffer *cbWeak = cb;
+				__unsafe_unretained RDNA4MTLDevice *devWeak = device;
+				[cb recordDraw:^NSError * {
+					struct __attribute__((packed)) { uint32_t dims[6]; uint64_t table; } args = { { 8, 8, 1, w, h, 1 }, tableGpu };
+					const uint32_t groups[3] = { (w + 7) / 8, (h + 7) / 8, 1 }, size[3] = { 8, 8, 1 };
+					RDNA4IndexJob job = {};
+					NSError *why = [devWeak dispatchOnRing:ringProg groups:groups size:size args:(const uint8_t *)&args length:sizeof args indices:job];
+					if (why)
+						return why;
+					[dst wroteAll];
+					[dst heldRows:0 to:h width:w];
+					[cbWeak drewInto:dst];
+					return nil;
+				}];
+				continue;
+			}
+		}
 		[cb record:^NSError * {
 			const rdna4_program_t *prog = [device resolveKernel:srgb];
 			if (!prog)
@@ -8479,6 +8642,8 @@ RDNA4_ANSWER_MISSING
 @implementation RDNA4MTLBlitEncoder {
 	RDNA4MTLCommandBuffer *_commandBuffer;
 	std::vector<RDNA4Copy> _pendingSyncs;
+	std::vector<RDNA4Copy> _pendingCopies;
+	BOOL _pendingCopiesUploads;
 }
 @synthesize label;
 
@@ -8491,7 +8656,41 @@ RDNA4_ANSWER_MISSING
 
 - (id<MTLDevice>)device { return _commandBuffer.device; }
 
-- (void)flushPendingSyncs
+- (void)flushPendingCopies
+{
+	if (_pendingCopies.empty())
+		return;
+	std::vector<RDNA4Copy> batch = std::move(_pendingCopies);
+	_pendingCopies.clear();
+	const BOOL uploads = _pendingCopiesUploads;
+	RDNA4MTLDevice *device = (RDNA4MTLDevice *)_commandBuffer.device;
+	[_commandBuffer recordDraw:^NSError * {
+		size_t idx = 0;
+		while (idx < batch.size()) {
+			uint32_t batchCount = 0;
+			uint64_t batchBytes = 0;
+			uint32_t batchPackets = 0;
+			while (idx + batchCount < batch.size() && batchCount < 32) {
+				const uint64_t cBytes = batch[idx + batchCount].bytes;
+				const uint32_t cPackets = (uint32_t)((cBytes + (1ull << 25) - 1) >> 25) ?: 1;
+				if (batchCount && (batchBytes + cBytes > (512ull << 20) || batchPackets + cPackets > 96))
+					break;
+				batchBytes += cBytes;
+				batchPackets += cPackets;
+				batchCount++;
+			}
+			for (uint32_t i = 0; i < batchCount; i++)
+				wrote(batch[idx + i].dst, batch[idx + i].dst + batch[idx + i].bytes);
+			NSError *why = [device gpuBarrier:&batch[idx] count:batchCount fresh:YES flushAfter:NO uploads:uploads];
+			if (why)
+				return why;
+			idx += batchCount;
+		}
+		return nil;
+	}];
+}
+
+- (void)flushSyncsOnly
 {
 	if (_pendingSyncs.empty())
 		return;
@@ -8522,6 +8721,12 @@ RDNA4_ANSWER_MISSING
 	}];
 }
 
+- (void)flushPendingSyncs
+{
+	[self flushPendingCopies];
+	[self flushSyncsOnly];
+}
+
 static NSError *colourOnly(id<MTLTexture> t)
 {
 	// (the CPU's, or in the card's memory via the kext — mipInVram / vramTarget — not depth or multisampled)
@@ -8533,29 +8738,35 @@ static NSError *colourOnly(id<MTLTexture> t)
 // A copy of `rows` rows of `rowBytes` from `src` (rows `srcPitch` apart) to `dst` (`dstPitch` apart) on the card, behind the draws before it:
 // one copy where both sides' rows are contiguous, else one a row, 128 to a barrier (a 4 KiB IB page). For textures the CPU cannot reach
 // (private render targets in the card's memory, _vramTarget): their blits were refused (colourOnly).
+static NSError *cardRowCopyNow(RDNA4MTLDevice *device, uint64_t src, NSUInteger srcPitch, uint64_t dst, NSUInteger dstPitch,
+                               NSUInteger rowBytes, NSUInteger rows, BOOL srcIsHost = NO)
+{
+	if (!rows || !rowBytes)
+		return nil;
+	if ((src | dst | srcPitch | dstPitch | rowBytes) & 3)
+		return rdna4Error(@"a texture copy on the card of rows not 4-byte aligned", 0);
+	wrote(dst, dst + (rows - 1) * dstPitch + rowBytes);
+	if (rows == 1 || (srcPitch == rowBytes && dstPitch == rowBytes)) {
+		const RDNA4Copy all = { src, dst, (uint64_t)rows * rowBytes, 0 };
+		return [device gpuBarrier:&all count:1 fresh:YES flushAfter:NO uploads:srcIsHost];
+	}
+	RDNA4Copy batch[120];
+	for (NSUInteger y = 0; y < rows;) {
+		uint32_t n = 0;
+		for (; n < 120 && y < rows; n++, y++)
+			batch[n] = (RDNA4Copy){ src + y * srcPitch, dst + y * dstPitch, rowBytes, 0 };
+		if (NSError *why = [device gpuBarrier:batch count:n fresh:YES flushAfter:NO uploads:srcIsHost])
+			return why;
+	}
+	return nil;
+}
+
 static void cardRowCopy(RDNA4MTLCommandBuffer *cb, uint64_t src, NSUInteger srcPitch, uint64_t dst, NSUInteger dstPitch, NSUInteger rowBytes,
                         NSUInteger rows)
 {
 	RDNA4MTLDevice *device = (RDNA4MTLDevice *)cb.device;
 	[cb recordDraw:^NSError * {
-		if (!rows || !rowBytes)
-			return nil;
-		if ((src | dst | srcPitch | dstPitch | rowBytes) & 3)
-			return rdna4Error(@"a texture copy on the card of rows not 4-byte aligned", 0);
-		wrote(dst, dst + (rows - 1) * dstPitch + rowBytes);
-		if (rows == 1 || (srcPitch == rowBytes && dstPitch == rowBytes)) {
-			const RDNA4Copy all = { src, dst, (uint64_t)rows * rowBytes, 0 };
-			return [device gpuBarrier:&all count:1 fresh:YES];
-		}
-		RDNA4Copy batch[128];
-		for (NSUInteger y = 0; y < rows;) {
-			uint32_t n = 0;
-			for (; n < 128 && y < rows; n++, y++)
-				batch[n] = (RDNA4Copy){ src + y * srcPitch, dst + y * dstPitch, rowBytes, 0 };
-			if (NSError *why = [device gpuBarrier:batch count:n fresh:YES])
-				return why;
-		}
-		return nil;
+		return cardRowCopyNow(device, src, srcPitch, dst, dstPitch, rowBytes, rows);
 	}];
 }
 
@@ -8676,7 +8887,7 @@ static RDNA4MTLTexture *hostRowsOnCard(id<MTLTexture> t)
 - (void)copyFromBuffer:(id<MTLBuffer>)from sourceOffset:(NSUInteger)fromOffset toBuffer:(id<MTLBuffer>)to
      destinationOffset:(NSUInteger)toOffset size:(NSUInteger)size
 {
-	[self flushPendingSyncs];
+	[self flushSyncsOnly];
 	[_commandBuffer uses:from];
 	[_commandBuffer uses:to];
 	// In a GL app on the card, behind the draws before it: on the CPU each one waited for the card to finish them all first (glBufferSubData's
@@ -8695,17 +8906,36 @@ static RDNA4MTLTexture *hostRowsOnCard(id<MTLTexture> t)
 	                  size && !((fromOffset | toOffset | size) & 3);
 	const uint64_t fromGpu = ring ? from.gpuAddress : 0, toGpu = ring ? to.gpuAddress : 0;
 	if (fromGpu && toGpu && !((fromGpu | toGpu) & 3)) {
+		if (fromOffset > from.length || size > from.length - fromOffset || toOffset > to.length || size > to.length - toOffset) {
+			[self flushPendingCopies];
+			[_commandBuffer record:^NSError * {
+				return rdna4Error(@"a buffer copy past a buffer's end", 0);
+			}];
+			return;
+		}
+		const uint64_t srcAddr = fromGpu + fromOffset, dstAddr = toGpu + toOffset;
+		const BOOL uploads = !fromVram;
+		if (!_pendingCopies.empty()) {
+			auto overlaps = [](uint64_t a0, uint64_t aLen, uint64_t b0, uint64_t bLen) {
+				return a0 < b0 + bLen && b0 < a0 + aLen;
+			};
+			BOOL hazard = uploads != _pendingCopiesUploads;
+			for (const RDNA4Copy &c : _pendingCopies) {
+				if (hazard)
+					break;
+				if (overlaps(srcAddr, size, c.dst, c.bytes) || overlaps(dstAddr, size, c.src, c.bytes) || overlaps(dstAddr, size, c.dst, c.bytes))
+					hazard = YES;
+			}
+			if (hazard)
+				[self flushPendingCopies];
+		}
 		[_commandBuffer hold:from];
 		[_commandBuffer hold:to];
-		[_commandBuffer recordDraw:^NSError * {
-			if (fromOffset > from.length || size > from.length - fromOffset || toOffset > to.length || size > to.length - toOffset)
-				return rdna4Error(@"a buffer copy past a buffer's end", 0);
-			wrote(toGpu + toOffset, toGpu + toOffset + size);
-			const RDNA4Copy copy = { fromGpu + fromOffset, toGpu + toOffset, size, 0 };
-			return [device gpuBarrier:&copy count:1 fresh:YES];
-		}];
+		_pendingCopiesUploads = uploads;
+		_pendingCopies.push_back((RDNA4Copy){ srcAddr, dstAddr, size, 0 });
 		return;
 	}
+	[self flushPendingCopies];
 	[_commandBuffer record:^NSError * {
 		if (fromOffset > from.length || size > from.length - fromOffset || toOffset > to.length || size > to.length - toOffset)
 			return rdna4Error(@"a buffer copy past a buffer's end", 0);
@@ -8793,23 +9023,48 @@ static RDNA4MTLTexture *hostRowsOnCard(id<MTLTexture> t)
 	[_commandBuffer uses:from];
 	[_commandBuffer writesTo:to];
 	// (a 3D texture: its images, `bpi` apart in the buffer, one `cardRowCopy` a slice; a 2D texture's one, as before)
+	RDNA4MTLTexture *toTex = [(id)to isKindOfClass:[RDNA4MTLTexture class]] ? (RDNA4MTLTexture *)to : nil;
 	RDNA4MTLTexture *t = nil;
-	if ([(id)to isKindOfClass:[RDNA4MTLTexture class]] && to.textureType == MTLTextureType3D && !level && !slice)
-		t = cardOnly((RDNA4MTLTexture *)to);
-	else if (size.depth <= 1)
-		t = cardOnly([cardOnly(to) level:level slice:slice]);
+	if (toTex && to.textureType == MTLTextureType3D && !level && !slice)
+		t = cardOnly(toTex);
+	else if (size.depth <= 1 && toTex) {
+		RDNA4MTLTexture *lvl = [toTex level:level slice:slice];
+		t = cardOnly(lvl);
+		if (!t && lvl && toTex.held && !toTex.shadowed && ![lvl mipInVram:0] && !lvl.isDepth && lvl.samples == 1 && lvl.gpuBase && from.gpuAddress)
+			t = lvl;
+	}
 	if (t) {
 		const NSUInteger depth = MAX(size.depth, (NSUInteger)1);
-		const uint64_t srcAddr = from.gpuAddress + offset, dstAddr = t.gpuBase + origin.z * t.slicePitch + origin.y * t.rowBytes + origin.x * t.bpp;
 		const NSUInteger rowBytes = size.width * t.bpp;
-		if (!((srcAddr | dstAddr | bpr | t.rowBytes | rowBytes) & 3) && !(depth > 1 && ((bpi | t.slicePitch) & 3))) {
+		const NSUInteger need = size.height ? (depth - 1) * (bpi ?: bpr * size.height) + bpr * (size.height - 1) + rowBytes : 0;
+		const BOOL inBounds = size.width && size.height && offset + need <= from.length &&
+		                      origin.x + size.width <= t.width && origin.y + size.height <= t.height &&
+		                      (to.textureType != MTLTextureType3D || origin.z + depth <= t.depth);
+		const uint64_t srcAddr = from.gpuAddress + offset, dstAddr = t.gpuBase + origin.z * t.slicePitch + origin.y * t.rowBytes + origin.x * t.bpp;
+		if (inBounds && !((srcAddr | dstAddr | bpr | t.rowBytes | rowBytes) & 3) && !(depth > 1 && ((bpi | t.slicePitch) & 3))) {
 			[_commandBuffer hold:from];
 			[_commandBuffer hold:to];
-			if (depth > 1 && bpr == rowBytes && t.rowBytes == rowBytes && bpi == t.slicePitch && t.slicePitch == size.height * rowBytes)   // (its images end to end)
-				cardRowCopy(_commandBuffer, srcAddr, bpr, dstAddr, t.rowBytes, rowBytes, depth * size.height);
-			else
-				for (NSUInteger z = 0; z < depth; z++)
-					cardRowCopy(_commandBuffer, srcAddr + z * bpi, bpr, dstAddr + z * t.slicePitch, t.rowBytes, rowBytes, size.height);
+			__unsafe_unretained RDNA4MTLCommandBuffer *cb = _commandBuffer;
+			__unsafe_unretained RDNA4MTLDevice *device = (RDNA4MTLDevice *)cb.device;
+			const BOOL srcHost = !([(id)from isKindOfClass:[RDNA4MTLBuffer class]] && ((RDNA4MTLBuffer *)from).vram);
+			[cb recordDraw:^NSError * {
+				if (NSError *why = [t.held sync])
+					return why;
+				const uint64_t liveDst = t.gpuBase + origin.z * t.slicePitch + origin.y * t.rowBytes + origin.x * t.bpp;
+				if (depth > 1 && bpr == rowBytes && t.rowBytes == rowBytes && bpi == t.slicePitch && t.slicePitch == size.height * rowBytes) {
+					if (NSError *why = cardRowCopyNow(device, srcAddr, bpr, liveDst, t.rowBytes, rowBytes, depth * size.height, srcHost))
+						return why;
+				} else {
+					for (NSUInteger z = 0; z < depth; z++)
+						if (NSError *why = cardRowCopyNow(device, srcAddr + z * bpi, bpr, liveDst + z * t.slicePitch, t.rowBytes, rowBytes, size.height, srcHost))
+							return why;
+				}
+				[t heldRows:(uint32_t)origin.y to:(uint32_t)(origin.y + size.height) width:(uint32_t)(origin.x + size.width)];
+				if (t.held)
+					wroteRect(t.identity, (uint32_t)origin.x, (uint32_t)origin.y, (uint32_t)(origin.x + size.width), (uint32_t)(origin.y + size.height));
+				[cb drewInto:t];
+				return nil;
+			}];
 			return;
 		}
 	}
@@ -8960,38 +9215,102 @@ static RDNA4MTLTexture *hostRowsOnCard(id<MTLTexture> t)
 	[_commandBuffer uses:from];
 	[_commandBuffer writesTo:to];
 	// either side in the card's memory only: rows copied on the card (the other side's memory is the card's to reach too)
-	const BOOL with3D = [(id)from isKindOfClass:[RDNA4MTLTexture class]] && [(id)to isKindOfClass:[RDNA4MTLTexture class]] &&
-	                   (from.textureType == MTLTextureType3D || to.textureType == MTLTextureType3D);
-	if ((cardOnly(from) || cardOnly(to)) &&
-	    (size.depth <= 1 || (from.textureType == MTLTextureType3D && to.textureType == MTLTextureType3D)) &&
-	    [(id)from isKindOfClass:[RDNA4MTLTexture class]] &&
-	    [(id)to isKindOfClass:[RDNA4MTLTexture class]]) {
-		RDNA4MTLTexture *f = [(RDNA4MTLTexture *)from level:fromLevel slice:fromSlice], *t = [(RDNA4MTLTexture *)to level:toLevel slice:toSlice];
-		if (f && t && f.bpp == t.bpp && f.samples == 1 && t.samples == 1 && !f.isDepth && !t.isDepth && f.gpuBase && t.gpuBase && !f.shadowed &&
-		    !t.shadowed) {
+	RDNA4MTLTexture *fromTex = [(id)from isKindOfClass:[RDNA4MTLTexture class]] ? (RDNA4MTLTexture *)from : nil;
+	RDNA4MTLTexture *toTex = [(id)to isKindOfClass:[RDNA4MTLTexture class]] ? (RDNA4MTLTexture *)to : nil;
+	const BOOL with3D = fromTex && toTex && (from.textureType == MTLTextureType3D || to.textureType == MTLTextureType3D);
+	if (fromTex && toTex && (cardOnly(from) || cardOnly(to) || fromTex.held || toTex.held) &&
+	    (size.depth <= 1 || (from.textureType == MTLTextureType3D && to.textureType == MTLTextureType3D))) {
+		RDNA4MTLTexture *f = [fromTex level:fromLevel slice:fromSlice], *t = [toTex level:toLevel slice:toSlice];
+		const NSUInteger depth = with3D ? MAX(size.depth, (NSUInteger)1) : 1;
+		const BOOL inBounds = f && t && fromOrigin.x + size.width <= f.width && fromOrigin.y + size.height <= f.height &&
+		                      toOrigin.x + size.width <= t.width && toOrigin.y + size.height <= t.height &&
+		                      (from.textureType != MTLTextureType3D || fromOrigin.z + depth <= f.depth) &&
+		                      (to.textureType != MTLTextureType3D || toOrigin.z + depth <= t.depth);
+		if (inBounds && (!size.width || !size.height))
+			return;
+		if (inBounds && f.bpp == t.bpp && f.samples == 1 && t.samples == 1 && !f.isDepth && !t.isDepth &&
+		    ![f mipInVram:0] && ![t mipInVram:0] && f.gpuBase && t.gpuBase && !t.shadowed) {
 			const NSUInteger words = fromOrigin.x || toOrigin.x ? 0 : wholeRowBytes(f, t, size.width);   // (whole narrow rows)
-			const NSUInteger depth = with3D ? MAX(size.depth, (NSUInteger)1) : 1;
 			const NSUInteger fz = from.textureType == MTLTextureType3D ? f.slicePitch : 0;
 			const NSUInteger tz = to.textureType == MTLTextureType3D ? t.slicePitch : 0;
 			const uint64_t srcAddr = f.gpuBase + fromOrigin.z * fz + fromOrigin.y * f.rowBytes + fromOrigin.x * f.bpp;
 			const uint64_t dstAddr = t.gpuBase + toOrigin.z * tz + toOrigin.y * t.rowBytes + toOrigin.x * t.bpp;
 			const NSUInteger copyBytes = words ?: size.width * t.bpp;
-			if (!((srcAddr | dstAddr | f.rowBytes | t.rowBytes | copyBytes | fz | tz) & 3)) {
+			if (f.root != t.root && f.identity != t.identity && !((srcAddr | dstAddr | f.rowBytes | t.rowBytes | copyBytes | fz | tz) & 3)) {
+				NSArray<RDNA4MTLTexture *> *late = f.shadowed ? [_commandBuffer refreshShadows:@[ f ]] : nil;
 				[_commandBuffer hold:from];
 				[_commandBuffer hold:to];
-				if (f.held || t.held) {
-					[_commandBuffer recordDraw:^NSError * {
-						NSError *why = [f.held sync] ?: [t.held sync];
-						if (!why && t.held && size.height && size.width)
-							[t heldRows:(uint32_t)toOrigin.y to:(uint32_t)(toOrigin.y + size.height)
-							       width:(uint32_t)(toOrigin.x + size.width)];
+				__unsafe_unretained RDNA4MTLCommandBuffer *cb = _commandBuffer;
+				__unsafe_unretained RDNA4MTLDevice *device = (RDNA4MTLDevice *)cb.device;
+				const BOOL srcHost = (![f vramTarget] && !f.held && !(f.memory && f.memory.vram));
+				[cb recordDraw:^NSError * {
+					if (late)
+						[cb refreshLate:late];
+					if (NSError *why = [f.held sync])
+						return why;
+					if (NSError *why = [t.held sync])
+						return why;
+					const uint64_t liveSrc = f.gpuBase + fromOrigin.z * fz + fromOrigin.y * f.rowBytes + fromOrigin.x * f.bpp;
+					const uint64_t liveDst = t.gpuBase + toOrigin.z * tz + toOrigin.y * t.rowBytes + toOrigin.x * t.bpp;
+					for (NSUInteger z = 0; z < depth; z++)
+						if (NSError *why = cardRowCopyNow(device, liveSrc + z * fz, f.rowBytes, liveDst + z * tz, t.rowBytes, copyBytes, size.height, srcHost))
+							return why;
+					[t heldRows:(uint32_t)toOrigin.y to:(uint32_t)(toOrigin.y + size.height) width:(uint32_t)(toOrigin.x + size.width)];
+					if (t.held)
+						wroteRect(t.identity, (uint32_t)toOrigin.x, (uint32_t)toOrigin.y, (uint32_t)(toOrigin.x + size.width), (uint32_t)(toOrigin.y + size.height));
+					[cb drewInto:t];
+					return nil;
+				}];
+				return;
+			}
+			RDNA4MTLRenderPipeline *blitPipe = nil;
+			if (!with3D && size.depth <= 1 && f.textureType == MTLTextureType2D && t.textureType == MTLTextureType2D &&
+			    f.pixelFormat == t.pixelFormat && !f.hasCustomSwizzle && !t.hasCustomSwizzle &&
+			    f.root != t.root && f.identity != t.identity && f.sampleable &&
+			    !(f.gpuBase & 0xff) && !(f.rowBytes & 0xff) && !(t.gpuBase & 0xff) && !(t.rowBytes & 0xff) &&
+			    f.width <= 16384 && f.height <= 16384 && t.width <= 16384 && t.height <= 16384)
+				blitPipe = (RDNA4MTLRenderPipeline *)[(RDNA4MTLDevice *)_commandBuffer.device blitPipelineForFormat:t.pixelFormat];
+			if (blitPipe) {
+				const int32_t delta[2] = { (int32_t)fromOrigin.x - (int32_t)toOrigin.x, (int32_t)fromOrigin.y - (int32_t)toOrigin.y };
+				__unsafe_unretained id<MTLBuffer> deltaBuf = nil;
+				NSUInteger deltaOff = 0;
+				[_commandBuffer stage:delta length:sizeof delta into:&deltaBuf offset:&deltaOff];
+				if (deltaBuf && deltaBuf.gpuAddress) {
+					const uint64_t deltaGpu = deltaBuf.gpuAddress + deltaOff;
+					NSArray<RDNA4MTLTexture *> *late = f.shadowed ? [_commandBuffer refreshShadows:@[ f ]] : nil;
+					[_commandBuffer hold:from];
+					[_commandBuffer hold:to];
+					__unsafe_unretained RDNA4MTLCommandBuffer *cb = _commandBuffer;
+					__unsafe_unretained RDNA4MTLDevice *device = (RDNA4MTLDevice *)cb.device;
+					[cb recordDraw:^NSError * {
+						if (late)
+							[cb refreshLate:late];
+						if (NSError *why = [f.held sync])
+							return why;
+						if (NSError *why = [t.held sync])
+							return why;
+						if ((f.gpuBase & 0xff) || (t.gpuBase & 0xff))
+							return rdna4Error(@"unaligned texture address in GPU blit", 0);
+						RDNA4Draw cd = {};
+						cd.type = MTLPrimitiveTypeTriangle;
+						cd.count = 3;
+						cd.instances = 1;
+						cd.viewport[2] = (float)t.width;
+						cd.viewport[3] = (float)t.height;
+						cd.depthRange[1] = 1.0f;
+						cd.scissor[0] = cd.covered[0] = (uint32_t)toOrigin.x;
+						cd.scissor[1] = cd.covered[1] = (uint32_t)toOrigin.y;
+						cd.scissor[2] = cd.covered[2] = (uint32_t)size.width;
+						cd.scissor[3] = cd.covered[3] = (uint32_t)size.height;
+						cd.table[1][0] = deltaGpu;
+						[f descriptor:cd.textures[1][0]];
+						NSError *why = [device draw:&cd pipeline:blitPipe target:t beside:NULL leadingBarrier:YES finishBarrier:YES];
+						if (!why)
+							[cb drewInto:t];
 						return why;
 					}];
+					return;
 				}
-				for (NSUInteger z = 0; z < depth; z++)
-					cardRowCopy(_commandBuffer, srcAddr + z * fz, f.rowBytes, dstAddr + z * tz, t.rowBytes, copyBytes, size.height);
-				[_commandBuffer drewInto:t];
-				return;
 			}
 		}
 	}
@@ -9218,6 +9537,7 @@ static RDNA4MTLTexture *hostRowsOnCard(id<MTLTexture> t)
 		const uint64_t dstGpu = (device.gfx && (b.length & 3) == 0) ? [b syncHostGpu] : 0;
 		[_commandBuffer hold:resource];
 		if (dstGpu) {
+			[self flushPendingCopies];
 			const uint64_t srcGpu = b.gpuAddress, len = b.length;
 			_pendingSyncs.push_back((RDNA4Copy){ srcGpu, dstGpu, len, 0 });
 			return;
@@ -10296,6 +10616,10 @@ static uint32_t *streamReg(uint32_t *ib, uint32_t n, uint32_t opcode, uint32_t r
 	return NULL;
 }
 
+static inline BOOL rdna4EnvOn(const char *name) { const char *v = getenv(name); return !v || atoi(v) != 0; }
+static inline BOOL preambleSkipOn() { static const BOOL on = rdna4EnvOn("RDNA4_PREAMBLE_SKIP"); return on; }
+static inline BOOL earlyZOn() { static const BOOL on = getenv("RDNA4_EARLY_Z") && atoi(getenv("RDNA4_EARLY_Z")) != 0; return on; }
+
 // A draw's stream for a run of draws that overlap on the card (draw:pipeline:target:):
 //   mode 2 (behindFirst): skips cache invalidation, occlusion event, PWS wait, ring writes, and end-of-draw CB/GL2 flush.
 //   mode 1 (run first in a batch whose GE rings are already programmed): keeps ACQUIRE_MEM 0xC3B1 (GL2_INV|GL2_WB),
@@ -10332,9 +10656,6 @@ static bool overlapStream(uint32_t *ib, uint32_t n, int mode)
 	}
 	return true;
 }
-
-static inline BOOL rdna4EnvOn(const char *name) { const char *v = getenv(name); return !v || atoi(v) != 0; }
-static inline BOOL preambleSkipOn() { static const BOOL on = rdna4EnvOn("RDNA4_PREAMBLE_SKIP"); return on; }
 
 // When the batch's first draw has already executed the static Phase-1 preamble and Phase-2 ring setup (_batchPreambleSet),
 // strip the byte-identical static preamble [46..244] (199 dwords: Phase-1 regs + NOPped Phase-2 rings), plus the NOPped
@@ -11012,6 +11333,8 @@ RDNA4_ANSWER_MISSING
 	dispatch_queue_t _finishing;               // finishAfterDraws
 	NSMutableDictionary<NSString *, RDNA4MTLTexture *> *_standIns;   // standInFor:, by size and samples
 	NSMutableDictionary<NSNumber *, RDNA4MTLRenderPipeline *> *_copyPipelines;   // self-read 2D shader copies by pixel format
+	NSMutableDictionary<NSNumber *, RDNA4MTLRenderPipeline *> *_blitPipelines;   // 2D sub-rect blit draws by pixel format
+	NSMutableDictionary<NSString *, RDNA4MTLRenderPipeline *> *_depthClearPipelines;   // fullscreen depth/stencil clear draws
 	BOOL _drawsInFlight;                       // a draw since the last drainGfx: drainGfx checks _lastSlot's stream fence word
 	uint32_t _slot, _lastSlot;
 	BOOL _gfxWorkloadHint, _batchHasCompute;
@@ -11164,6 +11487,8 @@ static void abortStack(int sig)
 {
 	_dirtyVramBuffers = nil;
 	_copyPipelines = nil;
+	_blitPipelines = nil;
+	_depthClearPipelines = nil;
 	ringCodeCachePurge(&_gpu);
 	vramPoolPurge(&_gpu);
 	clImportCachePurge(&_gpu);
@@ -11424,6 +11749,76 @@ static const uint32_t kGfxScratchWaveBytes = (16u << 10) | 256u;
 	}
 }
 
+- (id)blitPipelineForFormat:(MTLPixelFormat)format
+{
+	switch (format) {
+	case MTLPixelFormatR8Unorm:
+	case MTLPixelFormatRG8Unorm:
+	case MTLPixelFormatR16Unorm:
+	case MTLPixelFormatR16Float:
+	case MTLPixelFormatRG16Float:
+	case MTLPixelFormatRGBA8Unorm:
+	case MTLPixelFormatBGRA8Unorm:
+	case MTLPixelFormatRGB10A2Unorm:
+	case MTLPixelFormatBGR10A2Unorm:
+	case MTLPixelFormatRGBA16Unorm:
+	case MTLPixelFormatRGBA16Float:
+		break;
+	default:
+		return nil;
+	}
+	@synchronized(self) {
+		if (!_blitPipelines)
+			_blitPipelines = [NSMutableDictionary dictionary];
+		NSNumber *key = @(format);
+		if (RDNA4MTLRenderPipeline *cached = _blitPipelines[key])
+			return cached;
+		id<MTLLibrary> library = bundleLibrary(self);
+		MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+		d.vertexFunction = [library newFunctionWithName:@"rdna4_clear_vertex"];
+		d.fragmentFunction = [library newFunctionWithName:@"rdna4_blit_fragment"];
+		d.colorAttachments[0].pixelFormat = format;
+		d.rasterSampleCount = 1;
+		NSError *error = nil;
+		RDNA4MTLRenderPipeline *p = d.vertexFunction && d.fragmentFunction
+		                          ? [[RDNA4MTLRenderPipeline alloc] initWithDevice:self descriptor:d error:&error]
+		                          : nil;
+		if (!p)
+			RLOG(@"RDNA4MTL: the blit pipeline for format %lu: %@", (unsigned long)format, error.localizedDescription ?: @"no functions");
+		else
+			_blitPipelines[key] = p;
+		return p;
+	}
+}
+
+- (id)depthClearPipelineForDepth:(MTLPixelFormat)depthFormat stencil:(MTLPixelFormat)stencilFormat samples:(NSUInteger)samples
+{
+	if (depthFormat == MTLPixelFormatInvalid && stencilFormat == MTLPixelFormatInvalid)
+		return nil;
+	const NSUInteger sc = MAX(samples, (NSUInteger)1);
+	NSString *key = [NSString stringWithFormat:@"%lu %lu %lu", (unsigned long)depthFormat, (unsigned long)stencilFormat, (unsigned long)sc];
+	@synchronized(self) {
+		if (!_depthClearPipelines)
+			_depthClearPipelines = [NSMutableDictionary dictionary];
+		if (RDNA4MTLRenderPipeline *cached = _depthClearPipelines[key])
+			return cached;
+		id<MTLLibrary> library = bundleLibrary(self);
+		MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+		d.vertexFunction = [library newFunctionWithName:@"rdna4_depth_clear_vertex"];
+		d.fragmentFunction = nil;
+		d.depthAttachmentPixelFormat = depthFormat;
+		d.stencilAttachmentPixelFormat = stencilFormat;
+		d.rasterSampleCount = sc;
+		NSError *error = nil;
+		RDNA4MTLRenderPipeline *p = d.vertexFunction ? [[RDNA4MTLRenderPipeline alloc] initWithDevice:self descriptor:d error:&error] : nil;
+		if (!p)
+			RLOG(@"RDNA4MTL: the depth clear pipeline (%@): %@", key, error.localizedDescription ?: @"no vertex function");
+		else
+			_depthClearPipelines[key] = p;
+		return p;
+	}
+}
+
 // A slot's IB onto the gfx ring; again while the ring is full (kIOReturnBusy: every client's submissions in it at once, at most 128;
 // kIOReturnNoResources: no room for the packets), for up to 2 s.
 // The next slot for a draw or a barrier, its earlier use waited for. Its IB page goes onto the ring with the pages written before it in
@@ -11587,6 +11982,8 @@ static void padSlot(uint32_t *page, uint32_t n)
 		if (_clComputeRun && _clRunTouchedHost)
 			[self invalidateComputeL2];
 		_overlapRun = NO;
+		_runDepth = 0;
+		_runStencil = 0;
 		_clComputeRun = NO;
 		_clRunInvalidatedL2 = NO;
 		_clRunTouchedHost = NO;
@@ -11731,6 +12128,8 @@ static void padSlot(uint32_t *page, uint32_t n)
 	if (_clComputeRun && _clRunTouchedHost)
 		[self invalidateComputeL2];
 	_overlapRun = NO;
+	_runDepth = 0;
+	_runStencil = 0;
 	_clComputeRun = NO;
 	_clRunInvalidatedL2 = NO;
 	_clRunTouchedHost = NO;
@@ -12170,6 +12569,8 @@ enum { kCopyLayouts = 2 * kSlots };
 	if (inClChain) {
 		_clComputeRun = YES;
 		_overlapRun = NO;
+		_runDepth = 0;
+		_runStencil = 0;
 		if (!clCont)
 			_clRunTouchedHost = !vramOnly;
 		else if (!vramOnly)
@@ -12190,6 +12591,8 @@ enum { kCopyLayouts = 2 * kSlots };
 		if (_clComputeRun && _clRunTouchedHost)
 			[self invalidateComputeL2];
 		_overlapRun = NO;
+		_runDepth = 0;
+		_runStencil = 0;
 		_clComputeRun = NO;
 		_clRunInvalidatedL2 = NO;
 		_clRunTouchedHost = NO;
@@ -12357,6 +12760,8 @@ enum { kCopyLayouts = 2 * kSlots };
 	if (!_lastFence)
 		return nil;
 	[_drawnInFlight removeAllObjects];
+	_runDepth = 0;
+	_runStencil = 0;
 	const uint64_t fence = _lastFence;
 	const BOOL drew = _drawsInFlight;
 	_drawsInFlight = NO;
@@ -12440,7 +12845,8 @@ enum { kCopyLayouts = 2 * kSlots };
 		if (NSError *why = [self flushBatch])
 			return why;
 	[self invalidateComputeL2];
-	if (!leadingBarrier && _overlapRun && (!overlap || moved || d->depthGpu != _runDepth || d->stencilGpu != _runStencil || (d->indexGpu && _runRanges >= kSlots)))
+	const bool depthMoved = (d->depthGpu && _runDepth && d->depthGpu != _runDepth) || (d->stencilGpu && _runStencil && d->stencilGpu != _runStencil);
+	if (!leadingBarrier && _overlapRun && (!overlap || moved || depthMoved || (d->indexGpu && _runRanges >= kSlots)))
 		if (NSError *why = [self gpuBarrier:NULL count:0])
 			return why;
 	uint32_t slot = 0;
@@ -12469,7 +12875,13 @@ enum { kCopyLayouts = 2 * kSlots };
 	// KILL_ENABLE: any fragment shader may discard (discard_fragment, alpha to coverage, a cut-out shadow caster); without it the depth
 	// block wrote the depth of fragments the shader then discarded (early Z): Daggerfall Unity's billboards white, their light falling on
 	// the depth of their transparent texels (2026-11-22)
-	const uint32_t dbShader = (noColour ? 0x600u : 0x10u) | 0x40u;
+	const BOOL fastDepthClear = d->depthOnly && noColour && !depthOut && !((p.vs[7] | p.ps[7]) >> 17 & 1) && !p.alphaToCoverage && (d->depthGpu || d->stencilGpu);
+	const BOOL sideEffectPs = (ps[7] >> 17 & 1) != 0;
+	const BOOL mayKill = !earlyZOn() || !p.noKill || p.alphaToCoverage;
+	const BOOL fastNoColour = noColour && !depthOut && !sideEffectPs && !mayKill && (d->depthGpu || d->stencilGpu);
+	const uint32_t dbShader = (fastNoColour || fastDepthClear)
+	                        ? 0x10u
+	                        : ((noColour ? 0x600u : 0x10u) | (mayKill ? 0x40u : 0u));
 	// Blending as the PV host's runDraw: the colour pass and, when alpha's equation differs and both are written, an alpha-only pass after it
 	// (the card ignores SEPARATE_ALPHA_BLEND). ponytail: a colour factor reading destination alpha sees the alpha from before the draw.
 	const uint32_t *blend = [p blendOf:d->attachment];
@@ -12740,6 +13152,8 @@ enum { kCopyLayouts = 2 * kSlots };
 		[self idleBarrier:ib];
 		total += 15;
 		_overlapRun = NO;
+		_runDepth = 0;
+		_runStencil = 0;
 		[_drawnInFlight removeAllObjects];
 		statAdd(kStatBarriers, 1);
 	}
@@ -12836,34 +13250,43 @@ enum { kCopyLayouts = 2 * kSlots };
 				_runColour[k] = other[k] ? other[k].gpuBase : 0;
 			_runDepth = d->depthGpu;
 			_runStencil = d->stencilGpu;
+		} else {
+			if (d->depthGpu)
+				_runDepth = d->depthGpu;
+			if (d->stencilGpu)
+				_runStencil = d->stencilGpu;
 		}
 		_overlapRun = YES;
 		if (d->indexGpu)
 			_runRange[_runRanges][0] = d->indexGpu, _runRange[_runRanges][1] = d->indexGpu + (uint64_t)d->count * d->indexBytes, _runRanges++;
 	}
-	const uint32_t cx = d->covered[0], cy = d->covered[1], cx2 = MIN(cx + d->covered[2], (uint32_t)t.width), cy2 = MIN(cy + d->covered[3], (uint32_t)t.height);
-	if (cx < cx2 && cy < cy2)
-		statAdd(t.onSurface ? kStatDrawnSurface : kStatDrawnOwn, (uint64_t)(cx2 - cx) * (cy2 - cy) * t.bpp);
-	[t heldRows:cy to:cy2 width:cx2];
-	if (cx < cx2 && cy < cy2)
-		wroteRect(t.identity, cx, cy, cx2, cy2);
-	if (!_drawnInFlight)
-		_drawnInFlight = [NSHashTable weakObjectsHashTable];
-	[_drawnInFlight addObject:t.root];
-	for (uint32_t k = 1; k < exports; k++)   // the others drawn with it: written and in flight as the first
-		if (__unsafe_unretained RDNA4MTLTexture *o = other[k]) {
-			if (cx < cx2 && cy < cy2)
-				statAdd(o.onSurface ? kStatDrawnSurface : kStatDrawnOwn, (uint64_t)(cx2 - cx) * (cy2 - cy) * o.bpp);
-			[o heldRows:cy to:cy2 width:cx2];
-			if (cx < cx2 && cy < cy2)
-				wroteRect(o.identity, cx, cy, cx2, cy2);
-			[_drawnInFlight addObject:o.root];
-		}
+	if (!noColour) {
+		const uint32_t cx = d->covered[0], cy = d->covered[1], cx2 = MIN(cx + d->covered[2], (uint32_t)t.width), cy2 = MIN(cy + d->covered[3], (uint32_t)t.height);
+		if (cx < cx2 && cy < cy2)
+			statAdd(t.onSurface ? kStatDrawnSurface : kStatDrawnOwn, (uint64_t)(cx2 - cx) * (cy2 - cy) * t.bpp);
+		[t heldRows:cy to:cy2 width:cx2];
+		if (cx < cx2 && cy < cy2)
+			wroteRect(t.identity, cx, cy, cx2, cy2);
+		if (!_drawnInFlight)
+			_drawnInFlight = [NSHashTable weakObjectsHashTable];
+		[_drawnInFlight addObject:t.root];
+		for (uint32_t k = 1; k < exports; k++)   // the others drawn with it: written and in flight as the first
+			if (__unsafe_unretained RDNA4MTLTexture *o = other[k]) {
+				if (cx < cx2 && cy < cy2)
+					statAdd(o.onSurface ? kStatDrawnSurface : kStatDrawnOwn, (uint64_t)(cx2 - cx) * (cy2 - cy) * o.bpp);
+				[o heldRows:cy to:cy2 width:cx2];
+				if (cx < cx2 && cy < cy2)
+					wroteRect(o.identity, cx, cy, cx2, cy2);
+				[_drawnInFlight addObject:o.root];
+			}
+	}
 	_slotPipe[slot] = p;
 	const uint32_t what[5] = { d->count, d->instances, (uint32_t)t.width, (uint32_t)t.height, (uint32_t)t.pixelFormat };
 	memcpy(_slotWhat[slot], what, sizeof what);
 	if (inlineFinish) {
 		_overlapRun = NO;
+		_runDepth = 0;
+		_runStencil = 0;
 		_gpuIdleSynced = YES;
 		[_drawnInFlight removeAllObjects];
 		statAdd(kStatBarriers, 1);

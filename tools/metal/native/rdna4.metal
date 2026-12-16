@@ -28,3 +28,19 @@ fragment float4 rdna4_copy_fragment(rdna4_clear_position in [[stage_in]], textur
 {
 	return src.read(uint2(in.position.xy));
 }
+
+// A 2D sub-rect blit copy as a draw (RDNA4MTLBlitEncoder copyFromTexture:toTexture: when 4-byte row copy cannot run):
+// copies pixels inside the destination scissor from `src` shifted by `delta = int2(fromOrigin) - int2(toOrigin)`.
+fragment float4 rdna4_blit_fragment(rdna4_clear_position in [[stage_in]],
+                                    texture2d<float> src [[texture(0)]],
+                                    constant int2 &delta [[buffer(0)]])
+{
+	return src.read(uint2(int2(in.position.xy) + delta));
+}
+
+// A depth/stencil load action's clear as a draw (RDNA4MTLRenderEncoder): a fullscreen triangle at constant depth z (buffer 0).
+vertex rdna4_clear_position rdna4_depth_clear_vertex(uint vid [[vertex_id]], constant float &z [[buffer(0)]])
+{
+	const float2 uv = float2((vid << 1) & 2, vid & 2);
+	return { float4(uv * 2.0f - 1.0f, z, 1.0f) };
+}

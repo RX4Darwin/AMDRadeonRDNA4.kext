@@ -1281,6 +1281,7 @@ static std::string legalize(Function &k) {
 		} else if (name.starts_with("get_sample_position.")) {   // ponytail: the pixel's centre, as [[sample_id]] is 0 (see there)
 			r = ConstantFP::get(c->getType(), 0.5);
 		} else if (name == "discard_fragment") {   // fragment only: the lane is demoted, its export and writes are dropped
+			k.addFnAttr("rdna4-discards");
 			b.CreateIntrinsic(Intrinsic::amdgcn_wqm_demote, {}, {b.getFalse()});
 		} else if (name == "get_read_sampler") {
 			r = PoisonValue::get(c->getType());   // read_texture's sampler operand: unused
@@ -3063,6 +3064,10 @@ static std::string translateShader(Module &m, Function *air, const MDNode *md, b
 	if (together) {
 		const uint32_t exported[2] = {0x5354524d /* "MRTS" */, together};
 		out.hsaco.append(reinterpret_cast<const char *>(exported), sizeof(exported));
+	}
+	if (!vertex && !f->hasFnAttribute("rdna4-discards") && maskMember < 0) {
+		const uint32_t nkil[2] = {0x4c494b4eu /* "NKIL" */, 1u};
+		out.hsaco.append(reinterpret_cast<const char *>(nkil), sizeof(nkil));
 	}
 	// last, for a shader that spills into scratch: {"SCRT", u32 the bytes of scratch a lane of its stages reserves}; the native device
 	// refuses a draw whose lanes need more than its scratch ring holds
