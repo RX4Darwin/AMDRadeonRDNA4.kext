@@ -50,7 +50,7 @@ using namespace GfxReg;
 // microcontroller's, which both chips share.
 extern "C" {
 #define FW_DECL(n) extern const uint8_t rdna4_fw_##n[], rdna4_fw_##n##_end[];
-#define FW_DECL_SET(p) FW_DECL(p##psp_sos) FW_DECL(p##smu) FW_DECL(p##sdma) FW_DECL(p##pfp) FW_DECL(p##me) \
+#define FW_DECL_SET(p) FW_DECL(p##psp_sos) FW_DECL(p##psp_ta) FW_DECL(p##smu) FW_DECL(p##sdma) FW_DECL(p##pfp) FW_DECL(p##me) \
 	FW_DECL(p##mec) FW_DECL(p##mes) FW_DECL(p##imu) FW_DECL(p##rlc)
 #ifdef AMDRadeonRDNA4_FW_NAVI48
 FW_DECL_SET(n48_)
@@ -64,7 +64,7 @@ FW_DECL(dmcub)
 }
 
 namespace {
-enum FwKind { Fw_psp_sos, Fw_smu, Fw_sdma, Fw_pfp, Fw_me, Fw_mec, Fw_mes, Fw_imu, Fw_rlc };
+enum FwKind { Fw_psp_sos, Fw_psp_ta, Fw_smu, Fw_sdma, Fw_pfp, Fw_me, Fw_mec, Fw_mes, Fw_imu, Fw_rlc };
 
 // The blob of one kind from the set of the card's chip: nothing when this build does not carry that set.
 AmdFw::Blob fwBlob(FwSet::Family family, FwKind kind) {
@@ -72,6 +72,7 @@ AmdFw::Blob fwBlob(FwSet::Family family, FwKind kind) {
 #define FW_SET(p) \
 	switch (kind) { \
 	case Fw_psp_sos: return FW_AT(p##psp_sos); \
+	case Fw_psp_ta:  return FW_AT(p##psp_ta); \
 	case Fw_smu:     return FW_AT(p##smu); \
 	case Fw_sdma:    return FW_AT(p##sdma); \
 	case Fw_pfp:     return FW_AT(p##pfp); \
@@ -928,6 +929,10 @@ void RDNA4Compute::runStages() {
 	if (done >= StageGfx && Trial::bootArg("rdna4-vcn", vcnOn) && vcnOn && featureAllowed("vcn")) {
 		if (!bringupStepAllowed("vcn")) return;
 		stageVcn();
+	}
+	if (done >= StagePsp) {
+		if (!bringupStepAllowed("hdcp")) return;
+		stageHdcp();
 	}
 	env.owner->setProperty("Compute,Stage", static_cast<uint64_t>(done), 32);
 	CLOG("bring-up finished at stage %u", done);
@@ -2597,6 +2602,55 @@ void RDNA4Compute::dmubWrite(void *ctx, uint32_t reg, uint32_t value) {
 // first part of lighting the displays with nothing set up. A failed PSP load leaves the GOP's firmware running;
 // past that the display's own DMUB commands (mode switches, the second pipe) go to the new firmware's mailbox,
 // which dmubRing finds from the window registers.
+// HDCP's trusted applications (rdna4-hdcp=1), as psp_load_fw starts them once all IP firmware is in: the PSP's driver
+// (ASD), then DTM (display topology) and HDCP, each with its shared buffer. A GET_SRM to HDCP proves it runs commands;
+// it changes nothing. The link handshake (amdgpu's mod_hdcp) is not here yet. docs/hdcp-plan.md.
+void RDNA4Compute::stageHdcp() {
+	uint32_t on = 0;
+	if (!Trial::bootArg("rdna4-hdcp", on) || !on)
+		return;
+#ifdef AMDRadeonRDNA4_NO_FIRMWARE
+	CLOG("hdcp: this build carries no firmware");
+#else
+	const AmdFw::Blob file = FW_BLOB(psp_ta);
+	AmdFw::TaPackage ta;
+	if (!file.valid() || !AmdFw::parseTa(file.data, file.size, ta) || !ta.part[AmdFw::TaAsd].valid() ||
+	    !ta.part[AmdFw::TaDtm].valid() || !ta.part[AmdFw::TaHdcp].valid()) {
+		CLOG("hdcp: no trusted applications for this chip in this kext (%s_ta.bin)", FwSet::pspStem(FW_FAMILY()));
+		return;
+	}
+	CLOG("hdcp: %s_ta.bin: ASD 0x%08x, DTM 0x%08x, HDCP 0x%08x", FwSet::pspStem(FW_FAMILY()),
+	     ta.version[AmdFw::TaAsd], ta.version[AmdFw::TaDtm], ta.version[AmdFw::TaHdcp]);
+	constexpr uint32_t kDtmShm = Psp::kTaShmOffset, kHdcpShm = Psp::kTaShmOffset + Psp::kTaShmSize;
+	for (uint32_t off = kDtmShm; off < kHdcpShm + Psp::kTaShmSize; off += 4)
+		*reinterpret_cast<volatile uint32_t *>(poolCpu + off) = 0;
+	uint32_t asd = 0, dtm = 0, hdcp = 0;
+	trail("hdcp: LOAD_ASD");
+	Psp::Result r = psp.loadTa(ta.part[AmdFw::TaAsd], Psp::CmdLoadAsd, 0, 0, asd);
+	CLOG("hdcp: LOAD_ASD %s (0x%x), session %u", r.what, r.value, asd);
+	if (!r.ok)
+		return;
+	trail("hdcp: LOAD_TA DTM");
+	r = psp.loadTa(ta.part[AmdFw::TaDtm], Psp::CmdLoadTa, kDtmShm, Psp::kTaShmSize, dtm);
+	CLOG("hdcp: LOAD_TA(DTM) %s (0x%x), session %u", r.what, r.value, dtm);
+	if (!r.ok)
+		return;
+	trail("hdcp: LOAD_TA HDCP");
+	r = psp.loadTa(ta.part[AmdFw::TaHdcp], Psp::CmdLoadTa, kHdcpShm, Psp::kTaShmSize, hdcp);
+	CLOG("hdcp: LOAD_TA(HDCP) %s (0x%x), session %u", r.what, r.value, hdcp);
+	if (!r.ok)
+		return;
+	// ta_hdcp_shared_memory: cmd_id +0, hdcp_status +4, out_msg.hdcp_get_srm.srm_version +5136, srm_buf_size +5140.
+	auto shm = [&](uint32_t off) { return reinterpret_cast<volatile uint32_t *>(poolCpu + kHdcpShm + off); };
+	constexpr uint32_t kGetSrm = 19;   // TA_HDCP_COMMAND__HDCP_GET_SRM
+	*shm(0) = kGetSrm;
+	trail("hdcp: GET_SRM");
+	r = psp.invokeTa(hdcp, kGetSrm);
+	CLOG("hdcp: GET_SRM %s (0x%x): TA status 0x%x, SRM version %u, %u bytes", r.what, r.value, *shm(4), *shm(5136),
+	     *shm(5140));
+#endif
+}
+
 void RDNA4Compute::stageDmub() {
 	uint32_t on = 0;
 	if (!Trial::bootArg("rdna4-dmubload", on) || !on)

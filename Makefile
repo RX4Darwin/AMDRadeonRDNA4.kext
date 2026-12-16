@@ -90,12 +90,12 @@ LILU_STAMP   = $(LILU_SHIM)/.stamp
 # and those stages report it.
 FW_DIR       = lib/linux-firmware/amdgpu
 FW_COMMON    = $(FW_DIR)/dcn_4_0_1_dmcub.bin $(FW_DIR)/vcn_5_0_0.bin
-FW_NAVI48    = $(FW_DIR)/psp_14_0_3_sos.bin $(FW_DIR)/smu_14_0_3.bin \
+FW_NAVI48    = $(FW_DIR)/psp_14_0_3_sos.bin $(FW_DIR)/psp_14_0_3_ta.bin $(FW_DIR)/smu_14_0_3.bin \
                $(FW_DIR)/sdma_7_0_1.bin $(FW_DIR)/gc_12_0_1_pfp.bin \
                $(FW_DIR)/gc_12_0_1_me.bin $(FW_DIR)/gc_12_0_1_mec.bin \
                $(FW_DIR)/gc_12_0_1_uni_mes.bin $(FW_DIR)/gc_12_0_1_imu.bin \
                $(FW_DIR)/gc_12_0_1_rlc.bin
-FW_NAVI44    = $(FW_DIR)/psp_14_0_2_sos.bin $(FW_DIR)/smu_14_0_2.bin \
+FW_NAVI44    = $(FW_DIR)/psp_14_0_2_sos.bin $(FW_DIR)/psp_14_0_2_ta.bin $(FW_DIR)/smu_14_0_2.bin \
                $(FW_DIR)/sdma_7_0_0.bin $(FW_DIR)/gc_12_0_0_pfp.bin \
                $(FW_DIR)/gc_12_0_0_me.bin $(FW_DIR)/gc_12_0_0_mec.bin \
                $(FW_DIR)/gc_12_0_0_uni_mes.bin $(FW_DIR)/gc_12_0_0_imu.bin \

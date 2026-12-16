@@ -315,6 +315,7 @@ private:
 	// pool at kVcnOffset: shared state (4 KiB), ring (4 KiB), the IB test's fence, IB and decoder message,
 	// stack (128 KiB), context (512 KiB), the IB test's encoder session (128 KiB + 4 KiB).
 	void stageVcn();
+	void stageHdcp();
 	bool vcnVmTest();       // an MM hub address space for VCN (context kVcnTestVmid) mapping the VCN block
 	void logMmhubFault();
 	bool mmHubInit();        // mmhub_v4_1_0_gart_enable for VMID0-physical use: the MM hub's contexts translate after it

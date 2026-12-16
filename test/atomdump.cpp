@@ -4141,6 +4141,7 @@ struct FakePsp {
 	bool payloadOk { false };
 	bool bootloaderStuck { false };
 	uint32_t forceStatus { 0 };   // response status the sOS writes
+	uint32_t taArgs[6] {};        // the last LOAD_TA / LOAD_ASD / INVOKE_CMD arguments
 	int flushes { 0 };
 
 	uint8_t *at(uint64_t mc) { return vram.data() + (mc - mcBase); }
@@ -4181,6 +4182,16 @@ struct FakePsp {
 				p->gpcom.push_back(id);
 				if (id == Psp::CmdLoadToc)
 					p->set(cmd + Psp::Layout::kRespTmrSize, 0x1400000);
+				if (id == Psp::CmdLoadTa || id == Psp::CmdLoadAsd || id == Psp::CmdInvokeCmd) {
+					for (int k = 0; k < 6; k++)
+						p->taArgs[k] = p->get(cmd + 28 + 4 * k);
+					if (id != Psp::CmdInvokeCmd) {
+						uint64_t app = p->taArgs[0] | (static_cast<uint64_t>(p->taArgs[1]) << 32);
+						p->payloadOk = p->expect && p->taArgs[2] == p->expectSize &&
+						               !memcmp(p->at(app), p->expect, p->expectSize);
+						p->set(cmd + Psp::Layout::kRespSession, 0x40 + id);
+					}
+				}
 				if (id == Psp::CmdLoadIpFw) {
 					uint64_t fw = p->get(cmd + 28) | (static_cast<uint64_t>(p->get(cmd + 32)) << 32);
 					p->fwSize = p->get(cmd + 36);
@@ -4265,11 +4276,46 @@ static int testPsp() {
 	                  "psp: LOAD_IP_FW(SMU) %s type %u size %u payload %s", r.what, fake.fwType,
 	                  fake.fwSize, fake.payloadOk ? "ok" : "MISMATCH");
 
+	// The trusted applications (psp_14_0_3_ta.bin): ASD, HDCP, DTM, RAS; LOAD_TA with a shared buffer, INVOKE_CMD.
+	std::vector<uint8_t> taFile;
+	if (readFile("lib/linux-firmware/amdgpu/psp_14_0_3_ta.bin", taFile)) {
+		AmdFw::TaPackage ta;
+		failures += check(AmdFw::parseTa(taFile.data(), taFile.size(), ta) && ta.count == 4 &&
+		                  ta.part[AmdFw::TaAsd].size == 243488 && ta.part[AmdFw::TaHdcp].size == 25220 &&
+		                  ta.part[AmdFw::TaDtm].size == 5704 && ta.part[AmdFw::TaRas].size == 12608 &&
+		                  ta.version[AmdFw::TaHdcp] == 0x17000053 && !ta.part[AmdFw::TaRap].valid(),
+		                  "psp: TA package contents (count %u)", ta.count);
+		failures += check(!AmdFw::parseTa(taFile.data(), 200, ta), "psp: truncated TA package accepted");
+		AmdFw::parseTa(taFile.data(), taFile.size(), ta);
+		uint32_t session = 0;
+		fake.expect = ta.part[AmdFw::TaHdcp].data;
+		fake.expectSize = ta.part[AmdFw::TaHdcp].size;
+		r = psp.loadTa(ta.part[AmdFw::TaHdcp], Psp::CmdLoadTa, Psp::kTaShmOffset, Psp::kTaShmSize, session);
+		const uint64_t shm = fake.mcBase + Psp::kTaShmOffset;
+		failures += check(r.ok && session == 0x41 && fake.payloadOk && fake.taArgs[3] == static_cast<uint32_t>(shm) &&
+		                  fake.taArgs[4] == static_cast<uint32_t>(shm >> 32) && fake.taArgs[5] == Psp::kTaShmSize,
+		                  "psp: LOAD_TA(HDCP) %s session 0x%x payload %s", r.what, session,
+		                  fake.payloadOk ? "ok" : "MISMATCH");
+		fake.expect = ta.part[AmdFw::TaAsd].data;
+		fake.expectSize = ta.part[AmdFw::TaAsd].size;
+		r = psp.loadTa(ta.part[AmdFw::TaAsd], Psp::CmdLoadAsd, 0, 0, session);
+		failures += check(r.ok && session == 0x44 && fake.payloadOk && !fake.taArgs[3] && !fake.taArgs[5],
+		                  "psp: LOAD_ASD %s session 0x%x", r.what, session);
+		r = psp.invokeTa(0x41, 19);
+		failures += check(r.ok && fake.taArgs[0] == 0x41 && fake.taArgs[1] == 19, "psp: INVOKE_CMD %s", r.what);
+		fake.forceStatus = 0xa;
+		failures += check(!psp.loadTa(ta.part[AmdFw::TaDtm], Psp::CmdLoadTa, Psp::kTaShmOffset + Psp::kTaShmSize,
+		                              Psp::kTaShmSize, session).ok && !session,
+		                  "psp: LOAD_TA with a nonzero PSP status should fail");
+		fake.forceStatus = 0;
+	}
+
 	// Run the ring past its 64 frames: wrap-around keeps fences in step.
 	bool wrapOk = true;
+	const size_t before = fake.gpcom.size();
 	for (int i = 0; i < 70 && wrapOk; i++)
 		wrapOk = psp.submit(Psp::CmdFbFwReservAddr, nullptr, 0, resp).ok;
-	failures += check(wrapOk && fake.gpcom.size() == 72 && psp.fenceValue() == 72,
+	failures += check(wrapOk && fake.gpcom.size() == before + 70 && psp.fenceValue() == before + 70,
 	                  "psp: ring wrap (%zu commands, fence %u)", fake.gpcom.size(), psp.fenceValue());
 	failures += check(fake.flushes >= 12, "psp: HDP flushes %d", fake.flushes);
 
