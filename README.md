@@ -1,13 +1,17 @@
 # AMDRadeonRDNA4
+Native RDNA 4 Display and Graphics Driver for macOS
 
 [![CI](https://img.shields.io/github/actions/workflow/status/RX4Darwin/AMDRadeonRDNA4/ci.yml?branch=next&label=CI)](https://github.com/RX4Darwin/AMDRadeonRDNA4/actions/workflows/ci.yml)
-[![License](https://img.shields.io/github/license/RX4Darwin/AMDRadeonRDNA4)](LICENSE)
-[![Architecture](https://img.shields.io/badge/arch-x86__64-blue)](#supported-cards)
-[![OS](https://img.shields.io/badge/macOS-Sequoia%20%7C%20Tahoe-lightgrey?logo=apple)](#macos-versions)
-[![Issues](https://img.shields.io/github/issues/RX4Darwin/AMDRadeonRDNA4)](https://github.com/RX4Darwin/AMDRadeonRDNA4/issues)
-[![Contributors](https://img.shields.io/github/contributors/RX4Darwin/AMDRadeonRDNA4)](https://github.com/RX4Darwin/AMDRadeonRDNA4/graphs/contributors)
-[![Stars](https://img.shields.io/github/stars/RX4Darwin/AMDRadeonRDNA4)](https://github.com/RX4Darwin/AMDRadeonRDNA4/stargazers)
-[![Downloads](https://img.shields.io/github/downloads/RX4Darwin/AMDRadeonRDNA4/total)](https://github.com/RX4Darwin/AMDRadeonRDNA4/releases)
+[![License](https://img.shields.io/github/license/RX4Darwin/AMDRadeonRDNA4?color=yellow)](LICENSE)
+[![Arch](https://img.shields.io/badge/arch-x86__64-blue)](#supported-cards)
+[![GPU](https://img.shields.io/badge/GPU-AMD%20Radeon%20RDNA4-red?logo=amd&logoColor=white)](#supported-cards)
+[![OS](https://img.shields.io/badge/OS-macOS-grey?logo=apple&logoColor=white)](#macos-versions)
+[![Issues](https://img.shields.io/github/issues/RX4Darwin/AMDRadeonRDNA4?color=yellow)](https://github.com/RX4Darwin/AMDRadeonRDNA4/issues)
+[![PRs](https://img.shields.io/badge/PRs-welcome-yellow)](https://github.com/RX4Darwin/AMDRadeonRDNA4/pulls)
+[![Release](https://img.shields.io/github/v/release/RX4Darwin/AMDRadeonRDNA4?color=orange)](https://github.com/RX4Darwin/AMDRadeonRDNA4/releases/latest)
+[![Contributors](https://img.shields.io/github/contributors/RX4Darwin/AMDRadeonRDNA4?color=green)](https://github.com/RX4Darwin/AMDRadeonRDNA4/graphs/contributors)
+[![Downloads](https://img.shields.io/github/downloads/RX4Darwin/AMDRadeonRDNA4/total?color=green)](https://github.com/RX4Darwin/AMDRadeonRDNA4/releases)
+[![Stars](https://img.shields.io/github/stars/RX4Darwin/AMDRadeonRDNA4?style=flat)](https://github.com/RX4Darwin/AMDRadeonRDNA4/stargazers)
 
 A macOS driver for AMD Radeon **RDNA 4** graphics cards (Navi 48: RX 9070 XT, RX 9070, RX 9070 GRE; Navi 44: RX 9060 XT,
 run by users under macOS) on x86_64 Hackintosh. It is a **Lilu plugin**, injected by OpenCore, built against
@@ -34,12 +38,12 @@ name.
 
 | Card | Chip | PCI ID (revision) | Status |
 |---|---|---|---|
-| Radeon RX 9070 XT | Navi 48 (gfx1201) | `1002:7550` (`0xC0`) | **Supported.** The card everything is developed and tested on. |
-| Radeon RX 9070 | Navi 48 (gfx1201) | `1002:7550` (`0xC3`) | **Supported.** Ran the paravirtual GPU under Sequoia 15.8.2 (the measurements of PR 6). |
-| Radeon RX 9070 GRE | Navi 48 (gfx1201) | `1002:7550` (`0xC2`) | Recognised and named, its 48 compute units reported; **needs testing** (not yet run on one). |
-| Radeon AI PRO R9700 | Navi 48 (gfx1201) | `1002:7551` | Matched and named; **needs testing** (not yet run on one). |
-| Radeon RX 9060 XT | Navi 44 (gfx1200) | `1002:7590` (`0xC0`) | **Experimental: run by users only.** On an RX 9060 XT 8 GB (Tahoe 26.6.2, two HDMI displays, issue #34) the whole bring-up runs and WindowServer composites on the card: Liquid Glass, Metal, HDMI at 144 and 240 Hz. On an RX 9060 XT 16 GB in a machine with an Intel iGPU (Tahoe 26.7.2, issue #42) the bring-up finishes but WindowServer aborts while it sets up the displays (open). The kext carries the card's own firmware set (PSP 14.0.2, SMU 14.0.2, SDMA 7.0.0, GC 12.0.0), chosen from the GC version the card reports. Measured on an RX 9060 XT 16 GB under Linux: the same register bases and `GB_ADDR_CONFIG` as the RX 9070 XT, 2 shader engines and 32 compute units, its VBIOS's display paths (two DisplayPort, one HDMI) parsed by the host tests, and the kext's triangle and colour-triangle streams drawing right; the kext also runs through every bring-up stage in the emulator with that card's VBIOS and firmware (PR 17). Its displays, power management and the SMU 14.0.2 table layout have not been driven by the kext. |
-| Radeon RX 9060 | Navi 44 (gfx1200) | `1002:7590` | As the RX 9060 XT, untested; it is named and counted as an RX 9060 XT (32 compute units) for now. |
+| <sub>Radeon RX 9070 XT</sub> | <sub>Navi 48 (gfx1201)</sub> | <sub>`1002:7550` (`0xC0`)</sub> | <sub>**Supported.** The card everything is developed and tested on.</sub> |
+| <sub>Radeon RX 9070</sub> | <sub>Navi 48 (gfx1201)</sub> | <sub>`1002:7550` (`0xC3`)</sub> | <sub>**Supported.** Ran the paravirtual GPU under Sequoia 15.8.2 (the measurements of PR 6).</sub> |
+| <sub>Radeon RX 9070 GRE</sub> | <sub>Navi 48 (gfx1201)</sub> | <sub>`1002:7550` (`0xC2`)</sub> | <sub>Recognised and named, its 48 compute units reported; **needs testing** (not yet run on one).</sub> |
+| <sub>Radeon AI PRO R9700</sub> | <sub>Navi 48 (gfx1201)</sub> | <sub>`1002:7551`</sub> | <sub>Matched and named; **needs testing** (not yet run on one).</sub> |
+| <sub>Radeon RX 9060 XT</sub> | <sub>Navi 44 (gfx1200)</sub> | <sub>`1002:7590` (`0xC0`)</sub> | <sub>**Experimental: run by users only.** On an RX 9060 XT 8 GB (Tahoe 26.6.2, two HDMI displays, issue #34) the whole bring-up runs and WindowServer composites on the card: Liquid Glass, Metal, HDMI at 144 and 240 Hz. On an RX 9060 XT 16 GB in a machine with an Intel iGPU (Tahoe 26.7.2, issue #42) the bring-up finishes but WindowServer aborts while it sets up the displays (open). The kext carries the card's own firmware set (PSP 14.0.2, SMU 14.0.2, SDMA 7.0.0, GC 12.0.0), chosen from the GC version the card reports. Measured on an RX 9060 XT 16 GB under Linux: the same register bases and `GB_ADDR_CONFIG` as the RX 9070 XT, 2 shader engines and 32 compute units, its VBIOS's display paths (two DisplayPort, one HDMI) parsed by the host tests, and the kext's triangle and colour-triangle streams drawing right; the kext also runs through every bring-up stage in the emulator with that card's VBIOS and firmware (PR 17). Its displays, power management and the SMU 14.0.2 table layout have not been driven by the kext.</sub> |
+| <sub>Radeon RX 9060</sub> | <sub>Navi 44 (gfx1200)</sub> | <sub>`1002:7590`</sub> | <sub>As the RX 9060 XT, untested; it is named and counted as an RX 9060 XT (32 compute units) for now.</sub> |
 
 Everything that differs between the cards (VRAM size, shader engines, display paths, the compute pool's place) is read
 from the card, not assumed (`src/sku.hpp` holds only the names and compute-unit counts). One kext carries the firmware of
@@ -53,13 +57,13 @@ froze the machine at `ODM_MEM_PWR_CTRL2`; the kext never reads it, and `docs/emu
 
 | macOS | Status |
 |---|---|
-| **Tahoe 26.6.2** | **Tested**: the main test system. Everything in *Features* runs here, Metal, OpenGL and Vulkan included. |
-| Tahoe 26.7.2, 26.7.3 | **Reported by users**: the desktop on the driver's accelerator on an RX 9070 XT (26.7.3, issues #23 and #40) and an RX 9060 XT's bring-up (26.7.2, issue #42). Not run here. |
-| Tahoe 26.0 - 26.6.1, 26.8 and later | **Needs testing.** The displays and compute should run as on 26.6.2. OpenGL on the card needs Tahoe 26.6.2's renderer (the kext patches it as it loads; any other version stays in software), and the driver's IOSurface lookup follows 26.6.2's IOSurface internals. |
-| **Sequoia 15.8.2** | **Tested** by a contributor (Jan Claußen) on an RX 9070: the desktop on the driver's own accelerator with three 4K displays (two behind passive DP++ adapters), hot-plug, and OpenGL windows (kitty) on the driver's Metal device; frame pacing for GL apps (Mixxx), the video wallpaper and hardware video (PR 45); before that the Metal desktop through the paravirtual GPU (PR 6). System sleep is not usable on that machine (`rdna4-syssleep=0`). |
-| Sequoia 15.0 - 15.7 | **Needs testing.** |
-| Sonoma 14, Ventura 13, Monterey 12 | **Needs testing.** The kext builds for macOS 11 and later; the paravirtual GPU path has not been tried on them. |
-| **Big Sur 11.6.6 / 11.7.10** | **Tested** for the displays (two displays, mode switching, hot-plug, display sleep) and compute, until October 2026. Metal through the paravirtual GPU not tried. |
+| <sub>**Tahoe 26.6.2**</sub> | <sub>**Tested**: the main test system. Everything in *Features* runs here, Metal, OpenGL and Vulkan included.</sub> |
+| <sub>Tahoe 26.7.2, 26.7.3</sub> | <sub>**Reported by users**: the desktop on the driver's accelerator on an RX 9070 XT (26.7.3, issues #23 and #40) and an RX 9060 XT's bring-up (26.7.2, issue #42). Not run here.</sub> |
+| <sub>Tahoe 26.0 - 26.6.1, 26.8 and later</sub> | <sub>**Needs testing.** The displays and compute should run as on 26.6.2. OpenGL on the card needs Tahoe 26.6.2's renderer (the kext patches it as it loads; any other version stays in software), and the driver's IOSurface lookup follows 26.6.2's IOSurface internals.</sub> |
+| <sub>**Sequoia 15.8.2**</sub> | <sub>**Tested** by a contributor (Jan Claußen) on an RX 9070: the desktop on the driver's own accelerator with three 4K displays (two behind passive DP++ adapters), hot-plug, and OpenGL windows (kitty) on the driver's Metal device; frame pacing for GL apps (Mixxx), the video wallpaper and hardware video (PR 45); before that the Metal desktop through the paravirtual GPU (PR 6). System sleep is not usable on that machine (`rdna4-syssleep=0`).</sub> |
+| <sub>Sequoia 15.0 - 15.7</sub> | <sub>**Needs testing.**</sub> |
+| <sub>Sonoma 14, Ventura 13, Monterey 12</sub> | <sub>**Needs testing.** The kext builds for macOS 11 and later; the paravirtual GPU path has not been tried on them.</sub> |
+| <sub>**Big Sur 11.6.6 / 11.7.10**</sub> | <sub>**Tested** for the displays (two displays, mode switching, hot-plug, display sleep) and compute, until October 2026. Metal through the paravirtual GPU not tried.</sub> |
 
 Lilu **1.7.1 or newer** is needed on macOS 26 (older Lilu turns itself off there).
 
