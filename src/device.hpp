@@ -314,6 +314,7 @@ public:
 	uint32_t dispclkHeldKHz { 0 };
 	uint32_t dispclkForKHz(uint32_t pixelKHz) const;
 	bool raiseDispclkFor(uint32_t pixelKHz, bool odm2 = false);
+	void lowerDispclk();
 	void releaseOdm2Dcfclk();
 	bool dcfclkOdm2Held { false };
 	DpTrain::Result retrainBootLink(const char *why);

@@ -4478,6 +4478,8 @@ bool RDNA4Device::dpPlaneReady() {
 IOReturn RDNA4Device::applyMode(const Modes::Mode &m) {
 	const IOReturn ret = applyModeRaw(m);
 
+	if (ret == kIOReturnSuccess)
+		lowerDispclk();
 	applyPanelRotation();
 	return ret;
 }

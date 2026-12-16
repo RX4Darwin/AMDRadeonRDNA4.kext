@@ -214,8 +214,6 @@ units (WMMA) at 53 TFLOPS in FP16. See *Compute runtime* below.
 - Display Stream Compression (DSC) beyond one mode: 3840x2160 at 144 Hz works on the DisplayPort boot display behind
   a 3840x2160 OpenCore console, beside a second display too. Not on a second display itself, not in other DSC modes
   (4K120), and not after the monitor is unplugged while it runs.
-- Lowering the display clock again: a mode faster than 650 MHz raises it (700 MHz for 2560x1440@144, 1400 MHz for
-  4K144 over DSC), and it stays there until reboot.
 - Modes larger than the OpenCore console on a DisplayPort boot display (from a separate surface) only when it is the
   only display connected; with a second display the desktop stays at the console's size or smaller. Not for an HDMI
   boot display.
