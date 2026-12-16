@@ -1,6 +1,8 @@
 # AMDRadeonRDNA4
 Native RDNA 4 Display and Graphics Driver for macOS
 
+<div align="center">
+
 [![CI](https://img.shields.io/github/actions/workflow/status/RX4Darwin/AMDRadeonRDNA4/ci.yml?branch=next&label=CI)](https://github.com/RX4Darwin/AMDRadeonRDNA4/actions/workflows/ci.yml)
 [![License](https://img.shields.io/github/license/RX4Darwin/AMDRadeonRDNA4?color=yellow)](LICENSE)
 [![Arch](https://img.shields.io/badge/arch-x86__64-blue)](#supported-cards)
@@ -12,6 +14,8 @@ Native RDNA 4 Display and Graphics Driver for macOS
 [![Contributors](https://img.shields.io/github/contributors/RX4Darwin/AMDRadeonRDNA4?color=green)](https://github.com/RX4Darwin/AMDRadeonRDNA4/graphs/contributors)
 [![Downloads](https://img.shields.io/github/downloads/RX4Darwin/AMDRadeonRDNA4/total?color=green)](https://github.com/RX4Darwin/AMDRadeonRDNA4/releases)
 [![Stars](https://img.shields.io/github/stars/RX4Darwin/AMDRadeonRDNA4?style=flat)](https://github.com/RX4Darwin/AMDRadeonRDNA4/stargazers)
+
+</div>
 
 A macOS driver for AMD Radeon **RDNA 4** graphics cards (Navi 48: RX 9070 XT, RX 9070, RX 9070 GRE; Navi 44: RX 9060 XT,
 run by users under macOS) on x86_64 Hackintosh. It is a **Lilu plugin**, injected by OpenCore, built against
