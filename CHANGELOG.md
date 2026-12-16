@@ -10,6 +10,8 @@ otherwise). The newest version is on top. How versions and branches work is in `
   rejected the 3D width query. With the new translator the same driver returned 17 × 11 × 5 and slice values 42, 43 and 44
   at level 0 (sampler form, zero offset). The five-argument form, signed offset and level 1 array reads and 3D queries
   were checked by translation only.
+- **OpenGL front-buffer probe on HiDPI** (AizawaHikaru233). Scale the viewport and scissor rectangles to the GL surface's pixel dimensions.
+  On RX 9070 XT with Tahoe 26.6.2 and a 2× display all 8 cases (7 distinct widths) passed the composited pixel check with the installed driver.
 
 ## 0.5.5 (2026-12-12)
 
