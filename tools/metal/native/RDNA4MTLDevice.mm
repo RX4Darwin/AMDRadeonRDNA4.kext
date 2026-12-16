@@ -1044,6 +1044,7 @@ struct PooledVram {
 	void *cpu;
 	uint64_t cpuBytes;
 	rdna4_buffer_t syncHost;
+	bool dcc;   // mapped with AMDGPU_PTE_DCC (never cross-matched with a linear mapping)
 };
 constexpr size_t kVramPoolCount = 64;
 constexpr uint64_t kVramPoolBytes = 1024ull << 20;
@@ -1064,7 +1065,7 @@ static void vramPoolFreeEntry(PooledVram e)
 		rdna4_free(e.gpu, &e.buf);
 }
 
-static bool vramPoolTake(rdna4_t *gpu, uint64_t bytes, uint64_t passedFence, rdna4_buffer_t *out, void **outCpu = nullptr, rdna4_buffer_t *outSyncHost = nullptr)
+static bool vramPoolTake(rdna4_t *gpu, uint64_t bytes, uint64_t passedFence, rdna4_buffer_t *out, void **outCpu = nullptr, rdna4_buffer_t *outSyncHost = nullptr, bool dcc = false)
 {
 	if (!gpu || !vramPoolOn())
 		return false;
@@ -1085,7 +1086,7 @@ static bool vramPoolTake(rdna4_t *gpu, uint64_t bytes, uint64_t passedFence, rdn
 				gVramPool.pop_back();
 				continue;
 			}
-			if (e.gpu == gpu && e.bytes == bytes && e.readyFence <= passedFence) {
+			if (e.gpu == gpu && e.bytes == bytes && e.dcc == dcc && e.readyFence <= passedFence) {
 				const bool hasCpu = e.cpu != nullptr;
 				if (hasCpu == (outCpu != nullptr) && exactIdx == SIZE_MAX)
 					exactIdx = i;
@@ -1120,10 +1121,10 @@ static bool vramPoolTake(rdna4_t *gpu, uint64_t bytes, uint64_t passedFence, rdn
 	return true;
 }
 
-static void vramPoolPut(rdna4_t *gpu, uint64_t bytes, rdna4_buffer_t buf, uint64_t readyFence = 0, void *cpu = nullptr, uint64_t cpuBytes = 0, rdna4_buffer_t syncHost = {})
+static void vramPoolPut(rdna4_t *gpu, uint64_t bytes, rdna4_buffer_t buf, uint64_t readyFence = 0, void *cpu = nullptr, uint64_t cpuBytes = 0, rdna4_buffer_t syncHost = {}, bool dcc = false)
 {
 	if (!gpu || !buf.handle || !vramPoolOn() || bytes > kVramPoolBytes) {
-		vramPoolFreeEntry({ gpu, bytes, buf, 0, 0, cpu, cpuBytes, syncHost });
+		vramPoolFreeEntry({ gpu, bytes, buf, 0, 0, cpu, cpuBytes, syncHost, dcc });
 		return;
 	}
 	const CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
@@ -1165,10 +1166,10 @@ static void vramPoolPut(rdna4_t *gpu, uint64_t bytes, rdna4_buffer_t buf, uint64
 		}
 		const bool keepHost = cpu && cpuBytes == bytes && gVramPoolHostBytes + cpuBytes <= kVramPoolHostBytes;
 		if (keepHost) {
-			gVramPool.push_back({ gpu, bytes, buf, now, readyFence, cpu, cpuBytes, syncHost });
+			gVramPool.push_back({ gpu, bytes, buf, now, readyFence, cpu, cpuBytes, syncHost, dcc });
 			gVramPoolHostBytes += cpuBytes;
 		} else {
-			gVramPool.push_back({ gpu, bytes, buf, now, readyFence, nullptr, 0, {} });
+			gVramPool.push_back({ gpu, bytes, buf, now, readyFence, nullptr, 0, {}, dcc });
 			if (cpu || syncHost.handle)
 				evicted.push_back({ gpu, 0, {}, 0, 0, cpu, cpuBytes, syncHost });
 		}
@@ -1884,6 +1885,7 @@ enum { kWrittenRanges = 8 };   // ranges kept apart (more: the two nearest merge
 @property (readonly) uint32_t samples;       // 2 or 4: a multisampled texture's samples, in VRAM, 64KB_2D (as the PV host's msaaSurface); else 1
 @property (readonly) BOOL tiled2D;        // a 1x 2D private render target in SW_64KB_2D tiles (_tiledBytes bytes)
 @property (readonly) uint64_t tiledBytes; // its whole 64 KiB tiles' bytes (spanBytes when tiled2D)
+@property (readonly) BOOL dcc;            // its VRAM mapped with AMDGPU_PTE_DCC (gfx12 inline compression)
 @property (readonly) uint64_t gpuBase;    // the first row's GPU address (page aligned)
 @property (readonly) NSUInteger rowBytes; // a multiple of 256
 @property (readonly) NSUInteger slicePitch; // a 3D texture's or an array's bytes from one image to the next (their rows 256-aligned)
@@ -2345,21 +2347,30 @@ static BOOL dropKept(rdna4_t *gpu, BOOL syncEvict)
 	return n > 0;
 }
 
-static kern_return_t allocVram(RDNA4MTLDevice *device, uint64_t bytes, rdna4_buffer_t *out, BOOL syncEvict, BOOL allowPool = YES)
+static kern_return_t allocVram(RDNA4MTLDevice *device, uint64_t bytes, rdna4_buffer_t *out, BOOL syncEvict, BOOL allowPool = YES, BOOL dcc = NO)
 {
 	if (!device.gpu)
 		return kIOReturnNotOpen;
 	const uint64_t aligned = ((bytes ?: 1) + 4095) & ~4095ull;
-	if (allowPool && vramPoolTake(device.gpu, aligned, [device vramFencePassed], out))
+	if (allowPool && vramPoolTake(device.gpu, aligned, [device vramFencePassed], out, nullptr, nullptr, dcc))
 		return KERN_SUCCESS;
-	kern_return_t kr = rdna4_alloc(device.gpu, aligned, out);
+	kern_return_t kr = dcc ? rdna4_alloc_flags(device.gpu, aligned, RDNA4_VRAM_DCC, out) : rdna4_alloc(device.gpu, aligned, out);
 	if (outOfMemory(kr)) {
 		BOOL freed = dropKept(device.gpu, syncEvict);
 		freed |= [device dropStandIns];
 		if (freed)
-			kr = rdna4_alloc(device.gpu, aligned, out);
+			kr = dcc ? rdna4_alloc_flags(device.gpu, aligned, RDNA4_VRAM_DCC, out) : rdna4_alloc(device.gpu, aligned, out);
 	}
 	return kr;
+}
+
+// 1x private 2D render targets, MSAA and depth in GFX12 inline compression (AMDGPU_PTE_DCC + CB_FDCC_CONTROL + T# COMPRESSION_EN):
+// RDNA4_DCC=0 turns it off for A/B.
+static BOOL dccOn(void)
+{
+	static const char *const env = getenv("RDNA4_DCC");
+	static const BOOL on = !(env && env[0] && !atoi(env));
+	return on;
 }
 
 // Private render targets in the card's memory (_vramTarget), unless RDNA4_RTHOST is set (host memory, as before 2026-11-24).
@@ -2683,6 +2694,7 @@ static void trimDirtyRects(std::vector<RDNA4DirtyRect> &rects)
 	BOOL _vramTarget;       // a MTLStorageModePrivate render target in the card's memory, laid out as one in host memory would be
 	BOOL _tiled2D;          // a 1x 2D render target in SW_64KB_2D tiles (_tiledBytes whole tiles)
 	uint64_t _tiledBytes;
+	BOOL _dcc;              // its VRAM mapped with AMDGPU_PTE_DCC (gfx12 inline compression)
 	uint64_t _depthBytes, _stencilBytes;
 	// A depth (and stencil) cube or array or one with mip levels: its images other than level 0 of slice 0 (that one is itself), each a
 	// depth texture of its own made at first use (depthLevel:slice:). ponytail: as attachments only (EnvironmentMapping's cube passes); a
@@ -2713,11 +2725,20 @@ static void trimDirtyRects(std::vector<RDNA4DirtyRect> &rects)
 	// Depth16Unorm (Dawn's, Chrome's compositor) stored as Depth32Float: the same values in [0, 1], finer; ponytail: a CPU or blit copy would see
 	// 4 bytes a pixel, none so far (depth textures have no CPU copy)
 	_stencilBytes = d.pixelFormat == MTLPixelFormatDepth32Float || d.pixelFormat == MTLPixelFormatDepth16Unorm ? 0 : pixels;
-	const kern_return_t kr = allocVram(device, _depthBytes + _stencilBytes, &_vram, YES);
+	// DCC (AMDGPU_PTE_DCC): depth/stencil is always 64 KiB-blocked; fall back to uncompressed if the kext predates AllocFlags.
+	const uint64_t dsBytes = _depthBytes + _stencilBytes;
+	kern_return_t kr = kIOReturnError;
+	if (dccOn() && !(dsBytes & 0xffffull) && !allocVram(device, dsBytes, &_vram, YES, YES, YES)) {
+		_dcc = YES;
+		kr = KERN_SUCCESS;
+	} else
+		kr = allocVram(device, dsBytes, &_vram, YES);
 	if (kr) {
 		rdna4Error([NSString stringWithFormat:@"a %lux%lu depth texture", (unsigned long)d.width, (unsigned long)d.height], kr);
 		return nil;
 	}
+	RTRACE(24, @"%s 64KB_2D depth: format %lu %lux%lu (%llu bytes), dcc=%d", isWindowServer() ? "WindowServer" : getprogname(), (unsigned long)d.pixelFormat,
+	       (unsigned long)d.width, (unsigned long)d.height, dsBytes, (int)_dcc);
 	_isDepth = YES;
 	_type = d.textureType;
 	_depthLevels = d.mipmapLevelCount;
@@ -2832,7 +2853,7 @@ static char gCopyKey;
 
 	RDNA4MTLTexture *copy = [[RDNA4MTLTexture alloc] init];
 	const uint64_t bytes = _tiled2D ? _tiledBytes : (uint64_t)_rowBytes * _height;
-	if (allocVram(_device, bytes, &copy->_vram, NO))
+	if (allocVram(_device, bytes, &copy->_vram, NO, YES, _dcc) && allocVram(_device, bytes, &copy->_vram, NO))
 		return nil;
 	copy->_device = _device;
 	copy->_fm = _fm;
@@ -2842,6 +2863,7 @@ static char gCopyKey;
 	copy->_rowBytes = _rowBytes;
 	copy->_tiled2D = _tiled2D;
 	copy->_tiledBytes = _tiledBytes;
+	copy->_dcc = copy->_vram.handle ? _dcc : NO;
 	copy->_type = MTLTextureType2D;
 	const uint32_t seed = _surface ? IOSurfaceGetSeed(_surface) : 0;
 	RDNA4ReadCopy *made = [[RDNA4ReadCopy alloc] initWithTexture:copy device:_device identity:ident spanBytes:self.spanBytes
@@ -3085,15 +3107,15 @@ static void bumpPlanarSurfaceSeed(IOSurfaceRef surface)
 		return;
 	}
 	if (_isDepth) {   // its depth as the depth block wrote it: 32_FLOAT, 64KB_2D (Depth16Unorm is stored so too), read as (d, 0, 0, 1)
-		msaaImage(t, self.gpuBase, 22, 4 | 1u << 9, (uint32_t)_width, (uint32_t)_height, _samples == 4 ? 2 : _samples == 2 ? 1 : 0);
+		msaaImage(t, self.gpuBase, 22, 4 | 1u << 9, (uint32_t)_width, (uint32_t)_height, _samples == 4 ? 2 : _samples == 2 ? 1 : 0, _dcc);
 		return;
 	}
 	if (_samples > 1) {   // its samples (64KB_2D, as the resolve's source)
-		msaaImage(t, self.gpuBase, _fm->gfx, viewSel(_fm->sel, _swizzle), (uint32_t)_width, (uint32_t)_height, _samples == 4 ? 2 : 1);
+		msaaImage(t, self.gpuBase, _fm->gfx, viewSel(_fm->sel, _swizzle), (uint32_t)_width, (uint32_t)_height, _samples == 4 ? 2 : 1, _dcc);
 		return;
 	}
 	if (_tiled2D) {   // 1x colour render target in 64KB_2D tiles (SW_MODE 3, TYPE 2D)
-		msaaImage(t, self.gpuBase, _fm->gfx, viewSel(_fm->sel, _swizzle), (uint32_t)_width, (uint32_t)_height, 0);
+		msaaImage(t, self.gpuBase, _fm->gfx, viewSel(_fm->sel, _swizzle), (uint32_t)_width, (uint32_t)_height, 0, _dcc, (_usage & MTLTextureUsageShaderWrite) != 0);
 		return;
 	}
 	if (_slices) {
@@ -3231,6 +3253,7 @@ static void bumpPlanarSurfaceSeed(IOSurfaceRef surface)
 		}
 		_isDepth = YES;
 		_vram = src->_vram;
+		_dcc = src->_dcc;
 		if (validStencil) {
 			_offset = src->_offset + src->_depthBytes;
 			_depthBytes = 0;
@@ -3279,6 +3302,7 @@ static void bumpPlanarSurfaceSeed(IOSurfaceRef surface)
 	_vramTarget = t->_vramTarget;
 	_tiled2D = t->_tiled2D;
 	_tiledBytes = t->_tiledBytes;
+	_dcc = t->_dcc;
 	_vram = t->_vram;         // a multisampled texture's samples (its only memory) and how many: without them a view of one had address 0 and
 	_samples = t->_samples;   // one sample, and Chess's (SceneKit's) read of its 4x MSAA image through a view faulted and hung the draw (issue 23)
 	_held = t.held;
@@ -3602,7 +3626,12 @@ static void bumpPlanarSurfaceSeed(IOSurfaceRef surface)
 		// (fragments of under 4 bytes: a 64 KiB block is wider than 128 pixels, up to 256)
 		const NSUInteger align = _fm->bpp * _samples < 4 ? 255 : 127;
 		const uint64_t msaaBytes = (uint64_t)((d.width + align) & ~align) * ((d.height + align) & ~align) * _fm->bpp * _samples;
-		const kern_return_t kr = allocVram(device, msaaBytes, &_vram, YES);
+		kern_return_t kr = kIOReturnError;
+		if (dccOn() && !(msaaBytes & 0xffffull) && !allocVram(device, msaaBytes, &_vram, YES, YES, YES)) {
+			_dcc = YES;
+			kr = KERN_SUCCESS;
+		} else
+			kr = allocVram(device, msaaBytes, &_vram, YES);
 		if (kr) {
 			rdna4Error([NSString stringWithFormat:@"a %lux%lu %ux MSAA texture (%llu bytes)", (unsigned long)d.width, (unsigned long)d.height, _samples, msaaBytes], kr);
 			return nil;
@@ -3613,7 +3642,19 @@ static void bumpPlanarSurfaceSeed(IOSurfaceRef surface)
 		// A 1x private 2D render target in SW_64KB_2D tiles: the colour block and texture unit read and write tiled surfaces natively, and
 		// the tiled grid gives the cache a 2D block to keep (linear rows spread a 128-pixel-tall target over the whole cache).
 		const uint64_t tBytes = tiled64KBytes(d.width, d.height, _fm->bpp);
-		if (allocVram(device, tBytes, &_vram, YES)) {
+		BOOL allocated = NO;
+		if (dccOn() && !allocVram(device, tBytes, &_vram, YES, YES, YES)) {
+			_dcc = YES;
+			allocated = !(_vram.gpu & 0xffff);
+			if (!allocated) {
+				rdna4_free(device.gpu, &_vram);
+				_vram = {};
+				_dcc = NO;
+			}
+		}
+		if (!allocated)
+			allocated = !allocVram(device, tBytes, &_vram, YES);
+		if (!allocated) {
 			// fall through to the linear VRAM/host paths below
 		} else if (!(_vram.gpu & 0xffff)) {
 			_vramTarget = YES;
@@ -3621,11 +3662,12 @@ static void bumpPlanarSurfaceSeed(IOSurfaceRef surface)
 			_tiledBytes = tBytes;
 			_rowBytes = d.width * _fm->bpp;
 			_levelRow[0] = _rowBytes;
-			RTRACE(24, @"tiled 64KB_2D RT: format %lu %lux%lu (%llu bytes)", (unsigned long)d.pixelFormat, (unsigned long)d.width,
-			       (unsigned long)d.height, tBytes);
+			RTRACE(24, @"tiled 64KB_2D RT: format %lu %lux%lu (%llu bytes), dcc=%d", (unsigned long)d.pixelFormat, (unsigned long)d.width,
+			       (unsigned long)d.height, tBytes, (int)_dcc);
 		} else {
 			rdna4_free(device.gpu, &_vram);
 			_vram = {};
+			_dcc = NO;
 		}
 	}
 	if (!msaa && !_tiled2D) {
@@ -3717,6 +3759,7 @@ static void bumpPlanarSurfaceSeed(IOSurfaceRef surface)
 - (BOOL)vramTarget { return _vramTarget && !_isDepth && _samples <= 1 && !_memory && _vram.handle; }
 - (BOOL)tiled2D { return _tiled2D; }
 - (uint64_t)tiledBytes { return _tiledBytes; }
+- (BOOL)dcc { return _dcc; }
 - (BOOL)managedInVram { return _managed && [self vramTarget]; }
 - (BOOL)mipInVram:(NSUInteger)level
 {
@@ -3794,7 +3837,7 @@ static void bumpPlanarSurfaceSeed(IOSurfaceRef surface)
 	const uint64_t retireFence = (_vram.handle && !_parent) || _mipTail.handle ? [_device vramRetireFence] : 0;
 	if (_vram.handle && !_parent) {   // (a view's is its parent's)
 		const uint64_t bytes = ((_vram.bytes ?: 1) + 4095) & ~4095ull;
-		vramPoolPut(_device.gpu, bytes, _vram, retireFence);
+		vramPoolPut(_device.gpu, bytes, _vram, retireFence, nullptr, 0, {}, _dcc);
 		_vram.handle = 0;
 	}
 	if (_mipTail.handle) {
@@ -4392,6 +4435,8 @@ static void downsampleMipRow(uint8_t *out, const uint8_t *top, const uint8_t *bo
 
 - (BOOL)fillFor:(MTLClearColor)c pattern:(uint32_t *)pattern bytes:(uint64_t *)bytes
 {
+	if (_dcc)   // CP DMA (Central Hub) ignores PTE.D: a fill would write uncompressed bytes into a compressed mapping; use a CB draw clear.
+		return NO;
 	const uint32_t bpp = self.bpp;
 	const uint64_t px = [self pixelFor:c];
 	// (1- and 2-byte pixels: clearPattern repeats the pixel through the 32 bits)
@@ -7759,7 +7804,7 @@ struct DrawStep { RDNA4Draw d; DrawReads reads; std::vector<uint32_t> levels; };
 		RDNA4MTLTexture *ds = clearZ ? _depth : _stencil;
 		RDNA4MTLTexture *dsTarget = nil;
 		RDNA4MTLRenderPipeline *dsPipe = nil;
-		if (zfill.bytes + sfill.bytes >= kDrawClearBytes &&
+		if ((zfill.bytes + sfill.bytes >= kDrawClearBytes || (_depth.dcc || _stencil.dcc)) &&
 		    (!clearZ || (isfinite(zf) && zf >= 0.0f && zf <= 1.0f)) &&
 		    ds && ds.width <= 16384 && ds.height <= 16384 &&
 		    (!clearZ || !clearS || (_depth.width == _stencil.width && _depth.height == _stencil.height && _depth.samples == _stencil.samples))) {
@@ -8616,9 +8661,9 @@ struct DrawStep { RDNA4Draw d; DrawReads reads; std::vector<uint32_t> levels; };
 		const rdna4_program_t *ringProg = (!dst.held && ms.gpuBase && dst.gpuBase) ? [device resolveKernel:srgb] : NULL;
 		if (ringProg && [device canDispatchOnRing:ringProg]) {
 			uint32_t table[0x400 / 4] = {};
-			msaaImage(table + RDNA4_MTLC_TABLE_TEXTURES / 4, ms.gpuBase, raw, sel, w, h, ms.samples == 4 ? 2 : 1);
+			msaaImage(table + RDNA4_MTLC_TABLE_TEXTURES / 4, ms.gpuBase, raw, sel, w, h, ms.samples == 4 ? 2 : 1, ms.dcc);
 			if (dst.tiled2D)
-				msaaImage(table + (RDNA4_MTLC_TABLE_TEXTURES + 32) / 4, dst.gpuBase, raw, sel, w, h, 0);
+				msaaImage(table + (RDNA4_MTLC_TABLE_TEXTURES + 32) / 4, dst.gpuBase, raw, sel, w, h, 0, dst.dcc, dst.dcc);
 			else
 				linearImage(table + (RDNA4_MTLC_TABLE_TEXTURES + 32) / 4, dst.gpuBase, raw, sel, w, h, (uint32_t)(dst.rowBytes / dst.bpp));
 			__unsafe_unretained id<MTLBuffer> tb = nil;
@@ -8656,9 +8701,9 @@ struct DrawStep { RDNA4Draw d; DrawReads reads; std::vector<uint32_t> levels; };
 			if (why)
 				return why;
 			uint32_t table[0x400 / 4] = {};
-			msaaImage(table + RDNA4_MTLC_TABLE_TEXTURES / 4, ms.gpuBase, raw, sel, w, h, ms.samples == 4 ? 2 : 1);
+			msaaImage(table + RDNA4_MTLC_TABLE_TEXTURES / 4, ms.gpuBase, raw, sel, w, h, ms.samples == 4 ? 2 : 1, ms.dcc);
 			if (dst.tiled2D)
-				msaaImage(table + (RDNA4_MTLC_TABLE_TEXTURES + 32) / 4, dst.gpuBase, raw, sel, w, h, 0);
+				msaaImage(table + (RDNA4_MTLC_TABLE_TEXTURES + 32) / 4, dst.gpuBase, raw, sel, w, h, 0, dst.dcc, dst.dcc);
 			else
 				linearImage(table + (RDNA4_MTLC_TABLE_TEXTURES + 32) / 4, dst.gpuBase, raw, sel, w, h, (uint32_t)(dst.rowBytes / dst.bpp));
 			id<MTLBuffer> tb = [device newBufferWithBytes:table length:sizeof table options:MTLResourceStorageModeShared];
@@ -8902,6 +8947,8 @@ static BOOL copiesDepth(id<MTLTexture> from, id<MTLTexture> to)
 	if (![(id)from isKindOfClass:[RDNA4MTLTexture class]] || ![(id)to isKindOfClass:[RDNA4MTLTexture class]])
 		return NO;
 	const MTLPixelFormat format = from.pixelFormat;
+	if (((RDNA4MTLTexture *)from).dcc || ((RDNA4MTLTexture *)to).dcc)
+		return NO;   // compressed: the CP copies raw bytes (Central Hub ignores PTE.D), so never a whole-image DMA
 	return (format == MTLPixelFormatDepth32Float || format == MTLPixelFormatDepth16Unorm) && to.pixelFormat == format &&
 	       ((RDNA4MTLTexture *)from).isDepth && ((RDNA4MTLTexture *)to).isDepth && from.sampleCount == 1 && to.sampleCount == 1;
 }
@@ -9433,7 +9480,8 @@ static RDNA4MTLTexture *hostRowsOnCard(id<MTLTexture> t)
 			}
 			// Same-size tiled copies: whole surfaces copy byte for byte (same layout)
 			if (f.tiled2D && t.tiled2D && f.width == t.width && f.height == t.height && !fromOrigin.x && !fromOrigin.y &&
-			    !toOrigin.x && !toOrigin.y && size.width == f.width && size.height == f.height && f.root != t.root && f.identity != t.identity) {
+			    !toOrigin.x && !toOrigin.y && size.width == f.width && size.height == f.height && f.root != t.root && f.identity != t.identity &&
+			    !f.dcc && !t.dcc) {
 				[_commandBuffer hold:from];
 				[_commandBuffer hold:to];
 				__unsafe_unretained RDNA4MTLCommandBuffer *cb = _commandBuffer;
@@ -13135,6 +13183,7 @@ enum { kCopyLayouts = 2 * kSlots };
 		{ 0x76, 0x0a, ps[3] }, { 0x76, 0x0b, (ps[4] & ~0x3003eu) | 2u << 1 },
 		{ 0x69, 0x197, ps[5] }, { 0x69, 0x198, ps[6] },                   // SPI_PS_INPUT_ENA, SPI_PS_INPUT_ADDR
 		{ 0x69, 0x31e, (pitch - 1) << 16 | (height - 1) },               // CB_COLOR0_ATTRIB2: MIP0_WIDTH (the pitch), MIP0_HEIGHT
+		{ 0x69, 0x31c, fdccControl(t.dcc, logSamples) },                // CB_COLOR0_FDCC_CONTROL: 256B blocks, fragment compression for MSAA
 		{ 0x69, 0x3b0, colourInfo((uint32_t)t.pixelFormat, isBgra(t.pixelFormat)) },   // CB_COLOR0_INFO
 		{ 0x69, 0x82, (width - 1) | (height - 1) << 16 },                // PA_SC_WINDOW_SCISSOR_BR (inclusive)
 		{ 0x69, 0x94, sx | sy << 16 }, { 0x69, 0x95, (sx2 - 1) | (sy2 - 1) << 16 },   // PA_SC_VPORT_SCISSOR_0_TL, _BR: the scissor, BR inclusive
@@ -13277,7 +13326,7 @@ enum { kCopyLayouts = 2 * kSlots };
 		__unsafe_unretained RDNA4MTLTexture *o = other[k];
 		if (!o)
 			continue;
-		PUT(0xc0056900u), PUT(0x318 + 9 * k), PUT((uint32_t)(o.gpuBase >> 8)), PUT(0), PUT(0), PUT(logSamples), PUT(0);
+		PUT(0xc0056900u), PUT(0x318 + 9 * k), PUT((uint32_t)(o.gpuBase >> 8)), PUT(0), PUT(0), PUT(logSamples), PUT(fdccControl(o.dcc, logSamples));
 		PUT(0xc0026900u), PUT(0x31e + 9 * k), PUT(((uint32_t)(o.rowBytes / o.bpp) - 1) << 16 | ((uint32_t)o.height - 1));
 		PUT(0x01000000u | (logSamples || o.tiled2D ? 3u << 15 : 0u));
 		PUT(0xc0016900u), PUT(0x390 + k), PUT((uint32_t)(o.gpuBase >> 40) & 0xff);

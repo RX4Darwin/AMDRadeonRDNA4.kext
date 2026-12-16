@@ -786,7 +786,7 @@ bool RDNA4Compute::ptPhysThunk(void *ctx, uint64_t off, uint64_t &phys) {
 	return p->self->ptPhys(*p->c, off, phys);
 }
 
-bool RDNA4Compute::vmMap(RtClient &c, uint64_t va, uint64_t mc, uint64_t bytes, bool executable) {
+bool RDNA4Compute::vmMap(RtClient &c, uint64_t va, uint64_t mc, uint64_t bytes, bool executable, bool dcc) {
 	if (!poolCpu || !hasTables(c) || !bytes || (va & (GpuVm::kPageBytes - 1)) ||
 	    (mc & (GpuVm::kPageBytes - 1)))
 		return false;
@@ -802,7 +802,7 @@ bool RDNA4Compute::vmMap(RtClient &c, uint64_t va, uint64_t mc, uint64_t bytes, 
 		/* Sparse tables: GpuVmTable::treeMapVram creates the directories and PT pages the range needs; the pages it changed are synced. */
 		TreeCtx tc { this, &c };
 		const GpuVmTable::Tree tree { treePageThunk, treeDirtyThunk, &tc };
-		if (!GpuVmTable::treeMapVram(tree, vmPolicy(), va, end, physical, executable)) {
+		if (!GpuVmTable::treeMapVram(tree, vmPolicy(), va, end, physical, executable, dcc)) {
 			/* treeMapVram clears any prefix it installed in the shadow. Sync
 			 * that rollback too, or VRAM may retain a partial mapping. */
 			if (!sparseSync(c))
@@ -827,7 +827,7 @@ bool RDNA4Compute::vmMap(RtClient &c, uint64_t va, uint64_t mc, uint64_t bytes, 
 	PtCtx ctx { this, &c };
 	const GpuVmTable::Access access { ptEntryThunk, ptPhysThunk, &ctx };
 	GpuVmTable::Span span;
-	if (!GpuVmTable::mapVram(access, vmPolicy(), kVmTableBytes, va, end, physical, executable, span))
+	if (!GpuVmTable::mapVram(access, vmPolicy(), kVmTableBytes, va, end, physical, executable, span, dcc))
 		return false;
 	/* The root, PDB1, and the PDB0 entry that points at the PT all have to
 	 * reach VRAM before the queue can walk this mapping. */
@@ -2613,13 +2613,13 @@ IOReturn RDNA4Compute::rtQuiesce(const void *owner) {
 }
 
 // Contents are zero (allocLocked): the memory may have been another client's.
-IOReturn RDNA4Compute::rtAlloc(const void *owner, uint64_t bytes, uint64_t &handle, uint64_t &gpu) {
+IOReturn RDNA4Compute::rtAlloc(const void *owner, uint64_t bytes, uint64_t &handle, uint64_t &gpu, bool dcc) {
 	Locked g(rtLock);
 	checkPresentationTimeoutLocked();
 	const IOReturn state = ownerStateLocked(owner);
 	if (state != kIOReturnSuccess)
 		return state;
-	return allocLocked(owner, bytes, handle, gpu);
+	return allocLocked(owner, bytes, handle, gpu, dcc);
 }
 
 // A client's VA in 64 KiB granules, one bit each, per client slot: taken first fit, given back exactly; the dense tables' 4 GiB from
@@ -2763,13 +2763,16 @@ void RDNA4Compute::reportNotMapped(RtClient &c, uint64_t bytes, uint64_t va)
 }
 
 // rtAlloc under rtLock: a buffer of the owner's, mapped into its VM.
-IOReturn RDNA4Compute::allocLocked(const void *owner, uint64_t bytes, uint64_t &handle, uint64_t &gpu) {
+IOReturn RDNA4Compute::allocLocked(const void *owner, uint64_t bytes, uint64_t &handle, uint64_t &gpu, bool dcc) {
 	RtClient *c = vmClientFor(owner);
 	if (vmEnabled && !c)
 		return kIOReturnNoResources;
 	const bool dev = dmaReady && devHeap.size();
 	GpuHeap::Heap &h = dev ? devHeap : heap;
 	if (!bytes || bytes > h.size())
+		return kIOReturnBadArgument;
+	// DCC (AMDGPU_PTE_DCC): the device heap's 64 KiB granules and the client VA's 64 KiB granules align the mapping; require it.
+	if (dcc && (!dev || (bytes & 0xffffull)))
 		return kIOReturnBadArgument;
 	const uint32_t slot = findFreeBufferSlot();
 	if (slot == bufferCap() || clientOverQuota(owner, false))
@@ -2808,7 +2811,7 @@ IOReturn RDNA4Compute::allocLocked(const void *owner, uint64_t bytes, uint64_t &
 	b.device = dev;
 	if (c) {
 		b.va = vaTake(*c, bytes);
-		if (!b.va || !vmMap(*c, b.va, b.mc, bytes, true)) {   /* IBs live in user buffers: R|W|X like Mesa (ac_linux_drm.c:235) */
+		if (!b.va || !vmMap(*c, b.va, b.mc, bytes, true, dcc)) {   /* IBs live in user buffers: R|W|X like Mesa (ac_linux_drm.c:235) */
 			reportNotMapped(*c, bytes, b.va);
 			if (b.va)
 				vaGive(*c, b.va, bytes);

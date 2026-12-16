@@ -65,6 +65,7 @@ kern_return_t rdna4_sleep_test(rdna4_t *dev, uint32_t phase);
 kern_return_t rdna4_quiesce(rdna4_t *dev);
 
 kern_return_t rdna4_alloc(rdna4_t *dev, uint64_t bytes, rdna4_buffer_t *out);
+kern_return_t rdna4_alloc_flags(rdna4_t *dev, uint64_t bytes, uint64_t flags, rdna4_buffer_t *out);
 /* Allocate snooped system memory, mapped into the client's GPUVM and task. */
 kern_return_t rdna4_alloc_host(rdna4_t *dev, uint64_t bytes, rdna4_buffer_t *out,
                                 void **cpu);

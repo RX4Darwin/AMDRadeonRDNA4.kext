@@ -117,8 +117,13 @@ enum {
 	kRDNA4MethodMapSource,
 	/* IOSurface ID, its seed -> token: the surface's shared source now (MapSource's token while it is the same one; 0: none). */
 	kRDNA4MethodSourceToken,
+	/* bytes, flags (RDNA4_VRAM_*) -> handle, GPU address (64 KiB aligned when DCC) */
+	kRDNA4MethodAllocFlags,
 	kRDNA4MethodCount
 };
+
+/* Alloc flags. DCC: VRAM mapped with AMDGPU_PTE_DCC (gfx12 inline compression; 64 KiB-aligned VA/bytes). */
+#define RDNA4_VRAM_DCC (1u << 0)
 
 /* AllocHost flags.  Host memory is non-executable unless this bit is set. */
 #define RDNA4_HOST_EXECUTABLE (1u << 0)

@@ -73,6 +73,7 @@ private:
 	static const IOExternalMethodDispatch kMethods[kRDNA4MethodCount];
 	static IOReturn sInfo(OSObject *t, void *, IOExternalMethodArguments *a);
 	static IOReturn sAlloc(OSObject *t, void *, IOExternalMethodArguments *a);
+	static IOReturn sAllocFlags(OSObject *t, void *, IOExternalMethodArguments *a);
 	static IOReturn sFree(OSObject *t, void *, IOExternalMethodArguments *a);
 	static IOReturn sWrite(OSObject *t, void *, IOExternalMethodArguments *a);
 	static IOReturn sRead(OSObject *t, void *, IOExternalMethodArguments *a);

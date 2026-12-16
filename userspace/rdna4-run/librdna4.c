@@ -102,6 +102,21 @@ kern_return_t rdna4_alloc(rdna4_t *dev, uint64_t bytes, rdna4_buffer_t *out) {
 	return kr;
 }
 
+kern_return_t rdna4_alloc_flags(rdna4_t *dev, uint64_t bytes, uint64_t flags, rdna4_buffer_t *out) {
+	if (!flags)
+		return rdna4_alloc(dev, bytes, out);
+	uint64_t o[2] = { 0 };
+	uint32_t n = 2;
+	uint64_t in[2] = { bytes, flags };
+	kern_return_t kr = IOConnectCallScalarMethod(dev->conn, kRDNA4MethodAllocFlags, in, 2, o, &n);
+	if (kr == KERN_SUCCESS) {
+		out->handle = o[0];
+		out->gpu = o[1];
+		out->bytes = bytes;
+	}
+	return kr;
+}
+
 kern_return_t rdna4_alloc_host(rdna4_t *dev, uint64_t bytes, rdna4_buffer_t *out,
                                 void **cpu) {
 	return rdna4_alloc_host_flags(dev, bytes, 0, out, cpu);

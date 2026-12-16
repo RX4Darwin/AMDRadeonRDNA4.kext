@@ -188,12 +188,13 @@ const IOExternalMethodDispatch RDNA4ComputeClient::kMethods[kRDNA4MethodCount] =
 	{ sShareSource, 4,         0,                          0,           0 },
 	{ sMapSource,  2,          0,                          4,           0 },
 	{ sSourceToken, 2,         0,                          1,           0 },
+	{ sAllocFlags, 2,          0,                          2,           0 },
 };
-static_assert(kRDNA4MethodCount == 28, "kMethods has one entry per selector");
+static_assert(kRDNA4MethodCount == 29, "kMethods has one entry per selector");
 
 // What a client that is not root may call: its own buffers, programs and submissions. Not the display (present, restore, vblank), the
 // sensors, the sleep test or the quiesce.
-static constexpr uint32_t kLocalSelectors = 1u << kRDNA4MethodInfo | 1u << kRDNA4MethodAlloc | 1u << kRDNA4MethodFree |
+static constexpr uint32_t kLocalSelectors = 1u << kRDNA4MethodInfo | 1u << kRDNA4MethodAlloc | 1u << kRDNA4MethodAllocFlags | 1u << kRDNA4MethodFree |
                                             1u << kRDNA4MethodWrite | 1u << kRDNA4MethodRead | 1u << kRDNA4MethodLoad |
                                             1u << kRDNA4MethodUnload | 1u << kRDNA4MethodDispatch | 1u << kRDNA4MethodAllocHost |
                                             1u << kRDNA4MethodSubmitIb | 1u << kRDNA4MethodWaitFence |
@@ -259,6 +260,13 @@ IOReturn RDNA4ComputeClient::sQuiesce(OSObject *t, void *, IOExternalMethodArgum
 
 IOReturn RDNA4ComputeClient::sAlloc(OSObject *t, void *, IOExternalMethodArguments *a) {
 	return self(t)->compute->rtAlloc(t, a->scalarInput[0], a->scalarOutput[0], a->scalarOutput[1]);
+}
+
+IOReturn RDNA4ComputeClient::sAllocFlags(OSObject *t, void *, IOExternalMethodArguments *a) {
+	const uint64_t flags = a->scalarInput[1];
+	if (flags & ~static_cast<uint64_t>(RDNA4_VRAM_DCC))
+		return kIOReturnBadArgument;
+	return self(t)->compute->rtAlloc(t, a->scalarInput[0], a->scalarOutput[0], a->scalarOutput[1], (flags & RDNA4_VRAM_DCC) != 0);
 }
 
 IOReturn RDNA4ComputeClient::sFree(OSObject *t, void *, IOExternalMethodArguments *a) {
