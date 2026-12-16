@@ -299,15 +299,15 @@ void RDNA4Compute::quiesceForShutdown(const char *why) {
         bool alreadyQuiesced = false;
         if (rtLock) {
                 IOLockLock(rtLock);
-                alreadyQuiesced = shutdownQuiesced;
+                alreadyQuiesced = __atomic_load_n(&shutdownQuiesced, __ATOMIC_ACQUIRE);
                 if (!alreadyQuiesced) {
-                        shutdownQuiesced = true;
+                        __atomic_store_n(&shutdownQuiesced, true, __ATOMIC_RELEASE);
                         rtReady = false;
                 }
                 IOLockUnlock(rtLock);
         } else {
-                alreadyQuiesced = shutdownQuiesced;
-                shutdownQuiesced = true;
+                alreadyQuiesced = __atomic_load_n(&shutdownQuiesced, __ATOMIC_ACQUIRE);
+                __atomic_store_n(&shutdownQuiesced, true, __ATOMIC_RELEASE);
         }
         if (alreadyQuiesced)
                 return;
@@ -446,9 +446,9 @@ void RDNA4Compute::publishRuntime(uint32_t stage) {
 		rtService->setProperty("HeapBytes", devHeap.size() ? devHeap.size() : heap.size(), 64);
 		rtService->setProperty("DMA", dmaReady);
 		rtService->setProperty("Scratch", vmEnabled && scratchEngines());   // RDNA4_FLAG_SCRATCH, for air2amdgpu --serve
-		if (resumePending) {
+		if (__atomic_load_n(&resumePending, __ATOMIC_ACQUIRE)) {
 			resumed = true;
-			powerSleeping = false;
+			__atomic_store_n(&powerSleeping, false, __ATOMIC_RELEASE);
 			powerSleepClear();
 		}
 		RLOG("user-space runtime up again: %s", RDNA4_COMPUTE_SERVICE);
@@ -513,15 +513,10 @@ void RDNA4Compute::publishRuntime(uint32_t stage) {
 bool RDNA4Compute::clientOverQuota(const void *owner, bool program) const {
 	if (vmShared != 2)
 		return false;
-	uint32_t n = 0;
-	if (program) {
-		for (const RtProgram &p : programs)
-			n += p.owner == owner;
-		return n >= kClientPrograms;
-	}
-	for (const RtBuffer &b : buffers)
-		n += b.owner == owner;
-	return n >= kClientBuffers;
+	const RtClient *c = clientFor(owner);
+	if (!c)
+		return false;
+	return program ? c->programCount >= kClientPrograms : c->bufferCount >= kClientBuffers;
 }
 
 RDNA4Compute::RtBuffer *RDNA4Compute::bufferFor(const void *owner, uint64_t handle) {
@@ -545,9 +540,18 @@ RDNA4Compute::RtProgram *RDNA4Compute::programFor(const void *owner, uint64_t ha
 RDNA4Compute::RtClient *RDNA4Compute::clientFor(const void *owner) {
 	if (!owner)
 		return nullptr;
-	for (RtClient &c : clients)
-		if (c.owner == owner && c.active)
-			return &c;
+	for (uint32_t i = 0; i < activeClientHighWater; i++)
+		if (clients[i].active && clients[i].owner == owner)
+			return &clients[i];
+	return nullptr;
+}
+
+const RDNA4Compute::RtClient *RDNA4Compute::clientFor(const void *owner) const {
+	if (!owner)
+		return nullptr;
+	for (uint32_t i = 0; i < activeClientHighWater; i++)
+		if (clients[i].active && clients[i].owner == owner)
+			return &clients[i];
 	return nullptr;
 }
 
@@ -562,10 +566,67 @@ RDNA4Compute::RtClient *RDNA4Compute::vmClientFor(const void *owner) {
 IOReturn RDNA4Compute::ownerStateLocked(const void *owner) const {
 	if (!rtReady)
 		return kIOReturnNotReady;
-	for (const RtClient &c : clients)
-		if (c.owner == owner && c.active)
-			return c.aborted ? kIOReturnAborted : kIOReturnSuccess;
+	if (const RtClient *c = clientFor(owner))
+		return c->aborted ? kIOReturnAborted : kIOReturnSuccess;
 	return kIOReturnSuccess;
+}
+
+uint32_t RDNA4Compute::findFreeBufferSlot() const {
+	const uint32_t cap = bufferCap();
+	const uint32_t start = bufferNextHint < cap ? bufferNextHint : 0;
+	for (uint32_t i = start; i < cap; i++)
+		if (!buffers[i].owner)
+			return i;
+	for (uint32_t i = 0; i < start; i++)
+		if (!buffers[i].owner)
+			return i;
+	return cap;
+}
+
+RDNA4Compute::RtBuffer *RDNA4Compute::findClientIbBuffer(RtClient &c, const void *owner, uint64_t ibVa, uint64_t ibBytes) {
+	auto contains = [&](const RtBuffer &b) {
+		return b.owner == owner && (b.device || b.host) && b.va && ibVa >= b.va &&
+		       ibVa - b.va <= b.bytes && ibBytes <= b.bytes - (ibVa - b.va);
+	};
+	auto promote = [&](uint32_t mruIdx, uint32_t bufIdx) {
+		for (uint32_t k = mruIdx; k > 0; k--)
+			c.ibSlots[k] = c.ibSlots[k - 1];
+		c.ibSlots[0] = bufIdx;
+	};
+	for (uint32_t m = 0; m < RtClient::kIbMruSlots; m++) {
+		const uint32_t s = c.ibSlots[m];
+		if (s < kBufferSlots && contains(buffers[s])) {
+			if (m > 0)
+				promote(m, s);
+			return &buffers[s];
+		}
+	}
+	const uint32_t cap = bufferCap();
+	for (uint32_t i = 0; i < cap; i++) {
+		if (contains(buffers[i])) {
+			promote(RtClient::kIbMruSlots - 1, i);
+			return &buffers[i];
+		}
+	}
+	return nullptr;
+}
+
+void RDNA4Compute::markClientActive(uint32_t slot) {
+	clients[slot].active = true;
+	if (slot + 1 > activeClientHighWater)
+		activeClientHighWater = slot + 1;
+}
+
+void RDNA4Compute::releaseClientSlot(RtClient &c) {
+	c = RtClient {};
+	while (activeClientHighWater > 0 && !clients[activeClientHighWater - 1].active)
+		activeClientHighWater--;
+}
+
+void RDNA4Compute::classifyClientGfx(RtClient &c, const char *name) {
+	c.gfxIsKernel = !strcmp(name, "kernel_task");
+	c.gfxQueue = strcmp(name, "WindowServer") && !c.gfxIsKernel ? 1 : 0;
+	c.gfxQueueChosen = true;
 }
 
 /* ---- sparse page tables (rdna4-vmshared=2; ptpages.hpp) ------------------------------------------------ */
@@ -631,24 +692,43 @@ void RDNA4Compute::treeDirtyThunk(void *ctx, uint32_t id) {
 	t->c->sp->s.markDirty(id);
 }
 
-/* Every page whose shadow changed goes to its own VRAM page (staging + SDMA). A page stays marked until its copy worked. */
+/* Dirty shadow pages go to their VRAM pages in batches of up to 64 (256 KiB in staging, 518 dwords in the 1024-dword SDMA ring).
+ * Pages are temporarily cleaned during collection so nextDirty() advances, and re-marked dirty if emission or SDMA wait fails. */
 bool RDNA4Compute::sparseSync(RtClient &c) {
 	if (!c.sp || !poolCpu || !devHeap.size())
 		return false;
+	static constexpr uint32_t kBatchMax = 64;
+	uint32_t batchIds[kBatchMax];
 	uint32_t id = 0;
 	uint64_t *shadow = nullptr, heapOffset = 0;
 	while (c.sp->s.nextDirty(id, shadow, heapOffset)) {
-		memcpy(poolWc + kVmTableStage, shadow, 0x1000);
+		(void)gcEnsureAwake(0xfffffff3u);
+		uint32_t count = 0;
+		bool emitOk = true;
+		do {
+			const uint32_t stageOff = kVmTableStage + count * 0x1000;
+			memcpy(poolWc + stageOff, shadow, 0x1000);
+			uint32_t pkt[Sdma::kCopyDwords];
+			if (!Sdma::copyLinear(pkt, poolMc(stageOff), vramMc(heapOffset), 0x1000) ||
+			    !sdmaRing.emit(pkt, Sdma::kCopyDwords)) {
+				emitOk = false;
+				batchIds[count++] = id;
+				break;
+			}
+			batchIds[count++] = id;
+			c.sp->s.clean(id);
+		} while (count < kBatchMax && c.sp->s.nextDirty(id, shadow, heapOffset));
+
 		__builtin_ia32_sfence();
 		(void)*reinterpret_cast<volatile uint32_t *>(poolCpu + kVmTableStage);
 		flushHdp();
-		uint32_t pkt[Sdma::kCopyDwords];
-		if (!Sdma::copyLinear(pkt, poolMc(kVmTableStage), vramMc(heapOffset), 0x1000) ||
-		    !sdmaRun(pkt, Sdma::kCopyDwords, 2000)) {
-			RLOG("vmid %u: sparse page-table SDMA sync failed (page %u)", c.vmid, id);
+
+		if (!emitOk || !sdmaCommitAndWait(2000)) {
+			for (uint32_t i = 0; i < count; i++)
+				c.sp->s.markDirty(batchIds[i]);
+			RLOG("vmid %u: sparse page-table SDMA sync failed (%u page(s), first page %u)", c.vmid, count, batchIds[0]);
 			return false;
 		}
-		c.sp->s.clean(id);
 	}
 	return true;
 }
@@ -832,8 +912,10 @@ void RDNA4Compute::vmUnmap(RtClient &c, uint64_t va, uint64_t bytes, bool deferS
 		GpuVmTable::treeUnmap(tree, va, end);
 		if (!deferSparseSync && !sparseSync(c))
 			RLOG("vmid %u: page-table unmap sync failed", c.vmid);
-		if (!deferSparseSync && c.mesSlot >= 0)
+		if (!deferSparseSync && c.mesSlot >= 0 && c.mesTlbSeq != c.tlbSeq) {
 			mesTlbFlushLocked();   // M4b: MES's VMIDs are not flushed at a pool grab
+			c.mesTlbSeq = c.tlbSeq;
+		}
 		return;
 	}
 	PtCtx ctx { this, &c };
@@ -952,8 +1034,10 @@ bool RDNA4Compute::vmContextInit(RtClient &c) {
 bool RDNA4Compute::vmInvalidateOwned(RtClient &c, const char *tag) {
 	if (vmShared != 2)
 		return vmInvalidate(c.vmid, tag);
-	if (c.mesSlot >= 0)
+	if (c.mesSlot >= 0 && c.mesTlbSeq != c.tlbSeq) {
 		mesTlbFlushLocked();
+		c.mesTlbSeq = c.tlbSeq;
+	}
 	bool ok = true;
 	for (uint32_t v = Vmid::kFirst; v <= Vmid::kLast; v++)
 		if (vmPool.ownerOf(v) == reinterpret_cast<uintptr_t>(&c))
@@ -1894,6 +1978,7 @@ IOReturn RDNA4Compute::rtOpen(const void *owner) {
 	if (RtClient *c = clientFor(owner); c && c->pid < 0) {   // (runs on the opening process's thread: IOUserClient::start)
 		c->pid = proc_selfpid();
 		proc_selfname(c->proc, sizeof(c->proc));
+		classifyClientGfx(*c, c->proc);
 		RLOG("client slot %d (PASID %u) is pid %d (%s)", static_cast<int>(c - clients), c->pasid, c->pid, c->proc);
 	}
 	return r;
@@ -1915,7 +2000,7 @@ IOReturn RDNA4Compute::rtOpenInner(const void *owner) {
 	if (!vmEnabled) {
 		*c = RtClient {};
 		c->owner = owner;
-		c->active = true;
+		markClientActive(slot);
 		return kIOReturnSuccess;
 	}
 	if (vmShared == 2)
@@ -2001,7 +2086,7 @@ IOReturn RDNA4Compute::rtOpenInner(const void *owner) {
 		IOFree(c->tableShadow, kVmTableBytes); devHeap.free(table); *c = RtClient {};
 		return kIOReturnNotResponding;
 	}
-	c->active = true;
+	markClientActive(slot);
 	RLOG("vmid %u: client queue activated MEC1 pipe %u queue %u, PDB2 MC 0x%llx physical 0x%llx, doorbell dword %u",
 	     vmid, pipe, queue, c->rootMc, c->rootPhys, c->doorbell);
 	vmOpTrace("open", vmid, pipe, queue);
@@ -2096,7 +2181,7 @@ IOReturn RDNA4Compute::rtOpenShared(const void *owner, uint32_t slot, RtClient *
 	(void)vmInvalidate(vmid, "client context enable");
 	rdna4Step("rtOpenShared: TLB invalidate done");
 	vmidUsed[vmid] = true;
-	c->active = true;
+	markClientActive(slot);
 	RLOG("vmid %u: shared-queue client (rdna4-vmshared) on shared queue %u (MEC1 pipe %u queue %u, VMID 0), PDB2 MC 0x%llx, IB VA 0x%llx",
 	     vmid, sq, sharedQ[sq].pipe, sharedQ[sq].queue, c->rootMc, c->ibVa);
 	vmOpTrace("open", vmid, c->pipe, c->queue);
@@ -2154,7 +2239,7 @@ IOReturn RDNA4Compute::rtOpenPooled(const void *owner, uint32_t slot, RtClient *
 		return kIOReturnNoMemory;
 	}
 	c->doorbell = sharedQ[sq].doorbell;
-	c->active = true;
+	markClientActive(slot);
 	RLOG("client slot %u (PASID %u) opened on shared queue %u: %u table pages (%u chunk), no VMID until its first job, %u shadow pages wired in all",
 	     slot, c->pasid, sq, c->sp->s.pages(), c->sp->s.chunksHeld(), sparseShadowPages);
 	vmOpTrace("open (pooled)", 0, c->pipe, c->queue);
@@ -2448,7 +2533,7 @@ IOReturn RDNA4Compute::rtInfo(const void *owner, uint64_t out[9]) {
 	if (resumed)
 		out[2] |= RDNA4_FLAG_RESUMED;
 	if (vmEnabled && c && gfxClientReady() == kIOReturnSuccess)
-		out[2] |= RDNA4_FLAG_GFX;
+		out[2] |= RDNA4_FLAG_GFX | RDNA4_FLAG_GFX_WORKLOAD;
 	if (vmEnabled && c && scratchEngines())
 		out[2] |= RDNA4_FLAG_SCRATCH;
 	return kIOReturnSuccess;
@@ -2560,6 +2645,7 @@ uint64_t *RDNA4Compute::vaBitsOf(RtClient &c)
 		for (uint64_t g = 0; g < below && g < kSparseVaGranules; g++)
 			bits[g / 64] |= 1ull << (g % 64);
 
+		c.vaFirstFree = static_cast<uint32_t>(below < kSparseVaGranules ? below : kSparseVaGranules);
 		c.vaBitsReady = true;
 	}
 
@@ -2572,13 +2658,22 @@ uint64_t RDNA4Compute::vaTake(RtClient &c, uint64_t bytes)
 	const uint64_t size = (bytes + 0xffff) & ~0xffffull, n = size >> 16, granules = c.sp ? kSparseVaGranules : kVaGranules;
 	uint64_t *bits = vaBitsOf(c);
 
-	if (!bits)
+	if (!bits || !n || n > granules)
 		return 0;
 
-	for (uint64_t g = 0; g + n <= granules;) {
+	const uint64_t startAt = c.vaFirstFree < granules ? c.vaFirstFree : 0;
+	uint64_t firstFree = granules;
+	for (uint64_t g = startAt; g + n <= granules;) {
 		if (!(g % 64) && bits[g / 64] == ~0ull) {   // a word all taken
 			g += 64;
 			continue;
+		}
+		if (firstFree == granules) {
+			if (!(g % 64) && bits[g / 64] != ~0ull) {
+				firstFree = g + static_cast<uint64_t>(__builtin_ctzll(~bits[g / 64]));
+			} else if (!(bits[g / 64] >> (g % 64) & 1)) {
+				firstFree = g;
+			}
 		}
 
 		uint64_t run = 0;
@@ -2597,11 +2692,46 @@ uint64_t RDNA4Compute::vaTake(RtClient &c, uint64_t bytes)
 		const uint64_t va = GpuVm::kVaStart + (g << 16);
 
 		c.nextVa = va + size > c.nextVa ? va + size : c.nextVa;
+		if (firstFree == granules || firstFree == g) {
+			uint64_t next = g + n;
+			while (next < granules && (bits[next / 64] >> (next % 64) & 1))
+				next++;
+			c.vaFirstFree = static_cast<uint32_t>(next);
+		} else {
+			c.vaFirstFree = static_cast<uint32_t>(firstFree);
+		}
 
 		return va;
 	}
 
+	if (firstFree < granules)
+		c.vaFirstFree = static_cast<uint32_t>(firstFree);
+	vaFull(c, bits, granules, size);
+
 	return 0;
+}
+
+// (why a buffer got no VA: WindowServer's 4 GiB ran out with three 4K video players, and the texture it then lacked aborted it, 2026-12-02)
+void RDNA4Compute::vaFull(const RtClient &c, const uint64_t *bits, uint64_t granules, uint64_t size)
+{
+	static uint32_t logged;
+	uint64_t used = 0, run = 0, largest = 0;
+
+	if (logged >= 8)
+		return;
+
+	logged++;
+
+	for (uint64_t g = 0; g < granules; g++) {
+		const bool taken = bits[g / 64] >> (g % 64) & 1;
+
+		used += taken;
+		run = taken ? 0 : run + 1;
+		largest = run > largest ? run : largest;
+	}
+
+	RLOG("vmid %u: no VA for %llu bytes: %llu of %llu MiB taken, the largest free run %llu MiB", c.vmid, size, used >> 4, granules >> 4,
+	     largest >> 4);
 }
 
 // A freed buffer's VA back to the client.
@@ -2610,10 +2740,13 @@ void RDNA4Compute::vaGive(RtClient &c, uint64_t va, uint64_t bytes)
 	uint64_t size = (bytes + 0xffff) & ~0xffffull;
 	uint64_t *bits = vaBitsOf(c);
 
-	if (!bits)
+	if (!bits || va < GpuVm::kVaStart)
 		return;
 
-	for (uint64_t g = (va - GpuVm::kVaStart) >> 16; va >= GpuVm::kVaStart && g < kSparseVaGranules && size; g++, size -= 0x10000)
+	const uint64_t first = (va - GpuVm::kVaStart) >> 16;
+	if (first < c.vaFirstFree)
+		c.vaFirstFree = static_cast<uint32_t>(first);
+	for (uint64_t g = first; g < kSparseVaGranules && size; g++, size -= 0x10000)
 		bits[g / 64] &= ~(1ull << (g % 64));
 }
 
@@ -2638,9 +2771,7 @@ IOReturn RDNA4Compute::allocLocked(const void *owner, uint64_t bytes, uint64_t &
 	GpuHeap::Heap &h = dev ? devHeap : heap;
 	if (!bytes || bytes > h.size())
 		return kIOReturnBadArgument;
-	uint32_t slot = 0;
-	while (slot < bufferCap() && buffers[slot].owner)
-		slot++;
+	const uint32_t slot = findFreeBufferSlot();
 	if (slot == bufferCap() || clientOverQuota(owner, false))
 		return kIOReturnNoResources;
 	uint64_t off;
@@ -2685,6 +2816,9 @@ IOReturn RDNA4Compute::allocLocked(const void *owner, uint64_t bytes, uint64_t &
 			return kIOReturnNoMemory;
 		}
 	}
+	bufferNextHint = slot + 1 < bufferCap() ? slot + 1 : 0;
+	if (RtClient *cl = c ? c : clientFor(owner))
+		cl->bufferCount++;
 	handle = makeHandle(slot, b.gen);
 	gpu = c ? b.va : b.mc;
 	return kIOReturnSuccess;
@@ -2732,6 +2866,10 @@ IOReturn RDNA4Compute::rtImportHost(const void *owner, task_t task, uint64_t add
 		return kIOReturnNoMemory;
 	IOReturn r = memory->prepare();
 	if (r != kIOReturnSuccess) {
+		static uint32_t logged;
+
+		if (logged++ < 8)
+			RLOG("vmid %u: import of %llu bytes: wiring failed (0x%x)", vmClientFor(owner) ? vmClientFor(owner)->vmid : 0, rounded, r);
 		memory->release();
 		return r;
 	}
@@ -2775,9 +2913,7 @@ IOReturn RDNA4Compute::hostChecks(const void *owner, uint64_t bytes, uint64_t fl
 			reportQuota(c->hostRefusals.totalBytes, "total-bytes");
 		return kIOReturnNoResources;
 	}
-	uint32_t slot = 0;
-	while (slot < bufferCap() && buffers[slot].owner)
-		slot++;
+	const uint32_t slot = findFreeBufferSlot();
 	if (slot == bufferCap()) {
 		if (reportHostRefusal(c->hostRefusals.tableSlots, repeats))
 			RLOG("host buffer table full: unix_us=%llu vmid=%u %u slots, request %llu bytes repeats=%llu",
@@ -2868,11 +3004,7 @@ IOReturn RDNA4Compute::mapHostUnlocked(const void *owner, IOMemoryDescriptor *me
 		Locked g(rtLock);
 		r = hostChecks(owner, bytes, flags, !imported);
 		RtClient *c = r == kIOReturnSuccess ? vmClientFor(owner) : nullptr;
-		uint32_t slot = 0;
-		if (r == kIOReturnSuccess) {
-			while (slot < bufferCap() && buffers[slot].owner)
-				slot++;
-		}
+		const uint32_t slot = r == kIOReturnSuccess ? findFreeBufferSlot() : bufferCap();
 		if (r != kIOReturnSuccess) {
 			;
 		} else if (!c || slot == bufferCap()) {
@@ -2903,13 +3035,10 @@ IOReturn RDNA4Compute::mapHostUnlocked(const void *owner, IOMemoryDescriptor *me
 				(void)detachHost(b);
 				b.owner = nullptr;
 				r = kIOReturnNoMemory;
-			} else if (!vmInvalidateOwned(*c, "host map")) {
-				vmUnmap(*c, b.va, rounded);
-				vaGive(*c, b.va, rounded);
-				(void)detachHost(b);
-				b.owner = nullptr;
-				r = kIOReturnNotResponding;
 			} else {
+				/* No invalidation on a fresh vaTake() range, as rtMapPages: rtFree already invalidated any prior unmap. */
+				bufferNextHint = slot + 1 < bufferCap() ? slot + 1 : 0;
+				c->bufferCount++;
 				cleanup = DetachedHost {};
 				if (!imported) {   // imports allocate nothing: the VA and the buffer slots limit them (WindowServer on the native device imports every
 					               // window's surface; counted, they ran it past 1 GiB and its own allocations failed, 2026-11-20)
@@ -2919,8 +3048,9 @@ IOReturn RDNA4Compute::mapHostUnlocked(const void *owner, IOMemoryDescriptor *me
 				handle = makeHandle(slot, b.gen);
 				gpu = b.va;
 				user = b.hostUser;
-				RLOG("vmid %u: host buffer %llu bytes %s at GPU VA 0x%llx, user 0x%llx, %llu pages",
-				     c->vmid, bytes, imported ? "imported from the client and mapped" : "mapped", b.va, b.hostUser, pageCount);
+				if (!imported || c->importLogCount++ < 8)
+					RLOG("vmid %u: host buffer %llu bytes %s at GPU VA 0x%llx, user 0x%llx, %llu pages",
+					     c->vmid, bytes, imported ? "imported from the client and mapped" : "mapped", b.va, b.hostUser, pageCount);
 			}
 		}
 	}
@@ -2947,9 +3077,7 @@ IOReturn RDNA4Compute::rtMapPages(const void *owner, const uint64_t *pageBuses, 
 	 * cache lost the animated wallpapers' 4K textures (66-130 MiB each) every frame and mapped them again, 2.5 s of every 5 (2026-11-17).
 	 * The VA is the limit (vaTake); the host's cache gives up its least recently used mappings when it runs out. */
 	const uint64_t bytes = pages * GpuVm::kPageBytes;
-	uint32_t slot = 0;
-	while (slot < bufferCap() && buffers[slot].owner)
-		slot++;
+	const uint32_t slot = findFreeBufferSlot();
 	if (slot == bufferCap() || clientOverQuota(owner, false))
 		return kIOReturnNoResources;
 
@@ -2972,6 +3100,8 @@ IOReturn RDNA4Compute::rtMapPages(const void *owner, const uint64_t *pageBuses, 
 	}
 	/* No invalidation: the range held no translation since rtFree invalidated it after its last unmap (or it was never mapped), as amdgpu
 	 * flushes on unmapping and changing entries, not on adding them. */
+	bufferNextHint = slot + 1 < bufferCap() ? slot + 1 : 0;
+	c->bufferCount++;
 	handle = makeHandle(slot, b.gen);
 	gpu = b.va;
 	return kIOReturnSuccess;
@@ -3004,7 +3134,7 @@ IOReturn RDNA4Compute::freeBufferLocked(const void *owner, uint64_t handle, RtBu
 			if (hostBytesTotal >= rounded)
 				hostBytesTotal -= rounded;
 		}
-		if (b->hostMemory)   // rtMapPages' mappings come and go with every paravirtual draw
+		if (b->hostMemory && (!b->hostImported || !c || c->unmapLogCount++ < 8))
 			RLOG("vmid %u: host buffer handle 0x%llx unmapped", c ? c->vmid : 0, handle);
 		if (forgotten)
 			detached = detachHost(*b);
@@ -3012,11 +3142,19 @@ IOReturn RDNA4Compute::freeBufferLocked(const void *owner, uint64_t handle, RtBu
 			leakHost(*b);
 	} else if (!b->foreign && forgotten && vramMappedByOthersLocked(b->mc, b->bytes, owner)) {
 		b->owner = &kOrphanOwner;   // another client still reads it (an app's drawable in WindowServer): freed once it lets go
+		orphanCount++;
+		if (RtClient *cl = c ? c : clientFor(owner); cl && cl->bufferCount)
+			cl->bufferCount--;
 		return restore;
 	} else if (!b->foreign && forgotten) {
 		(b->device ? devHeap : heap).free(b->offset);
 	}
 	b->owner = nullptr;
+	if (RtClient *cl = c ? c : clientFor(owner); cl && cl->bufferCount)
+		cl->bufferCount--;
+	const uint32_t slot = static_cast<uint32_t>(b - buffers);
+	if (slot < bufferNextHint)
+		bufferNextHint = slot;
 	if (b->foreign)
 		reapOrphansLocked();
 	return restore;
@@ -3185,11 +3323,19 @@ bool RDNA4Compute::vramMappedByOthersLocked(uint64_t mc, uint64_t bytes, const v
 }
 
 void RDNA4Compute::reapOrphansLocked() {
-	for (RtBuffer &o : buffers)
+	if (!orphanCount)
+		return;
+	const uint32_t cap = bufferCap();
+	for (uint32_t i = 0; i < cap && orphanCount; i++) {
+		RtBuffer &o = buffers[i];
 		if (o.owner == &kOrphanOwner && !vramMappedByOthersLocked(o.mc, o.bytes, nullptr)) {
 			(o.device ? devHeap : heap).free(o.offset);
 			o.owner = nullptr;
+			orphanCount--;
+			if (i < bufferNextHint)
+				bufferNextHint = i;
 		}
+	}
 }
 
 uint64_t RDNA4Compute::rtHostFirstPhys(const void *owner, uint64_t handle) {
@@ -3223,9 +3369,7 @@ IOReturn RDNA4Compute::mapMcLocked(const void *owner, uint64_t mc, uint64_t byte
 	RtClient *c = vmClientFor(owner);
 	if (!c)
 		return kIOReturnBadArgument;
-	uint32_t slot = 0;
-	while (slot < bufferCap() && buffers[slot].owner)
-		slot++;
+	const uint32_t slot = findFreeBufferSlot();
 	if (slot == bufferCap() || clientOverQuota(owner, false))
 		return kIOReturnNoResources;
 
@@ -3244,6 +3388,8 @@ IOReturn RDNA4Compute::mapMcLocked(const void *owner, uint64_t mc, uint64_t byte
 		b.owner = nullptr;
 		return kIOReturnNoMemory;
 	}
+	bufferNextHint = slot + 1 < bufferCap() ? slot + 1 : 0;
+	c->bufferCount++;
 	handle = makeHandle(slot, b.gen);
 	gpu = b.va;
 	return kIOReturnSuccess;
@@ -3345,6 +3491,8 @@ IOReturn RDNA4Compute::rtLoad(const void *owner, task_t task, mach_vm_address_t 
 			return kIOReturnNoMemory;
 		}
 	}
+	if (RtClient *cl = c ? c : clientFor(owner))
+		cl->programCount++;
 	out[0] = makeHandle(slot, p.gen);
 	out[1] = k.kernargSize;
 	out[2] = img.size;
@@ -3379,6 +3527,8 @@ IOReturn RDNA4Compute::rtUnload(const void *owner, uint64_t program) {
 	}
 	heap.free(p->offset);
 	p->owner = nullptr;
+	if (RtClient *cl = clientFor(owner); cl && cl->programCount)
+		cl->programCount--;
 	return kIOReturnSuccess;
 }
 
@@ -3651,17 +3801,7 @@ IOReturn RDNA4Compute::rtSubmitIb(const void *owner, uint64_t ibVa, uint64_t dwo
 	const uint64_t ibBytes = dwords * 4;
 	if (ibBytes / 4 != dwords)
 		return kIOReturnBadArgument;
-	RtBuffer *containing = nullptr;
-	for (RtBuffer &b : buffers) {
-		if (b.owner != owner || (!b.device && !b.host) || !b.va || ibVa < b.va)
-			continue;
-		const uint64_t offset = ibVa - b.va;
-		if (offset <= b.bytes && ibBytes <= b.bytes - offset) {
-			containing = &b;
-			break;
-		}
-	}
-	if (!containing)
+	if (!findClientIbBuffer(*c, owner, ibVa, ibBytes))
 		return kIOReturnBadArgument;
 	return submitIbLocked(*c, ibVa, dwords, fence);
 }
@@ -3707,9 +3847,8 @@ IOReturn RDNA4Compute::submitIbLocked(RtClient &c, uint64_t ibVa, uint64_t dword
 	    (qseq && !ring.emit(pkt, Pm4::releaseMem(pkt, sharedQ[c.sq].fenceMc, qseq, false))))
 		return kIOReturnNoResources;
 	c.fence = value;
-	flushHdp();
 	(void)vmJobFaulted(0);             // an entry of the graphics ring's would hide this job's fault
-	pm4Kick(ring, c.doorbell, ring.wptr());
+	pm4Kick(ring, c.doorbell, ring.wptr());   // pm4Kick calls flushHdp() before ringing the doorbell
 	if (qseq) {
 		vmPool.noteSubmit(c.vmid, c.sq, qseq);
 		sharedCommit(c.sq, qseq, static_cast<uint32_t>(ring.wptr() - ringBefore));
@@ -3742,48 +3881,71 @@ IOReturn RDNA4Compute::rtWaitFence(const void *owner, uint32_t fence, uint32_t t
 	if (timeoutMs > RDNA4_MAX_TIMEOUT_MS ||
 	    static_cast<int32_t>(fence - c->fence) > 0)
 		return kIOReturnBadArgument;
+	if (!c->fenceCpu)
+		return kIOReturnNoResources;
+	if (fenceReached(*c->fenceCpu, fence)) {
+		ns = 0;
+		retireIbFences(*c);
+		logClientFault(*c, "IB wait");
+		return kIOReturnSuccess;
+	}
 	const uint32_t waitMs = timeoutMs ? timeoutMs : 1000;
-	bool done = false;
-	waitAborted = false;
-	waitFaulted = false;
-	if (ihActive && c->pipe < 2) {
-		done = ihWaitFence(c->fenceCpu, fence, waitMs, true, "IB", ns);
+	volatile uint32_t * const fenceCpu = c->fenceCpu;
+	const uint32_t pipe = c->pipe;
+	const uint32_t vmid = c->vmid;
+	const bool useIh = ihActive && pipe < 2;
+	bool done = false, aborted = false, faulted = false;
+	const uint64_t waitStart = mach_absolute_time();
+	IOLockUnlock(rtLock);
+	if (useIh) {
+		done = ihWaitFence(fenceCpu, fence, waitMs, true, "IB", ns);
 	} else {
 		const uint64_t t0 = mach_absolute_time();
 		uint64_t span = 0;
 		nanoseconds_to_absolutetime(static_cast<uint64_t>(waitMs) * 1000000, &span);
 		for (uint32_t polls = 0;; polls++) {
-			done = fenceReached(*c->fenceCpu, fence);
+			done = fenceReached(*fenceCpu, fence);
 			if (done || mach_absolute_time() - t0 > span)
 				break;
 			if (sleepAbortWanted()) {          // P7
-				waitAborted = true;
+				aborted = true;
 				break;
 			}
-			if (vmJobFaulted(c->vmid)) {
-				waitFaulted = true;
+			if (vmJobFaulted(vmid)) {
+				faulted = true;
 				break;
 			}
 			if (polls < 200)
 				IODelay(10);
-			else if (!pauseUnlocked(*c, owner) && c->owner != owner)
-				return kIOReturnNotOpen;   // closed while it waited: its jobs went with it
-			else if (waitAborted)
-				break;                     // asleep meanwhile: ended as a requested sleep ends it
+			else
+				IOSleep(1);
 		}
 		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
 	}
+	IOLockLock(rtLock);
+	rtLockPaused += mach_absolute_time() - waitStart;
+	if (aborted || __atomic_load_n(&powerSleeping, __ATOMIC_ACQUIRE) || (!done && waitAborted)) {
+		/* P7: a sleep was requested: not a timeout, so no queue recovery and no wedge. */
+		waitAborted = false;
+		if (RtClient *cur = vmClientFor(owner))
+			cur->ibOutstanding = 0;
+		RLOG("IB fence %u wait aborted: a sleep was requested", fence);
+		return kIOReturnAborted;
+	}
+	const IOReturn afterState = ownerStateLocked(owner);
+	if (afterState != kIOReturnSuccess)
+		return afterState;
+	c = vmClientFor(owner);
+	if (!c)
+		return kIOReturnNotOpen;   // closed while it waited: its jobs went with it
 	if (done) {
 		retireIbFences(*c);
 		logClientFault(*c, "IB wait");
 		return kIOReturnSuccess;
 	}
-	if (waitAborted) {
-		/* P7: a sleep was requested: not a timeout, so no queue recovery and no wedge. */
-		waitAborted = false;
+	if (rtWedged && !c->shared) {
 		c->ibOutstanding = 0;
-		RLOG("IB fence %u wait aborted: a sleep was requested", fence);
-		return kIOReturnAborted;
+		return kIOReturnNotResponding;
 	}
 
 	if (c->shared) {
@@ -3797,9 +3959,9 @@ IOReturn RDNA4Compute::rtWaitFence(const void *owner, uint32_t fence, uint32_t t
 		}
 		// One line with what the wait last saw: the state dump's lines do not all survive in the kernel log.
 		RLOG("IB fence %u %s (fence word 0x%x, hub fault 0x%08x, GRBM 0x%08x); shared queue %u %s", fence,
-		     waitFaulted ? "not reached: the job faulted" : "timed out", fenceSeen, hubSeen, grbmSeen, c->sq,
+		     faulted ? "not reached: the job faulted" : "timed out", fenceSeen, hubSeen, grbmSeen, c->sq,
 		     ok ? "recovered without a GPU reset" : "recovery failed; that queue stays wedged");
-		return waitFaulted ? kIOReturnVMError : kIOReturnTimeout;
+		return faulted ? kIOReturnVMError : kIOReturnTimeout;
 	}
 	Launch l {};
 	l.queue = &c->pm4;
@@ -3880,10 +4042,12 @@ void RDNA4Compute::gfxClientReset() {
 	gfxParked = false;
 	gfxClientPending = 0;
 	gfxQ1Pending = 0;
-	gfxHeldCount = gfxHeldHead = 0;
+	__atomic_store_n(&gfxHeldCount, 0u, __ATOMIC_RELEASE);
+	gfxHeldHead = 0;
 	mesUp = false;        // (debug.rdna4_mes: a bring-up leaves MES halted, as the boot does)
 	timeline.loseAll();   // what was in the ring before never writes its stamps
-	for (RtClient &c : clients) {
+	for (uint32_t i = 0; i < activeClientHighWater; i++) {
+		RtClient &c = clients[i];
 		c.gfxOutstanding = 0;
 		if (c.gfxFenceCpu)
 			*c.gfxFenceCpu = 0;
@@ -4082,11 +4246,12 @@ void RDNA4Compute::gfxClientWedge(const char *why) {
 	     "the CP fetches nothing more, and gfx submissions are refused until the next bring-up; compute queues and the display are not affected "
 	     "(a wave that is stuck in a shader may keep the GC busy: power-cycle if it does)", why);
 	wr(IpDiscovery::HwGc, CpMeCntl, rdGc(CpMeCntl) | kCpMePfpHalt | kCpMeMeHalt);
-	for (RtClient &c : clients)
-		c.gfxOutstanding = 0;
+	for (uint32_t i = 0; i < activeClientHighWater; i++)
+		clients[i].gfxOutstanding = 0;
 	gfxClientPending = 0;
 	gfxQ1Pending = 0;
-	gfxHeldCount = gfxHeldHead = 0;
+	__atomic_store_n(&gfxHeldCount, 0u, __ATOMIC_RELEASE);
+	gfxHeldHead = 0;
 	timeline.loseAll();
 }
 
@@ -4167,18 +4332,21 @@ IOReturn RDNA4Compute::gfxClientEmit(RtClient &c, uint64_t ibVa, uint32_t dwords
 	if (!c.gfxFenceCpu || !c.gfxFenceMc)
 		return kIOReturnNoResources;
 	gfxPump();
-	for (RtClient &o : clients)
-		gfxClientRetire(o);
+	for (uint32_t i = 0; i < activeClientHighWater; i++)
+		if (clients[i].active)
+			gfxClientRetire(clients[i]);
 	if (c.gfxOutstanding >= kMaxGfxIbOutstanding || gfxClientPending >= gfxPendingCap())
 		return kIOReturnBusy;
 	// debug.rdna4_gfxq1: every client but WindowServer and the kext on gfx queue 1 while it is up, so their IBs need not wait in ring 0 behind
 	// WindowServer's. Chosen once a client; all of a client's outstanding IBs are on one queue (it changes only when queue 1 goes, with them).
 	if (!c.gfxQueueChosen) {
-		char name[32] = {};
-		proc_selfname(name, sizeof(name));
-		c.gfxIsKernel = !strcmp(name, "kernel_task");
-		c.gfxQueue = strcmp(name, "WindowServer") && !c.gfxIsKernel ? 1 : 0;
-		c.gfxQueueChosen = true;
+		if (c.pid >= 0) {
+			classifyClientGfx(c, c.proc);
+		} else {
+			char name[32] = {};
+			proc_selfname(name, sizeof(name));
+			classifyClientGfx(c, name);
+		}
 	}
 	// M4b (debug.rdna4_mes=5/6): a gfx queue of its own on MES, taken once nothing of it is outstanding elsewhere (its IBs stay in order)
 	if (mesClients && c.mesSlot < 0 && !c.gfxOutstanding && !c.gfxIsKernel && (c.gfxQueue == 1 || mesClients == 2) && c.shared) {
@@ -4209,7 +4377,7 @@ IOReturn RDNA4Compute::gfxClientEmit(RtClient &c, uint64_t ibVa, uint32_t dwords
 		h = { c.owner, ibVa, tlAsked ? tlAsked : now, tlGot ? tlGot : now, static_cast<uint32_t>(&c - clients), dwords, value,
 		      static_cast<uint32_t>(proc_selfpid()), {} };
 		proc_selfname(h.name, sizeof(h.name));
-		gfxHeldCount++;
+		__atomic_store_n(&gfxHeldCount, gfxHeldCount + 1, __ATOMIC_RELEASE);
 		gfxPumpArm();
 	} else {
 		const IOReturn r = gfxEmitNow(c, ibVa, dwords, value, onQ1, nullptr);
@@ -4246,7 +4414,7 @@ IOReturn RDNA4Compute::gfxEmitNow(RtClient &c, uint64_t ibVa, uint32_t dwords, u
 		mesTlbFlushLocked();
 		c.mesTlbSeq = c.tlbSeq;
 	}
-	if (!onMes) {
+	if (!onMes && !(c.shared && sharedInit)) {
 		grbmSelect(0, 0, 0, ibVmid);
 		wr(IpDiscovery::HwGc, ShMemConfig, kShMemConfigDefault);
 		wr(IpDiscovery::HwGc, ShMemBases, kShMemBasesDefault);
@@ -4329,8 +4497,9 @@ void RDNA4Compute::gfxPump() {
 	}
 
 	(void)gcEnsureAwake(0xfffffff2u);
-	for (RtClient &o : clients)
-		gfxClientRetire(o);
+	for (uint32_t i = 0; i < activeClientHighWater; i++)
+		if (clients[i].active)
+			gfxClientRetire(clients[i]);
 
 	while (gfxHeldCount) {
 		GfxHeld &h = gfxHeld[gfxHeldHead];
@@ -4348,7 +4517,7 @@ void RDNA4Compute::gfxPump() {
 			gfxClientPending = gfxClientPending ? gfxClientPending - 1 : 0;
 
 		gfxHeldHead = (gfxHeldHead + 1) % kMaxGfxOutstanding;
-		gfxHeldCount--;
+		__atomic_store_n(&gfxHeldCount, gfxHeldCount - 1, __ATOMIC_RELEASE);
 	}
 
 	if (gfxHeldCount || n48nLeft)
@@ -4448,10 +4617,11 @@ bool RDNA4Compute::pauseUnlocked(const RtClient &c, const void *owner) {
 	IOLockLock(rtLock);
 	rtLockPaused += mach_absolute_time() - from;
 
-	if (powerSleeping)
+	const bool sleeping = __atomic_load_n(&powerSleeping, __ATOMIC_ACQUIRE);
+	if (sleeping)
 		waitAborted = true;
 
-	return c.owner == owner && !powerSleeping;
+	return c.owner == owner && !sleeping;
 }
 
 /* `pause`: the caller holds rtLock and nothing of the client's but the client itself; the lock is let go between the polls after the first
@@ -4464,16 +4634,17 @@ bool RDNA4Compute::gfxClientWait(RtClient &c, uint32_t fence, uint32_t timeoutMs
 	// had address space 2's work taken for hung and reset five times (2026-12-08); a real hang is still ended at kMovingMs.
 	static constexpr uint32_t kMovingMs = 2000, kStillMs = 30;
 	const void *owner = c.owner;
+	volatile uint32_t * const fenceCpu = c.gfxFenceCpu;
 	const uint64_t t0 = mach_absolute_time();
 	uint64_t span = 0, moving = 0, still = 0, movedAt = 0, where = 0;
-	uint32_t seen = *c.gfxFenceCpu;
+	uint32_t seen = *fenceCpu;
 	nanoseconds_to_absolutetime(static_cast<uint64_t>(timeoutMs) * 1000000, &span);
 	nanoseconds_to_absolutetime(static_cast<uint64_t>(kMovingMs) * 1000000, &moving);
 	nanoseconds_to_absolutetime(static_cast<uint64_t>(kStillMs) * 1000000, &still);
 	bool done = false;
 	for (uint32_t polls = firstPoll;; polls++) {
 		gfxPump();   // (debug.rdna4_gfxq0depth: the IB waited for may still be held)
-		done = fenceReached(*c.gfxFenceCpu, fence);
+		done = fenceReached(*fenceCpu, fence);
 		const uint64_t now = mach_absolute_time();
 
 		if (done || now - t0 > moving)
@@ -4482,9 +4653,9 @@ bool RDNA4Compute::gfxClientWait(RtClient &c, uint32_t fence, uint32_t timeoutMs
 		if (now - t0 > span) {
 			const uint64_t at = static_cast<uint64_t>(rdGc(CpIb1BaseLo)) << 32 | rdGc(CpIb1Bufsz);
 
-			if (at != where || *c.gfxFenceCpu != seen || !movedAt || n48nRingBusy()) {
+			if (at != where || *fenceCpu != seen || !movedAt || n48nRingBusy()) {
 				where = at;
-				seen = *c.gfxFenceCpu;
+				seen = *fenceCpu;
 				movedAt = now;
 			} else if (now - movedAt > still) {
 				break;
@@ -4500,9 +4671,33 @@ bool RDNA4Compute::gfxClientWait(RtClient &c, uint32_t fence, uint32_t timeoutMs
 			IODelay(10);
 		} else if (!pause) {
 			IOSleep(1);
-		} else if (!pauseUnlocked(c, owner)) {
-			absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
-			return false;   // closed or asleep while it waited: nothing to recover
+		} else if (__atomic_load_n(&gfxHeldCount, __ATOMIC_RELAXED) != 0) {
+			if (!pauseUnlocked(c, owner)) {
+				absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+				return false;   // closed or asleep while it waited: nothing to recover
+			}
+		} else {
+			const uint64_t from = mach_absolute_time();
+			IOLockUnlock(rtLock);
+			for (;;) {
+				IOSleep(1);
+				done = fenceReached(*fenceCpu, fence);
+				const uint64_t t = mach_absolute_time();
+				if (done || t - t0 > span || t - t0 > moving ||
+				    __atomic_load_n(&gfxHeldCount, __ATOMIC_RELAXED) != 0 ||
+				    sleepAbortWanted() ||
+				    __atomic_load_n(&powerSleeping, __ATOMIC_ACQUIRE))
+					break;
+			}
+			IOLockLock(rtLock);
+			rtLockPaused += mach_absolute_time() - from;
+			const bool sleeping = __atomic_load_n(&powerSleeping, __ATOMIC_ACQUIRE);
+			if (sleeping)
+				waitAborted = true;
+			if (c.owner != owner || sleeping) {
+				absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+				return false;   // closed or asleep while it waited: nothing to recover
+			}
 		}
 	}
 	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
@@ -4560,18 +4755,7 @@ IOReturn RDNA4Compute::rtSubmitGfxIb(const void *owner, uint64_t ibVa, uint64_t 
 	if (!ibVa || (ibVa & 3) || !dwords || dwords > 0xfffffu || flags)
 		return kIOReturnBadArgument;
 	const uint64_t ibBytes = dwords * 4;
-	auto contains = [&](const RtBuffer &b) {
-		return b.owner == owner && (b.device || b.host) && b.va && ibVa >= b.va && ibVa - b.va <= b.bytes && ibBytes <= b.bytes - (ibVa - b.va);
-	};
-	// The buffer found last time first: a client submits from the same few buffers, and the slots are many.
-	RtBuffer *containing = c->ibSlot < kBufferSlots && contains(buffers[c->ibSlot]) ? &buffers[c->ibSlot] : nullptr;
-	for (uint32_t i = 0; i < kBufferSlots && !containing; i++) {
-		if (contains(buffers[i])) {
-			containing = &buffers[i];
-			c->ibSlot = i;
-		}
-	}
-	if (!containing)
+	if (!findClientIbBuffer(*c, owner, ibVa, ibBytes))
 		return kIOReturnBadArgument;
 	gfxClientRetire(*c);
 	uint32_t value = 0;
@@ -4963,7 +5147,7 @@ void RDNA4Compute::rtRelease(const void *owner) {
 			if (slot.owner == owner)
 				slot = PresentSlot {};
 		if (early)
-			*early = RtClient {};
+			releaseClientSlot(*early);
 		return;
 	}
 	// Pending async presents count too: restore drops them even when nothing
@@ -5036,7 +5220,9 @@ void RDNA4Compute::rtRelease(const void *owner) {
 		}
 		RLOG("vmid %u: host buffer cleanup invalidation timed out: their pages are kept, not reused", c->vmid);
 	}
-	for (RtBuffer &b : buffers) {
+	const uint32_t cap = bufferCap();
+	for (uint32_t i = 0; i < cap; i++) {
+		RtBuffer &b = buffers[i];
 		if (b.owner != owner)
 			continue;
 		if (b.host) {
@@ -5054,11 +5240,14 @@ void RDNA4Compute::rtRelease(const void *owner) {
 			// only a mapping of VRAM that is not this client's: nothing of a heap to give back (offset 0 would be the heap's first block)
 		} else if (vramMappedByOthersLocked(b.mc, b.bytes, owner)) {
 			b.owner = &kOrphanOwner;   // another client still maps it: kept until that mapping goes
+			orphanCount++;
 			continue;
 		} else {
 			(b.device ? devHeap : heap).free(b.offset);
 		}
 		b.owner = nullptr;
+		if (i < bufferNextHint)
+			bufferNextHint = i;
 	}
 	reapOrphansLocked();
 	for (RtProgram &p : programs) {
@@ -5101,7 +5290,7 @@ void RDNA4Compute::rtRelease(const void *owner) {
 			sparseTeardown(*c, true);
 			RLOG("client slot %d (PASID %u) closed: page tables freed (%u shadow pages still wired in all)",
 			     static_cast<int>(c - clients), c->pasid, sparseShadowPages);
-			*c = RtClient {};
+			releaseClientSlot(*c);
 			return;
 		}
 		/* The table allocation is reused by the next client.  Unmapping each
@@ -5127,9 +5316,9 @@ void RDNA4Compute::rtRelease(const void *owner) {
 		else
 			RLOG("vmid %u: client closed, freed MEC1 pipe %u queue %u and page tables",
 			     c->vmid, c->pipe, c->queue);
-		*c = RtClient {};
+		releaseClientSlot(*c);
 	} else if (c) {
-		*c = RtClient {};
+		releaseClientSlot(*c);
 	}
 }
 
@@ -5154,6 +5343,8 @@ void RDNA4Compute::quarantineLocked(const void *owner, RtClient &c) {
 	}
 
 	c.owner = &kQuarantined;
+	c.bufferCount = 0;
+	c.programCount = 0;
 	RLOG("vmid %u: client closed with GPU work that did not end: %u buffer(s), %u program(s) and the VMID kept, not reused", c.vmid, nb, np);
 }
 
@@ -5164,8 +5355,8 @@ void RDNA4Compute::powerWillSleep() {
 	if (powerSleeping)
 		return;
 	rtReady = false;
-	powerSleeping = true;
-	resumePending = false;
+	__atomic_store_n(&powerSleeping, true, __ATOMIC_RELEASE);
+	__atomic_store_n(&resumePending, false, __ATOMIC_RELEASE);
 	if (mesUp)
 		mesHaltLocked("system sleep");
 	mesRan = false;                 // (the wake loads MES's firmware again and resets its queues)
@@ -5243,7 +5434,8 @@ void RDNA4Compute::resetRuntimeForResume() {
 	}
 	// The clients kept (sleepSaveLocked): their buffers, programs, page tables (shadows in host memory, pages in the saved VRAM)
 	// and VA stay; what ran on the card is gone. Nothing in flight comes back: publishRuntime marks their fences reached.
-	for (RtClient &c : clients) {
+	for (uint32_t i = 0; i < activeClientHighWater; i++) {
+		RtClient &c = clients[i];
 		if (!c.active)
 			continue;
 		c.vmid = 0;          // pooled: bound again at the next job
@@ -5289,7 +5481,10 @@ void RDNA4Compute::discardRuntimeLocked() {
 			p = RtProgram {};
 		}
 	}
-	for (RtClient &c : clients) {
+	bufferNextHint = 0;
+	orphanCount = 0;
+	for (uint32_t i = 0; i < activeClientHighWater; i++) {
+		RtClient &c = clients[i];
 		if (!c.active)
 			continue;
 		if (c.tableShadow) {
@@ -5301,6 +5496,8 @@ void RDNA4Compute::discardRuntimeLocked() {
 		if (vmShared == 2)
 			c.vmid = 0;        // pooled clients hold no VMID; the other modes keep what they had
 		c.aborted = true;
+		c.bufferCount = 0;
+		c.programCount = 0;
 		c.tableOffset = c.rootMc = c.rootPhys = 0;
 		c.queueCpu = nullptr;
 		c.kernargCpu = c.fenceCpu = nullptr;
@@ -5374,8 +5571,8 @@ bool RDNA4Compute::sleepSaveLocked() {
 	uint32_t keep = 1;
 	(void)PE_parse_boot_argn("rdna4-sleepkeep", &keep, sizeof(keep));
 	uint32_t live = 0;
-	for (const RtClient &c : clients)
-		live += c.active && !c.aborted;
+	for (uint32_t i = 0; i < activeClientHighWater; i++)
+		live += clients[i].active && !clients[i].aborted;
 	for (const N48nState *n : n48n)
 		live += n != nullptr;
 	if (!keep || !live || !vmEnabled || vmShared != 2 || !dmaReady || !bounce) {
@@ -5435,7 +5632,8 @@ bool RDNA4Compute::sleepRestoreLocked() {
 		ok = sleepCopyRun(sleepRuns[i], true);
 	ok = ok && vmSharedEnsure();
 	uint32_t kept = 0;
-	for (RtClient &c : clients) {
+	for (uint32_t i = 0; i < activeClientHighWater; i++) {
+		RtClient &c = clients[i];
 		if (!ok || !c.active || !c.shared)
 			continue;
 		c.pipe = sharedQ[c.sq].pipe;
@@ -5466,11 +5664,17 @@ bool RDNA4Compute::sleepRestoreLocked() {
 void RDNA4Compute::waitAwake() {
 	if (!rtLock)
 		return;
+	if ((!__atomic_load_n(&powerSleeping, __ATOMIC_ACQUIRE) &&
+	     !__atomic_load_n(&resumePending, __ATOMIC_ACQUIRE)) ||
+	    __atomic_load_n(&shutdownQuiesced, __ATOMIC_ACQUIRE))
+		return;
 	uint64_t deadline = 0;
 	clock_interval_to_deadline(30, kSecondScale, &deadline);   // awake time: the clock stands still while the machine sleeps
 	// Until the wake's bring-up has ended (resumePending): before, its gfx ring refuses client work (gfxClientReady).
 	IOLockLock(rtLock);
-	while ((powerSleeping || resumePending) && !shutdownQuiesced)
+	while ((__atomic_load_n(&powerSleeping, __ATOMIC_ACQUIRE) ||
+	        __atomic_load_n(&resumePending, __ATOMIC_ACQUIRE)) &&
+	       !__atomic_load_n(&shutdownQuiesced, __ATOMIC_ACQUIRE))
 		if (IOLockSleepDeadline(rtLock, &resumePending, deadline, THREAD_ABORTSAFE) != THREAD_AWAKENED)
 			break;
 	IOLockUnlock(rtLock);
@@ -5519,14 +5723,13 @@ bool RDNA4Compute::rtPresentCopyDone(uint32_t seq) const {
 	return sdma1Up && fenceReached(*poolDw(kSdma1FenceOffset), seq);
 }
 
-bool RDNA4Compute::sdmaRun(const uint32_t *pkt, uint32_t dwords, uint32_t timeoutMs) {
-	(void)gcEnsureAwake(0xfffffff3u);   // GFXOFF: awake before the copy is queued
+bool RDNA4Compute::sdmaCommitAndWait(uint32_t timeoutMs) {
 	uint32_t fence[Sdma::kFenceDwords];
 	uint32_t trap[Sdma::kTrapDwords];
 	const uint32_t value = ++sdmaFence;
 	Sdma::fence(fence, poolMc(kSdmaFenceOffset), value);
 	Sdma::trap(trap);
-	if (!sdmaRing.emit(pkt, dwords) || !sdmaRing.emit(fence, Sdma::kFenceDwords) ||
+	if (!sdmaRing.emit(fence, Sdma::kFenceDwords) ||
 	    !sdmaRing.emit(trap, Sdma::kTrapDwords))
 		return false;
 	sdmaKick(sdmaRing.wptr());
@@ -5556,6 +5759,13 @@ bool RDNA4Compute::sdmaRun(const uint32_t *pkt, uint32_t dwords, uint32_t timeou
 	RLOG("dma: SDMA queue remains wedged; no source-backed no-MES queue reset");
 	logGcFault("dma");
 	return false;
+}
+
+bool RDNA4Compute::sdmaRun(const uint32_t *pkt, uint32_t dwords, uint32_t timeoutMs) {
+	(void)gcEnsureAwake(0xfffffff3u);   // GFXOFF: awake before the copy is queued
+	if (!sdmaRing.emit(pkt, dwords))
+		return false;
+	return sdmaCommitAndWait(timeoutMs);
 }
 
 // One COPY_LINEAR between VRAM and the bounce buffer, through the AGP

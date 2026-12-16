@@ -31,7 +31,7 @@ namespace {
 	X(vkEndCommandBuffer) X(vkCmdBeginVideoCodingKHR) X(vkCmdEndVideoCodingKHR) X(vkCmdControlVideoCodingKHR) X(vkCmdDecodeVideoKHR)  \
 	X(vkCmdPipelineBarrier2) X(vkCmdCopyImageToBuffer) X(vkQueueSubmit) X(vkQueueWaitIdle) X(vkCmdEncodeVideoKHR)                 \
 	X(vkGetEncodedVideoSessionParametersKHR) X(vkCreateQueryPool) X(vkDestroyQueryPool) X(vkGetQueryPoolResults)                  \
-	X(vkCmdBeginQuery) X(vkCmdEndQuery) X(vkCmdResetQueryPool) X(vkCmdCopyBufferToImage)
+	X(vkCmdBeginQuery) X(vkCmdEndQuery) X(vkCmdResetQueryPool) X(vkCmdCopyBufferToImage) X(vkGetMemoryHostPointerPropertiesEXT)
 
 struct Vk {
 	VkInstance instance = VK_NULL_HANDLE;
@@ -40,6 +40,7 @@ struct Vk {
 	uint32_t decodeFamily = UINT32_MAX, copyFamily = UINT32_MAX, encodeFamily = UINT32_MAX;
 	VkQueue decodeQueue = VK_NULL_HANDLE, copyQueue = VK_NULL_HANDLE, encodeQueue = VK_NULL_HANDLE;
 	VkPhysicalDeviceMemoryProperties memory {};
+	bool hostImport = false;   // VK_EXT_external_memory_host: copies straight into the output surfaces
 #define DECLARE(f) PFN_##f f = nullptr;
 	INSTANCE_FUNCS(DECLARE) DEVICE_FUNCS(DECLARE)
 #undef DECLARE
@@ -111,13 +112,16 @@ bool init() {
 	const char *wanted[] = { VK_KHR_VIDEO_QUEUE_EXTENSION_NAME, VK_KHR_VIDEO_DECODE_QUEUE_EXTENSION_NAME,
 		                     VK_KHR_VIDEO_DECODE_H264_EXTENSION_NAME, VK_KHR_VIDEO_DECODE_H265_EXTENSION_NAME,
 		                     VK_KHR_VIDEO_DECODE_AV1_EXTENSION_NAME, "VK_KHR_video_decode_vp9", VK_KHR_VIDEO_ENCODE_QUEUE_EXTENSION_NAME,
-		                     VK_KHR_VIDEO_ENCODE_H264_EXTENSION_NAME, VK_KHR_VIDEO_ENCODE_H265_EXTENSION_NAME };
-	const char *extensions[9];
+		                     VK_KHR_VIDEO_ENCODE_H264_EXTENSION_NAME, VK_KHR_VIDEO_ENCODE_H265_EXTENSION_NAME,
+		                     VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME };
+	const char *extensions[10];
 	uint32_t extensionCount = 0;
 	for (const char *e : wanted)
 		for (uint32_t i = 0; i < haveCount; i++)
-			if (!strcmp(have[i].extensionName, e))
+			if (!strcmp(have[i].extensionName, e)) {
 				extensions[extensionCount++] = e;
+				vk.hostImport |= !strcmp(e, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+			}
 	const float priority = 1;
 	VkDeviceQueueCreateInfo queues[3] {
 		{ VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr, 0, vk.decodeFamily, 1, &priority },
@@ -319,6 +323,60 @@ bool create(Session &s, const Profile &p, uint32_t width, uint32_t height, uint3
 	return true;
 }
 
+namespace {
+
+void releaseTarget(Target &t) {
+	freeBuffer(t.buffer);
+	if (t.surface)
+		CFRelease(t.surface);
+	t = Target {};
+}
+
+// `surface`'s memory as a buffer the copy queue writes, imported once and kept while the surface comes round again. A 3840x2160
+// picture read back through a staging buffer and copied by the CPU took over half of each frame's time: 4K HEVC at 72 frames/s,
+// where the wallpapers' videos have 240.
+Target *importTarget(Session &s, IOSurfaceRef surface) {
+	if (!vk.hostImport || !vk.vkGetMemoryHostPointerPropertiesEXT)
+		return nullptr;
+	for (Target &t : s.targets)
+		if (t.surface == surface)
+			return &t;
+	auto *base = static_cast<uint8_t *>(IOSurfaceGetBaseAddress(surface));
+	const uintptr_t start = reinterpret_cast<uintptr_t>(base) & ~uintptr_t(4095);
+	const uintptr_t end = (reinterpret_cast<uintptr_t>(base) + IOSurfaceGetAllocSize(surface) + 4095) & ~uintptr_t(4095);
+	VkMemoryHostPointerPropertiesEXT props { VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT };
+	if (!base || vk.vkGetMemoryHostPointerPropertiesEXT(vk.device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+	                                                    reinterpret_cast<void *>(start), &props) != VK_SUCCESS)
+		return nullptr;
+	Target &t = s.targets[s.nextTarget++ % (sizeof(s.targets) / sizeof(s.targets[0]))];
+	releaseTarget(t);
+	VkExternalMemoryBufferCreateInfo external { VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, nullptr,
+		                                        VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT };
+	VkBufferCreateInfo info { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, &external, 0, end - start, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+		                      VK_SHARING_MODE_EXCLUSIVE };
+	if (vk.vkCreateBuffer(vk.device, &info, nullptr, &t.buffer.buffer) != VK_SUCCESS)
+		return nullptr;
+	VkMemoryRequirements req;
+	vk.vkGetBufferMemoryRequirements(vk.device, t.buffer.buffer, &req);
+	const uint32_t types = req.memoryTypeBits & props.memoryTypeBits;
+	VkImportMemoryHostPointerInfoEXT import { VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT, nullptr,
+		                                     VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, reinterpret_cast<void *>(start) };
+	VkMemoryAllocateInfo allocation { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &import, end - start, types ? uint32_t(__builtin_ctz(types)) : 0 };
+	if (!types || vk.vkAllocateMemory(vk.device, &allocation, nullptr, &t.buffer.memory) != VK_SUCCESS ||
+	    vk.vkBindBufferMemory(vk.device, t.buffer.buffer, t.buffer.memory, 0) != VK_SUCCESS) {
+		VKV_LOG("video: output surface %u not imported (memory types 0x%x)", IOSurfaceGetID(surface), types);
+		releaseTarget(t);
+		return nullptr;
+	}
+	t.buffer.size = end - start;
+	t.surface = static_cast<IOSurfaceRef>(const_cast<void *>(CFRetain(surface)));
+	for (size_t plane = 0; plane < 2; plane++)
+		t.planeOffset[plane] = static_cast<uint8_t *>(IOSurfaceGetBaseAddressOfPlane(surface, plane)) - reinterpret_cast<uint8_t *>(start);
+	return &t;
+}
+
+} // namespace
+
 void destroy(Session &s) {
 	if (!vk.device)
 		return;
@@ -339,6 +397,8 @@ void destroy(Session &s) {
 			vk.vkFreeMemory(vk.device, m, nullptr);
 	freeBuffer(s.bits);
 	freeBuffer(s.staging);
+	for (Target &t : s.targets)
+		releaseTarget(t);
 	for (VkCommandPool pool : { s.decodePool, s.copyPool })   // (their command buffers with them)
 		if (pool)
 			vk.vkDestroyCommandPool(vk.device, pool, nullptr);
@@ -433,25 +493,46 @@ bool copyOut(Session &s, IOSurfaceRef surface, uint32_t x, uint32_t y, uint32_t 
 	if (slot >= 0 && (s.outLayers == 1 || uint32_t(slot) >= s.outLayers))
 		return false;
 	const uint32_t layer = slot >= 0 ? uint32_t(slot) : s.lastLayer;
-	begin(s.copyCmd);
-	barrier(s.copyCmd, s.out, 1, VK_IMAGE_LAYOUT_VIDEO_DECODE_DST_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT,
-	        VK_ACCESS_2_TRANSFER_READ_BIT, layer);
 	const uint32_t bytes = s.profile->bytes;
-	const VkBufferImageCopy regions[2] {
-		{ 0, 0, 0, { VK_IMAGE_ASPECT_PLANE_0_BIT, 0, layer, 1 }, {}, { s.width, s.height, 1 } },
-		{ VkDeviceSize(s.width) * s.height * bytes, 0, 0, { VK_IMAGE_ASPECT_PLANE_1_BIT, 0, layer, 1 }, {}, { s.width / 2, s.height / 2, 1 } },
-	};
-	vk.vkCmdCopyImageToBuffer(s.copyCmd, s.out, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s.staging.buffer, 2, regions);
-	barrier(s.copyCmd, s.out, 1, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_VIDEO_DECODE_DST_KHR, VK_PIPELINE_STAGE_2_VIDEO_DECODE_BIT_KHR,
-	        VK_ACCESS_2_VIDEO_DECODE_WRITE_BIT_KHR, layer);
-	if (!run(s.copyCmd, vk.copyQueue))
-		return false;
 	if (IOSurfaceGetPlaneCount(surface) != 2 || IOSurfaceGetBytesPerElementOfPlane(surface, 0) != bytes) {
 		VKV_LOG("video: output surface: %zu planes, %zu bytes a sample, not the session's %u", IOSurfaceGetPlaneCount(surface),
 		        IOSurfaceGetBytesPerElementOfPlane(surface, 0), bytes);
 		return false;
 	}
 	const uint32_t w = width ? std::min(width, s.width) : s.width, h = height ? std::min(height, s.height) : s.height;
+	// The whole picture into the surface itself when its memory could be imported; else through the staging buffer and the CPU.
+	const Target *t = !x && !y ? importTarget(s, surface) : nullptr;
+	const uint32_t dw = std::min<uint32_t>(w, uint32_t(IOSurfaceGetWidthOfPlane(surface, 0))) & ~1u;
+	const uint32_t dh = std::min<uint32_t>(h, uint32_t(IOSurfaceGetHeightOfPlane(surface, 0))) & ~1u;
+	begin(s.copyCmd);
+	barrier(s.copyCmd, s.out, 1, VK_IMAGE_LAYOUT_VIDEO_DECODE_DST_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT,
+	        VK_ACCESS_2_TRANSFER_READ_BIT, layer);
+	if (t) {
+		const uint32_t row0 = uint32_t(IOSurfaceGetBytesPerRowOfPlane(surface, 0) / bytes);
+		const uint32_t row1 = uint32_t(IOSurfaceGetBytesPerRowOfPlane(surface, 1) / (2 * bytes));   // (texels of a chroma pair)
+		const VkBufferImageCopy regions[2] {
+			{ t->planeOffset[0], row0, 0, { VK_IMAGE_ASPECT_PLANE_0_BIT, 0, layer, 1 }, {}, { dw, dh, 1 } },
+			{ t->planeOffset[1], row1, 0, { VK_IMAGE_ASPECT_PLANE_1_BIT, 0, layer, 1 }, {}, { dw / 2, dh / 2, 1 } },
+		};
+		vk.vkCmdCopyImageToBuffer(s.copyCmd, s.out, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, t->buffer.buffer, 2, regions);
+	} else {
+		const VkBufferImageCopy regions[2] {
+			{ 0, 0, 0, { VK_IMAGE_ASPECT_PLANE_0_BIT, 0, layer, 1 }, {}, { s.width, s.height, 1 } },
+			{ VkDeviceSize(s.width) * s.height * bytes, 0, 0, { VK_IMAGE_ASPECT_PLANE_1_BIT, 0, layer, 1 }, {},
+			  { s.width / 2, s.height / 2, 1 } },
+		};
+		vk.vkCmdCopyImageToBuffer(s.copyCmd, s.out, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s.staging.buffer, 2, regions);
+	}
+	barrier(s.copyCmd, s.out, 1, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_VIDEO_DECODE_DST_KHR, VK_PIPELINE_STAGE_2_VIDEO_DECODE_BIT_KHR,
+	        VK_ACCESS_2_VIDEO_DECODE_WRITE_BIT_KHR, layer);
+	if (t) {   // (locked as a CPU write would be: the unlock marks the surface changed for those that cache it)
+		IOSurfaceLock(surface, 0, nullptr);
+		const bool ok = run(s.copyCmd, vk.copyQueue);
+		IOSurfaceUnlock(surface, 0, nullptr);
+		return ok;
+	}
+	if (!run(s.copyCmd, vk.copyQueue))
+		return false;
 	const size_t row = size_t(s.width) * bytes;   // (chroma: width / 2 pairs, as many bytes)
 	IOSurfaceLock(surface, 0, nullptr);
 	const auto *src = static_cast<const uint8_t *>(s.staging.map);

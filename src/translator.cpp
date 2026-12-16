@@ -10,7 +10,73 @@
 #include "rdna4mtlc.h"
 
 #include <IOKit/IOMemoryDescriptor.h>
+#include <libkern/libkern.h>
+#include <string.h>
 
+namespace {
+
+constexpr uint32_t kCacheMaxEntries  = 64;
+constexpr uint32_t kCacheMaxBytes    = 8u << 20;
+constexpr uint32_t kCacheMaxLibBytes = 512u << 10;
+constexpr uint32_t kCacheMaxElfBytes = 256u << 10;
+
+struct TranslateCacheEntry {
+	bool     valid { false };
+	uint64_t hash { 0 };
+	uint64_t used { 0 };
+	uint32_t libLen { 0 };
+	uint32_t elfLen { 0 };
+	uint32_t buffers { 0 };
+	uint8_t *lib { nullptr };
+	uint8_t *elf { nullptr };
+	char     name[RDNA4_MTLC_NAME] {};
+};
+
+TranslateCacheEntry gCache[kCacheMaxEntries];
+uint32_t gCacheCount { 0 };
+uint32_t gCacheBytes { 0 };
+uint64_t gCacheClock { 0 };
+
+uint64_t hashTranslateKey(const uint8_t *lib, uint32_t libLen, const char *name) {
+	uint64_t h = 14695981039346656037ull;
+	auto mix = [&](const void *p, size_t n) {
+		const auto *b = static_cast<const uint8_t *>(p);
+		for (size_t i = 0; i < n; i++) {
+			h ^= b[i];
+			h *= 1099511628211ull;
+		}
+	};
+	mix(&libLen, sizeof(libLen));
+	mix(name, strlen(name) + 1);
+	mix(lib, libLen);
+	return h;
+}
+
+int findCacheEntryLocked(uint64_t hash, const uint8_t *lib, uint32_t libLen, const char *name) {
+	for (uint32_t i = 0; i < kCacheMaxEntries; i++) {
+		const TranslateCacheEntry &e = gCache[i];
+		if (e.valid && e.hash == hash && e.libLen == libLen &&
+		    strncmp(e.name, name, sizeof(e.name)) == 0 &&
+		    memcmp(e.lib, lib, libLen) == 0)
+			return static_cast<int>(i);
+	}
+	return -1;
+}
+
+void evictCacheEntryLocked(uint32_t idx) {
+	TranslateCacheEntry &e = gCache[idx];
+	if (!e.valid)
+		return;
+	if (e.lib)
+		IOFree(e.lib, e.libLen);
+	if (e.elf)
+		IOFree(e.elf, e.elfLen);
+	gCacheBytes -= e.libLen + e.elfLen;
+	gCacheCount--;
+	e = TranslateCacheEntry {};
+}
+
+} // namespace
 
 Translation gTr;
 
@@ -187,8 +253,36 @@ IOReturn translateForClient(const uint8_t *lib, uint32_t libLen, const char *nam
 {
 	out = nullptr;
 	outLen = buffers = 0;
-	if (!gTr.lock || !waitForHelper()) {
-		rdna4Log("AMDRadeonRDNA4: translator: \"%s\" for a runtime client: %s\n", name, gTr.lock ? "no helper (waited in vain)" : "no request slot yet");
+	if (!gTr.lock) {
+		rdna4Log("AMDRadeonRDNA4: translator: \"%s\" for a runtime client: no request slot yet\n", name);
+		return kIOReturnNotReady;
+	}
+	const bool cacheable = lib && libLen > 0 && libLen <= kCacheMaxLibBytes &&
+	                       name && name[0] && memchr(name, '\0', RDNA4_MTLC_NAME) != nullptr;
+	const uint64_t keyHash = cacheable ? hashTranslateKey(lib, libLen, name) : 0;
+	if (cacheable) {
+		IOLockLock(gTr.lock);
+		const int hit = findCacheEntryLocked(keyHash, lib, libLen, name);
+		if (hit >= 0) {
+			TranslateCacheEntry &e = gCache[hit];
+			e.used = ++gCacheClock;
+			const uint32_t hitLen = e.elfLen;
+			const uint32_t hitBufs = e.buffers;
+			auto *copy = static_cast<uint8_t *>(IOMalloc(hitLen));
+			if (copy)
+				memcpy(copy, e.elf, hitLen);
+			IOLockUnlock(gTr.lock);
+			if (!copy)
+				return kIOReturnNoMemory;
+			out = copy;
+			outLen = hitLen;
+			buffers = hitBufs;
+			return kIOReturnSuccess;
+		}
+		IOLockUnlock(gTr.lock);
+	}
+	if (!waitForHelper()) {
+		rdna4Log("AMDRadeonRDNA4: translator: \"%s\" for a runtime client: no helper (waited in vain)\n", name);
 		return kIOReturnNotReady;
 	}
 	IOLockLock(gTr.lock);
@@ -216,5 +310,55 @@ IOReturn translateForClient(const uint8_t *lib, uint32_t libLen, const char *nam
 	IOLockUnlock(gTr.lock);
 	if (!done)
 		return kIOReturnTimeout;
-	return out ? kIOReturnSuccess : kIOReturnUnsupported;   // delivered empty: the helper could not translate it
+	if (!out)
+		return kIOReturnUnsupported;   // delivered empty: the helper could not translate it
+	if (cacheable && outLen > 0 && outLen <= kCacheMaxElfBytes) {
+		auto *libCopy = static_cast<uint8_t *>(IOMalloc(libLen));
+		auto *elfCopy = libCopy ? static_cast<uint8_t *>(IOMalloc(outLen)) : nullptr;
+		if (libCopy && elfCopy) {
+			memcpy(libCopy, lib, libLen);
+			memcpy(elfCopy, out, outLen);
+			const uint32_t needBytes = libLen + outLen;
+			IOLockLock(gTr.lock);
+			if (findCacheEntryLocked(keyHash, lib, libLen, name) < 0) {
+				while (gCacheCount >= kCacheMaxEntries ||
+				       (gCacheCount > 0 && gCacheBytes + needBytes > kCacheMaxBytes)) {
+					int oldest = -1;
+					for (uint32_t i = 0; i < kCacheMaxEntries; i++)
+						if (gCache[i].valid && (oldest < 0 || gCache[i].used < gCache[oldest].used))
+							oldest = static_cast<int>(i);
+					if (oldest < 0)
+						break;
+					evictCacheEntryLocked(static_cast<uint32_t>(oldest));
+				}
+				int freeSlot = -1;
+				for (uint32_t i = 0; i < kCacheMaxEntries; i++)
+					if (!gCache[i].valid) {
+						freeSlot = static_cast<int>(i);
+						break;
+					}
+				if (freeSlot >= 0 && gCacheBytes + needBytes <= kCacheMaxBytes) {
+					TranslateCacheEntry &e = gCache[freeSlot];
+					e.valid = true;
+					e.hash = keyHash;
+					e.used = ++gCacheClock;
+					e.libLen = libLen;
+					e.elfLen = outLen;
+					e.buffers = buffers;
+					e.lib = libCopy;
+					e.elf = elfCopy;
+					strlcpy(e.name, name, sizeof(e.name));
+					gCacheCount++;
+					gCacheBytes += needBytes;
+					libCopy = elfCopy = nullptr;
+				}
+			}
+			IOLockUnlock(gTr.lock);
+		}
+		if (libCopy)
+			IOFree(libCopy, libLen);
+		if (elfCopy)
+			IOFree(elfCopy, outLen);
+	}
+	return kIOReturnSuccess;
 }

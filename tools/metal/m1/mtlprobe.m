@@ -2775,7 +2775,7 @@ static BOOL nativeBindless(id<MTLDevice> d, id<MTLLibrary> lib)
 // against the nearest of the turned and moved triangles by the CPU.
 static BOOL nativeInstanceRays(id<MTLDevice> d, id<MTLLibrary> lib)
 {
-	enum { kTris = 300, kRays = 1024 };
+	enum { kTris = 1024, kRays = 1024 };   // Exercise a primitive structure larger than the 64 KiB VRAM threshold.
 	static float verts[kTris * 9], moved[kTris * 9], org[kRays * 4], dir[kRays * 4], cpu[kRays * 4];
 	uint32_t seed = 54321;
 #define rnd() nativeRandom(&seed)

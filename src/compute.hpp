@@ -69,6 +69,7 @@ namespace N48N { struct Ib; }   // n48n.hpp
 #include "pipe.hpp"
 #include "psp.hpp"
 #include "rdna4compute.h"
+#include "clientwork.hpp"
 #include "sdma.hpp"
 
 // rdna4-steptrace=<ms> (runtime.cpp): a log line and a pause of that many milliseconds after each step of opening and
@@ -372,8 +373,17 @@ public:   // (debug.rdna4_fan's handler)
 	                                             // minpwm P | acoustic TARGET LIMIT; 0 or an errno
 	void fanDescribe(char *out, size_t size);    // what is applied, for reading debug.rdna4_fan
 	void pmSurveyNow() { gfxPmSurvey("on request (debug.rdna4_pmsurvey)", false); }   // GC power state into the log
+	bool gfxMinNow(uint32_t mhz);   // a GFXCLK soft minimum (debug.rdna4_gfxmin), 0 automatic
 	void gfxOffDescribe(char *out, size_t size);   // debug.rdna4_gfxoff
 	void fanLimits(char *out, size_t size);      // the board's limits, for reading debug.rdna4_fan_limits
+	// SMU Workload Profile switching (SetWorkloadMask) and client-active GFXOFF hold (debug.rdna4_workload, debug.rdna4_gfxoff_ms)
+	ClientWork clientWork;
+	uint32_t gfxOffClientHoldMs { 2000 };
+	uint32_t gfxOffGfxHoldMs { 250 };
+	uint32_t smuWorkloadMode { 0 };    // 0 = auto (DEFAULT when idle, DEFAULT|COMPUTE after compute), 1..0x7f = explicit SetWorkloadMask
+	uint32_t smuWorkloadApplied { 0 }; // reset to 0 in runStages / powerDidWake
+	void noteClientWork(bool compute);
+	bool smuWorkloadSet(uint32_t mask, const char *why);
 	// debug.rdna4_gputimeline (compute.cpp, docs/gpu-parallel-plan.md): the timeline of the gfx submissions and of rtLock's long waits
 	// and holds. timelineSet allocates the records the first time; timelineRead hands out the complete ones since the last read.
 	int timelineSet(bool on);
@@ -1052,7 +1062,7 @@ public:
 
 	// The Vulkan interface (src/n48nkext.cpp, docs/vulkan-port.md): up to kN48nSessions clients, each in an address
 	// space of its own. `owner` is its user client.
-	IOReturn n48nOpen(const void *owner);
+	IOReturn n48nOpen(const void *owner, task_t task);
 	void     n48nClose(const void *owner);
 	IOReturn n48nCall(const void *owner, uint32_t selector, IOExternalMethodArguments *args);
 	IOReturn n48nMemory(const void *owner, uint32_t handle, IOMemoryDescriptor **memory);
@@ -1172,6 +1182,7 @@ private:
 		uint64_t queueVa { 0 }, mqdMc { 0 }, eopVa { 0 }, rptrVa { 0 }, wpollVa { 0 };
 		volatile uint32_t *queueCpu { nullptr };
 		uint64_t hostBytes { 0 };
+		uint32_t importLogCount { 0 }, unmapLogCount { 0 };
 		HostRefusals hostRefusals {};
 		volatile uint32_t *kernargCpu { nullptr };
 		volatile uint32_t *fenceCpu { nullptr };
@@ -1207,11 +1218,17 @@ private:
 		bool aborted { false };
 		bool dispatching { false };   // a dispatch of its waits with rtLock let go: its kernarg block, IB page and fence word are in use
 		bool vaBitsReady { false };   // vaBits[this slot] set up (vaBitsOf)
-		uint32_t ibSlot { kBufferSlots };   // rtSubmitGfxIb: the buffer that held the last IB
+		static constexpr uint32_t kIbMruSlots = 8;
+		uint32_t ibSlots[kIbMruSlots] { kBufferSlots, kBufferSlots, kBufferSlots, kBufferSlots,
+		                                kBufferSlots, kBufferSlots, kBufferSlots, kBufferSlots };
+		uint32_t vaFirstFree { 0 };
+		uint32_t bufferCount { 0 };
+		uint32_t programCount { 0 };
 		int32_t  pid { -1 };                // the process that opened it, for a hang's wave log
 		char     proc[17] {};
 	};
 	uint64_t vaTake(RtClient &c, uint64_t bytes);
+	void vaFull(const RtClient &c, const uint64_t *bits, uint64_t granules, uint64_t size);
 	uint64_t *vaBitsOf(RtClient &c);
 	void vaGive(RtClient &c, uint64_t va, uint64_t bytes);
 	uint32_t scratchEngines() const;
@@ -1231,12 +1248,15 @@ private:
 	bool           vmidUsed[16] {};
 	bool           queueUsed[4][8] {};
 	RtClient       clients[kClientSlots] {};
+	uint32_t       activeClientHighWater { 0 };
 	static constexpr uint32_t kVaGranules = GpuVmTable::kDenseVaBytes >> 16;   // the dense tables' 4 GiB, 64 KiB each
 	static constexpr uint32_t kSparseVaGranules = (16ull << 30) >> 16;         // a sparse client's VA: 16 GiB from kVaStart
 	uint64_t      *vaBits[kClientSlots] {};   // kSparseVaGranules bits each (32 KiB), made on first use
 	GpuHeap::Heap  heap;
 	uint8_t        heapMap[(128u << 20) / 4096] {};   // pool heap: 4 KiB granules
 	RtBuffer       buffers[kBufferSlots] {};
+	uint32_t       bufferNextHint { 0 };
+	uint32_t       orphanCount { 0 };
 	uint64_t       hostBytesTotal { 0 };
 	RtProgram      programs[kProgramSlots] {};
 	bool           presentActive { false };
@@ -1411,8 +1431,14 @@ private:
 	RtBuffer  *bufferFor(const void *owner, uint64_t handle);
 	RtProgram *programFor(const void *owner, uint64_t handle);
 	RtClient  *clientFor(const void *owner);
+	const RtClient *clientFor(const void *owner) const;
 	RtClient  *vmClientFor(const void *owner);
 	IOReturn ownerStateLocked(const void *owner) const;
+	uint32_t findFreeBufferSlot() const;
+	RtBuffer *findClientIbBuffer(RtClient &c, const void *owner, uint64_t ibVa, uint64_t ibBytes);
+	void markClientActive(uint32_t slot);
+	void releaseClientSlot(RtClient &c);
+	static void classifyClientGfx(RtClient &c, const char *name);
 	bool vmTableSync(RtClient &client, uint32_t offset, uint32_t bytes);
 	bool vmMap(RtClient &client, uint64_t va, uint64_t mc, uint64_t bytes, bool executable);
 	bool vmSyncCpu(RtClient &client, uint64_t va, uint64_t end);
@@ -1548,6 +1574,7 @@ private:
 	bool vmJobFaulted(uint32_t vmid);  // the hub has latched a fault for this address space: its job is dead
 	void dmaTeardown(const char *why, bool keepBounce = false);  // keepBounce: the sleep's (dmaInit reuses it)
 	void devHeapInit();
+	bool sdmaCommitAndWait(uint32_t timeoutMs);
 	bool sdmaRun(const uint32_t *pkt, uint32_t dwords, uint32_t timeoutMs);
 	bool bounceCopy(uint64_t vramMc, uint32_t hostOffset, uint32_t bytes, bool toGpu);
 	IOReturn dmaCopy(task_t task, mach_vm_address_t user, uint64_t mc, uint64_t length, bool toGpu);

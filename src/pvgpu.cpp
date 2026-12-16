@@ -71,6 +71,9 @@ SYSCTL_INT(_debug, OID_AUTO, rdna4_pvvbldelay, CTLFLAG_RW | CTLFLAG_LOCKED, &gVb
 static int gDrawSync;
 SYSCTL_INT(_debug, OID_AUTO, rdna4_pvdrawsync, CTLFLAG_RW | CTLFLAG_LOCKED, &gDrawSync, 0,
 	   "AMDRadeonRDNA4: submit each paravirtual draw on its own (1), so that a hang names the draw");
+static int gPresentWait;
+SYSCTL_INT(_debug, OID_AUTO, rdna4_presentwait, CTLFLAG_RW | CTLFLAG_LOCKED, &gPresentWait, 0,
+	   "AMDRadeonRDNA4: our display pipes' transactions wait for their frame's copy (diagnostic)");
 static int gProfile;
 SYSCTL_INT(_debug, OID_AUTO, rdna4_pvprofile, CTLFLAG_RW | CTLFLAG_LOCKED, &gProfile, 0,
 	   "AMDRadeonRDNA4: time each submit on the card and name the fragment functions (and copies) that took it longest in the draw stats");
@@ -1187,9 +1190,100 @@ struct PresentSource { uint32_t sid; const void *client; uint64_t clientHandle, 
 // each kept 5 s, filled them, and a game's drawables were refused beside it: each frame written back from VRAM and composed from host
 // memory, presented late, the game waiting for drawables about 50 ms every few frames, 2026-12-04)
 constexpr uint32_t kPresentSources = 2048;
+constexpr uint32_t kSourceBuckets  = 4096;
 constexpr uint32_t kScanoutSidsMax = 256;   // (debug.rdna4_pvscanoutsids: those displays show, a few; its buffer on the kernel stack)
 PresentSource gSources[kPresentSources];
+int16_t gSourceBuckets[kSourceBuckets];
+int16_t gSourceHashPrev[kPresentSources];
+int16_t gSourceHashNext[kPresentSources];
+int16_t gSourceListPrev[kPresentSources];
+int16_t gSourceListNext[kPresentSources];
+int16_t gSourceActiveHead { -1 };
+int16_t gSourceDeadHead   { -1 };
+int16_t gSourceFreeHead   { -1 };
+bool    gSourcesReady     { false };
 IOLock *gSourceLock { IOLockAlloc() };
+
+uint32_t sourceBucket(uint32_t sid) {
+	return ((sid * 0x9e3779b1u) >> 20) & (kSourceBuckets - 1);
+}
+
+void ensureSourcesInitLocked() {
+	if (gSourcesReady)
+		return;
+	for (uint32_t b = 0; b < kSourceBuckets; b++)
+		gSourceBuckets[b] = -1;
+	for (uint32_t i = 0; i < kPresentSources; i++) {
+		gSourceHashPrev[i] = gSourceHashNext[i] = -1;
+		gSourceListPrev[i] = -1;
+		gSourceListNext[i] = (i + 1 < kPresentSources) ? static_cast<int16_t>(i + 1) : -1;
+	}
+	gSourceActiveHead = -1;
+	gSourceDeadHead = -1;
+	gSourceFreeHead = 0;
+	gSourcesReady = true;
+}
+
+void sourceInsertActiveLocked(int16_t idx) {
+	const uint32_t b = sourceBucket(gSources[idx].sid);
+	const int16_t bh = gSourceBuckets[b];
+	gSourceHashPrev[idx] = -1;
+	gSourceHashNext[idx] = bh;
+	if (bh >= 0)
+		gSourceHashPrev[bh] = idx;
+	gSourceBuckets[b] = idx;
+
+	gSourceListPrev[idx] = -1;
+	gSourceListNext[idx] = gSourceActiveHead;
+	if (gSourceActiveHead >= 0)
+		gSourceListPrev[gSourceActiveHead] = idx;
+	gSourceActiveHead = idx;
+}
+
+void retireSourceLocked(int16_t idx) {
+	PresentSource &p = gSources[idx];
+	if (p.dead || !p.sid)
+		return;
+	const uint32_t b = sourceBucket(p.sid);
+	const int16_t hp = gSourceHashPrev[idx], hn = gSourceHashNext[idx];
+	if (hp >= 0)
+		gSourceHashNext[hp] = hn;
+	else
+		gSourceBuckets[b] = hn;
+	if (hn >= 0)
+		gSourceHashPrev[hn] = hp;
+	gSourceHashPrev[idx] = gSourceHashNext[idx] = -1;
+
+	const int16_t lp = gSourceListPrev[idx], ln = gSourceListNext[idx];
+	if (lp >= 0)
+		gSourceListNext[lp] = ln;
+	else
+		gSourceActiveHead = ln;
+	if (ln >= 0)
+		gSourceListPrev[ln] = lp;
+	gSourceListPrev[idx] = -1;
+
+	if (p.handle) {
+		p.dead = true;
+		gSourceListNext[idx] = gSourceDeadHead;
+		gSourceDeadHead = idx;
+	} else {
+		p = {};
+		gSourceListNext[idx] = gSourceFreeHead;
+		gSourceFreeHead = idx;
+	}
+}
+
+int16_t allocSourceLocked(const PresentSource &src) {
+	const int16_t idx = gSourceFreeHead;
+	if (idx < 0)
+		return -1;
+	gSourceFreeHead = gSourceListNext[idx];
+	gSourceListNext[idx] = -1;
+	gSources[idx] = src;
+	sourceInsertActiveLocked(idx);
+	return idx;
+}
 void hostTick(OSObject *owner, IOTimerEventSource *) {
 	if (auto *h = OSDynamicCast(RDNA4PvHost, owner))
 		h->tick();
@@ -1263,9 +1357,12 @@ static int scanoutSidsSysctl SYSCTL_HANDLER_ARGS
 	uint32_t sids[kScanoutSidsMax], n = 0;
 
 	IOLockLock(gSourceLock);
-	for (const PresentSource &p : gSources)
-		if (p.sid && p.handle && !p.dead && n < kScanoutSidsMax)
+	ensureSourcesInitLocked();
+	for (int16_t idx = gSourceActiveHead; idx >= 0 && n < kScanoutSidsMax; idx = gSourceListNext[idx]) {
+		const PresentSource &p = gSources[idx];
+		if (p.sid && p.handle && !p.dead)
 			sids[n++] = p.sid;
+	}
 	IOLockUnlock(gSourceLock);
 
 	return SYSCTL_OUT(req, sids, n * sizeof(uint32_t));
@@ -1286,6 +1383,7 @@ static void registerFrameSysctls()
 	sysctl_register_oid(&sysctl__debug_rdna4_presentasync);
 	sysctl_register_oid(&sysctl__debug_rdna4_pvframe);
 	sysctl_register_oid(&sysctl__debug_rdna4_pvscanoutsids);
+	sysctl_register_oid(&sysctl__debug_rdna4_presentwait);
 }
 
 // debug.rdna4_pvnotrun: the draws the host could not run since the boot, by reason, the most first: "count reason (first function)".
@@ -1443,11 +1541,13 @@ IOReturn RDNA4PvHost::presentAction(OSObject *owner, void *port, void *sid, void
 	*static_cast<bool *>(ok) = h->presentFrame(p, *static_cast<uint32_t *>(sid), 0);
 	const uint64_t copied = nowNs();
 
-	// The copy done before the transaction is (our pipe's isTransactionComplete: at once), else WindowServer draws the next frame into
-	// the surface while the card still reads it. ponytail: waited here; the fence in isTransactionComplete if the wait shows.
+	// The copy in the gfx ring is not waited for (debug.rdna4_presentwait=1: it is): WindowServer's next draws into the surface come after
+	// it on the same ring. Waited for here, each transaction held the pipe's work loop about 4 ms, and with Mixxx playing WindowServer
+	// composed a display 45 times a second in some runs (2026-12-01). The flip follows the copy's fence (flipDone, on the host's tick).
+	// rdna4-presentasync's copy on SDMA1 or scaling on a compute queue is not in the ring's order: done before the transaction is.
 	if (p < kScanoutPorts && (h->mScanout[p].copySeq || h->mScanout[p].scaleFence))
-		h->waitCopy(h->mScanout[p]);   // (rdna4-presentasync: the copy is SDMA1's, or the scaling a compute queue's)
-	else if (p < kScanoutPorts && h->mScanout[p].fence)
+		h->waitCopy(h->mScanout[p]);
+	else if (gPresentWait && p < kScanoutPorts && h->mScanout[p].fence)
 		h->waitFor(h->mScanout[p].fence);
 
 	// (diagnostic, typing felt slow on our accelerator) per port: presents, the time in presentFrame and in the copy's wait, a line every 10 s
@@ -1519,8 +1619,16 @@ IOReturn RDNA4PvHost::forgetAction(OSObject *owner, void *, void *, void *, void
 
 void RDNA4PvHost::forgetRuntime() {
 	IOLockLock(gSourceLock);   // the present sources' mappings go with the runtime: made again when presented
-	for (PresentSource &p : gSources)
-		p.handle = p.gpu = 0;
+	ensureSourcesInitLocked();
+	for (int16_t idx = gSourceActiveHead; idx >= 0; idx = gSourceListNext[idx])
+		gSources[idx].handle = gSources[idx].gpu = gSources[idx].mc = 0;
+	while (gSourceDeadHead >= 0) {
+		const int16_t idx = gSourceDeadHead;
+		gSourceDeadHead = gSourceListNext[idx];
+		gSources[idx] = {};
+		gSourceListNext[idx] = gSourceFreeHead;
+		gSourceFreeHead = idx;
+	}
 	IOLockUnlock(gSourceLock);
 	// VRAM does not survive the sleep: what lives only on the card (held targets, kept surfaces) is written back to the guest
 	// first, while the card still takes submissions, so the guest's copies are current after the wake.
@@ -6711,8 +6819,12 @@ void RDNA4PvHost::runDraw(uint32_t task, uint32_t target, uint32_t pipeline, con
 
 		while (slot < outs && out[2 * slot] != in[0])
 			slot++;
-		if (slot == outs)
-			why = "a fragment input the vertex function does not write";
+
+		if (slot == outs) {   // not written by the vertex function: (0, 0, 0, 0), OFFSET 0x20 and DEFAULT_VAL 0 (as RADV and radeonsi)
+			inputCntl[k] = 0x20;
+			continue;
+		}
+
 		inputCntl[k] = slot | (in[1] & 1) << 10;   // OFFSET, FLAT_SHADE
 	}
 	const uint64_t targetAt = nowNs();
@@ -8537,28 +8649,88 @@ uint64_t RDNA4PvHost::presentSource(uint32_t sid, uint64_t bytes, uint64_t *mc, 
 	if (owner)
 		*owner = nullptr;
 
-	IOLockLock(gSourceLock);
-	for (PresentSource &p : gSources) {
-		if (p.dead) {
-			if (p.handle)
-				gCompute->rtFree(this, p.handle);   // the mapping only: the VRAM is the client's
-			p = {};
-			continue;
+	// Reap dead mappings in small batches outside gSourceLock so rtFree(this, ...) never nests rtLock inside gSourceLock.
+	for (;;) {
+		uint64_t deadHandles[16];
+		uint32_t deadCount = 0;
+		IOLockLock(gSourceLock);
+		ensureSourcesInitLocked();
+		while (gSourceDeadHead >= 0 && deadCount < 16) {
+			const int16_t idx = gSourceDeadHead;
+			gSourceDeadHead = gSourceListNext[idx];
+			deadHandles[deadCount++] = gSources[idx].handle;
+			gSources[idx] = {};
+			gSourceListNext[idx] = gSourceFreeHead;
+			gSourceFreeHead = idx;
 		}
-		if (!p.sid || p.sid != sid || p.app)   // (an app's drawable: WindowServer's to read, pvMapSource; the displays show WindowServer's frames)
+		if (deadCount == 0)
+			break;
+		IOLockUnlock(gSourceLock);
+		for (uint32_t i = 0; i < deadCount; i++)
+			gCompute->rtFree(this, deadHandles[i]);
+	}
+
+	int16_t mapIdx = -1;
+	const void *mapClient = nullptr;
+	uint64_t mapClientHandle = 0;
+	uint32_t mapSeed = 0;
+
+	for (int16_t idx = gSourceBuckets[sourceBucket(sid)]; idx >= 0; idx = gSourceHashNext[idx]) {
+		const PresentSource &p = gSources[idx];
+		if (p.dead || p.sid != sid || p.app)   // (an app's drawable: WindowServer's to read, pvMapSource; the displays show WindowServer's frames)
 			continue;
-		if (!p.handle && gCompute->rtMapClientVram(this, p.client, p.clientHandle, p.handle, p.gpu, p.bytes, &p.mc) != kIOReturnSuccess) {
-			pvlog("host: present: surface %u's frames in the native device's VRAM: its buffer could not be mapped; from its memory", sid);
-			p = {};
-			continue;
+		if (p.handle) {
+			gpu = bytes <= p.bytes ? p.gpu : 0;
+			if (mc && gpu)
+				*mc = p.mc;
+			if (owner)
+				*owner = gpu ? p.client : nullptr;
+		} else {
+			mapIdx = idx;
+			mapClient = p.client;
+			mapClientHandle = p.clientHandle;
+			mapSeed = p.seed;
 		}
-		gpu = bytes <= p.bytes ? p.gpu : 0;
-		if (mc && gpu)
-			*mc = p.mc;
-		if (owner)
-			*owner = gpu ? p.client : nullptr;
+		break;
 	}
 	IOLockUnlock(gSourceLock);
+
+	if (mapIdx >= 0) {
+		uint64_t mappedHandle = 0, mappedGpu = 0, mappedBytes = 0, mappedMc = 0;
+		const IOReturn mr = gCompute->rtMapClientVram(this, mapClient, mapClientHandle, mappedHandle, mappedGpu, mappedBytes, &mappedMc);
+		bool logFailure = false;
+		uint64_t staleHandle = 0;
+
+		IOLockLock(gSourceLock);
+		PresentSource &p = gSources[mapIdx];
+		const bool stillValid = !p.dead && !p.app && p.sid == sid && p.client == mapClient &&
+		                        p.clientHandle == mapClientHandle && p.seed == mapSeed && !p.handle;
+		if (mr == kIOReturnSuccess) {
+			if (stillValid) {
+				p.handle = mappedHandle;
+				p.gpu = mappedGpu;
+				p.bytes = mappedBytes;
+				p.mc = mappedMc;
+				gpu = bytes <= p.bytes ? p.gpu : 0;
+				if (mc && gpu)
+					*mc = p.mc;
+				if (owner)
+					*owner = gpu ? p.client : nullptr;
+			} else {
+				staleHandle = mappedHandle;
+			}
+		} else {
+			if (stillValid)
+				retireSourceLocked(mapIdx);
+			logFailure = true;
+		}
+		IOLockUnlock(gSourceLock);
+
+		if (staleHandle)
+			gCompute->rtFree(this, staleHandle);
+		if (logFailure)
+			pvlog("host: present: surface %u's frames in the native device's VRAM: its buffer could not be mapped; from its memory", sid);
+	}
 
 	return gpu;
 }
@@ -11174,15 +11346,15 @@ IOReturn pvPresentSource(const void *client, uint32_t sid, uint64_t handle)
 	IOReturn r = handle ? kIOReturnNoResources : kIOReturnSuccess;
 
 	IOLockLock(gSourceLock);
-	for (PresentSource &p : gSources)   // the surface's source before (any client's) gone
-		if (p.sid == sid && !p.dead)
-			p.dead = true;
-	for (PresentSource &p : gSources)
-		if (handle && !p.sid && !p.dead) {
-			p = {sid, client, handle, 0, 0, 0, 0, false, 0, false};
-			r = kIOReturnSuccess;
-			break;
-		}
+	ensureSourcesInitLocked();
+	for (int16_t idx = gSourceBuckets[sourceBucket(sid)]; idx >= 0;) {   // the surface's source before (any client's) gone
+		const int16_t next = gSourceHashNext[idx];
+		if (gSources[idx].sid == sid)
+			retireSourceLocked(idx);
+		idx = next;
+	}
+	if (handle && allocSourceLocked({sid, client, handle, 0, 0, 0, 0, false, 0, false}) >= 0)
+		r = kIOReturnSuccess;
 	IOLockUnlock(gSourceLock);
 
 	return r;
@@ -11218,20 +11390,21 @@ IOReturn pvShareSource(const void *client, uint32_t sid, uint64_t handle, uint64
 	IOReturn r = handle ? kIOReturnNoResources : kIOReturnSuccess;
 
 	IOLockLock(gSourceLock);
-	for (const PresentSource &p : gSources)   // another client's (WindowServer's) stays: refused
-		if (handle && p.sid == sid && !p.dead && p.client != client) {
+	ensureSourcesInitLocked();
+	const uint32_t bucket = sourceBucket(sid);
+	for (int16_t idx = gSourceBuckets[bucket]; idx >= 0; idx = gSourceHashNext[idx])   // another client's (WindowServer's) stays: refused
+		if (handle && gSources[idx].sid == sid && gSources[idx].client != client) {
 			IOLockUnlock(gSourceLock);
 			return kIOReturnExclusiveAccess;
 		}
-	for (PresentSource &p : gSources)   // the caller's before gone
-		if (p.sid == sid && !p.dead && p.client == client)
-			p.dead = true;
-	for (PresentSource &p : gSources)
-		if (handle && !p.sid && !p.dead) {
-			p = {sid, client, handle, 0, 0, 0, 0, false, seed, true};
-			r = kIOReturnSuccess;
-			break;
-		}
+	for (int16_t idx = gSourceBuckets[bucket]; idx >= 0;) {   // the caller's before gone
+		const int16_t next = gSourceHashNext[idx];
+		if (gSources[idx].sid == sid && gSources[idx].client == client)
+			retireSourceLocked(idx);
+		idx = next;
+	}
+	if (handle && allocSourceLocked({sid, client, handle, 0, 0, 0, 0, false, seed, true}) >= 0)
+		r = kIOReturnSuccess;
 	IOLockUnlock(gSourceLock);
 
 	return r;
@@ -11241,14 +11414,15 @@ IOReturn pvShareSource(const void *client, uint32_t sid, uint64_t handle, uint64
 // (0: none).
 static uint64_t appSourceLocked(const void *client, uint32_t sid, uint32_t seed, const void **owner, uint64_t *clientHandle)
 {
-	for (uint32_t i = 0; i < kPresentSources; i++) {
-		const PresentSource &p = gSources[i];
+	ensureSourcesInitLocked();
+	for (int16_t idx = gSourceBuckets[sourceBucket(sid)]; idx >= 0; idx = gSourceHashNext[idx]) {
+		const PresentSource &p = gSources[idx];
 		if (p.sid == sid && p.app && !p.dead && p.seed == seed && p.client != client) {
 			if (owner)
 				*owner = p.client;
 			if (clientHandle)
 				*clientHandle = p.clientHandle;
-			return static_cast<uint64_t>(i + 1) << 48 ^ p.clientHandle;
+			return (static_cast<uint64_t>(idx + 1) << 48) ^ p.clientHandle;
 		}
 	}
 	return 0;
@@ -11279,8 +11453,12 @@ IOReturn pvMapSource(const void *client, uint32_t sid, uint32_t seed, uint64_t &
 void pvPresentSourcesOf(const void *client)
 {
 	IOLockLock(gSourceLock);
-	for (PresentSource &p : gSources)
-		if (p.sid && p.client == client)
-			p.dead = true;
+	ensureSourcesInitLocked();
+	for (int16_t idx = gSourceActiveHead; idx >= 0;) {
+		const int16_t next = gSourceListNext[idx];
+		if (gSources[idx].client == client)
+			retireSourceLocked(idx);
+		idx = next;
+	}
 	IOLockUnlock(gSourceLock);
 }

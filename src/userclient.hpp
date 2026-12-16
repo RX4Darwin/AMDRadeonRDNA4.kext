@@ -66,6 +66,7 @@ private:
 	uint32_t      calls;    // externalMethod calls in flight
 	bool          closed;   // released: no more calls
 	bool          privileged;   // root: every selector; else (rdna4-client-policy=local) the ones a graphics client needs, in its own VM
+	bool          isWindowServer { false };
 
 	void release();
 

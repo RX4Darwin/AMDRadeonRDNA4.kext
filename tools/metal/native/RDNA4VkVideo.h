@@ -39,6 +39,13 @@ struct Buffer {
 	VkDeviceSize size = 0;
 };
 
+// An output IOSurface the GPU writes into directly: its memory imported (VK_EXT_external_memory_host), the surface retained.
+struct Target {
+	IOSurfaceRef surface = nullptr;
+	Buffer buffer;
+	VkDeviceSize planeOffset[2] {};
+};
+
 // A video session: the DPB (one image of `slots` layers), the output image, the bitstream and readback buffers.
 struct Session {
 	const Profile *profile = nullptr;
@@ -52,6 +59,8 @@ struct Session {
 	VkDeviceMemory dpbMemory = VK_NULL_HANDLE, outMemory = VK_NULL_HANDLE;
 	VkImageView dpbView = VK_NULL_HANDLE, outView = VK_NULL_HANDLE;
 	Buffer bits, staging;
+	Target targets[24];         // the output surfaces seen last, imported (a pool's surfaces come round again: 11 of 4K HEVC)
+	uint32_t nextTarget = 0;
 	VkCommandPool decodePool = VK_NULL_HANDLE, copyPool = VK_NULL_HANDLE;
 	VkCommandBuffer decodeCmd = VK_NULL_HANDLE, copyCmd = VK_NULL_HANDLE;
 	bool started = false;   // reset and the DPB laid out by the first decode

@@ -144,6 +144,10 @@ enum {
 #define RDNA4_FLAG_APPHELD    (1u << 8)   /* apps keep their window frames (CAMetalLayer drawables) in VRAM */
 #define RDNA4_FLAG_NATIVEHELD (1u << 9)   /* WindowServer's frames are held in VRAM, so it reads the apps' VRAM copies */
 
+/* SubmitGfxIb accepts a compute workload hint only when advertised. Older clients pass zero. */
+#define RDNA4_FLAG_GFX_WORKLOAD (1u << 10)
+#define RDNA4_GFX_IB_COMPUTE    (1ull << 0)   /* batch contains a compute dispatch */
+
 /* A compact view of the SMU 14.0.2/14.0.3 metrics table. */
 typedef struct {
 	uint32_t edgeTempC, hotspotTempC;

@@ -660,9 +660,9 @@ void RDNA4Compute::resumeMain(void *arg, wait_result_t) {
 	self->endBringup();
 	if (self->rtLock) {
 		IOLockLock(self->rtLock);
-		self->resumePending = false;
+		__atomic_store_n(&self->resumePending, false, __ATOMIC_RELEASE);
 		if (!self->rtReady)
-			self->powerSleeping = false;
+			__atomic_store_n(&self->powerSleeping, false, __ATOMIC_RELEASE);
 		self->powerSleepClear();
 		IOLockWakeup(self->rtLock, &self->resumePending, false);   // the user clients' calls held by waitAwake
 		IOLockUnlock(self->rtLock);
@@ -680,7 +680,8 @@ void RDNA4Compute::powerDidWake() {
 		IOLockUnlock(rtLock);
 		return;
 	}
-	resumePending = true;
+	__atomic_store_n(&resumePending, true, __ATOMIC_RELEASE);
+	smuWorkloadApplied = 0;
 	// P7: the sleep is over. The request flag must not outlive it: the wake's bring-up waits (the IH self-test's CP EOP wait, dispatch tests) would
 	// otherwise see "a sleep is requested" and abort (Kiln's 11s runs: 'IH self-test CP wait timed out: fence 0 want 8' on every wake).
 	powerSleepClear();
@@ -690,7 +691,7 @@ void RDNA4Compute::powerDidWake() {
 		thread_deallocate(th);
 	} else {
 		IOLockLock(rtLock);
-		resumePending = false;
+		__atomic_store_n(&resumePending, false, __ATOMIC_RELEASE);
 		IOLockUnlock(rtLock);
 		CLOG("power: could not start the wake bring-up thread; runtime stays not ready");
 	}
@@ -761,6 +762,7 @@ void RDNA4Compute::runStages() {
 	vmShared = requestedVmShared();
 	bootQueueLive = false;
 	gcSnapValid = false;
+	smuWorkloadApplied = 0;
 	gcWake(0xffffffffu);
 	gfxOffPreflight(false);
 	if (gcState == kGcHold) {
@@ -1960,13 +1962,46 @@ void RDNA4Compute::gfxOffArm() {
 	}
 }
 
+void RDNA4Compute::noteClientWork(bool compute) {
+	clientWork.note(compute, mach_absolute_time());
+}
+
+bool RDNA4Compute::smuWorkloadSet(uint32_t mask, const char *why) {
+	if (!poolCpu || powerSleeping || shutdownQuiesced || bringupRunning)
+		return false;
+	uint32_t ret = 0;
+	const uint32_t resp = smuSend(kSmuMsgSetWorkloadMask, mask, ret, 100);
+	CLOG("pm: SetWorkloadMask(0x%x, %s) -> 0x%02x", mask, why, resp);
+	if (resp == kSmuRespOk) {
+		smuWorkloadApplied = mask;
+		return true;
+	}
+	if (resp == kSmuRespUnknownCmd || resp == kSmuRespRejectedPrereq)
+		smuWorkloadApplied = mask;   // avoid retrying and spamming CLOG every 100 ms
+	return false;
+}
+
 void RDNA4Compute::gfxOffTick(thread_call_param_t self, thread_call_param_t) {
 	RDNA4Compute *c = static_cast<RDNA4Compute *>(self);
+	const uint64_t now = mach_absolute_time();
 	uint64_t idle = 0;
-	absolutetime_to_nanoseconds(mach_absolute_time() - c->gcLastUse, &idle);
-	if (c->gcState == kGcOn && c->gcBusy == 0 && idle >= 100000000ull && !c->powerSleeping && !c->shutdownQuiesced &&
-	    !c->bringupRunning && c->gfxOffLate < kGfxOffLateMax && !c->gfxQ1Up && (!c->mesUp || c->mesGfxOff) && c->rtLock && IOLockTryLock(c->rtLock)) {
-		if (c->gcState == kGcOn)
+	if (now > c->gcLastUse)
+		absolutetime_to_nanoseconds(now - c->gcLastUse, &idle);
+	if (!c->powerSleeping && !c->shutdownQuiesced && !c->bringupRunning && c->poolCpu && c->rtLock && IOLockTryLock(c->rtLock)) {
+		uint64_t span = 0;
+		nanoseconds_to_absolutetime(static_cast<uint64_t>(c->gfxOffClientHoldMs) * 1000000ull, &span);
+		const uint32_t gfxMs = c->gfxOffGfxHoldMs < c->gfxOffClientHoldMs ? c->gfxOffGfxHoldMs : c->gfxOffClientHoldMs;
+		uint64_t gfxSpan = 0;
+		nanoseconds_to_absolutetime(static_cast<uint64_t>(gfxMs) * 1000000ull, &gfxSpan);
+		const auto active = c->clientWork.activity(now, span, gfxSpan);
+		const uint32_t mode = c->smuWorkloadMode;
+		const uint32_t desired = mode == 0
+			? (active.compute ? ((1u << kWorkloadPplibDefaultBit) | (1u << kWorkloadPplibComputeBit)) : (1u << kWorkloadPplibDefaultBit))
+			: mode;
+		if (desired != c->smuWorkloadApplied)
+			c->smuWorkloadSet(desired, mode == 0 ? (active.compute ? "auto-compute" : "auto-idle") : "manual");
+		if (!active.hold && c->gcState == kGcOn && c->gcBusy == 0 && idle >= 100000000ull &&
+		    c->gfxOffLate < kGfxOffLateMax && !c->gfxQ1Up && (!c->mesUp || c->mesGfxOff))
 			c->gfxOffAllow();
 		IOLockUnlock(c->rtLock);
 	}
@@ -2304,6 +2339,16 @@ void RDNA4Compute::gfxPmSample(const char *tag) {
 	     s.uclkActivity, s.vddGfxMv, s.socketPowerW, s.hotspotTempC,
 	     s.metricsCounter, (s.flags & RDNA4_SENSORS_EX_LIVE) ? "live" : "STALE", s.throttlingMask,
 	     rdGc(GrbmStatus), rdGc(CpStat));
+}
+
+bool RDNA4Compute::gfxMinNow(uint32_t mhz) {
+	uint32_t ret = 0;
+	// (PPCLK_GFXCLK << 16) | MHz, 0 the lowest; the SMU took 2 s to answer one while the card was busy
+	const uint32_t r = smuSend(kSmuMsgSetSoftMinByFreq, mhz, ret, 3000);
+
+	CLOG("pm: on request (debug.rdna4_gfxmin): SetSoftMinByFreq(%u MHz) -> 0x%02x", mhz, r);
+
+	return r == kSmuRespOk;
 }
 
 // smu_v14_0_set_soft_freq_limited_range: param = (PPCLK_GFXCLK << 16) | value.
@@ -3126,6 +3171,79 @@ SYSCTL_PROC(_debug, OID_AUTO, rdna4_gfxoff, CTLTYPE_STRING | CTLFLAG_RD | CTLFLA
 
 SYSCTL_PROC(_debug, OID_AUTO, rdna4_pmsurvey, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, pmSurveySysctl, "I",
             "AMDRadeonRDNA4: read to log the GC power survey (GRBM, CP, RLC, gating, HQDs, SMU)");
+
+int workloadSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
+	int val = gFanCompute ? static_cast<int>(gFanCompute->smuWorkloadMode) : 0;
+	const int err = sysctl_handle_int(oidp, &val, 0, req);
+	if (err || !req->newptr)
+		return err;
+	if (!rdna4Root())
+		return EPERM;
+	if (val < 0 || val > 0x7f)
+		return EINVAL;
+	if (!gFanCompute)
+		return ENODEV;
+	if (IOLock *lock = gFanCompute->runtimeLock())
+		IOLockLock(lock);
+	gFanCompute->smuWorkloadMode = static_cast<uint32_t>(val);
+	if (val > 0)
+		gFanCompute->smuWorkloadSet(static_cast<uint32_t>(val), "sysctl");
+	else
+		gFanCompute->smuWorkloadApplied = 0;
+	if (IOLock *lock = gFanCompute->runtimeLock())
+		IOLockUnlock(lock);
+	return 0;
+}
+SYSCTL_PROC(_debug, OID_AUTO, rdna4_workload, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, workloadSysctl, "I",
+            "AMDRadeonRDNA4: SMU workload profile mask (root; 0 auto, 1..0x7f SetWorkloadMask)");
+
+int gfxOffMsSysctl(struct sysctl_oid *oidp, void *, int graphics, struct sysctl_req *req) {
+	int ms = graphics ? 250 : 2000;
+	if (gFanCompute)
+		ms = graphics ? gFanCompute->gfxOffGfxHoldMs : gFanCompute->gfxOffClientHoldMs;
+	const int err = sysctl_handle_int(oidp, &ms, 0, req);
+	if (err || !req->newptr)
+		return err;
+	if (!rdna4Root())
+		return EPERM;
+	if (ms < 0 || ms > 60000)
+		return EINVAL;
+	if (!gFanCompute)
+		return ENODEV;
+	if (IOLock *lock = gFanCompute->runtimeLock())
+		IOLockLock(lock);
+	(graphics ? gFanCompute->gfxOffGfxHoldMs : gFanCompute->gfxOffClientHoldMs) = static_cast<uint32_t>(ms);
+	if (IOLock *lock = gFanCompute->runtimeLock())
+		IOLockUnlock(lock);
+	return 0;
+}
+SYSCTL_PROC(_debug, OID_AUTO, rdna4_gfxoff_ms, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, gfxOffMsSysctl, "I",
+            "AMDRadeonRDNA4: compute hold and maximum graphics hold in ms (root; 0..60000)");
+SYSCTL_PROC(_debug, OID_AUTO, rdna4_gfxoff_gfx_ms, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 1, gfxOffMsSysctl, "I",
+            "AMDRadeonRDNA4: graphics hold in ms, capped by rdna4_gfxoff_ms (root; 0..60000)");
+// (diagnostic) A GFXCLK soft minimum in MHz, sent at once (SetSoftMinByFreq, the soft max automatic), 0 automatic: whether frames come
+// late because the card clocks down between them (Mixxx's waveforms while a window is dragged, 2026-11-30). A warm reboot may keep
+// the SMU's value: write 0 before. Reads the last value written.
+uint32_t gGfxMin;
+int gfxMinSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
+	int value = static_cast<int>(gGfxMin);
+	const int err = sysctl_handle_int(oidp, &value, 0, req);
+
+	if (err || !req->newptr)
+		return err;
+
+	if (value < 0 || value > 4000)
+		return EINVAL;
+
+	if (!gFanCompute || !gFanCompute->gfxMinNow(static_cast<uint32_t>(value)))
+		return EIO;
+
+	gGfxMin = static_cast<uint32_t>(value);
+
+	return 0;
+}
+SYSCTL_PROC(_debug, OID_AUTO, rdna4_gfxmin, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, gfxMinSysctl, "I",
+            "AMDRadeonRDNA4: a GFXCLK soft minimum in MHz, 0 automatic (diagnostic; root to set)");
 }
 
 // debug.rdna4_gputimeline: 1 turns the timeline of gfx submissions and rtLock waits on (root), 0 off; debug.rdna4_gputimeline_read hands out
@@ -3385,7 +3503,11 @@ void RDNA4Compute::registerFanSysctl() {
 		sysctl_register_oid(&sysctl__debug_rdna4_fan);
 		sysctl_register_oid(&sysctl__debug_rdna4_fan_limits);
 		sysctl_register_oid(&sysctl__debug_rdna4_pmsurvey);
+		sysctl_register_oid(&sysctl__debug_rdna4_gfxmin);
 		sysctl_register_oid(&sysctl__debug_rdna4_gfxoff);
+		sysctl_register_oid(&sysctl__debug_rdna4_workload);
+		sysctl_register_oid(&sysctl__debug_rdna4_gfxoff_ms);
+		sysctl_register_oid(&sysctl__debug_rdna4_gfxoff_gfx_ms);
 	}
 }
 

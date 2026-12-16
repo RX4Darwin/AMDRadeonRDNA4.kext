@@ -3,6 +3,66 @@
 What each version adds, and what of it has run on the card (RX 9070 XT, macOS Big Sur 11.6.6 unless a line says
 otherwise). The newest version is on top. How versions and branches work is in `CONTRIBUTING.md`.
 
+## 0.5.6 (2026-12-16)
+
+**In short** (on the RX 9070 XT, macOS Tahoe 26.6.2, Samsung 4K144 over DSC and Lenovo 1080p144, unless a line says otherwise).
+Much faster Metal games and desktop drawing from AizawaHikaru233 (#118: vkQuake2 65 -> about 132 fps), Sequoia frame pacing for
+GL apps, the video wallpaper and hardware video (jclsn, #45), screen recording and remote desktop without old frames (#105), the
+SMU's compute profile and GFXOFF held while a client works (#110), less lock contention in the runtime (#117), Steam's SDL3 shaders
+(jclsn, #119), Metal array reads and 3D sizes (#115), and a second HDMI display with a nonstandard 1080p60 lights (#113). The
+release build passed the suite (Metal probes, vkQuake, vkQuake2, MetalQuake, Quake 2 (Metal), OpenMW, OpenMW RTX, Daggerfall
+Unity, Safari) with no hangs or crashes.
+
+- **Metal array reads and 3D dimensions** (AizawaHikaru233). Handle the AIR array read forms with and without a sampler.
+  On RX 9070 XT with Tahoe 26.6.2, array-volume-probe loaded the `next` userspace driver by path. Its original translator
+  rejected the 3D width query. With the new translator the same driver returned 17 × 11 × 5 and slice values 42, 43 and 44
+  at level 0 (sampler form, zero offset). The five-argument form, signed offset and level 1 array reads and 3D queries
+  were checked by translation only.
+- **OpenGL front-buffer probe on HiDPI** (AizawaHikaru233). Scale the viewport and scissor rectangles to the GL surface's pixel dimensions.
+  On RX 9070 XT with Tahoe 26.6.2 and a 2× display all 8 cases (7 distinct widths) passed the composited pixel check with the installed driver.
+- **SMU compute profile and GFXOFF hold** (#110). Accepted compute submissions request DEFAULT|COMPUTE (0x21) for two
+  seconds. Graphics submissions only keep GFXOFF from cycling, for 250 ms (`debug.rdna4_gfxoff_gfx_ms`), without
+  extending COMPUTE. WindowServer is excluded. Metal dispatches on the graphics ring need the matching Metal bundle for
+  the compute hint. Native Vulkan, VCN and JPEG submissions are outside this policy. On an RX 9070 XT with Tahoe 26.6.2,
+  with Safari left open, GFXOFF turned on about 1040 times in 11 idle minutes and the profile did not change; the
+  card drew 46 W, the same as with the hold off. The full suite passed.
+- **Screen capture of video surfaces** (#105, AizawaHikaru233). When WindowServer writes an IOSurface it does not hold,
+  the driver waits for the GPU before reporting the frame done; two-plane video surfaces get their seed bumped and are
+  refreshed outside WindowServer. Screen recording and remote desktop no longer show old frames. On an RX 9070 XT with
+  Tahoe 26.6.2 the author's ScreenCaptureKit probe went from 68-72 stale frames of 90 to none (one or two torn frames
+  remain, as without it); the full suite passed.
+- **Runtime locking and page-table updates** (#117, AizawaHikaru233). Sparse page-table updates are batched, VRAM keeps
+  first-fit allocation, `rtLock` is released while waiting on fences, the paravirtual host indexes its present sources
+  and bounds its translated shader cache, and imported host buffer map and unmap messages stop after 8 per client. On an
+  RX 9070 XT with Tahoe 26.6.2 the full suite passed with the same frame rates as before.
+- **Steam's SDL3 shaders** (#119, jclsn). The translator accepts older AIR's seven-operand 2D gradient sample, and a
+  fragment input the vertex function never writes reads zeros (as in RADV and radeonsi) instead of failing the
+  pipeline, in the Metal driver and the paravirtual host. The author saw Steam draw its window on Sequoia 15.8.2. On an
+  RX 9070 XT with Tahoe 26.6.2 the full suite passed; Steam itself was not run there.
+- **Metal compute translation** (AizawaHikaru233). Use constant memory for AIR constants, narrow eligible LDS
+  barriers and select wave64 for low-register kernels without SIMD-group or ray-query requirements. The installed
+  translator passed 17 MPSGraph convolutions, 42 other operations and 15 scratch cases on RX 9070 XT, Tahoe 26.6.2.
+- **Metal texture storage and compute batches** (AizawaHikaru233). Keep eligible arrays, cubes and volumes in VRAM
+  and coalesce buffer synchronizations. On RX 9070 XT, Tahoe 26.6.2, the installed driver passed 253 blit checks,
+  59 MPSGraph cases and read back 8 GiB across 32 private targets without a wrong texel.
+- **Metal ray queries** (AizawaHikaru233). Build triangle edges once, load nodes and edges in vectors and keep
+  structures smaller than 64 KiB in shared memory. On the RX 9070 XT with Tahoe 26.6.2 the installed driver agreed
+  with the CPU for 1,024 direct and 1,024 instanced rays, including a 1,024-triangle instance.
+- **Metal desktop render pipeline** (AizawaHikaru233). Enable draw overlap for native Metal apps, strip redundant batch preambles, reuse batch GE ring setup, raise `kBatchSlots` to 128, and copy 2D self-read dirty rects via shader draw. On RX 9070 XT, Tahoe 26.6.2, passed 10/10 byte-exact `verify`/`verify_extra`/`verify_reg` comparisons against all-off, 3/3 `shadow`, and `check` IOSurface roundtrips (2.2x median frame-time speedup on `bench` and `compositor`).
+
+- **Sequoia frame pacing for GL apps, the video wallpaper and hardware video** (#45, jclsn). Decoded video goes
+  straight into the output surfaces and stays on the card, rows are copied by a kernel, and client page tables are
+  walked once per 2 MiB: three 4K wallpaper players start at 59 fps instead of 34-38. Display links keep running
+  between frames, the heads' VBL times stay current, and a GL window's swap waits until WindowServer has consumed its
+  image (Mixxx no longer drops to 30 Hz). Adds `debug.rdna4_headvbl`, `debug.rdna4_gfxmin` and the `RDNA4_SURFSEQ` and
+  `RDNA4_SLOWRUN` switches. The author tested it on an RX 9070 with Sequoia 15.8.2. On an RX 9070 XT with Tahoe 26.6.2,
+  merged with #118, the full suite passed with no GPU hangs.
+
+- **Second HDMI display with nonstandard 1080p60 porches** (#113). A sink whose own 1080p60 has CEA VIC 16's clock and
+  total size but other porches (vfp 2 / vbp 38 instead of 4 / 36), and that does not list VIC 16, got no mode on the
+  second pipe and stayed dark, with no hot-plug watch. Its timing is now replaced by VIC 16's, which the pipe lights.
+  Host-tested only: no HDMI display was available for a card run.
+
 ## 0.5.5 (2026-12-12)
 
 **In short** (on the RX 9070 XT, macOS Tahoe 26.6.2, Samsung 4K144 over DSC and Lenovo 1080p144, unless a line says otherwise).
