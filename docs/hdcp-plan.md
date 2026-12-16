@@ -22,9 +22,11 @@ Opt-in: `rdna4-hdcp=1`. Off by default.
    buffer at `Psp::kTaShmOffset`. A `GET_SRM` to HDCP proves it runs
    commands and changes nothing. On the RX 9070 XT: sessions 0, 1, 2, every
    PSP status 0, `GET_SRM` TA status 0, SRM version 1, 48 bytes.
-2. **Read each sink's HDCP capability** (read-only): DisplayPort Bcaps
-   (DPCD 0x68028), Bksv (0x68000), HDCP 2.2 RxCaps (0x6921D); HDMI Bcaps
-   and HDCP2Version over DDC at I2C address 0x3a (0x74 >> 1).
+2. **Read each sink's HDCP capability** (read-only; done, card-verified
+   2026-12-16): DisplayPort Bcaps (DPCD 0x68028), Bksv (0x68000), HDCP 2.2
+   RxCaps (0x6921D); HDMI Bcaps and HDCP2Version over DDC at I2C address
+   0x3a (0x74 >> 1). `RDNA4Device::probeHdcp`, in `probeEDID`. The rig's
+   Samsung (DP): 1.4 and 2.2; its Lenovo (DP): 1.4 only. HDMI not run.
 3. **HDCP 1.4 on a DisplayPort display**, amdgpu's `hdcp1_execution.c`:
    DTM `TOPOLOGY_UPDATE_V3` for the display (OTG, DIG front and back end,
    DDC line, encoder type), `HDCP1_CREATE_SESSION` (An, Aksv), An and Aksv

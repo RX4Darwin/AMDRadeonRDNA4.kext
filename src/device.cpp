@@ -792,6 +792,28 @@ static uint32_t unmaskedHpd(uint32_t hpdY)
 	return hpdY;
 }
 
+// HDCP capability of a sink (docs/hdcp-plan.md, milestone 2), read-only. DisplayPort: Bksv (DPCD 0x68000), Bcaps
+// (0x68028, bit 0 HDCP_CAPABLE, bit 1 REPEATER), RxCaps (0x6921D: version, -, bit 1 HDCP_CAPABLE). HDMI: the HDCP port
+// at I2C 0x3a, Bksv at 0x00, Bcaps at 0x40 (bit 6 REPEATER), HDCP2Version at 0x50 (bit 2: 2.2).
+void RDNA4Device::probeHdcp(size_t connector, bool viaAux, uint8_t inst) {
+	uint8_t bksv[5] {}, bcaps = 0, v2[3] {};
+	bool ok1, ok2;
+	if (viaAux) {
+		ok1 = dpcdRead(inst, 0x68000, bksv, sizeof(bksv)) && dpcdRead(inst, 0x68028, &bcaps, 1);
+		ok2 = dpcdRead(inst, 0x6921d, v2, sizeof(v2));
+	} else {
+		const uint8_t at0 = 0x00, at40 = 0x40, at50 = 0x50;
+		ok1 = i2cTransfer(inst, 0x3a, &at0, 1, bksv, sizeof(bksv)) && i2cTransfer(inst, 0x3a, &at40, 1, &bcaps, 1);
+		ok2 = i2cTransfer(inst, 0x3a, &at50, 1, v2, 1);
+	}
+	uint32_t ones = 0;   // a valid KSV has twenty 1 bits
+	for (uint8_t b : bksv)
+		ones += static_cast<uint32_t>(__builtin_popcount(b));
+	FBLOG("hdcp: connector %zu (%s%u): 1.4 %s Bcaps 0x%02x Bksv %02x%02x%02x%02x%02x (%u ones); 2.x %s %02x %02x %02x",
+	      connector, viaAux ? "AUX" : "DDC", inst, ok1 ? "read" : "no reply", bcaps, bksv[4], bksv[3], bksv[2], bksv[1],
+	      bksv[0], ones, ok2 ? "read" : "no reply", v2[0], v2[1], v2[2]);
+}
+
 void RDNA4Device::probeEDID() {
 	// Default-on since the AUX path was verified on hardware (2026-07-11);
 	// "rdna4-noedid=1" opts out if a sink misbehaves.
@@ -911,6 +933,10 @@ void RDNA4Device::probeEDID() {
 			      t.vBlank, t.vSyncOffset, t.vSyncWidth, t.vSyncPositive ? '+' : '-',
 			      t.interlaced ? " interlaced" : "");
 		}
+
+		uint32_t hdcp = 0;
+		if (PE_parse_boot_argn("rdna4-hdcp", &hdcp, sizeof(hdcp)) && hdcp)
+			probeHdcp(i, viaAux, inst);
 
 		char key[40];
 		snprintf(key, sizeof(key), "EDID,%s%u", bus, inst);

@@ -489,6 +489,7 @@ private:
 	bool scdcConfigureWait(uint8_t line, uint8_t tmdsConfig);
 	void scdcRefresh();
 	void probeEDID();
+	void probeHdcp(size_t connector, bool viaAux, uint8_t inst);
 	// AUX engine of the sink whose EDID we cached — the target for DPCD
 	// power writes.
 	uint8_t sinkAuxInst  { 0 };
