@@ -21,7 +21,8 @@ namespace {
 
 #define INSTANCE_FUNCS(X)                                                                                                          \
 	X(vkEnumeratePhysicalDevices) X(vkGetPhysicalDeviceQueueFamilyProperties2) X(vkGetPhysicalDeviceMemoryProperties)               \
-	X(vkGetPhysicalDeviceVideoCapabilitiesKHR) X(vkCreateDevice) X(vkGetDeviceProcAddr) X(vkEnumerateDeviceExtensionProperties)
+	X(vkGetPhysicalDeviceVideoCapabilitiesKHR) X(vkCreateDevice) X(vkGetDeviceProcAddr) X(vkEnumerateDeviceExtensionProperties)       \
+	X(vkDestroyInstance)
 #define DEVICE_FUNCS(X)                                                                                                            \
 	X(vkGetDeviceQueue) X(vkCreateVideoSessionKHR) X(vkDestroyVideoSessionKHR) X(vkGetVideoSessionMemoryRequirementsKHR)             \
 	X(vkBindVideoSessionMemoryKHR) X(vkCreateVideoSessionParametersKHR) X(vkDestroyVideoSessionParametersKHR) X(vkCreateImage)        \
@@ -31,7 +32,8 @@ namespace {
 	X(vkEndCommandBuffer) X(vkCmdBeginVideoCodingKHR) X(vkCmdEndVideoCodingKHR) X(vkCmdControlVideoCodingKHR) X(vkCmdDecodeVideoKHR)  \
 	X(vkCmdPipelineBarrier2) X(vkCmdCopyImageToBuffer) X(vkQueueSubmit) X(vkQueueWaitIdle) X(vkCmdEncodeVideoKHR)                 \
 	X(vkGetEncodedVideoSessionParametersKHR) X(vkCreateQueryPool) X(vkDestroyQueryPool) X(vkGetQueryPoolResults)                  \
-	X(vkCmdBeginQuery) X(vkCmdEndQuery) X(vkCmdResetQueryPool) X(vkCmdCopyBufferToImage) X(vkGetMemoryHostPointerPropertiesEXT)
+	X(vkCmdBeginQuery) X(vkCmdEndQuery) X(vkCmdResetQueryPool) X(vkCmdCopyBufferToImage) X(vkGetMemoryHostPointerPropertiesEXT) \
+	X(vkDestroyDevice) X(vkDeviceWaitIdle)
 
 struct Vk {
 	VkInstance instance = VK_NULL_HANDLE;
@@ -66,8 +68,30 @@ void *openRadv() {
 	return lib;
 }
 
-bool init() {
-	void *lib = openRadv();
+// RADV stays loaded for the process once opened (only the device and instance are destroyed when idle).
+void *radvLibrary() {
+	static void *lib = openRadv();
+	return lib;
+}
+
+std::mutex deviceLock;
+uint32_t vkUsers = 0;
+
+// Destroy the device and instance (and with them the kext's N48N connection). deviceLock held.
+void teardownLocked() {
+	if (vk.device) {
+		if (vk.vkDeviceWaitIdle)
+			vk.vkDeviceWaitIdle(vk.device);
+		if (vk.vkDestroyDevice)
+			vk.vkDestroyDevice(vk.device, nullptr);
+	}
+	if (vk.instance && vk.vkDestroyInstance)
+		vk.vkDestroyInstance(vk.instance, nullptr);
+	vk = Vk {};
+}
+
+bool initLocked() {
+	void *lib = radvLibrary();
 	auto gip = lib ? reinterpret_cast<PFN_vkGetInstanceProcAddr>(dlsym(lib, "vk_icdGetInstanceProcAddr")) : nullptr;
 	auto create = gip ? reinterpret_cast<PFN_vkCreateInstance>(gip(nullptr, "vkCreateInstance")) : nullptr;
 	if (!create)
@@ -84,6 +108,7 @@ bool init() {
 	uint32_t n = 1;
 	if (vk.vkEnumeratePhysicalDevices(vk.instance, &n, &vk.gpu) < 0 || !n) {
 		VKV_LOG("no device");
+		teardownLocked();
 		return false;
 	}
 	vk.vkGetPhysicalDeviceMemoryProperties(vk.gpu, &vk.memory);
@@ -103,6 +128,7 @@ bool init() {
 	}
 	if (vk.decodeFamily == UINT32_MAX || vk.copyFamily == UINT32_MAX) {
 		VKV_LOG("no decode queue (%u) or transfer queue (%u)", vk.decodeFamily, vk.copyFamily);
+		teardownLocked();
 		return false;
 	}
 	// Every decode and encode extension the device has (the codecs' front ends ask for their profiles later).
@@ -135,6 +161,7 @@ bool init() {
 		                     nullptr };
 	if (VkResult r = vk.vkCreateDevice(vk.gpu, &dci, nullptr, &vk.device); r != VK_SUCCESS) {
 		VKV_LOG("vkCreateDevice: %d", r);
+		teardownLocked();
 		return false;
 	}
 #define LOAD_DEVICE(f) vk.f = reinterpret_cast<PFN_##f>(vk.vkGetDeviceProcAddr(vk.device, #f));
@@ -147,6 +174,22 @@ bool init() {
 	VKV_LOG("video: device ready, decode family %u, copy family %u, encode family %d, %u video extensions", vk.decodeFamily,
 	        vk.copyFamily, int(vk.encodeFamily), extensionCount);
 	return true;
+}
+
+bool acquireDevice() {
+	std::lock_guard<std::mutex> hold(deviceLock);
+	if (!vkUsers && !initLocked())
+		return false;
+	vkUsers++;
+	return true;
+}
+
+void releaseDevice() {
+	std::lock_guard<std::mutex> hold(deviceLock);
+	if (!vkUsers || --vkUsers)
+		return;
+	teardownLocked();
+	VKV_LOG("video: device closed");
 }
 
 VkDeviceMemory allocate(const VkMemoryRequirements &req, VkMemoryPropertyFlags want) {
@@ -262,18 +305,24 @@ uint32_t bindMemory(VkVideoSessionKHR session, VkDeviceMemory (&memory)[8]) {
 	return 0;
 }
 
-std::once_flag once;
-bool ready;
-
 } // namespace
 
+Lease Lease::acquire() { return Lease(acquireDevice()); }
+
+void Lease::reset() {
+	if (!held_)
+		return;
+	held_ = false;
+	releaseDevice();
+}
+
 bool available() {
-	std::call_once(once, [] { ready = init(); });
-	return ready;
+	return bool(Lease::acquire());
 }
 
 bool queryProfile(Profile &p, const void *codec, VkVideoCodecOperationFlagBitsKHR op, bool tenBits, void *codecCaps) {
-	if (!available())
+	Lease lease = Lease::acquire();
+	if (!lease)
 		return false;
 	const VkVideoComponentBitDepthFlagBitsKHR depth = tenBits ? VK_VIDEO_COMPONENT_BIT_DEPTH_10_BIT_KHR : VK_VIDEO_COMPONENT_BIT_DEPTH_8_BIT_KHR;
 	p.info = { VK_STRUCTURE_TYPE_VIDEO_PROFILE_INFO_KHR, codec, op, VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR, depth, depth };
@@ -292,6 +341,11 @@ bool queryProfile(Profile &p, const void *codec, VkVideoCodecOperationFlagBitsKH
 }
 
 bool create(Session &s, const Profile &p, uint32_t width, uint32_t height, uint32_t slots, bool keepPictures) {
+	if (!s.leased) {
+		if (!acquireDevice())
+			return false;
+		s.leased = true;
+	}
 	s.profile = &p;
 	s.width = width;
 	s.height = height;
@@ -301,12 +355,15 @@ bool create(Session &s, const Profile &p, uint32_t width, uint32_t height, uint3
 		                             &p.caps.stdHeaderVersion };
 	if (VkResult r = vk.vkCreateVideoSessionKHR(vk.device, &si, nullptr, &s.session); r != VK_SUCCESS) {
 		VKV_LOG("video: session %ux%u: %d", width, height, r);
+		destroy(s);
 		return false;
 	}
 	const uint32_t n = bindMemory(s.session, s.sessionMemory);
 	s.sessionMemoryCount = n;
-	if (!n)
+	if (!n) {
+		destroy(s);
 		return false;
+	}
 	const uint32_t gw = p.caps.pictureAccessGranularity.width ?: 1, gh = p.caps.pictureAccessGranularity.height ?: 1;
 	const uint32_t iw = (width + gw - 1) / gw * gw, ih = (height + gh - 1) / gh * gh;
 	s.dpb = makeImage(p, iw, ih, s.slots, VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR, s.dpbMemory, s.dpbView);
@@ -316,6 +373,7 @@ bool create(Session &s, const Profile &p, uint32_t width, uint32_t height, uint3
 	if (!s.dpb || !s.out || !makeBuffer(s.staging, VkDeviceSize(width) * height * 3 / 2 * p.bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, nullptr) ||
 	    !makeCommands(vk.decodeFamily, s.decodePool, s.decodeCmd) || !makeCommands(vk.copyFamily, s.copyPool, s.copyCmd)) {
 		VKV_LOG("video: images, buffers or command buffers for %ux%u failed", width, height);
+		destroy(s);
 		return false;
 	}
 	VKV_LOG("video: session %ux%u, %u bits, %u slots (images %ux%u), %u memory bindings", width, height, p.bytes == 2 ? 10 : 8, s.slots,
@@ -378,30 +436,30 @@ Target *importTarget(Session &s, IOSurfaceRef surface) {
 } // namespace
 
 void destroy(Session &s) {
-	if (!vk.device)
-		return;
-	if (s.parameters)
-		vk.vkDestroyVideoSessionParametersKHR(vk.device, s.parameters, nullptr);
-	if (s.session)
-		vk.vkDestroyVideoSessionKHR(vk.device, s.session, nullptr);
-	for (uint32_t i = 0; i < s.sessionMemoryCount; i++)
-		vk.vkFreeMemory(vk.device, s.sessionMemory[i], nullptr);
-	for (VkImageView v : { s.dpbView, s.outView })
-		if (v)
-			vk.vkDestroyImageView(vk.device, v, nullptr);
-	for (VkImage i : { s.dpb, s.out })
-		if (i)
-			vk.vkDestroyImage(vk.device, i, nullptr);
-	for (VkDeviceMemory m : { s.dpbMemory, s.outMemory })
-		if (m)
-			vk.vkFreeMemory(vk.device, m, nullptr);
-	freeBuffer(s.bits);
-	freeBuffer(s.staging);
-	for (Target &t : s.targets)
-		releaseTarget(t);
-	for (VkCommandPool pool : { s.decodePool, s.copyPool })   // (their command buffers with them)
-		if (pool)
-			vk.vkDestroyCommandPool(vk.device, pool, nullptr);
+	if (vk.device) {
+		if (s.parameters)
+			vk.vkDestroyVideoSessionParametersKHR(vk.device, s.parameters, nullptr);
+		if (s.session)
+			vk.vkDestroyVideoSessionKHR(vk.device, s.session, nullptr);
+		for (uint32_t i = 0; i < s.sessionMemoryCount; i++)
+			vk.vkFreeMemory(vk.device, s.sessionMemory[i], nullptr);
+		for (VkImageView v : { s.dpbView, s.outView })
+			if (v)
+				vk.vkDestroyImageView(vk.device, v, nullptr);
+		for (VkImage i : { s.dpb, s.out })
+			if (i)
+				vk.vkDestroyImage(vk.device, i, nullptr);
+		for (VkDeviceMemory m : { s.dpbMemory, s.outMemory })
+			if (m)
+				vk.vkFreeMemory(vk.device, m, nullptr);
+		freeBuffer(s.bits);
+		freeBuffer(s.staging);
+		for (Target &t : s.targets)
+			releaseTarget(t);
+		for (VkCommandPool pool : { s.decodePool, s.copyPool })   // (their command buffers with them)
+			if (pool)
+				vk.vkDestroyCommandPool(vk.device, pool, nullptr);
+	}
 	s.parameters = VK_NULL_HANDLE;
 	s.session = VK_NULL_HANDLE;
 	s.sessionMemoryCount = 0;
@@ -409,7 +467,12 @@ void destroy(Session &s) {
 	s.dpbMemory = s.outMemory = VK_NULL_HANDLE;
 	s.dpbView = s.outView = VK_NULL_HANDLE;
 	s.decodePool = s.copyPool = VK_NULL_HANDLE;
+	s.decodeCmd = s.copyCmd = VK_NULL_HANDLE;
 	s.started = false;
+	if (s.leased) {
+		s.leased = false;
+		releaseDevice();
+	}
 }
 
 bool setParameters(Session &s, const void *codecCreateInfo) {
@@ -553,10 +616,14 @@ bool copyOut(Session &s, IOSurfaceRef surface, uint32_t x, uint32_t y, uint32_t 
 	return true;
 }
 
-bool encodeAvailable() { return available() && vk.encodeQueue; }
+bool encodeAvailable() {
+	Lease lease = Lease::acquire();
+	return lease && vk.encodeQueue != VK_NULL_HANDLE;
+}
 
 bool queryEncodeProfile(Profile &p, const void *codec, VkVideoCodecOperationFlagBitsKHR op, void *codecCaps) {
-	if (!encodeAvailable())
+	Lease lease = Lease::acquire();
+	if (!lease || !vk.encodeQueue)
 		return false;
 	const VkVideoComponentBitDepthFlagBitsKHR depth = VK_VIDEO_COMPONENT_BIT_DEPTH_8_BIT_KHR;
 	p.info = { VK_STRUCTURE_TYPE_VIDEO_PROFILE_INFO_KHR, codec, op, VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR, depth, depth };
@@ -578,6 +645,11 @@ bool queryEncodeProfile(Profile &p, const void *codec, VkVideoCodecOperationFlag
 }
 
 bool create(Encoder &e, const Profile &p, uint32_t width, uint32_t height, uint32_t slots, const void *rateControl) {
+	if (!e.leased) {
+		if (!acquireDevice())
+			return false;
+		e.leased = true;
+	}
 	e.profile = &p;
 	e.rateControl = rateControl;
 	const VkExtent2D g = p.encodeCaps.encodeInputPictureGranularity, a = p.caps.pictureAccessGranularity;
@@ -590,12 +662,15 @@ bool create(Encoder &e, const Profile &p, uint32_t width, uint32_t height, uint3
 		                             &p.caps.stdHeaderVersion };
 	if (VkResult r = vk.vkCreateVideoSessionKHR(vk.device, &si, nullptr, &e.session); r != VK_SUCCESS) {
 		VKV_LOG("video: encode session %ux%u: %d", e.width, e.height, r);
+		destroy(e);
 		return false;
 	}
 	const uint32_t n = bindMemory(e.session, e.sessionMemory);
 	e.sessionMemoryCount = n;
-	if (!n)
+	if (!n) {
+		destroy(e);
 		return false;
+	}
 	VkQueryPoolVideoEncodeFeedbackCreateInfoKHR fb { VK_STRUCTURE_TYPE_QUERY_POOL_VIDEO_ENCODE_FEEDBACK_CREATE_INFO_KHR, &p.info,
 		VK_VIDEO_ENCODE_FEEDBACK_BITSTREAM_BUFFER_OFFSET_BIT_KHR | VK_VIDEO_ENCODE_FEEDBACK_BITSTREAM_BYTES_WRITTEN_BIT_KHR };
 	VkQueryPoolCreateInfo qi { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, &fb, 0, VK_QUERY_TYPE_VIDEO_ENCODE_FEEDBACK_KHR, 1, 0 };
@@ -608,6 +683,7 @@ bool create(Encoder &e, const Profile &p, uint32_t width, uint32_t height, uint3
 	    !makeBuffer(e.upload, frame, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, nullptr) ||
 	    !makeCommands(vk.encodeFamily, e.encodePool, e.encodeCmd) || !makeCommands(vk.copyFamily, e.copyPool, e.copyCmd)) {
 		VKV_LOG("video: encode images, buffers, query or command buffers for %ux%u failed", e.width, e.height);
+		destroy(e);
 		return false;
 	}
 	VKV_LOG("video: encode session %ux%u (coded %ux%u), %u slots, %u memory bindings", width, height, e.width, e.height, e.slots, n);
@@ -615,31 +691,34 @@ bool create(Encoder &e, const Profile &p, uint32_t width, uint32_t height, uint3
 }
 
 void destroy(Encoder &e) {
-	if (!vk.device)
-		return;
-	if (e.parameters)
-		vk.vkDestroyVideoSessionParametersKHR(vk.device, e.parameters, nullptr);
-	if (e.session)
-		vk.vkDestroyVideoSessionKHR(vk.device, e.session, nullptr);
-	for (uint32_t i = 0; i < e.sessionMemoryCount; i++)
-		vk.vkFreeMemory(vk.device, e.sessionMemory[i], nullptr);
-	for (VkImageView v : { e.dpbView, e.srcView })
-		if (v)
-			vk.vkDestroyImageView(vk.device, v, nullptr);
-	for (VkImage i : { e.dpb, e.src })
-		if (i)
-			vk.vkDestroyImage(vk.device, i, nullptr);
-	for (VkDeviceMemory m : { e.dpbMemory, e.srcMemory })
-		if (m)
-			vk.vkFreeMemory(vk.device, m, nullptr);
-	if (e.feedback)
-		vk.vkDestroyQueryPool(vk.device, e.feedback, nullptr);
-	freeBuffer(e.bits);
-	freeBuffer(e.upload);
-	for (VkCommandPool pool : { e.encodePool, e.copyPool })
-		if (pool)
-			vk.vkDestroyCommandPool(vk.device, pool, nullptr);
+	const bool hadLease = e.leased;
+	if (vk.device) {
+		if (e.parameters)
+			vk.vkDestroyVideoSessionParametersKHR(vk.device, e.parameters, nullptr);
+		if (e.session)
+			vk.vkDestroyVideoSessionKHR(vk.device, e.session, nullptr);
+		for (uint32_t i = 0; i < e.sessionMemoryCount; i++)
+			vk.vkFreeMemory(vk.device, e.sessionMemory[i], nullptr);
+		for (VkImageView v : { e.dpbView, e.srcView })
+			if (v)
+				vk.vkDestroyImageView(vk.device, v, nullptr);
+		for (VkImage i : { e.dpb, e.src })
+			if (i)
+				vk.vkDestroyImage(vk.device, i, nullptr);
+		for (VkDeviceMemory m : { e.dpbMemory, e.srcMemory })
+			if (m)
+				vk.vkFreeMemory(vk.device, m, nullptr);
+		if (e.feedback)
+			vk.vkDestroyQueryPool(vk.device, e.feedback, nullptr);
+		freeBuffer(e.bits);
+		freeBuffer(e.upload);
+		for (VkCommandPool pool : { e.encodePool, e.copyPool })
+			if (pool)
+				vk.vkDestroyCommandPool(vk.device, pool, nullptr);
+	}
 	e = Encoder {};
+	if (hadLease)
+		releaseDevice();
 }
 
 bool setParameters(Encoder &e, const void *codecCreateInfo) {
