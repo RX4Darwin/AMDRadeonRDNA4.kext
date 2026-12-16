@@ -9,7 +9,7 @@
  * The acceleration structure is the device's own (tools/metal/native/RDNA4MTLDevice.m buildPrimitive), built by the CPU:
  *   +0   u32 magic 'RAS1', u32 node count, u32 triangle count, u32 0
  *   +16  nodes, 32 bytes each, depth first: f32 lo[3], u32 escape, f32 hi[3], u32 tris (0: an inner node; else first << 4 | count)
- *   then triangles, 48 bytes each: f32 v0[3], v1[3], v2[3], u32 primitive id, u32 geometry index, u32 0
+ *   then triangles, 48 bytes each: f32 v0[3], e1[3], e2[3], u32 primitive id, u32 geometry index, u32 0 (e1 = v1 - v0, e2 = v2 - v0)
  * A node's escape is the node after its subtree: the traversal is stackless (kernels get no scratch memory for a stack). A ray that
  * meets a node's box goes on to the next node (an inner node's first child) after testing a leaf's triangles; one that misses goes to
  * the escape.
@@ -19,13 +19,15 @@
  * ponytail: cull modes, opacity and intersection functions are not looked at (instance masks are).
  */
 
+typedef float float4 __attribute__((ext_vector_type(4)));
 typedef float float8 __attribute__((ext_vector_type(8)));
 typedef __attribute__((address_space(1))) const float gfloat;
+typedef __attribute__((address_space(1))) const float4 gfloat4;
 typedef __attribute__((address_space(1))) const unsigned guint;
 
 static float bits(unsigned u) { return __builtin_bit_cast(float, u); }
-static float lesser(float a, float b) { return a < b ? a : b; }
-static float greater(float a, float b) { return a > b ? a : b; }
+static float lesser(float a, float b) { return __builtin_fminf(a, b); }
+static float greater(float a, float b) { return __builtin_fmaxf(a, b); }
 
 // A primitive acceleration structure ('RAS1') as above. Inlined: a shader is one function, its entry at the start of its code.
 static __attribute__((always_inline)) float8 primitive(float ox, float oy, float oz, float dx, float dy, float dz, float tmin, float tmax, guint *as, int any)
@@ -41,13 +43,17 @@ static __attribute__((always_inline)) float8 primitive(float ox, float oy, float
 	float best = tmax;
 
 	for (unsigned i = 0; i < nodes;) {
-		gfloat *n = (gfloat *)(node + 8 * i);
+		gfloat4 *n4 = (gfloat4 *)(node + 8 * i);
+		const float4 n0 = n4[0];
+		const float4 n1 = n4[1];
 		// the slab test; a division by 0 gives infinities, which the comparisons take as they should
-		const float ax = (n[0] - ox) * ix, bx = (n[4] - ox) * ix, ay = (n[1] - oy) * iy, by = (n[5] - oy) * iy;
-		const float az = (n[2] - oz) * iz, bz = (n[6] - oz) * iz;
+		const float ax = (n0.x - ox) * ix, bx = (n1.x - ox) * ix;
+		const float ay = (n0.y - oy) * iy, by = (n1.y - oy) * iy;
+		const float az = (n0.z - oz) * iz, bz = (n1.z - oz) * iz;
 		const float near = greater(greater(lesser(ax, bx), lesser(ay, by)), greater(lesser(az, bz), tmin));
 		const float far = lesser(lesser(greater(ax, bx), greater(ay, by)), lesser(greater(az, bz), best));
-		const unsigned escape = node[8 * i + 3], tris = node[8 * i + 7];
+		const float escF = n0.w, trisF = n1.w;
+		const unsigned escape = __builtin_bit_cast(unsigned, escF), tris = __builtin_bit_cast(unsigned, trisF);
 
 		if (!(near <= far)) {
 			i = escape;
@@ -55,15 +61,18 @@ static __attribute__((always_inline)) float8 primitive(float ox, float oy, float
 		}
 		for (unsigned k = tris >> 4, end = (tris >> 4) + (tris & 15); tris && k < end; k++) {
 			gfloat *t = tri + 12 * k;
-			// Moller-Trumbore
-			const float e1x = t[3] - t[0], e1y = t[4] - t[1], e1z = t[5] - t[2];
-			const float e2x = t[6] - t[0], e2y = t[7] - t[1], e2z = t[8] - t[2];
+			gfloat4 *t4 = (gfloat4 *)t;
+			const float4 a0 = t4[0];
+			const float4 a1 = t4[1];
+			// Moller-Trumbore with precomputed edges e1 = v1 - v0, e2 = v2 - v0
+			const float e1x = a0.w, e1y = a1.x, e1z = a1.y;
+			const float e2x = a1.z, e2y = a1.w, e2z = t[8];
 			const float px = dy * e2z - dz * e2y, py = dz * e2x - dx * e2z, pz = dx * e2y - dy * e2x;
 			const float det = e1x * px + e1y * py + e1z * pz;
 			if (det > -1e-12f && det < 1e-12f)
 				continue;
 			const float inv = 1.0f / det;
-			const float sx = ox - t[0], sy = oy - t[1], sz = oz - t[2];
+			const float sx = ox - a0.x, sy = oy - a0.y, sz = oz - a0.z;
 			const float u = (sx * px + sy * py + sz * pz) * inv;
 			if (u < 0 || u > 1)
 				continue;

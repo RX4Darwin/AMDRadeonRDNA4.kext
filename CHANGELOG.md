@@ -31,6 +31,16 @@ otherwise). The newest version is on top. How versions and branches work is in `
   fragment input the vertex function never writes reads zeros (as in RADV and radeonsi) instead of failing the
   pipeline, in the Metal driver and the paravirtual host. The author saw Steam draw its window on Sequoia 15.8.2. On an
   RX 9070 XT with Tahoe 26.6.2 the full suite passed; Steam itself was not run there.
+- **Metal compute translation** (AizawaHikaru233). Use constant memory for AIR constants, narrow eligible LDS
+  barriers and select wave64 for low-register kernels without SIMD-group or ray-query requirements. The installed
+  translator passed 17 MPSGraph convolutions, 42 other operations and 15 scratch cases on RX 9070 XT, Tahoe 26.6.2.
+- **Metal texture storage and compute batches** (AizawaHikaru233). Keep eligible arrays, cubes and volumes in VRAM
+  and coalesce buffer synchronizations. On RX 9070 XT, Tahoe 26.6.2, the installed driver passed 253 blit checks,
+  59 MPSGraph cases and read back 8 GiB across 32 private targets without a wrong texel.
+- **Metal ray queries** (AizawaHikaru233). Build triangle edges once, load nodes and edges in vectors and keep
+  structures smaller than 64 KiB in shared memory. On the RX 9070 XT with Tahoe 26.6.2 the installed driver agreed
+  with the CPU for 1,024 direct and 1,024 instanced rays, including a 1,024-triangle instance.
+- **Metal desktop render pipeline** (AizawaHikaru233). Enable draw overlap for native Metal apps, strip redundant batch preambles, reuse batch GE ring setup, raise `kBatchSlots` to 128, and copy 2D self-read dirty rects via shader draw. On RX 9070 XT, Tahoe 26.6.2, passed 10/10 byte-exact `verify`/`verify_extra`/`verify_reg` comparisons against all-off, 3/3 `shadow`, and `check` IOSurface roundtrips (2.2x median frame-time speedup on `bench` and `compositor`).
 
 ## 0.5.5 (2026-12-12)
 

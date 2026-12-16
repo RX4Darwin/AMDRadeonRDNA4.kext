@@ -24,8 +24,10 @@
 // Anything else is reported and refused.
 #include "lld/Common/Driver.h"
 #include "llvm/Analysis/ConstantFolding.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/BinaryFormat/MsgPackDocument.h"
 #include "llvm/Bitcode/BitcodeReader.h"
+#include "llvm/IR/CFG.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/PatternMatch.h"
@@ -33,6 +35,7 @@
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/IntrinsicsAMDGPU.h"
 #include "llvm/IR/LegacyPassManager.h"
+#include "llvm/IR/MemoryModelRelaxationAnnotations.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Verifier.h"
 #include "llvm/IRReader/IRReader.h"
@@ -375,7 +378,7 @@ static Type *globalType(Type *t, std::map<Type *, Type *> &done) {
 	Type *r = t;
 
 	if (t->isPointerTy() && t->getPointerAddressSpace() == 2) {
-		r = PointerType::get(t->getContext(), 1);
+		r = PointerType::get(t->getContext(), 4);
 	} else if (auto *st = dyn_cast<StructType>(t); st && !st->isOpaque()) {
 		SmallVector<Type *, 8> el;
 		bool changed = false;
@@ -1257,8 +1260,11 @@ static std::string legalize(Function &k) {
 			// assume(true). Any other use of the answer is still refused below.
 			r = b.getTrue();
 		} else if (name == "wg.barrier") {
-			// (memory flags: 1 device, 2 threadgroup, 4 texture; scope): fence, the hardware barrier, fence.
-			const SyncScope::ID scope = ctx.getOrInsertSyncScopeID(cast<ConstantInt>(c->getArgOperand(0))->getZExtValue() & 1 ? "agent" : "workgroup");
+			// (memory flags: 1 device, 2 threadgroup, 4 texture; scope): fence, the hardware barrier, fence. A texture write is memory the
+			// device sees too (a barrier after one orders it at the agent's scope, as Metal's mem_texture says). One that provably orders
+			// LDS alone is relaxed after optimisation by relaxLocalBarriers() below, never here: the optimiser must not move a load of
+			// memory a device sees across a barrier that is still that.
+			const SyncScope::ID scope = ctx.getOrInsertSyncScopeID(cast<ConstantInt>(c->getArgOperand(0))->getZExtValue() & (1 | 4) ? "agent" : "workgroup");
 			b.CreateFence(AtomicOrdering::Release, scope);
 			b.CreateIntrinsic(Intrinsic::amdgcn_s_barrier, {});
 			b.CreateFence(AtomicOrdering::Acquire, scope);
@@ -1469,7 +1475,20 @@ static std::string legalize(Function &k) {
 		} else if (op == "fmod") {   // C's fmod, as Metal's: x - y * trunc(x / y)
 			r = b.CreateFRem(c->getArgOperand(0), c->getArgOperand(1));
 		} else if (op == "rsqrt") {
-			r = b.CreateFDiv(ConstantFP::get(c->getType(), 1.0), b.CreateIntrinsic(Intrinsic::sqrt, {c->getType()}, {c->getArgOperand(0)}));
+			Type *t = c->getType(), *st = t->getScalarType();
+			if (st->isFloatTy() || st->isHalfTy()) {
+				if (auto *vt = dyn_cast<FixedVectorType>(t)) {
+					r = PoisonValue::get(vt);
+					for (unsigned k = 0; k < vt->getNumElements(); k++) {
+						Value *v = b.CreateIntrinsic(Intrinsic::amdgcn_rsq, {st}, {b.CreateExtractElement(c->getArgOperand(0), k)});
+						r = b.CreateInsertElement(r, v, k);
+					}
+				} else {
+					r = b.CreateIntrinsic(Intrinsic::amdgcn_rsq, {t}, {c->getArgOperand(0)});
+				}
+			} else {
+				r = b.CreateFDiv(ConstantFP::get(t, 1.0), b.CreateIntrinsic(Intrinsic::sqrt, {t}, {c->getArgOperand(0)}));
+			}
 		} else if (op == "sincos") {   // (x, ptr cos): the sine returned, the cosine stored (the Sequoia wallpaper's drawVertex)
 			b.CreateStore(b.CreateIntrinsic(Intrinsic::cos, {c->getType()}, {c->getArgOperand(0)}), c->getArgOperand(1));
 			r = b.CreateIntrinsic(Intrinsic::sin, {c->getType()}, {c->getArgOperand(0)});
@@ -1649,16 +1668,19 @@ static void guardNullLoads(Function &k, unsigned tableArg) {
 	LLVMContext &ctx = k.getContext();
 	Type *i64 = Type::getInt64Ty(ctx);
 	IRBuilder<> eb(&*k.getEntryBlock().getFirstInsertionPt());
-	Value *table = eb.CreateIntToPtr(eb.CreateOr(eb.CreateZExt(k.getArg(tableArg), i64), eb.CreateShl(eb.CreateZExt(k.getArg(tableArg + 1), i64), 32)),
-	                                 PointerType::get(ctx, 1));
+	Value *tableAddr = eb.CreateOr(eb.CreateZExt(k.getArg(tableArg), i64), eb.CreateShl(eb.CreateZExt(k.getArg(tableArg + 1), i64), 32));
+	Value *table = eb.CreateIntToPtr(tableAddr, PointerType::get(ctx, 1));
+	Value *tableConst = eb.CreateIntToPtr(tableAddr, PointerType::get(ctx, 4));
 	SmallVector<LoadInst *, 64> loads;
 	for (Instruction &i : instructions(k))
-		if (auto *l = dyn_cast<LoadInst>(&i); l && l->isSimple() && l->getPointerAddressSpace() == 1 && !l->getType()->isAggregateType())
+		if (auto *l = dyn_cast<LoadInst>(&i); l && l->isSimple() && (l->getPointerAddressSpace() == 1 || l->getPointerAddressSpace() == 4) &&
+		                                        !l->getType()->isAggregateType())
 			loads.push_back(l);
 	for (LoadInst *l : loads) {
 		IRBuilder<> b(l);
 		Value *null = b.CreateICmpEQ(b.CreateLShr(b.CreatePtrToInt(l->getPointerOperand(), i64), 32), ConstantInt::get(i64, 0));
-		l->setOperand(l->getPointerOperandIndex(), b.CreateSelect(null, table, l->getPointerOperand()));
+		Value *fallback = l->getPointerAddressSpace() == 4 ? tableConst : table;
+		l->setOperand(l->getPointerOperandIndex(), b.CreateSelect(null, fallback, l->getPointerOperand()));
 		b.SetInsertPoint(l->getNextNode());
 		auto *r = cast<Instruction>(b.CreateSelect(null, Constant::getNullValue(l->getType()), l));
 		l->replaceAllUsesWith(r);
@@ -1666,8 +1688,165 @@ static void guardNullLoads(Function &k, unsigned tableArg) {
 	}
 }
 
+// A workgroup fence on gfx12 waits on the wave's global operations and invalidates the L0 of the WGP's two CUs (each CU has its own L0 and
+// a group's waves run on both: SIGfx12CacheControl::insertWait and insertAcquire in the backend). A kernel that tiles through LDS and whose
+// barriers order nothing but LDS (MPS's AMD convolution, Geekbench 7's particle solver) pays that at every iteration of every loop for
+// memory no wave could see; !mmra amdgpu-synchronize-as=local makes the backend emit s_wait_dscnt 0 alone. A barrier is relaxed only when
+// no store to memory a device sees can reach it: not earlier in its own block (no branch goes around it) and not in any block a path from
+// it arrives from (a loop's own store reaches every barrier of the loop). Attached after the optimiser, so that the optimiser itself never
+// moves a global load across a barrier that is still a workgroup one. RDNA4_AIR2AMDGPU_LOCAL_BARRIER=0: none relaxed.
+static void relaxLocalBarriers(Function &k) {
+	const char *off = getenv("RDNA4_AIR2AMDGPU_LOCAL_BARRIER");
+	if (off && off[0] && !atoi(off))
+		return;
+	LLVMContext &ctx = k.getContext();
+	const SyncScope::ID wg = ctx.getOrInsertSyncScopeID("workgroup");
+	// A write of memory another workgroup or the host can see: not LDS (3), not the wave's own scratch (5), and not a local object.
+	auto visible = [](const Instruction &i) {
+		unsigned as = ~0u;
+		const Value *p = nullptr;
+		if (auto *st = dyn_cast<StoreInst>(&i)) {
+			as = st->getPointerAddressSpace(), p = st->getPointerOperand();
+		} else if (auto *m = dyn_cast<MemIntrinsic>(&i)) {
+			as = m->getDestAddressSpace(), p = m->getRawDest();
+		} else if (auto *r = dyn_cast<AtomicRMWInst>(&i)) {
+			as = r->getPointerAddressSpace(), p = r->getPointerOperand();
+		} else if (auto *x = dyn_cast<AtomicCmpXchgInst>(&i)) {
+			as = x->getPointerAddressSpace(), p = x->getPointerOperand();
+		} else if (auto *c = dyn_cast<CallBase>(&i)) {
+			if (!c->mayWriteToMemory() || isa<DbgInfoIntrinsic>(c))
+				return false;
+			if (auto *ii = dyn_cast<IntrinsicInst>(c))   // (a barrier, a lifetime marker, an assume: no memory of its own)
+				switch (ii->getIntrinsicID()) {
+				case Intrinsic::amdgcn_s_barrier: case Intrinsic::assume: case Intrinsic::lifetime_start: case Intrinsic::lifetime_end:
+				case Intrinsic::invariant_start: case Intrinsic::invariant_end: case Intrinsic::experimental_noalias_scope_decl:
+					return false;
+				default:
+					break;
+				}
+			return true;   // a texture's store or atomic, a buffer's store, or a call not known: memory a device sees
+		} else {
+			return false;
+		}
+		if (as == 3 || as == 5)
+			return false;
+		if (as == 0 && isa<AllocaInst>(getUnderlyingObject(p)))
+			return false;
+		return true;
+	};
+	SmallVector<FenceInst *, 8> fences;
+	bool lds = false;
+	for (Instruction &i : instructions(k)) {
+		if (auto *f = dyn_cast<FenceInst>(&i); f && f->getSyncScopeID() == wg)
+			fences.push_back(f);
+		unsigned as = ~0u;
+		if (auto *l = dyn_cast<LoadInst>(&i))
+			as = l->getPointerAddressSpace();
+		else if (auto *st = dyn_cast<StoreInst>(&i))
+			as = st->getPointerAddressSpace();
+		else if (auto *m = dyn_cast<MemIntrinsic>(&i))
+			as = m->getDestAddressSpace();
+		else if (auto *r = dyn_cast<AtomicRMWInst>(&i))
+			as = r->getPointerAddressSpace();
+		else if (auto *x = dyn_cast<AtomicCmpXchgInst>(&i))
+			as = x->getPointerAddressSpace();
+		lds |= as == 3;
+	}
+	if (fences.empty() || !lds)   // (no LDS: such a barrier could only order memory a device sees)
+		return;
+	// The blocks a path from a visible write arrives at: its successors', through the CFG, loops included.
+	SmallPtrSet<const BasicBlock *, 32> written;
+	SmallVector<const BasicBlock *, 16> work;
+	for (BasicBlock &bb : k)
+		if (any_of(bb, visible))
+			for (const BasicBlock *sb : successors(&bb))
+				if (written.insert(sb).second)
+					work.push_back(sb);
+	while (!work.empty()) {
+		const BasicBlock *bb = work.pop_back_val();
+		for (const BasicBlock *sb : successors(bb))
+			if (written.insert(sb).second)
+				work.push_back(sb);
+	}
+	MDTuple *local = MMRAMetadata::getTagMD(ctx, "amdgpu-synchronize-as", "local");
+	for (FenceInst *f : fences) {
+		bool reaches = written.count(f->getParent()) != 0;
+		if (!reaches)   // the same block: nothing before it can be reached around
+			for (const Instruction &i : *f->getParent()) {
+				if (&i == f)
+					break;
+				reaches |= visible(i);
+			}
+		if (!reaches)
+			f->setMetadata(LLVMContext::MD_mmra, local);
+	}
+}
+
+// A kernel's descriptor in a compiled object (gfx12's <kernel>.kd): the bytes of scratch a lane needs (private_segment_fixed_size, +4),
+// compute_pgm_rsrc1 (+48, the VGPR blocks in [5:0], 8 a block in waves of 32) and kernel_code_properties (+56, bit 10 ENABLE_WAVEFRONT_SIZE32).
+// False when the object holds no such symbol or it does not fit; `why` says which.
+static bool kernelDesc(const Function &entry, const SmallVectorImpl<char> &object, uint32_t &scratch, uint32_t &rsrc1, uint32_t &props,
+                       std::string &why) {
+	scratch = 0, rsrc1 = 0, props = 0;
+	auto obj = object::ObjectFile::createObjectFile(MemoryBufferRef(StringRef(object.data(), object.size()), "kernel"));
+	if (!obj) {
+		consumeError(obj.takeError());
+		why = "the kernel object cannot be read";
+		return false;
+	}
+	bool found = false;
+	for (const object::SymbolRef &sym : (*obj)->symbols()) {
+		auto name = sym.getName();
+		auto sec = sym.getSection();
+		if (!name || *name != (entry.getName() + ".kd").str() || !sec || *sec == (*obj)->section_end()) {
+			if (!name) consumeError(name.takeError());
+			if (!sec) consumeError(sec.takeError());
+			continue;
+		}
+		auto bytes = (*sec)->getContents();
+		auto at = sym.getValue();
+		if (!bytes || !at || *at + 58 > bytes->size()) {
+			if (!bytes) consumeError(bytes.takeError());
+			if (!at) consumeError(at.takeError());
+			why = "the kernel's descriptor cannot be read";
+			return false;
+		}
+		const char *p = bytes->data() + *at;
+		memcpy(&scratch, p + 4, 4);
+		memcpy(&rsrc1, p + 48, 4);
+		props = uint32_t(uint8_t(p[56])) | uint32_t(uint8_t(p[57])) << 8;
+		found = true;
+	}
+	if (!found)
+		why = "the kernel's descriptor is not there";
+	return found;
+}
+
+// Whether the kernel means a wave of 32: Metal's SIMD-group functions (a lane's index, a ballot, a shuffle, a reduction, a quad's broadcast)
+// and `quad_shuffle_xor` are built for one, and so is a `simdgroup.barrier` (translated to a wavefront fence: a wave of 64 would fence half
+// of what the kernel means). Plain per-thread work is not: as waves of 64 the same kernel runs twice the threads a SIMD of the same VGPRs
+// holds (16 waves of 64 = 1024 lanes against 512), which is what Geekbench 7's image filters and its pressure solver spend their time on
+// (2026-12-11). The ray traversal of rtlib.c is kept wave-of-32 too, but by hasRayQuery in compile(): linking rtlib.c inlines and erases
+// rdna4_rt_intersect, so it is no longer visible here.
+static bool waveOf32(const Function &k) {
+	static const StringRef prefixes[] = {"llvm.amdgcn.wave.", "llvm.amdgcn.mbcnt.", "llvm.amdgcn.ballot", "llvm.amdgcn.permlane",
+	                                     "llvm.amdgcn.readfirstlane", "llvm.amdgcn.readlane", "llvm.amdgcn.update.dpp",
+	                                     "llvm.amdgcn.mov.dpp", "llvm.amdgcn.ds.bpermute", "llvm.amdgcn.ds.swizzle",
+	                                     "llvm.amdgcn.wqm", "llvm.amdgcn.quad"};
+	const SyncScope::ID wavefront = k.getContext().getOrInsertSyncScopeID("wavefront");
+	for (const Instruction &i : instructions(k)) {
+		if (auto *f = dyn_cast<FenceInst>(&i); f && f->getSyncScopeID() == wavefront)
+			return true;
+		if (auto *c = dyn_cast<CallBase>(&i); c && c->getCalledFunction())
+			for (const StringRef p : prefixes)
+				if (c->getCalledFunction()->getName().starts_with(p))
+					return true;
+	}
+	return false;
+}
+
 static std::string compile(Module &m, Function *entry, Function *air, bool pal, SmallVectorImpl<char> &object, bool *localArrays = nullptr,
-                           unsigned guardTable = ~0u, unsigned guardMaxInstrs = ~0u, bool *guarded = nullptr) {
+                           unsigned guardTable = ~0u, unsigned guardMaxInstrs = ~0u, bool *guarded = nullptr, bool allowWave64 = false) {
 	// The AIR function and whatever it calls inlined into the entry; the module's other entry points go (they need not translate).
 	for (const char *list : {"air.kernel", "air.vertex", "air.fragment"})
 		for (unsigned i = 0; m.getNamedMetadata(list) && i < m.getNamedMetadata(list)->getNumOperands(); i++)
@@ -1730,14 +1909,26 @@ static std::string compile(Module &m, Function *entry, Function *air, bool pal, 
 		}
 	}
 	TargetOptions topt;
-	if (fastMathEnable)
+	if (fastMathEnable) {
 		topt.AllowFPOpFusion = FPOpFusion::Fast;
+		if (!pal)
+			topt.NoTrappingFPMath = true;
+	}
 	std::unique_ptr<TargetMachine> tm(target->createTargetMachine(triple, "gfx1201", "", topt, std::nullopt, std::nullopt,
 	                                                              pal ? CodeGenOptLevel::Default : CodeGenOptLevel::Aggressive));
 	if (!pal && denormsDisable)
 		entry->addFnAttr("denormal-fp-math-f32", "preserve-sign,preserve-sign");
+	if (!pal && fastMathEnable) {
+		entry->addFnAttr("no-nans-fp-math", "true");
+		entry->addFnAttr("no-infs-fp-math", "true");
+		entry->addFnAttr("no-signed-zeros-fp-math", "true");
+		entry->addFnAttr("approx-func-fp-math", "true");
+		entry->addFnAttr("unsafe-fp-math", "true");
+	}
 	m.setTargetTriple(triple);
 	m.setDataLayout(tm->createDataLayout());
+	// (before linkRayQueries inlines it and erases the call: compile() keeps a ray-query kernel in waves of 32, its traversal's masks)
+	const bool hasRayQuery = m.getFunction("rdna4_rt_intersect") != nullptr;
 	if (std::string why = linkRayQueries(m); !why.empty())
 		return why;
 	SmallVector<NamedMDNode *, 8> airMd;
@@ -1869,12 +2060,25 @@ static std::string compile(Module &m, Function *entry, Function *air, bool pal, 
 		split.addPass(InstCombinePass());
 		split.run(*entry, fam);
 	}
+	if (!pal)
+		relaxLocalBarriers(*entry);
 
-	raw_svector_ostream objectOut(object);
-	legacy::PassManager cg;
-	if (tm->addPassesToEmitFile(cg, objectOut, nullptr, CodeGenFileType::ObjectFile))
-		return "this LLVM cannot emit an AMDGPU object";
-	cg.run(m);
+	// Waves of 64 where a kernel is plain per-thread work (waveOf32), and only if it fits: no scratch, 32 VGPRs or fewer as waves of 32.
+	// Compiled again from a clone (the code generator takes the module), and kept when the wave-of-64 build fits too (16 waves of 64 a
+	// SIMD, 48 VGPRs each: twice the lanes a SIMD holds in waves of 32). RDNA4_AIR2AMDGPU_WAVE64=0: never.
+	// (64 VGPRs as waves of 32 and 72 as waves of 64 admitted more kernels, and scored 216,372 against 219,633: 2D kernels lose more
+	// to strips of 64 than the occupancy gains, 2026-12-12.)
+	// (a ray query's traversal is waves of 32 too: hasRayQuery, captured before linkRayQueries inlines and erases it.)
+	static const char *const w64Env = getenv("RDNA4_AIR2AMDGPU_WAVE64");
+	const bool wave32 = pal || !allowWave64 || hasRayQuery || waveOf32(*entry) || (w64Env && w64Env[0] && !atoi(w64Env));
+	std::unique_ptr<Module> m64 = wave32 ? nullptr : CloneModule(m);
+	{
+		raw_svector_ostream objectOut(object);
+		legacy::PassManager cg;
+		if (tm->addPassesToEmitFile(cg, objectOut, nullptr, CodeGenFileType::ObjectFile))
+			return "this LLVM cannot emit an AMDGPU object";
+		cg.run(m);
+	}
 	// A kernel that needs scratch (a local array not kept in registers, or spills): refused unless the driver says the kext runs them
 	// (RDNA4_ALLOW_SCRATCH, from the kext's RDNA4_FLAG_SCRATCH). A kext without the flag sizes scratch as WAVES waves in all, but the
 	// register counts them per shader engine: the kernel wrote past the buffer (a VM failure), the dispatches after it timed out and
@@ -1905,6 +2109,30 @@ static std::string compile(Module &m, Function *entry, Function *air, bool pal, 
 			memcpy(&scratch, bytes->data() + *at + 4, 4);
 			if (scratch)
 				return "the kernel needs " + std::to_string(scratch) + " bytes of scratch memory (a local array not kept in registers)";
+		}
+	}
+	// The same kernel as waves of 64, kept only when it fits as well: no scratch (its ring is sized in waves of 32: twice as much a wave) and
+	// 48 VGPRs or fewer (16 waves of 64 a SIMD of 768).
+	if (m64) {
+		std::string desc;
+		uint32_t scratch = 0, rsrc1 = 0, props = 0;
+		if (kernelDesc(*entry, object, scratch, rsrc1, props, desc) && !scratch && (rsrc1 & 0x3fu) <= 3u) {
+			std::unique_ptr<TargetMachine> tm64(target->createTargetMachine(triple, "gfx1201", "+wavefrontsize64", topt, std::nullopt, std::nullopt,
+			                                                              CodeGenOptLevel::Aggressive));
+			SmallVector<char, 0> object64;
+			bool emitted = false;
+			if (tm64) {
+				raw_svector_ostream out64(object64);
+				legacy::PassManager cg64;
+				if (!tm64->addPassesToEmitFile(cg64, out64, nullptr, CodeGenFileType::ObjectFile)) {
+					cg64.run(*m64);
+					emitted = true;
+				}
+			}
+			uint32_t scratch64 = 0, rsrc1_64 = 0, props64 = 0;
+			if (emitted && kernelDesc(*entry, object64, scratch64, rsrc1_64, props64, desc) && !scratch64 && !(props64 & 1u << 10) &&
+			    (rsrc1_64 & 0x3fu) <= 11u)
+				object = std::move(object64);
 		}
 	}
 	return "";
@@ -2397,8 +2625,9 @@ static std::string translateShader(Module &m, Function *air, const MDNode *md, b
 	auto bufferSlot = [&](unsigned n) -> uint64_t { return n < 8 ? 8 * n : n < 28 ? RDNA4_MTLC_TABLE_MORE_BUFFERS + 8 * (n - 8) : high + 8 * (n - 28); };
 	auto buffer = [&](unsigned n, Type *t) -> Value * {   // buffer n's address from the stage's table (constant memory, scalar loads)
 		Value *at = b.CreateIntToPtr(b.CreateAdd(table(), b.getInt64(bufferSlot(n))), PointerType::get(ctx, 4));
-		Value *address = b.CreateIntToPtr(b.CreateAlignedLoad(b.getInt64Ty(), at, Align(8)), PointerType::get(ctx, 1));
-		return t == address->getType() ? address : b.CreateAddrSpaceCast(address, t);   // a constant buffer: made global again by legalize()
+		const unsigned space = t->isPointerTy() && t->getPointerAddressSpace() == 2 ? 4 : 1;
+		Value *address = b.CreateIntToPtr(b.CreateAlignedLoad(b.getInt64Ty(), at, Align(8)), PointerType::get(ctx, space));
+		return t == address->getType() ? address : b.CreateAddrSpaceCast(address, t);   // constant (AS 4) or global (AS 1) after legalize()
 	};
 	// A texture or sampler handle: the address of its T# (table + 64 + 32 n) or S# (table + 576 + 16 n), which legalize() loads.
 	auto handle = [&](uint64_t offset, Type *t) -> Value * { return b.CreateIntToPtr(b.CreateAdd(table(), b.getInt64(offset)), t); };
@@ -2954,7 +3183,7 @@ static std::string translate(StringRef input, StringRef requested, Kernel &out) 
 	struct Arg { Role role; int location; };
 	std::map<unsigned, Arg> roles;
 	int maxLocation = -1;
-	uint32_t written = 0, texturesWritten = 0, groupBuffers = 0;
+	uint32_t written = 0, constOnly = 0, notConstOnly = 0, texturesWritten = 0, groupBuffers = 0;
 	for (const MDOperand &op : args->operands()) {
 		const auto *a = cast<MDNode>(op);
 		const unsigned index = static_cast<unsigned>(mdInt(a, 0));
@@ -2985,6 +3214,10 @@ static std::string translate(StringRef input, StringRef requested, Kernel &out) 
 				return "argument " + std::to_string(index) + ": only device and constant buffers are supported so far";
 			roles[index] = {Buffer, location};
 			written |= writes ? 1u << location : 0;
+			if (!writes && air->getArg(index)->getType() == PointerType::get(ctx, 2))
+				constOnly |= 1u << location;
+			else
+				notConstOnly |= 1u << location;
 			maxLocation = location > maxLocation ? location : maxLocation;
 		} else if (kind == "air.texture" || kind == "air.sampler") {
 			int location = -1;
@@ -3031,7 +3264,12 @@ static std::string translate(StringRef input, StringRef requested, Kernel &out) 
 
 	// The kernel: kernargs as documented above.
 	const unsigned nBuffers = static_cast<unsigned>(maxLocation + 1);
-	SmallVector<Type *, 40> params(nBuffers, PointerType::get(ctx, 1));
+	SmallVector<Type *, 40> params;
+	params.reserve(nBuffers + 7);
+	for (unsigned loc = 0; loc < nBuffers; loc++) {
+		const bool isConst = (constOnly & (1u << loc)) && !(notConstOnly & (1u << loc));
+		params.push_back(PointerType::get(ctx, isConst ? 4 : 1));
+	}
 	for (unsigned k = 0; k < 6; k++)
 		params.push_back(Type::getInt32Ty(ctx));
 	params.push_back(Type::getInt64Ty(ctx));   // the texture and sampler table
@@ -3045,6 +3283,9 @@ static std::string translate(StringRef input, StringRef requested, Kernel &out) 
 	                                    m.get());
 	kernel->setCallingConv(CallingConv::AMDGPU_KERNEL);
 	kernel->addFnAttr("amdgpu-flat-work-group-size", "1,1024");
+	const char *wavesEnv = getenv("RDNA4_AIR2AMDGPU_WAVES");
+	if (wavesEnv && wavesEnv[0] && strcmp(wavesEnv, "0"))
+		kernel->addFnAttr("amdgpu-waves-per-eu", wavesEnv);
 	for (const char *a : {"amdgpu-no-dispatch-ptr", "amdgpu-no-queue-ptr", "amdgpu-no-dispatch-id", "amdgpu-no-implicitarg-ptr",
 	                      "amdgpu-no-heap-ptr", "amdgpu-no-hostcall-ptr", "amdgpu-no-multigrid-sync-arg", "amdgpu-no-completion-action",
 	                      "amdgpu-no-default-queue", "amdgpu-no-lds-kernel-id"})
@@ -3094,12 +3335,12 @@ static std::string translate(StringRef input, StringRef requested, Kernel &out) 
 		Value *table = kernel->getArg(nBuffers + 6);
 		if (a.role == GroupBuffer) {
 			const unsigned slot = static_cast<unsigned>(a.location);
-			Value *offPtr = b.CreateIntToPtr(b.CreateAdd(table, b.getInt64(4ull * slot)), PointerType::get(ctx, 1));
+			Value *offPtr = b.CreateIntToPtr(b.CreateAdd(table, b.getInt64(4ull * slot)), PointerType::get(ctx, 4));
 			Value *off = b.CreateLoad(b.getInt32Ty(), offPtr);
 			callArgs.push_back(b.CreateIntToPtr(off, air->getArg(i)->getType()));
 			continue;
 		}
-		// A constant buffer (AIR's address space 2) is cast here and made global memory again by legalize().
+		// A constant buffer (AIR's address space 2) becomes AMDGPU constant memory (address space 4) in legalize().
 		const unsigned slot = static_cast<unsigned>(a.location);   // a texture's or sampler's index (0-15)
 		// An array of textures or samplers (array<texture2d, n>: AIR passes a pointer to n handles, byval) as such an array, made here as
 		// translateShader's resource() does: with the first T#'s address in its place, vkQuake's lightmap kernel (three textures) read the
@@ -3146,8 +3387,12 @@ static std::string translate(StringRef input, StringRef requested, Kernel &out) 
 	b.SetInsertPoint(done);
 	b.CreateRetVoid();
 
+	// A kernel whose arguments take its SIMD group's lane or index (or a width of 32) is written for waves of 32: see waveOf32().
+	bool simdArgs = false;
+	for (const auto &[idx, arg] : roles)
+		simdArgs |= arg.role == Lane || arg.role == SimdInGroup || arg.role == SimdWidth || arg.role == SimdsInGroup;
 	SmallVector<char, 0> object;
-	if (std::string why = compile(*m, kernel, air, false, object); !why.empty())
+	if (std::string why = compile(*m, kernel, air, false, object, nullptr, ~0u, ~0u, nullptr, !simdArgs); !why.empty())
 		return why;
 	// Link it into a code object (ld.lld -shared), through temporary files: lld's driver reads and writes files.
 	SmallString<128> objPath, elfPath;
