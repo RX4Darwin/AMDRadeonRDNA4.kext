@@ -47,7 +47,7 @@ froze the machine at `ODM_MEM_PWR_CTRL2`; the kext never reads it, and `docs/emu
 | **Tahoe 26.6.2** | **Tested**: the main test system. Everything in *Features* runs here, Metal, OpenGL and Vulkan included. |
 | Tahoe 26.7.2, 26.7.3 | **Reported by users**: the desktop on the driver's accelerator on an RX 9070 XT (26.7.3, issues #23 and #40) and an RX 9060 XT's bring-up (26.7.2, issue #42). Not run here. |
 | Tahoe 26.0 - 26.6.1, 26.8 and later | **Needs testing.** The displays and compute should run as on 26.6.2. OpenGL on the card needs Tahoe 26.6.2's renderer (the kext patches it as it loads; any other version stays in software), and the driver's IOSurface lookup follows 26.6.2's IOSurface internals. |
-| **Sequoia 15.8.2** | **Tested** by a contributor (Jan Claußen) on an RX 9070: the desktop on the driver's own accelerator with three 4K displays (two behind passive DP++ adapters), hot-plug, and OpenGL windows (kitty) on the driver's Metal device; before that the Metal desktop through the paravirtual GPU (PR 6). System sleep is not usable on that machine (`rdna4-syssleep=0`). |
+| **Sequoia 15.8.2** | **Tested** by a contributor (Jan Claußen) on an RX 9070: the desktop on the driver's own accelerator with three 4K displays (two behind passive DP++ adapters), hot-plug, and OpenGL windows (kitty) on the driver's Metal device; frame pacing for GL apps (Mixxx), the video wallpaper and hardware video (PR 45); before that the Metal desktop through the paravirtual GPU (PR 6). System sleep is not usable on that machine (`rdna4-syssleep=0`). |
 | Sequoia 15.0 - 15.7 | **Needs testing.** |
 | Sonoma 14, Ventura 13, Monterey 12 | **Needs testing.** The kext builds for macOS 11 and later; the paravirtual GPU path has not been tried on them. |
 | **Big Sur 11.6.6 / 11.7.10** | **Tested** for the displays (two displays, mode switching, hot-plug, display sleep) and compute, until October 2026. Metal through the paravirtual GPU not tried. |
@@ -149,8 +149,10 @@ On by default; `rdna4-vcn=0` leaves the video engine off, `rdna4-gva=0` keeps ma
 
 Each app's graphics work goes to a hardware queue of its own, scheduled by the card's MES firmware (`rdna4-mes`, on by
 default; `rdna4-mes=0` puts every app on the one graphics ring as before). WindowServer's queue is kept short
-(`rdna4-mesdepth=1`), so an app's frame does not wait behind several of WindowServer's. `tools/rig/gpu-timeline.py`
-records what ran on the card and when.
+(`rdna4-mesdepth=1`), so an app's frame does not wait behind several of WindowServer's. A Vulkan (RADV) app keeps only one
+submission at a time on the graphics ring (`rdna4-n48ndepth=1`), so the desktop does not wait behind a game's queue; `sudo
+sysctl debug.rdna4_n48nmes=1` (or `rdna4-n48nmes`) gives Vulkan apps MES queues of their own instead, as a test.
+`tools/rig/gpu-timeline.py` records what ran on the card and when.
 
 ### Compute
 
@@ -165,8 +167,10 @@ units (WMMA) at 53 TFLOPS in FP16. See *Compute runtime* below.
 - Sensors: temperature, power, clocks and activity (`rdna4-run sensors`), also in the accelerator's `PerformanceStatistics` under
   the keys Apple's AMD drivers use, so Activity Monitor's GPU history, AMD Power Gadget and iStat read them.
 - **GFXOFF**: the graphics block powers down when it has been idle for 100 ms (about 3 W less while the screen is still;
-  `rdna4-gfxoff=0` turns it off), not while MES schedules the apps' queues (the default; `rdna4-mes=0` brings it back). The
-  memory clock scales under the displays.
+  `rdna4-gfxoff=0` turns it off), also while MES schedules the apps' queues (`sudo sysctl debug.rdna4_mesgfxoff=0` keeps
+  it on then). While an app (not WindowServer) works it stays on: for 250 ms after a draw and 2 s after a compute dispatch
+  (`debug.rdna4_gfxoff_gfx_ms`, `debug.rdna4_gfxoff_ms`), and compute work asks the power-management firmware for its
+  COMPUTE profile (`debug.rdna4_workload`). The memory clock scales under the displays.
 - **Fan control** in RDNA4Gadget's Fans tab: the card's own curve or a custom five-point one, zero RPM included.
 - **RDNA4Gadget** (`RDNA4Gadget.app` in /Applications from the installer; `make gadget`, `userspace/gadget`): a menu bar app with the card's temperature and power, its readings in a
   popover, the installed driver against the latest release (with a notification when one is out), install, update and removal
@@ -202,10 +206,11 @@ units (WMMA) at 53 TFLOPS in FP16. See *Compute runtime* below.
   GPU as the firmware's primary display compute stops at the firmware stage (issue #42).
 - On one Zen 2 (AM4) machine, the compute runtime does not come up after a warm restart (SDMA's writes never land) until
   the machine is powered off (issue #40).
-- Memory clock scaling with
-  two 4K displays lit, or a boot display mode above 600 MHz (2560x1440@144, 4K144): the memory clock is held at its top
-  level then (the planes underflowed when it dropped); with one display at 4K60 or less, or a 4K one beside a smaller one,
-  memory scales and its deep sleep works (`rdna4-uclk=<MHz>` holds a minimum always).
+- Memory clock scaling with two 4K displays lit, a boot display mode above 600 MHz (2560x1440@144, 4K144), or a mode
+  whose vertical blank is shorter than 600 us (too short to hide a memory clock switch: most high refresh rates, and
+  2560x1440 at 60 Hz with reduced blanking, issue #104): the memory clock is held at its top level then (the planes
+  underflowed when it dropped); with one display at 4K60 or less, or a 4K one beside a smaller one, memory scales and its
+  deep sleep works (`rdna4-uclk=<MHz>` holds a minimum always).
 - The Navi 44 cards (RX 9060 XT, RX 9060) have only run on users' machines, one of which stops at WindowServer
   (see *Supported cards*).
 
@@ -246,7 +251,7 @@ units (WMMA) at 53 TFLOPS in FP16. See *Compute runtime* below.
    the kext, then reboot:
 
    ```bash
-   sudo installer -pkg AMDRadeonRDNA4-0.4.0.pkg -target /
+   sudo installer -pkg AMDRadeonRDNA4-0.5.6.pkg -target /
    ```
 
    Or double-click it; the package is not signed, so the first time Finder refuses it: Control-click it and choose
@@ -316,7 +321,7 @@ refusing the bundle, not the driver crashing.
 
 ### Metal, OpenGL and Vulkan
 
-`AMDRadeonRDNA4-<version>.pkg` (step 5 above) comes with each release; to build it: `make PVGPU=1 all metal-helper mesa
+`AMDRadeonRDNA4-<version>.pkg` (step 6 above) comes with each release; to build it: `make PVGPU=1 all metal-helper mesa
 package` (the shader translator builds LLVM for x86_64 in `Build/llvm` the first time, which takes a while). In the
 installer's **Customize** pane the boot logs and Vulkan can be left out. It installs:
 
