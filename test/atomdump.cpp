@@ -799,6 +799,19 @@ static int testModes() {
 	failures += check(Modes::ensure(em, en, Modes::MaxModes, t75, Modes::SourceBoot) == 1 &&
 	                  en == yn && em[1].source == Modes::SourceDtd,
 	                  "ensure: an existing timing must be found, not added");
+	// Issue #113: a 1080p60 DTD with VIC 16's raster but vfp 2 / vbp 38 is
+	// found by match, so the second pipe's table puts VIC 16 in its place.
+	{
+		Edid::DetailedTiming vic16 {}, dtd {};
+		Mode one[1] {};
+		Edid::vicTiming(16, vic16);
+		dtd = vic16;
+		dtd.vSyncOffset = 2;
+		one[0].t = dtd;
+		failures += check(!Edid::sameTiming(dtd, vic16) && Modes::match(one, 1, vic16) == 0 &&
+		                  one[0].t.pixelClockKHz == vic16.pixelClockKHz,
+		                  "match: VIC 16 with other vertical porches must be found (#113)");
+	}
 	Edid::DetailedTiming uxga {};
 	Edid::dmtTiming(1600, 1200, 60, false, uxga);
 	int ui = Modes::ensure(em, en, Modes::MaxModes, uxga, Modes::SourceBoot);

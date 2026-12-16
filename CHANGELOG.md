@@ -50,6 +50,11 @@ otherwise). The newest version is on top. How versions and branches work is in `
   `RDNA4_SLOWRUN` switches. The author tested it on an RX 9070 with Sequoia 15.8.2. On an RX 9070 XT with Tahoe 26.6.2,
   merged with #118, the full suite passed with no GPU hangs.
 
+- **Second HDMI display with nonstandard 1080p60 porches** (#113). A sink whose own 1080p60 has CEA VIC 16's clock and
+  total size but other porches (vfp 2 / vbp 38 instead of 4 / 36), and that does not list VIC 16, got no mode on the
+  second pipe and stayed dark, with no hot-plug watch. Its timing is now replaced by VIC 16's, which the pipe lights.
+  Host-tested only: no HDMI display was available for a card run.
+
 ## 0.5.5 (2026-12-12)
 
 **In short** (on the RX 9070 XT, macOS Tahoe 26.6.2, Samsung 4K144 over DSC and Lenovo 1080p144, unless a line says otherwise).

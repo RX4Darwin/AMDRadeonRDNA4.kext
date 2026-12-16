@@ -703,6 +703,13 @@ const Modes::Mode *head2BuildTable(Head2 *h, RDNA4Device &dev, size_t &n) {
 		const uint8_t vic = Edid::vicOf(lit);
 		if (vic && Edid::hasVic(h->edid, h->edidLen, vic))
 			Modes::ensure(h->table, n, Modes::MaxModes, lit, Modes::SourceVic);
+		// A sink whose own timing is the plan's raster (clock, active and
+		// total size) with other porches gets the plan's in its place: a
+		// 1080p60 monitor with vfp 2 / vbp 38 for VIC 16's 4 / 36 that does
+		// not list VIC 16 had nothing to light (issue #113).
+		const int same = Modes::match(h->table, n, lit);
+		if (same >= 0 && h->table[same].t.pixelClockKHz == lit.pixelClockKHz)
+			h->table[same].t = lit;
 	}
 	for (size_t i = 0; i < n; i++) {
 		const Edid::DetailedTiming &t = h->table[i].t;
