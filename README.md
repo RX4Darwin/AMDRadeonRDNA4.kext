@@ -1,5 +1,14 @@
 # AMDRadeonRDNA4
 
+[![CI](https://img.shields.io/github/actions/workflow/status/RX4Darwin/AMDRadeonRDNA4/ci.yml?branch=next&label=CI)](https://github.com/RX4Darwin/AMDRadeonRDNA4/actions/workflows/ci.yml)
+[![License](https://img.shields.io/github/license/RX4Darwin/AMDRadeonRDNA4)](LICENSE)
+[![Architecture](https://img.shields.io/badge/arch-x86__64-blue)](#supported-cards)
+[![OS](https://img.shields.io/badge/macOS-Sequoia%20%7C%20Tahoe-lightgrey?logo=apple)](#macos-versions)
+[![Issues](https://img.shields.io/github/issues/RX4Darwin/AMDRadeonRDNA4)](https://github.com/RX4Darwin/AMDRadeonRDNA4/issues)
+[![Contributors](https://img.shields.io/github/contributors/RX4Darwin/AMDRadeonRDNA4)](https://github.com/RX4Darwin/AMDRadeonRDNA4/graphs/contributors)
+[![Stars](https://img.shields.io/github/stars/RX4Darwin/AMDRadeonRDNA4)](https://github.com/RX4Darwin/AMDRadeonRDNA4/stargazers)
+[![Downloads](https://img.shields.io/github/downloads/RX4Darwin/AMDRadeonRDNA4/total)](https://github.com/RX4Darwin/AMDRadeonRDNA4/releases)
+
 A macOS driver for AMD Radeon **RDNA 4** graphics cards (Navi 48: RX 9070 XT, RX 9070, RX 9070 GRE; Navi 44: RX 9060 XT,
 run by users under macOS) on x86_64 Hackintosh. It is a **Lilu plugin**, injected by OpenCore, built against
 MacKernelSDK; it cross-compiles on Apple Silicon and on Linux/WSL.
