@@ -373,6 +373,7 @@ public:   // (debug.rdna4_fan's handler)
 	                                             // minpwm P | acoustic TARGET LIMIT; 0 or an errno
 	void fanDescribe(char *out, size_t size);    // what is applied, for reading debug.rdna4_fan
 	void pmSurveyNow() { gfxPmSurvey("on request (debug.rdna4_pmsurvey)", false); }   // GC power state into the log
+	bool gfxMinNow(uint32_t mhz);   // a GFXCLK soft minimum (debug.rdna4_gfxmin), 0 automatic
 	void gfxOffDescribe(char *out, size_t size);   // debug.rdna4_gfxoff
 	void fanLimits(char *out, size_t size);      // the board's limits, for reading debug.rdna4_fan_limits
 	// SMU Workload Profile switching (SetWorkloadMask) and client-active GFXOFF hold (debug.rdna4_workload, debug.rdna4_gfxoff_ms)
@@ -1061,7 +1062,7 @@ public:
 
 	// The Vulkan interface (src/n48nkext.cpp, docs/vulkan-port.md): up to kN48nSessions clients, each in an address
 	// space of its own. `owner` is its user client.
-	IOReturn n48nOpen(const void *owner);
+	IOReturn n48nOpen(const void *owner, task_t task);
 	void     n48nClose(const void *owner);
 	IOReturn n48nCall(const void *owner, uint32_t selector, IOExternalMethodArguments *args);
 	IOReturn n48nMemory(const void *owner, uint32_t handle, IOMemoryDescriptor **memory);
@@ -1227,6 +1228,7 @@ private:
 		char     proc[17] {};
 	};
 	uint64_t vaTake(RtClient &c, uint64_t bytes);
+	void vaFull(const RtClient &c, const uint64_t *bits, uint64_t granules, uint64_t size);
 	uint64_t *vaBitsOf(RtClient &c);
 	void vaGive(RtClient &c, uint64_t va, uint64_t bytes);
 	uint32_t scratchEngines() const;
