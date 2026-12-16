@@ -16,6 +16,8 @@ Native RDNA 4 Display and Graphics Driver for macOS
 [![Downloads](https://img.shields.io/github/downloads/RX4Darwin/AMDRadeonRDNA4/total?color=green)](https://github.com/RX4Darwin/AMDRadeonRDNA4/releases)
 [![Stars](https://img.shields.io/github/stars/RX4Darwin/AMDRadeonRDNA4?style=flat)](https://github.com/RX4Darwin/AMDRadeonRDNA4/stargazers)
 
+![About This Mac: AMD Radeon RX 9070 XT 16 GB on macOS Tahoe 26.6.2](docs/images/about-this-mac.webp)
+
 </div>
 
 A macOS driver for AMD Radeon **RDNA 4** graphics cards (Navi 48: RX 9070 XT, RX 9070, RX 9070 GRE; Navi 44: RX 9060 XT,
