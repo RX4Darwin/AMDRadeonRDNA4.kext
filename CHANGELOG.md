@@ -12,6 +12,11 @@ otherwise). The newest version is on top. How versions and branches work is in `
   were checked by translation only.
 - **OpenGL front-buffer probe on HiDPI** (AizawaHikaru233). Scale the viewport and scissor rectangles to the GL surface's pixel dimensions.
   On RX 9070 XT with Tahoe 26.6.2 and a 2× display all 8 cases (7 distinct widths) passed the composited pixel check with the installed driver.
+- **SMU compute profile and GFXOFF hold** (#110). Accepted compute submissions request DEFAULT|COMPUTE (0x21).
+  Graphics submissions keep GFXOFF from cycling without extending COMPUTE. Both windows default to two seconds
+  and exclude WindowServer. Metal dispatches on the graphics ring need the matching Metal bundle for the compute hint.
+  Native Vulkan, VCN and JPEG submissions are outside this policy. The earlier combined policy ran on an RX 9070 XT
+  with Tahoe 26.6.2. The split policy has host tests but has not been boot-tested.
 
 ## 0.5.5 (2026-12-12)
 

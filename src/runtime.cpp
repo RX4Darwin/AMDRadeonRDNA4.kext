@@ -2448,7 +2448,7 @@ IOReturn RDNA4Compute::rtInfo(const void *owner, uint64_t out[9]) {
 	if (resumed)
 		out[2] |= RDNA4_FLAG_RESUMED;
 	if (vmEnabled && c && gfxClientReady() == kIOReturnSuccess)
-		out[2] |= RDNA4_FLAG_GFX;
+		out[2] |= RDNA4_FLAG_GFX | RDNA4_FLAG_GFX_WORKLOAD;
 	if (vmEnabled && c && scratchEngines())
 		out[2] |= RDNA4_FLAG_SCRATCH;
 	return kIOReturnSuccess;

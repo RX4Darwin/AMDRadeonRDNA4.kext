@@ -122,6 +122,8 @@ kern_return_t rdna4_wait_fence(rdna4_t *dev, uint64_t fence, uint32_t timeoutMs,
  * times out means the gfx ring is wedged until the next bring-up (kIOReturnTimeout, then kIOReturnNotResponding). See docs/w12k-gfx-submit.md. */
 kern_return_t rdna4_submit_gfx_ib(rdna4_t *dev, const rdna4_buffer_t *buf, uint64_t offsetBytes,
                                   uint32_t dwords, uint64_t *fence);
+kern_return_t rdna4_submit_gfx_ib_flags(rdna4_t *dev, const rdna4_buffer_t *buf, uint64_t offsetBytes,
+                                        uint32_t dwords, uint64_t flags, uint64_t *fence);
 kern_return_t rdna4_wait_gfx_fence(rdna4_t *dev, uint64_t fence, uint32_t timeoutMs, uint64_t *ns);
 
 kern_return_t rdna4_wait_vblank(rdna4_t *dev, uint32_t timeoutMs, uint64_t *count,
