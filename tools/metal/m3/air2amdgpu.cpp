@@ -1067,14 +1067,27 @@ static std::string legalize(Function &k) {
 			// {texel, i8 0}, or older AIR's texel alone
 			r = c->getType()->isStructTy() ? b.CreateInsertValue(b.CreateInsertValue(PoisonValue::get(c->getType()), texel, 0), b.getInt8(0), 1) : texel;
 		} else if (tex.starts_with("read_texture_2d_array.v4f")) {
-			// (texture, uint2 or int2 coord, uint slice, uint lod, i32): kitty's glyph atlas read at the texel (2026-11-12).
+			// AIR uses either (texture, xy, slice, lod, ...) or (texture, sampler, xy, slice, offset, lod, ...).
 			const bool half = tex.starts_with("read_texture_2d_array.v4f16");
-			if (c->arg_size() < 4)
-				return f->getName().str() + " without a slice and a LOD is not known";
-			Value *t = descriptor(c->getArgOperand(0), 8), *xy = c->getArgOperand(1), *lod = c->getArgOperand(3);
-			Value *x = b.CreateZExtOrTrunc(b.CreateExtractElement(xy, uint64_t(0)), b.getInt32Ty());
-			Value *y = b.CreateZExtOrTrunc(b.CreateExtractElement(xy, 1), b.getInt32Ty());
-			Value *slice = b.CreateZExtOrTrunc(c->getArgOperand(2), b.getInt32Ty());
+			const bool sampler = c->arg_size() > 1 && c->getArgOperand(1)->getType()->isPointerTy();
+			unsigned coord = sampler ? 2 : 1;
+			auto isPair = [](Type *ty) {
+				auto *v = dyn_cast<FixedVectorType>(ty);
+				return v && v->getNumElements() == 2 && v->getElementType()->isIntegerTy();
+			};
+			if (c->arg_size() <= (sampler ? 5u : 3u) || !isPair(c->getArgOperand(coord)->getType()) ||
+			    !c->getArgOperand(coord + 1)->getType()->isIntegerTy() || (sampler && !isPair(c->getArgOperand(4)->getType())) ||
+			    !c->getArgOperand(sampler ? 5 : 3)->getType()->isIntegerTy())
+				return f->getName().str() + " has an unknown array read signature";
+			Value *t = descriptor(c->getArgOperand(0), 8), *xy = c->getArgOperand(coord), *lod = c->getArgOperand(sampler ? 5 : 3);
+			auto axis = [&](uint64_t i) {
+				Value *v = b.CreateZExtOrTrunc(b.CreateExtractElement(xy, i), b.getInt32Ty());
+				if (sampler)
+					v = b.CreateAdd(v, b.CreateSExtOrTrunc(b.CreateExtractElement(c->getArgOperand(4), i), b.getInt32Ty()));
+				return v;
+			};
+			Value *x = axis(0), *y = axis(1);
+			Value *slice = b.CreateZExtOrTrunc(c->getArgOperand(coord + 1), b.getInt32Ty());
 			Type *v4f = FixedVectorType::get(b.getFloatTy(), 4);
 			Value *texel = match(lod, m_Zero())
 			                   ? b.CreateIntrinsic(Intrinsic::amdgcn_image_load_2darray, {v4f, b.getInt32Ty(), t->getType()},
@@ -1329,18 +1342,23 @@ static std::string legalize(Function &k) {
 			Value *ones = b.CreateLShr(Constant::getAllOnesValue(t), b.CreateSelect(b.CreateICmpEQ(bits, zero), zero, b.CreateSub(width, bits)));
 			Value *mask = b.CreateSelect(b.CreateICmpEQ(bits, zero), zero, b.CreateShl(ones, off));
 			r = b.CreateOr(b.CreateAnd(base, b.CreateNot(mask)), b.CreateAnd(b.CreateShl(ins, off), mask));
-		} else if ((name.starts_with("get_width_") || name.starts_with("get_height_")) &&
-		           (name.contains("texture_2d") || name.contains("depth_2d") || name.contains("texture_cube") || name.contains("depth_cube"))) {
+		} else if (name == "get_depth_texture_3d" || ((name.starts_with("get_width_") || name.starts_with("get_height_")) &&
+		           (name.contains("texture_2d") || name.contains("depth_2d") || name.contains("texture_cube") || name.contains("depth_cube") || name.contains("texture_3d")))) {
 			// (texture, lod), a depth or cube texture's too (the same fields): from the T# the host wrote (src/pvgpu.cpp): width - 1 in word1 [31:30]
 			// and word2 [13:0] << 2, height - 1 in word2 [27:14]; then >> lod, at least 1.
-			Value *t = descriptor(c->getArgOperand(0), 8), *w1 = b.CreateExtractElement(t, 1), *w2 = b.CreateExtractElement(t, 2);
-			Value *size = name.starts_with("get_width") ? b.CreateOr(b.CreateLShr(w1, 30), b.CreateShl(b.CreateAnd(w2, 0x3fff), 2))
-			                                            : b.CreateAnd(b.CreateLShr(w2, 14), 0x3fff);
+			Value *t = descriptor(c->getArgOperand(0), 8), *size;
+			if (name == "get_depth_texture_3d") {
+				size = b.CreateAnd(b.CreateExtractElement(t, 4), 0x3fff);   // depth - 1, see pvdraw.hpp
+			} else {
+				Value *w1 = b.CreateExtractElement(t, 1), *w2 = b.CreateExtractElement(t, 2);
+				size = name.starts_with("get_width") ? b.CreateOr(b.CreateLShr(w1, 30), b.CreateShl(b.CreateAnd(w2, 0x3fff), 2))
+				                                     : b.CreateAnd(b.CreateLShr(w2, 14), 0x3fff);
+			}
 			// a multisampled texture's (get_width_texture_2d_ms) has no LOD: level 0
 			Value *lod = c->arg_size() > 1 ? c->getArgOperand(1) : b.getInt32(0);
 			// A native 2D mip view carries the root extent and its first visible level.
 			if (name.ends_with("_texture_2d"))
-				lod = b.CreateAdd(lod, b.CreateAnd(b.CreateLShr(w1, 25), 31));
+				lod = b.CreateAdd(lod, b.CreateAnd(b.CreateLShr(b.CreateExtractElement(t, 1), 25), 31));
 			r = b.CreateIntrinsic(Intrinsic::umax, {b.getInt32Ty()}, {b.CreateLShr(b.CreateAdd(size, b.getInt32(1)), lod), b.getInt32(1)});
 		} else if (name.starts_with("get_num_mip_levels_")) {
 			// (texture): in a draw's shader, 1 plus the levels of the host's level table whose address differs from the level before
