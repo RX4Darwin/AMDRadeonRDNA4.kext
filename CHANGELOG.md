@@ -42,6 +42,14 @@ otherwise). The newest version is on top. How versions and branches work is in `
   with the CPU for 1,024 direct and 1,024 instanced rays, including a 1,024-triangle instance.
 - **Metal desktop render pipeline** (AizawaHikaru233). Enable draw overlap for native Metal apps, strip redundant batch preambles, reuse batch GE ring setup, raise `kBatchSlots` to 128, and copy 2D self-read dirty rects via shader draw. On RX 9070 XT, Tahoe 26.6.2, passed 10/10 byte-exact `verify`/`verify_extra`/`verify_reg` comparisons against all-off, 3/3 `shadow`, and `check` IOSurface roundtrips (2.2x median frame-time speedup on `bench` and `compositor`).
 
+- **Sequoia frame pacing for GL apps, the video wallpaper and hardware video** (#45, jclsn). Decoded video goes
+  straight into the output surfaces and stays on the card, rows are copied by a kernel, and client page tables are
+  walked once per 2 MiB: three 4K wallpaper players start at 59 fps instead of 34-38. Display links keep running
+  between frames, the heads' VBL times stay current, and a GL window's swap waits until WindowServer has consumed its
+  image (Mixxx no longer drops to 30 Hz). Adds `debug.rdna4_headvbl`, `debug.rdna4_gfxmin` and the `RDNA4_SURFSEQ` and
+  `RDNA4_SLOWRUN` switches. The author tested it on an RX 9070 with Sequoia 15.8.2. On an RX 9070 XT with Tahoe 26.6.2,
+  merged with #118, the full suite passed with no GPU hangs.
+
 ## 0.5.5 (2026-12-12)
 
 **In short** (on the RX 9070 XT, macOS Tahoe 26.6.2, Samsung 4K144 over DSC and Lenovo 1080p144, unless a line says otherwise).
