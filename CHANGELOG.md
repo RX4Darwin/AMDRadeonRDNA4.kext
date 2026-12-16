@@ -5,6 +5,14 @@ otherwise). The newest version is on top. How versions and branches work is in `
 
 ## After 0.5.6 (on `next`, no number yet)
 
+- **Idle hardware video frees its Vulkan connection** (#121, AizawaHikaru233). The video decoder and encoder share the
+  process's Vulkan device through a counted lease; when the last session closes, the device and instance are destroyed and
+  the kext's N48N connection with them, so an idle VideoToolbox service no longer holds one of the three (decoding after idle
+  failed with `0xe00002c5` / "no device"). QuickTime keeps its first document's decoder until it quits, so it still holds
+  one while open. Card-tested: 4K HEVC decode, device closed after the session, full suite.
+- **Build: `rtlib.h` regenerated only when `rtlib.c` changed.** The ray-query bitcode differs between clang builds, so a
+  normal translator build no longer rewrites the committed header (#120 replaced).
+
 ## 0.5.6 (2026-12-16)
 
 **In short** (on the RX 9070 XT, macOS Tahoe 26.6.2, Samsung 4K144 over DSC and Lenovo 1080p144, unless a line says otherwise).
