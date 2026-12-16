@@ -1,7 +1,8 @@
 # AMDRadeonRDNA4
-Native RDNA 4 Display and Graphics Driver for macOS
 
 <div align="center">
+
+Native RDNA 4 Display and Graphics Driver for macOS
 
 [![CI](https://img.shields.io/github/actions/workflow/status/RX4Darwin/AMDRadeonRDNA4/ci.yml?branch=next&label=CI)](https://github.com/RX4Darwin/AMDRadeonRDNA4/actions/workflows/ci.yml)
 [![License](https://img.shields.io/github/license/RX4Darwin/AMDRadeonRDNA4?color=yellow)](LICENSE)
