@@ -3,7 +3,15 @@
 What each version adds, and what of it has run on the card (RX 9070 XT, macOS Big Sur 11.6.6 unless a line says
 otherwise). The newest version is on top. How versions and branches work is in `CONTRIBUTING.md`.
 
-## After 0.5.5 (on `next`, no number yet)
+## 0.5.6 (2026-12-16)
+
+**In short** (on the RX 9070 XT, macOS Tahoe 26.6.2, Samsung 4K144 over DSC and Lenovo 1080p144, unless a line says otherwise).
+Much faster Metal games and desktop drawing from AizawaHikaru233 (#118: vkQuake2 65 -> about 132 fps), Sequoia frame pacing for
+GL apps, the video wallpaper and hardware video (jclsn, #45), screen recording and remote desktop without old frames (#105), the
+SMU's compute profile and GFXOFF held while a client works (#110), less lock contention in the runtime (#117), Steam's SDL3 shaders
+(jclsn, #119), Metal array reads and 3D sizes (#115), and a second HDMI display with a nonstandard 1080p60 lights (#113). The
+release build passed the suite (Metal probes, vkQuake, vkQuake2, MetalQuake, Quake 2 (Metal), OpenMW, OpenMW RTX, Daggerfall
+Unity, Safari) with no hangs or crashes.
 
 - **Metal array reads and 3D dimensions** (AizawaHikaru233). Handle the AIR array read forms with and without a sampler.
   On RX 9070 XT with Tahoe 26.6.2, array-volume-probe loaded the `next` userspace driver by path. Its original translator
