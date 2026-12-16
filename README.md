@@ -1,6 +1,6 @@
-# AMDRadeonRDNA4
-
 <div align="center">
+
+# AMDRadeonRDNA4
 
 Native RDNA 4 Display and Graphics Driver for macOS
 
