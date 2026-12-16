@@ -4809,7 +4809,7 @@ static int testGpuHeap() {
 	failures += check(!h.free(b + G) && !h.free(base + 100) && !h.free(base + 64 * G),
 	                  "heap: free of a non-allocation accepted");
 	// A hole between a and c: a larger request goes past c, a fitting one
-	// fills the hole.
+	// fills the hole (first-fit with firstFree prefix tracking).
 	failures += check(h.free(b) && !h.free(b), "heap: free / double free");
 	ok = h.alloc(4 * G, d) && d == base + 6 * G && h.alloc(2 * G, b) && b == base + G;
 	failures += check(ok, "heap: hole reuse (d 0x%llx b 0x%llx)", (unsigned long long)d,
@@ -4845,6 +4845,45 @@ static int testGpuHeap() {
 		h.free(p);
 		h.free(r);
 		h.free(s);
+	}
+
+	// First-fit prefix tracking (firstFree), take(), early hole reuse, and fragmentation recovery.
+	{
+		GpuHeap::Heap rh;
+		static uint8_t rmap[16];
+		rh.init(base, 16 * G, G, rmap, sizeof(rmap));
+		uint64_t r0 = 0, r1 = 0, r2 = 0, r3 = 0, r4 = 0, r5 = 0;
+		bool rok = rh.alloc(2 * G, r0) && rh.alloc(3 * G, r1) && rh.alloc(5 * G, r2) &&
+		           rh.free(r1) && rh.alloc(4 * G, r3) && r3 == base + 10 * G &&
+		           rh.alloc(3 * G, r4) && r4 == base + 2 * G;
+		failures += check(rok, "heap: first-fit reuses early hole (r3 0x%llx r4 0x%llx)",
+		                  (unsigned long long)r3, (unsigned long long)r4);
+		rh.free(r0);
+		rh.free(r2);
+		rh.free(r3);
+		rh.free(r4);
+
+		// Failed large alloc preserves firstFree at earliest free hole, and subsequent fitting alloc fills it.
+		rh.init(base, 16 * G, G, rmap, sizeof(rmap));
+		rok = rh.alloc(2 * G, r0) && rh.take(base + 2 * G, 12 * G) &&
+		      rh.free(r0) && !rh.alloc(3 * G, r5) &&
+		      rh.alloc(2 * G, r1) && r1 == base &&
+		      rh.alloc(2 * G, r0) && r0 == base + 14 * G;
+		failures += check(rok, "heap: failed large alloc keeps earliest free prefix intact");
+
+		// Fragmentation recovery: alternate frees leave 1-granule holes, then freeing bridges merges full span.
+		rh.init(base, 16 * G, G, rmap, sizeof(rmap));
+		uint64_t frag[16] {};
+		rok = true;
+		for (int i = 0; i < 16; i++)
+			rok &= rh.alloc(G, frag[i]);
+		for (int i = 0; i < 16; i += 2)
+			rok &= rh.free(frag[i]);
+		rok &= !rh.alloc(2 * G, r5);
+		for (int i = 1; i < 16; i += 2)
+			rok &= rh.free(frag[i]);
+		rok &= rh.alloc(16 * G, r5) && r5 == base && rh.free(r5);
+		failures += check(rok, "heap: fragmentation recovery coalesces full heap");
 	}
 
 	// The device heap's shape: gigabytes in 64 KiB granules, the map cut
@@ -5878,6 +5917,29 @@ struct TreeEnv {
 		}
 		return true;
 	}
+	bool syncBatched(uint32_t batchMax) {
+		std::vector<uint32_t> batchIds;
+		std::vector<std::pair<uint64_t, std::vector<uint64_t>>> staged;
+		uint32_t id = 0; uint64_t *shadow = nullptr, off = 0;
+		while (sp.nextDirty(id, shadow, off)) {
+			batchIds.clear();
+			staged.clear();
+			do {
+				batchIds.push_back(id);
+				staged.push_back({ off, std::vector<uint64_t>(shadow, shadow + 512) });
+				sp.clean(id);
+			} while (batchIds.size() < batchMax && sp.nextDirty(id, shadow, off));
+			syncCalls++;
+			if (failSyncCall && syncCalls == failSyncCall) {
+				for (uint32_t bid : batchIds)
+					sp.markDirty(bid);
+				return false;
+			}
+			for (const auto &item : staged)
+				vram[item.first] = item.second;
+		}
+		return true;
+	}
 	static bool readEntry(void *c, uint64_t address, uint64_t &entry) {
 		auto *e = static_cast<TreeEnv *>(c);
 		auto it = e->vram.find((address & ~0xfffull) - kBase);
@@ -6342,6 +6404,48 @@ static int testSparseTree() {
 		f += check(mapped && !treeResolves(m, V, MC, 0x2000), "mutation check: if the walker forgot Tree::dirty the GPU's view would fault (the test sees it)");
 		m.close();
 	}
+	// Batched dirty sync (matching runtime.cpp's sparseSync batching of up to 64 pages):
+	// >64 dirty pages across multiple batches, mid-batch failure re-marking, and full retry.
+	{
+		static TreeEnv b;
+		b = TreeEnv {};
+		b.open(PtPages::kMaxPages);
+		const GpuVmTable::Policy pol {};
+		uint64_t physical = 0;
+		GpuVm::mcToPhysical(MC, kFbMcBase, 0, physical);
+		bool mapped = true;
+		for (uint32_t i = 0; i < 130; i++) {
+			const uint64_t va = V + i * 0x200000ull;
+			mapped &= GpuVmTable::treeMapVram(b.tree(), pol, va, va + 0x1000, physical + i * 0x1000ull, false);
+		}
+		// 130 PT pages + root + PDB1 + PDB0 = 133 dirty pages -> 3 batches (64, 64, 5).
+		b.syncCalls = 0;
+		b.failSyncCall = 2; // fail batch 2 (pages 64..127)
+		const bool fail2 = !b.syncBatched(64);
+		uint32_t remainingDirty = 0, did = 0;
+		uint64_t *dshadow = nullptr, doff = 0;
+		std::vector<uint32_t> reMark;
+		while (b.sp.nextDirty(did, dshadow, doff)) {
+			reMark.push_back(did);
+			b.sp.clean(did);
+			remainingDirty++;
+		}
+		for (uint32_t rid : reMark)
+			b.sp.markDirty(rid);
+		b.failSyncCall = 0;
+		b.syncCalls = 0;
+		const bool retryOk = b.syncBatched(64);
+		const bool noneLeft = !b.sp.nextDirty(did, dshadow, doff);
+		bool allTranslate = true;
+		for (uint32_t i = 0; i < 130; i++) {
+			uint64_t p = 0;
+			allTranslate &= b.translate(V + i * 0x200000ull, p) && p == physical + i * 0x1000ull;
+		}
+		f += check(mapped && fail2 && remainingDirty == 69 && retryOk && b.syncCalls == 2 && noneLeft && allTranslate,
+		           "tree: batched dirty sync (64-page batches, mid-batch failure re-marks 69 dirty pages, 2-batch retry publishes all 130 VAs)");
+		b.close();
+	}
+
 	e.close();
 	f += check(e.chunksLive == 0 && e.shadowLive == 0, "tree: close returns every chunk and shadow page");
 	printf("sparse tree: multi-level layout ok (VA beyond 1 GiB, quota, dirty sync, negative control)\n");

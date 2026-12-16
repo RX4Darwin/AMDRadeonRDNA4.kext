@@ -1181,6 +1181,7 @@ private:
 		uint64_t queueVa { 0 }, mqdMc { 0 }, eopVa { 0 }, rptrVa { 0 }, wpollVa { 0 };
 		volatile uint32_t *queueCpu { nullptr };
 		uint64_t hostBytes { 0 };
+		uint32_t importLogCount { 0 }, unmapLogCount { 0 };
 		HostRefusals hostRefusals {};
 		volatile uint32_t *kernargCpu { nullptr };
 		volatile uint32_t *fenceCpu { nullptr };
@@ -1216,7 +1217,12 @@ private:
 		bool aborted { false };
 		bool dispatching { false };   // a dispatch of its waits with rtLock let go: its kernarg block, IB page and fence word are in use
 		bool vaBitsReady { false };   // vaBits[this slot] set up (vaBitsOf)
-		uint32_t ibSlot { kBufferSlots };   // rtSubmitGfxIb: the buffer that held the last IB
+		static constexpr uint32_t kIbMruSlots = 8;
+		uint32_t ibSlots[kIbMruSlots] { kBufferSlots, kBufferSlots, kBufferSlots, kBufferSlots,
+		                                kBufferSlots, kBufferSlots, kBufferSlots, kBufferSlots };
+		uint32_t vaFirstFree { 0 };
+		uint32_t bufferCount { 0 };
+		uint32_t programCount { 0 };
 		int32_t  pid { -1 };                // the process that opened it, for a hang's wave log
 		char     proc[17] {};
 	};
@@ -1240,12 +1246,15 @@ private:
 	bool           vmidUsed[16] {};
 	bool           queueUsed[4][8] {};
 	RtClient       clients[kClientSlots] {};
+	uint32_t       activeClientHighWater { 0 };
 	static constexpr uint32_t kVaGranules = GpuVmTable::kDenseVaBytes >> 16;   // the dense tables' 4 GiB, 64 KiB each
 	static constexpr uint32_t kSparseVaGranules = (16ull << 30) >> 16;         // a sparse client's VA: 16 GiB from kVaStart
 	uint64_t      *vaBits[kClientSlots] {};   // kSparseVaGranules bits each (32 KiB), made on first use
 	GpuHeap::Heap  heap;
 	uint8_t        heapMap[(128u << 20) / 4096] {};   // pool heap: 4 KiB granules
 	RtBuffer       buffers[kBufferSlots] {};
+	uint32_t       bufferNextHint { 0 };
+	uint32_t       orphanCount { 0 };
 	uint64_t       hostBytesTotal { 0 };
 	RtProgram      programs[kProgramSlots] {};
 	bool           presentActive { false };
@@ -1420,8 +1429,14 @@ private:
 	RtBuffer  *bufferFor(const void *owner, uint64_t handle);
 	RtProgram *programFor(const void *owner, uint64_t handle);
 	RtClient  *clientFor(const void *owner);
+	const RtClient *clientFor(const void *owner) const;
 	RtClient  *vmClientFor(const void *owner);
 	IOReturn ownerStateLocked(const void *owner) const;
+	uint32_t findFreeBufferSlot() const;
+	RtBuffer *findClientIbBuffer(RtClient &c, const void *owner, uint64_t ibVa, uint64_t ibBytes);
+	void markClientActive(uint32_t slot);
+	void releaseClientSlot(RtClient &c);
+	static void classifyClientGfx(RtClient &c, const char *name);
 	bool vmTableSync(RtClient &client, uint32_t offset, uint32_t bytes);
 	bool vmMap(RtClient &client, uint64_t va, uint64_t mc, uint64_t bytes, bool executable);
 	bool vmSyncCpu(RtClient &client, uint64_t va, uint64_t end);
@@ -1557,6 +1572,7 @@ private:
 	bool vmJobFaulted(uint32_t vmid);  // the hub has latched a fault for this address space: its job is dead
 	void dmaTeardown(const char *why, bool keepBounce = false);  // keepBounce: the sleep's (dmaInit reuses it)
 	void devHeapInit();
+	bool sdmaCommitAndWait(uint32_t timeoutMs);
 	bool sdmaRun(const uint32_t *pkt, uint32_t dwords, uint32_t timeoutMs);
 	bool bounceCopy(uint64_t vramMc, uint32_t hostOffset, uint32_t bytes, bool toGpu);
 	IOReturn dmaCopy(task_t task, mach_vm_address_t user, uint64_t mc, uint64_t length, bool toGpu);

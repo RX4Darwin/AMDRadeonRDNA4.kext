@@ -660,9 +660,9 @@ void RDNA4Compute::resumeMain(void *arg, wait_result_t) {
 	self->endBringup();
 	if (self->rtLock) {
 		IOLockLock(self->rtLock);
-		self->resumePending = false;
+		__atomic_store_n(&self->resumePending, false, __ATOMIC_RELEASE);
 		if (!self->rtReady)
-			self->powerSleeping = false;
+			__atomic_store_n(&self->powerSleeping, false, __ATOMIC_RELEASE);
 		self->powerSleepClear();
 		IOLockWakeup(self->rtLock, &self->resumePending, false);   // the user clients' calls held by waitAwake
 		IOLockUnlock(self->rtLock);
@@ -680,7 +680,7 @@ void RDNA4Compute::powerDidWake() {
 		IOLockUnlock(rtLock);
 		return;
 	}
-	resumePending = true;
+	__atomic_store_n(&resumePending, true, __ATOMIC_RELEASE);
 	smuWorkloadApplied = 0;
 	// P7: the sleep is over. The request flag must not outlive it: the wake's bring-up waits (the IH self-test's CP EOP wait, dispatch tests) would
 	// otherwise see "a sleep is requested" and abort (Kiln's 11s runs: 'IH self-test CP wait timed out: fence 0 want 8' on every wake).
@@ -691,7 +691,7 @@ void RDNA4Compute::powerDidWake() {
 		thread_deallocate(th);
 	} else {
 		IOLockLock(rtLock);
-		resumePending = false;
+		__atomic_store_n(&resumePending, false, __ATOMIC_RELEASE);
 		IOLockUnlock(rtLock);
 		CLOG("power: could not start the wake bring-up thread; runtime stays not ready");
 	}
