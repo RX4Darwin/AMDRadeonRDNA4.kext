@@ -878,8 +878,11 @@ static std::string legalize(Function &k) {
 		} else if (tex.starts_with("sample_texture_2d_grad.v4f")) {
 			// (texture, sampler, float2 coord, float2 dPdx, float2 dPdy, float min LOD, i1, int2 offset, i32): explicit gradients
 			// (Unity's xlatMtlMain shaders, Daggerfall Unity) as image_sample_d: dsdh, dtdh = dPdx, dsdv, dtdv = dPdy.
-			auto *offset = dyn_cast<Constant>(c->getArgOperand(7));
-			if (!offset || !match(c->getArgOperand(5), m_AnyZeroFP()))
+			// (older AIR, SDL3's precompiled SDL_Copy_fragment in Steam: seven operands, without the minimum LOD and the i32)
+			const bool older = c->arg_size() < 9;
+			auto *offset = dyn_cast<Constant>(c->getArgOperand(older ? 6 : 7));
+
+			if (!offset || (!older && !match(c->getArgOperand(5), m_AnyZeroFP())))
 				return f->getName().str() + " with a run-time offset or a minimum LOD is not supported yet";
 			uint32_t packed = 0;
 			for (unsigned i = 0; i < 2; i++)
@@ -899,7 +902,8 @@ static std::string legalize(Function &k) {
 			                                 {v4f, ft, ft, t->getType(), sm->getType()}, args);
 			if (tex.starts_with("sample_texture_2d_grad.v4f16"))
 				texel = b.CreateFPTrunc(texel, FixedVectorType::get(b.getHalfTy(), 4));
-			r = b.CreateInsertValue(b.CreateInsertValue(PoisonValue::get(c->getType()), texel, 0), b.getInt8(0), 1);
+			// {texel, i8 0}, or older AIR's texel alone
+			r = c->getType()->isStructTy() ? b.CreateInsertValue(b.CreateInsertValue(PoisonValue::get(c->getType()), texel, 0), b.getInt8(0), 1) : texel;
 		} else if (tex.starts_with("sample_depth_2d.f32") || tex.starts_with("sample_compare_depth_2d.f32")) {
 			// depth2d: sample (texture, sampler, i32, float2 coord, i1, int2 offset, i1 level, float bias or LOD, float min LOD, i32) and
 			// sample_compare with the reference after the coordinates (the sampler's DEPTH_COMPARE_FUNC: ref OP texel, 1.0 or 0.0). The
