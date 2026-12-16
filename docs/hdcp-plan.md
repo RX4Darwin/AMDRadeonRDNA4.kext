@@ -51,9 +51,11 @@ Opt-in: `rdna4-hdcp=1`. Off by default.
    interrupt destination (HDCP_INTERRUPT_DEST); Bcaps forms; loading HDCP
    before DTM and no GET_SRM (Linux's order; now the default). An HDCP soft
    reset (DIG_BE_CLK_CNTL bit 6) before the session makes CREATE_SESSION
-   fail. Untested lead: Linux has the PSP load the DMCUB firmware itself
-   (`psp_load_non_psp_fw`); here the GOP or the kext loads it, and the TA
-   may check with the DMCUB after the compare.
+   fail. Also ruled out: the auth interrupt masks (with the destination set
+   to the host or to the DMU; AUTH_SUCCESS_INT latches and nobody acks it),
+   and the PSP loading the DMCUB firmware itself as Linux does
+   (`psp_load_non_psp_fw`, with rdna4-dmubload=1). No lead left; next would
+   be comparing register state with a Linux boot doing HDCP on this card.
 4. **HDCP 2.x** (`hdcp2_execution.c`): the AKE/LC/SKE message exchange, the
    TA preparing and checking each message.
 5. **HDMI**, the same over DDC.
