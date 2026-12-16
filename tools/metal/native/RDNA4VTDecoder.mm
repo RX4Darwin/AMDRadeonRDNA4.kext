@@ -458,6 +458,7 @@ private:
 struct Decoder {
 	FourCharCode codecType = 0;
 	VTVideoDecoderSession session = nullptr;
+	vkv::Lease vkLease;   // held for the session's lifetime, released when all decoders close
 	std::unique_ptr<Codec> codec;
 	OSType format = 0;   // the surfaces' pixel format VideoToolbox was last given
 };
@@ -466,8 +467,10 @@ Decoder *state(CMBaseObjectRef o) { return *static_cast<Decoder **>(CMBaseObject
 Decoder *state(VTVideoDecoderRef d) { return state(VTVideoDecoderGetCMBaseObject(d)); }
 
 OSStatus invalidate(CMBaseObjectRef o) {
-	if (Decoder *d = state(o))
+	if (Decoder *d = state(o)) {
 		d->codec.reset();
+		d->vkLease.reset();
+	}
 	return noErr;
 }
 
@@ -503,7 +506,11 @@ OSStatus setAttributes(Decoder *d) {
 
 OSStatus startSession(VTVideoDecoderRef decoder, VTVideoDecoderSession session, CMVideoFormatDescriptionRef format) {
 	Decoder *d = state(decoder);
-	if (!d || (d->codecType != kCMVideoCodecType_JPEG && !vkv::available()))   // (JPEG needs no RADV)
+	if (!d)
+		return kVTVideoDecoderNotAvailableNowErr;
+	d->codec.reset();
+	d->vkLease.reset();
+	if (d->codecType != kCMVideoCodecType_JPEG && !(d->vkLease = vkv::Lease::acquire()))   // (JPEG needs no RADV)
 		return kVTVideoDecoderNotAvailableNowErr;
 	d->session = session;
 	if (d->codecType == kCMVideoCodecType_H264)
@@ -516,6 +523,7 @@ OSStatus startSession(VTVideoDecoderRef decoder, VTVideoDecoderSession session, 
 		d->codec = std::make_unique<JPEG>();
 	if (!d->codec || !d->codec->start(format)) {
 		d->codec.reset();
+		d->vkLease.reset();
 		return kVTVideoDecoderUnsupportedDataFormatErr;
 	}
 	uint32_t w, h;

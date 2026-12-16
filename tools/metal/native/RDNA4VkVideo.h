@@ -15,7 +15,33 @@ namespace vkv {
 os_log_t log();
 #define VKV_LOG(...) os_log_error(vkv::log(), "rdna4va: " __VA_ARGS__)
 
-// RADV opened and a device with a video decode queue and a transfer queue made (once per process).
+// A reference to the process's Vulkan device: the first lease opens RADV and the device, the last one released destroys them
+// (with them the kext's N48N connection, so an idle VideoToolbox XPC service holds none of the kext's three).
+class Lease {
+public:
+	Lease() = default;
+	~Lease() { reset(); }
+	Lease(Lease &&other) noexcept : held_(other.held_) { other.held_ = false; }
+	Lease &operator=(Lease &&other) noexcept {
+		if (this != &other) {
+			reset();
+			held_ = other.held_;
+			other.held_ = false;
+		}
+		return *this;
+	}
+	Lease(const Lease &) = delete;
+	Lease &operator=(const Lease &) = delete;
+	static Lease acquire();
+	void reset();
+	explicit operator bool() const { return held_; }
+
+private:
+	explicit Lease(bool held) : held_(held) {}
+	bool held_ = false;
+};
+
+// RADV opened and a device with a video decode queue and a transfer queue made (opened while a lease or session is held).
 bool available();
 
 // A codec profile as the session and its images need it: `codec` is the codec's profile structure (VkVideoDecodeH264ProfileInfoKHR,
@@ -64,6 +90,7 @@ struct Session {
 	VkCommandPool decodePool = VK_NULL_HANDLE, copyPool = VK_NULL_HANDLE;
 	VkCommandBuffer decodeCmd = VK_NULL_HANDLE, copyCmd = VK_NULL_HANDLE;
 	bool started = false;   // reset and the DPB laid out by the first decode
+	bool leased = false;    // holds a Lease on the process's Vulkan device
 	std::mutex lock;        // (the caller's: one picture at a time)
 };
 
@@ -114,6 +141,7 @@ struct Encoder {
 	const void *rateControl = nullptr;
 	uint32_t qualityLevel = 0;
 	bool started = false;
+	bool leased = false;    // holds a Lease on the process's Vulkan device
 };
 
 bool create(Encoder &e, const Profile &p, uint32_t width, uint32_t height, uint32_t slots, const void *rateControl);

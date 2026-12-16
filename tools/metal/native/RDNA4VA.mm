@@ -10,6 +10,7 @@
 #include "RDNA4Encoder.h"
 #include "RDNA4JpegDecoder.h"
 #include "RDNA4VP9Decoder.h"
+#include "RDNA4VkVideo.h"
 
 #include <IOKit/IOKitLib.h>
 #include <dlfcn.h>
@@ -265,8 +266,10 @@ uint64_t getDriverParameters(uint64_t listAddress) {
 // AMD's CreateDecoder the 32-bit values at 0x20 and 0x24 (the size), 0x18 and 0x10.
 struct ContextInfo { uint32_t count, pad; void **functions; void **contexts; };
 struct ContextInit { ContextInfo *info; void *capabilities; };
-// sub: the function's sub-kind (codec); decoder: HEVC's (RDNA4VAHevc.mm), vp9: VP9's.
-struct Context { uint32_t width, height, at18, at10; void *decoder; uint64_t sub; std::unique_ptr<vp9::Decoder> vp9; void *h264 = nullptr;
+// sub: the function's sub-kind (codec); decoder: HEVC's (RDNA4VAHevc.mm), vp9: VP9's. vkLease first: destroyed last, after the
+// Vulkan sessions the members below hold.
+struct Context { vkv::Lease vkLease; uint32_t width = 0, height = 0, at18 = 0, at10 = 0; void *decoder = nullptr; uint64_t sub = 0;
+                 std::unique_ptr<vp9::Decoder> vp9; void *h264 = nullptr;
                  bool encode = false; std::unique_ptr<enc::Encoder> encoder;
                  std::unique_ptr<rdna4jpeg::Decoder> jpeg;   // AppleVPA's JPEG decoder function (sub-kind 0x400)
                  uint32_t ringAt = 0;   // encode (AppleGVAHEVCEncoder): where the next picture goes in the bitstream buffer
@@ -289,18 +292,27 @@ uint64_t createContexts(uint64_t initAddress) {
 		const uint64_t sub = *reinterpret_cast<const uint64_t *>(f + 8);
 		jpegOnly &= (kind == 1 && sub == jpegDecoder.sub) || (kind == 2 && sub == jpegScaler.sub);
 	}
-	if (!jpegOnly && !hevcAvailable()) {
-		os_log_error(va_log(), "rdna4va: no contexts in %{public}s: the card's Vulkan did not open", getprogname());
-		return 1;
+	vkv::Lease deviceLease;
+	if (!jpegOnly) {
+		deviceLease = vkv::Lease::acquire();
+		if (!deviceLease) {
+			os_log_error(va_log(), "rdna4va: no contexts in %{public}s: the card's Vulkan did not open", getprogname());
+			return 1;
+		}
 	}
 	for (uint32_t i = 0; i < info->count; i++) {
 		auto *f = static_cast<const uint8_t *>(info->functions[i]);
 		dump("function info", reinterpret_cast<uint64_t>(f), 128);
-		auto *c = new Context { *reinterpret_cast<const uint32_t *>(f + 0x20), *reinterpret_cast<const uint32_t *>(f + 0x24),
-		                        *reinterpret_cast<const uint32_t *>(f + 0x18), *reinterpret_cast<const uint32_t *>(f + 0x10),
-		                        nullptr, *reinterpret_cast<const uint64_t *>(f + 8) };
+		auto *c = new Context;
+		c->width = *reinterpret_cast<const uint32_t *>(f + 0x20);
+		c->height = *reinterpret_cast<const uint32_t *>(f + 0x24);
+		c->at18 = *reinterpret_cast<const uint32_t *>(f + 0x18);
+		c->at10 = *reinterpret_cast<const uint32_t *>(f + 0x10);
+		c->sub = *reinterpret_cast<const uint64_t *>(f + 8);
 		const uint32_t kind = *reinterpret_cast<const uint32_t *>(f);
 		c->kind = kind;
+		if (!jpegOnly)
+			c->vkLease = vkv::Lease::acquire();
 		if (kind == 1 && c->sub == hevc.sub)
 			c->decoder = hevcDecoderCreate();
 		if (kind == 1 && c->sub == vp9.sub)
@@ -308,10 +320,17 @@ uint64_t createContexts(uint64_t initAddress) {
 		if (kind == 1 && c->sub == h264.sub)
 			c->h264 = h264VaCreate();
 		c->encode = kind == 0x20;
-		if (kind == 1 && c->sub == jpegDecoder.sub && !(c->jpeg = rdna4jpeg::Decoder::make())) {   // (no JPEG queue or no free connection)
+		if ((kind == 1 && c->sub == hevc.sub && !c->decoder) ||
+		    (kind == 1 && c->sub == jpegDecoder.sub && !(c->jpeg = rdna4jpeg::Decoder::make()))) {   // (no JPEG queue or no free connection)
 			delete c;
-			for (uint32_t j = 0; j < i; j++)
-				delete static_cast<Context *>(info->contexts[j]);
+			for (uint32_t j = 0; j < i; j++) {
+				auto *prev = static_cast<Context *>(info->contexts[j]);
+				if (prev->decoder)
+					hevcDecoderDestroy(prev->decoder);
+				if (prev->h264)
+					h264VaDestroy(prev->h264);
+				delete prev;
+			}
 			return 1;
 		}
 		os_log_error(va_log(), "rdna4va: context %u: sub-kind 0x%llx, %ux%u (0x18 %u, 0x10 %u)", i, c->sub, c->width, c->height,

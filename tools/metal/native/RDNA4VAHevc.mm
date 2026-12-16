@@ -318,8 +318,14 @@ bool decode(Decoder &d, const uint8_t *data, IOSurfaceRef surface) {
 } // namespace
 
 bool hevcAvailable() {
-	static bool ok = vkv::available() && queryProfiles();
-	return ok;
+	vkv::Lease lease = vkv::Lease::acquire();
+	if (!lease)
+		return false;
+	static std::mutex lock;
+	std::lock_guard<std::mutex> hold(lock);
+	if (!profiles[0].p.ok)
+		queryProfiles();
+	return profiles[0].p.ok;
 }
 
 void *hevcDecoderCreate() {
