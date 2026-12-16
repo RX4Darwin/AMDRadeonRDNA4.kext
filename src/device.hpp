@@ -202,6 +202,7 @@ public:
 	bool releaseBootPipe();
 	// Where pipe `otg`'s timing generator is in its frame: the line, the lines of a frame and the line the vertical blank starts on.
 	bool scanPosition(uint8_t otg, uint32_t &line, uint32_t &lines, uint32_t &blankStart) const;
+	uint8_t bootOtg() const { return pipe.otg; }   // the timing generator of the pipe the GOP lit
 	bool bootReleased { false };
 	bool bootDetFreed { false };   // the released boot plane's DET segments are back in the pool (freeBootDet)
 	void freeBootDet();
