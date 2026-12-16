@@ -33,6 +33,27 @@ Opt-in: `rdna4-hdcp=1`. Off by default.
    to the sink, Bksv and R0' back, `HDCP1_FIRST_PART_AUTHENTICATION`,
    `HDCP1_ENABLE_ENCRYPTION`, `HDCP1_GET_ENCRYPTION_STATUS`. Then the link
    check every 2 s, and teardown on unplug, mode change and sleep.
+
+   **Status (2026-12-16): first part fails in the TA, cause unknown.** The
+   test path is `sysctl debug.rdna4_hdcp=<aux>` (needs `rdna4-hdcp=1`;
+   `-1-aux` tears down; reading gives the last step's result, -9 = first
+   part). On both DP displays: DTM accepts the display, the session gives
+   An and Aksv, the sink takes them and answers with Bksv and R0', and the
+   DIG's HDCP engine compares R0 and R0' and says they match
+   (`HDCP_LINK0_STATUS` 0x31001001: AUTH_SUCCESS, RI_MATCHES,
+   R0_COMPUTATION_DONE, keys loaded). Yet `HDCP1_FIRST_PART_AUTHENTICATION`
+   returns TA status 1 (generic failure), authentication 1 (first part
+   failed). A deliberately wrong R0' makes the engine report AUTH_FAIL
+   instead, so the TA does hand our R0' to the engine; the failure comes
+   after the compare. Ruled out on the card: the 100 ms R0' wait; DTM v2
+   instead of v3, the controller and DDC numbering; an HDCP INITIALIZE
+   (not in this TA); the HDCP clock gates (DIO_CLK_CNTL), the per-DIG
+   interrupt destination (HDCP_INTERRUPT_DEST); Bcaps forms; loading HDCP
+   before DTM and no GET_SRM (Linux's order; now the default). An HDCP soft
+   reset (DIG_BE_CLK_CNTL bit 6) before the session makes CREATE_SESSION
+   fail. Untested lead: Linux has the PSP load the DMCUB firmware itself
+   (`psp_load_non_psp_fw`); here the GOP or the kext loads it, and the TA
+   may check with the DMCUB after the compare.
 4. **HDCP 2.x** (`hdcp2_execution.c`): the AKE/LC/SKE message exchange, the
    TA preparing and checking each message.
 5. **HDMI**, the same over DDC.

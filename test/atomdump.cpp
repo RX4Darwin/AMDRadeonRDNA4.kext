@@ -36,6 +36,7 @@
 #include "../src/fwset.hpp"
 #include "../src/sku.hpp"
 #include "../src/psp.hpp"
+#include "../src/hdcpta.hpp"
 #include "../src/sdma.hpp"
 #include "../src/ih.hpp"
 #include "../src/smu_metrics.h"
@@ -4206,6 +4207,57 @@ struct FakePsp {
 		}
 	}
 };
+
+// src/hdcpta.hpp against amdgpu's own layouts (modules/hdcp/hdcp_psp.h, MIT).
+namespace LinuxHdcp {
+typedef uint8_t u8;
+typedef uint32_t u32;
+typedef uint64_t u64;
+struct psp_context;
+struct amdgpu_firmware_info;
+struct psp_gfx_cmd_resp;
+#include "../lib/linux/drivers/gpu/drm/amd/display/modules/hdcp/hdcp_psp.h"
+#define DTM_AT(f, v) static_assert(offsetof(ta_dtm_shared_memory, f) == (v), #f)
+#define HDCP_AT(f, v) static_assert(offsetof(ta_hdcp_shared_memory, f) == (v), #f)
+DTM_AT(cmd_id, HdcpTa::kDtmCmd);
+DTM_AT(dtm_status, HdcpTa::kDtmStatus);
+DTM_AT(dtm_in_message.topology_update_v3.display_handle, HdcpTa::kDtmIn + 4 * HdcpTa::DisplayHandle);
+DTM_AT(dtm_in_message.topology_update_v3.controller, HdcpTa::kDtmIn + 4 * HdcpTa::Controller);
+DTM_AT(dtm_in_message.topology_update_v3.ddc_line, HdcpTa::kDtmIn + 4 * HdcpTa::DdcLine);
+DTM_AT(dtm_in_message.topology_update_v3.link_enc, HdcpTa::kDtmIn + 4 * HdcpTa::LinkEnc);
+DTM_AT(dtm_in_message.topology_update_v3.stream_enc, HdcpTa::kDtmIn + 4 * HdcpTa::StreamEnc);
+DTM_AT(dtm_in_message.topology_update_v3.dp_mst_vcid, HdcpTa::kDtmIn + 4 * HdcpTa::MstVcid);
+DTM_AT(dtm_in_message.topology_update_v3.is_assr, HdcpTa::kDtmIn + 4 * HdcpTa::IsAssr);
+DTM_AT(dtm_in_message.topology_update_v3.encoder_type, HdcpTa::kDtmIn + 4 * HdcpTa::EncoderType);
+DTM_AT(dtm_in_message.topology_update_v3.dio_output_id, HdcpTa::kDtmIn + 4 * HdcpTa::DioOutputId);
+static_assert(sizeof(ta_dtm_topology_update_input_v3) == 4 * HdcpTa::DtmV3Count, "DTM v3 size");
+HDCP_AT(cmd_id, HdcpTa::kCmd);
+HDCP_AT(hdcp_status, HdcpTa::kStatus);
+HDCP_AT(in_msg, HdcpTa::kIn);
+HDCP_AT(out_msg, HdcpTa::kOut);
+HDCP_AT(in_msg.hdcp1_first_part_authentication.bksv_primary, HdcpTa::kH1InBksv);
+HDCP_AT(in_msg.hdcp1_first_part_authentication.bcaps, HdcpTa::kH1InBcaps);
+HDCP_AT(in_msg.hdcp1_first_part_authentication.r0_prime_primary, HdcpTa::kH1InR0p);
+HDCP_AT(out_msg.hdcp1_create_session.session_handle, HdcpTa::kH1OutSession);
+HDCP_AT(out_msg.hdcp1_create_session.an_primary, HdcpTa::kH1OutAn);
+HDCP_AT(out_msg.hdcp1_create_session.aksv_primary, HdcpTa::kH1OutAksv);
+HDCP_AT(out_msg.hdcp1_create_session.ainfo_primary, HdcpTa::kH1OutAinfo);
+HDCP_AT(out_msg.hdcp1_first_part_authentication.authentication_status, HdcpTa::kH1OutAuth);
+HDCP_AT(out_msg.hdcp1_get_encryption_status.protection_level, HdcpTa::kH1OutLevel);
+static_assert(sizeof(ta_hdcp_shared_memory) <= Psp::kTaShmSize, "HDCP shared memory fits");
+static_assert(TA_DTM_COMMAND__TOPOLOGY_UPDATE_V3 == HdcpTa::kDtmTopologyV3 && TA_DTM_STATUS__GENERIC_FAILURE == HdcpTa::kDtmGenericFail &&
+              TA_DTM_HDCP_VERSION_MAX_SUPPORTED__2_3 == HdcpTa::kMaxVersion23 && TA_DTM_ENCODER_TYPE__DIG == HdcpTa::kEncoderDig &&
+              TA_DTM_DIO_OUTPUT_TYPE__DIRECT == HdcpTa::kDioDirect, "DTM values");
+static_assert(TA_HDCP_COMMAND__HDCP1_CREATE_SESSION == HdcpTa::kH1Create && TA_HDCP_COMMAND__HDCP1_DESTROY_SESSION == HdcpTa::kH1Destroy &&
+              TA_HDCP_COMMAND__HDCP1_FIRST_PART_AUTHENTICATION == HdcpTa::kH1FirstPart &&
+              TA_HDCP_COMMAND__HDCP1_ENABLE_ENCRYPTION == HdcpTa::kH1Enable &&
+              TA_HDCP_COMMAND__HDCP1_GET_ENCRYPTION_STATUS == HdcpTa::kH1Status && TA_HDCP_COMMAND__HDCP_GET_SRM == HdcpTa::kGetSrm &&
+              TA_HDCP_AUTHENTICATION_STATUS__HDCP1_AUTHENTICATED == HdcpTa::kH1Authenticated &&
+              TA_HDCP_AUTHENTICATION_STATUS__HDCP1_FIRST_PART_COMPLETE == HdcpTa::kH1FirstPartComplete &&
+              TA_HDCP_AUTHENTICATION_STATUS__HDCP1_KSV_REVOKED == HdcpTa::kH1Revoked, "HDCP values");
+#undef DTM_AT
+#undef HDCP_AT
+} // namespace LinuxHdcp
 
 static int testPsp() {
 	int failures = 0;

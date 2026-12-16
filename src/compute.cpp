@@ -2597,14 +2597,9 @@ void RDNA4Compute::dmubWrite(void *ctx, uint32_t reg, uint32_t value) {
 	static_cast<RDNA4Compute *>(ctx)->wr(IpDiscovery::HwDmu, Reg { 2, reg }, value);
 }
 
-// What amdgpu does at load (dm_dmub_hw_init): the PSP loads dcn_4_0_1_dmcub.bin, then the GOP's firmware is
-// stopped and the controller started on the new one with its windows in the pool (src/dmubload.cpp). The
-// first part of lighting the displays with nothing set up. A failed PSP load leaves the GOP's firmware running;
-// past that the display's own DMUB commands (mode switches, the second pipe) go to the new firmware's mailbox,
-// which dmubRing finds from the window registers.
 // HDCP's trusted applications (rdna4-hdcp=1), as psp_load_fw starts them once all IP firmware is in: the PSP's driver
-// (ASD), then DTM (display topology) and HDCP, each with its shared buffer. A GET_SRM to HDCP proves it runs commands;
-// it changes nothing. The link handshake (amdgpu's mod_hdcp) is not here yet. docs/hdcp-plan.md.
+// (ASD), then HDCP and DTM (display topology), each with its shared buffer. With rdna4-hdcp=2 a GET_SRM to HDCP proves it
+// runs commands; it changes nothing. The link handshake is RDNA4Device::hdcp1Start (debug.rdna4_hdcp). docs/hdcp-plan.md.
 void RDNA4Compute::stageHdcp() {
 	uint32_t on = 0;
 	if (!Trial::bootArg("rdna4-hdcp", on) || !on)
@@ -2621,7 +2616,7 @@ void RDNA4Compute::stageHdcp() {
 	}
 	CLOG("hdcp: %s_ta.bin: ASD 0x%08x, DTM 0x%08x, HDCP 0x%08x", FwSet::pspStem(FW_FAMILY()),
 	     ta.version[AmdFw::TaAsd], ta.version[AmdFw::TaDtm], ta.version[AmdFw::TaHdcp]);
-	constexpr uint32_t kDtmShm = Psp::kTaShmOffset, kHdcpShm = Psp::kTaShmOffset + Psp::kTaShmSize;
+	hdcpUp = false;
 	for (uint32_t off = kDtmShm; off < kHdcpShm + Psp::kTaShmSize; off += 4)
 		*reinterpret_cast<volatile uint32_t *>(poolCpu + off) = 0;
 	uint32_t asd = 0, dtm = 0, hdcp = 0;
@@ -2630,27 +2625,56 @@ void RDNA4Compute::stageHdcp() {
 	CLOG("hdcp: LOAD_ASD %s (0x%x), session %u", r.what, r.value, asd);
 	if (!r.ok)
 		return;
-	trail("hdcp: LOAD_TA DTM");
-	r = psp.loadTa(ta.part[AmdFw::TaDtm], Psp::CmdLoadTa, kDtmShm, Psp::kTaShmSize, dtm);
-	CLOG("hdcp: LOAD_TA(DTM) %s (0x%x), session %u", r.what, r.value, dtm);
-	if (!r.ok)
-		return;
+	// psp_load_fw's order: HDCP, then DTM.
 	trail("hdcp: LOAD_TA HDCP");
 	r = psp.loadTa(ta.part[AmdFw::TaHdcp], Psp::CmdLoadTa, kHdcpShm, Psp::kTaShmSize, hdcp);
 	CLOG("hdcp: LOAD_TA(HDCP) %s (0x%x), session %u", r.what, r.value, hdcp);
 	if (!r.ok)
 		return;
-	// ta_hdcp_shared_memory: cmd_id +0, hdcp_status +4, out_msg.hdcp_get_srm.srm_version +5136, srm_buf_size +5140.
-	auto shm = [&](uint32_t off) { return reinterpret_cast<volatile uint32_t *>(poolCpu + kHdcpShm + off); };
-	constexpr uint32_t kGetSrm = 19;   // TA_HDCP_COMMAND__HDCP_GET_SRM
-	*shm(0) = kGetSrm;
+	trail("hdcp: LOAD_TA DTM");
+	r = psp.loadTa(ta.part[AmdFw::TaDtm], Psp::CmdLoadTa, kDtmShm, Psp::kTaShmSize, dtm);
+	CLOG("hdcp: LOAD_TA(DTM) %s (0x%x), session %u", r.what, r.value, dtm);
+	if (!r.ok)
+		return;
+	hdcpDtmSession = dtm;
+	hdcpSession = hdcp;
+	hdcpUp = true;
+	// out_msg.hdcp_get_srm: srm_version, srm_buf_size. amdgpu asks only when user space reads the SRM; here only with
+	// rdna4-hdcp=2.
+	if (on < 2)
+		return;
 	trail("hdcp: GET_SRM");
-	r = psp.invokeTa(hdcp, kGetSrm);
-	CLOG("hdcp: GET_SRM %s (0x%x): TA status 0x%x, SRM version %u, %u bytes", r.what, r.value, *shm(4), *shm(5136),
-	     *shm(5140));
+	uint32_t status = 0;
+	const bool ran = hdcpRun(false, HdcpTa::kGetSrm, status);
+	auto out = [&](uint32_t off) { return *reinterpret_cast<volatile uint32_t *>(hdcpShm(false) + HdcpTa::kOut + off); };
+	CLOG("hdcp: GET_SRM %s: TA status 0x%x, SRM version %u, %u bytes", ran ? "ran" : "failed", status, out(0), out(4));
 #endif
 }
 
+volatile uint8_t *RDNA4Compute::hdcpShm(bool dtm) {
+	return poolCpu + (dtm ? kDtmShm : kHdcpShm);
+}
+
+bool RDNA4Compute::hdcpRun(bool dtm, uint32_t cmd, uint32_t &status) {
+	status = ~0u;
+	if (!hdcpUp)
+		return false;
+	volatile uint8_t *shm = hdcpShm(dtm);
+	*reinterpret_cast<volatile uint32_t *>(shm + (dtm ? HdcpTa::kDtmCmd : HdcpTa::kCmd)) = cmd;
+	const Psp::Result r = psp.invokeTa(dtm ? hdcpDtmSession : hdcpSession, cmd);
+	if (!r.ok) {
+		CLOG("hdcp: %s command %u: %s (0x%x)", dtm ? "DTM" : "HDCP", cmd, r.what, r.value);
+		return false;
+	}
+	status = *reinterpret_cast<volatile uint32_t *>(shm + (dtm ? HdcpTa::kDtmStatus : HdcpTa::kStatus));
+	return true;
+}
+
+// What amdgpu does at load (dm_dmub_hw_init): the PSP loads dcn_4_0_1_dmcub.bin, then the GOP's firmware is
+// stopped and the controller started on the new one with its windows in the pool (src/dmubload.cpp). The
+// first part of lighting the displays with nothing set up. A failed PSP load leaves the GOP's firmware running;
+// past that the display's own DMUB commands (mode switches, the second pipe) go to the new firmware's mailbox,
+// which dmubRing finds from the window registers.
 void RDNA4Compute::stageDmub() {
 	uint32_t on = 0;
 	if (!Trial::bootArg("rdna4-dmubload", on) || !on)

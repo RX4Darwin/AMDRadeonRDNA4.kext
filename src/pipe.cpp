@@ -19,6 +19,28 @@ struct Reader {
 
 } // namespace
 
+bool frontEndOf(ReadFn rd, void *ctx, uint8_t otg, uint8_t &dig, uint8_t &link) {
+	dig = link = kNone;
+	Reader r { rd, ctx };
+	// An enabled FE wins over a stale one that merely still points at the same OTG.
+	for (uint8_t d = 0; d < kMaxDig; d++) {
+		const uint32_t base = d * Reg::kDigStride;
+		uint32_t fe = r(2, Reg::kDigFeCntl + base);
+		if (fe == kUnreadable || (fe & 0x7) != otg)
+			continue;
+		bool enabled = r(2, Reg::kDigFeEnCntl + base) & 0x1;
+		if (dig == kNone || enabled)
+			dig = d;
+		if (enabled)
+			break;
+	}
+	if (dig == kNone)
+		return false;
+	uint32_t map = r(2, Reg::kStreamMapper + dig);
+	link = (map == kUnreadable) ? dig : static_cast<uint8_t>(map & 0x7);
+	return true;
+}
+
 bool discover(ReadFn rd, void *ctx, State &out) {
 	out = State {};
 	if (!rd)
@@ -49,24 +71,8 @@ bool discover(ReadFn rd, void *ctx, State &out) {
 	out.vSync    = r(2, Reg::kOtgVSyncA + o);
 	out.vSyncNeg = r(2, Reg::kOtgVSyncACntl + o) & 0x1;
 
-	// DIG front-end sourcing this OTG. An enabled FE wins over a stale one
-	// that merely still points at the same OTG.
-	for (uint8_t d = 0; d < kMaxDig; d++) {
-		const uint32_t base = d * Reg::kDigStride;
-		uint32_t fe = r(2, Reg::kDigFeCntl + base);
-		if (fe == kUnreadable || (fe & 0x7) != out.otg)
-			continue;
-		bool enabled = r(2, Reg::kDigFeEnCntl + base) & 0x1;
-		if (out.dig == kNone || enabled)
-			out.dig = d;
-		if (enabled)
-			break;
-	}
-
-	if (out.dig != kNone) {
+	if (frontEndOf(rd, ctx, out.otg, out.dig, out.link)) {
 		const uint32_t fe = out.dig * Reg::kDigStride;
-		uint32_t map = r(2, Reg::kStreamMapper + out.dig);
-		out.link = (map == kUnreadable) ? out.dig : static_cast<uint8_t>(map & 0x7);
 
 		uint32_t feClk = r(2, Reg::kDigFeClkCntl + fe);
 		Signal feMode = feClk == kUnreadable ? Signal::Unknown

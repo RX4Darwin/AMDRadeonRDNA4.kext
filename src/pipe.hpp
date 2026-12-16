@@ -105,6 +105,9 @@ struct State {
 	bool isTmds() const { return signal == Signal::Hdmi || signal == Signal::Dvi; }
 };
 
+// The DIG front-end sourcing `otg` and the link (back-end / PHY) its stream mapper sends it to.
+bool frontEndOf(ReadFn rd, void *ctx, uint8_t otg, uint8_t &dig, uint8_t &link);
+
 // Locate the lit pipe. Returns false if no OTG is running.
 bool discover(ReadFn rd, void *ctx, State &out);
 

@@ -814,6 +814,161 @@ void RDNA4Device::probeHdcp(size_t connector, bool viaAux, uint8_t inst) {
 	      bksv[0], ones, ok2 ? "read" : "no reply", v2[0], v2[1], v2[2]);
 }
 
+// A dword in a trusted application's shared buffer.
+static volatile uint32_t &shm32(volatile uint8_t *shm, uint32_t off) {
+	return *reinterpret_cast<volatile uint32_t *>(shm + off);
+}
+
+static void shmZero(volatile uint8_t *shm) {
+	for (uint32_t i = 0; i < Psp::kTaShmSize; i += 4)
+		shm32(shm, i) = 0;
+}
+
+// HDCP 1.4 on a DisplayPort display (docs/hdcp-plan.md, milestone 3), amdgpu's hdcp1_execution.c for a single-stream
+// sink that is not a repeater: DTM learns which pipe drives the display, the HDCP application makes An and Aksv, the
+// sink answers with Bksv and R0', the application checks R0' and starts encryption on the DIG. The keys stay in the
+// PSP. Returns the protection level the application reports (1 = encrypted), or a negative step number on failure.
+int RDNA4Device::hdcp1Start(uint8_t aux) {
+	using namespace HdcpTa;
+	if (!compute)
+		return -1;
+	uint8_t otg = Pipe::kNone;
+	if (sinkAuxValid && sinkAuxInst == aux && pipe.valid())
+		otg = pipe.otg;
+	for (const ExtraPipe &e : extra)
+		if (otg == Pipe::kNone && e.lit && e.on && e.edidLen && e.aux == aux)
+			otg = e.pipe;
+	uint8_t dig = Pipe::kNone, link = Pipe::kNone;
+	if (otg == Pipe::kNone || !Pipe::frontEndOf(&RDNA4Device::pipeRead, this, otg, dig, link)) {
+		FBLOG("hdcp: AUX%u: no lit DisplayPort pipe", aux);
+		return -2;
+	}
+	volatile uint8_t *dtm = compute->hdcpShm(true), *ta = compute->hdcpShm(false);
+	uint32_t st = 0;
+	// The DIG's HDCP engine (dcn_4_1_0, stride 0x124): HDCP_LINK0_STATUS AUTH_SUCCESS [0], AUTH_FAIL [2], RI_MATCHES
+	// [12], R0_COMPUTATION_DONE [24], KEYS_STATE [29:28].
+	auto engine = [&](const char *when) {
+		FBLOG("hdcp: AUX%u %s: DIG%u HDCP_LINK0_STATUS 0x%08x", aux, when, link, regReadDmu(2, 0x20c1 + link * 0x124u));
+	};
+
+	// add_display_to_topology_v3
+	shmZero(dtm);
+	const uint32_t v3[DtmV3Count] = { aux, 1, 0, kControllerD0 + otg, aux + 1u, link, dig, 0, 0, kMaxVersion23, kEncoderDig,
+	                                  link, 1, kDioDirect, link };
+	for (uint32_t i = 0; i < DtmV3Count; i++)
+		shm32(dtm, kDtmIn + 4 * i) = v3[i];
+	shm32(dtm, kDtmStatus) = kDtmGenericFail;
+	if (!compute->hdcpRun(true, kDtmTopologyV3, st) || st) {
+		FBLOG("hdcp: AUX%u: DTM topology (OTG %u, DIG %u, link %u) refused: status 0x%x", aux, otg, dig, link, st);
+		return -3;
+	}
+	FBLOG("hdcp: AUX%u: DTM has the display: OTG %u, DIG %u, link %u", aux, otg, dig, link);
+
+	uint8_t bcaps = 0;
+	if (!dpcdRead(aux, 0x68028, &bcaps, 1) || !(bcaps & 1)) {
+		FBLOG("hdcp: AUX%u: sink not HDCP 1.4 capable (Bcaps 0x%02x)", aux, bcaps);
+		return -4;
+	}
+
+	// mod_hdcp_hdcp1_create_session: An, Aksv (and Ainfo) for the sink.
+	shmZero(ta);
+	shm32(ta, kIn) = aux;
+	if (!compute->hdcpRun(false, kH1Create, st) || st) {
+		FBLOG("hdcp: AUX%u: CREATE_SESSION status 0x%x", aux, st);
+		return -5;
+	}
+	const uint32_t session = shm32(ta, kH1OutSession);
+	uint8_t an[8], aksv[5], bksv[5] {}, r0p[2] {};
+	for (uint32_t i = 0; i < 8; i++) an[i] = ta[kH1OutAn + i];
+	for (uint32_t i = 0; i < 5; i++) aksv[i] = ta[kH1OutAksv + i];
+	const uint8_t ainfo = ta[kH1OutAinfo];
+	hdcp1Session[aux & 7] = session + 1;
+
+	// exchange_ksvs: An, then Aksv (which starts the sink's computation), then the sink's Bksv.
+	if (!dpcdWrite(aux, 0x6800c, an, sizeof(an)) || !dpcdWrite(aux, 0x68007, aksv, sizeof(aksv)) ||
+	    !dpcdRead(aux, 0x68000, bksv, sizeof(bksv))) {
+		FBLOG("hdcp: AUX%u: KSV exchange over DPCD failed", aux);
+		return -6;
+	}
+	uint32_t ones = 0;
+	for (uint8_t b : bksv)
+		ones += static_cast<uint32_t>(__builtin_popcount(b));
+	if (ones != 20) {
+		FBLOG("hdcp: AUX%u: Bksv has %u one bits, not 20", aux, ones);
+		return -7;
+	}
+	if (ainfo)
+		(void)dpcdWrite(aux, 0x6803b, &ainfo, 1);
+
+	// wait_for_r0_prime_dp: R0' (0x68005) no sooner than 100 ms after Aksv (amdgpu's watchdog; the HDCP 1.4 rule), then
+	// Bstatus (0x68029) bit 1, R0' available.
+	uint8_t bstatus = 0;
+	IOSleep(100);
+	for (uint32_t ms = 0; ms < 500; ms += 10) {
+		IOSleep(10);
+		if (dpcdRead(aux, 0x68029, &bstatus, 1) && (bstatus & 2))
+			break;
+	}
+	if (!(bstatus & 2) || !dpcdRead(aux, 0x68005, r0p, sizeof(r0p))) {
+		FBLOG("hdcp: AUX%u: no R0' (Bstatus 0x%02x)", aux, bstatus);
+		return -8;
+	}
+
+	// mod_hdcp_hdcp1_validate_rx
+	shmZero(ta);
+	shm32(ta, kIn) = session;
+	for (uint32_t i = 0; i < 5; i++) ta[kH1InBksv + i] = bksv[i];
+	ta[kH1InBcaps] = bcaps;
+	ta[kH1InR0p] = r0p[0];
+	ta[kH1InR0p + 1] = r0p[1];
+	const bool ran = compute->hdcpRun(false, kH1FirstPart, st);
+	const uint32_t auth = shm32(ta, kH1OutAuth);
+	engine("after FIRST_PART");
+	FBLOG("hdcp: AUX%u: An %02x%02x%02x%02x%02x%02x%02x%02x Aksv %02x%02x%02x%02x%02x Ainfo %02x Bksv %02x%02x%02x%02x%02x "
+	      "Bcaps %02x R0' %02x%02x", aux, an[7], an[6], an[5], an[4], an[3], an[2], an[1], an[0], aksv[4], aksv[3],
+	      aksv[2], aksv[1], aksv[0], ainfo, bksv[4], bksv[3], bksv[2], bksv[1], bksv[0], bcaps, r0p[1], r0p[0]);
+	if (!ran || st || auth != kH1Authenticated) {
+		FBLOG("hdcp: AUX%u: first part of authentication: status 0x%x, authentication %u (%s)", aux, st, auth,
+		      auth == kH1FirstPartComplete ? "a repeater: not handled" : auth == kH1Revoked ? "Bksv revoked" : "failed");
+		return -9;
+	}
+
+	// mod_hdcp_hdcp1_enable_encryption, then link maintenance's check.
+	shmZero(ta);
+	shm32(ta, kIn) = session;
+	if (!compute->hdcpRun(false, kH1Enable, st) || st) {
+		FBLOG("hdcp: AUX%u: ENABLE_ENCRYPTION status 0x%x", aux, st);
+		return -10;
+	}
+	shmZero(ta);
+	shm32(ta, kIn) = session;
+	const bool got = compute->hdcpRun(false, kH1Status, st);
+	const uint32_t level = shm32(ta, kH1OutLevel);
+	(void)dpcdRead(aux, 0x68029, &bstatus, 1);
+	FBLOG("hdcp: AUX%u: HDCP 1.4 authenticated, encryption %s: protection level %u (status 0x%x), Bstatus 0x%02x",
+	      aux, got && !st && level == 1 ? "on" : "NOT on", level, st, bstatus);
+	return got && !st ? static_cast<int>(level) : -11;
+}
+
+// Encryption off and the display out of DTM's topology (mod_hdcp_hdcp1_destroy_session, remove_display_from_topology).
+void RDNA4Device::hdcp1Stop(uint8_t aux) {
+	using namespace HdcpTa;
+	if (!compute || !hdcp1Session[aux & 7])
+		return;
+	volatile uint8_t *dtm = compute->hdcpShm(true), *ta = compute->hdcpShm(false);
+	shmZero(ta);
+	shmZero(dtm);
+	shm32(ta, kIn) = hdcp1Session[aux & 7] - 1;
+	uint32_t st = 0, dst = 0;
+	const bool destroyed = compute->hdcpRun(false, kH1Destroy, st);
+	shm32(dtm, kDtmIn + 4 * DisplayHandle) = aux;   // is_active 0
+	shm32(dtm, kDtmStatus) = kDtmGenericFail;
+	const bool removed = compute->hdcpRun(true, kDtmTopologyV3, dst);
+	hdcp1Session[aux & 7] = 0;
+	FBLOG("hdcp: AUX%u: session destroyed %s (0x%x), display out of DTM %s (0x%x)", aux, destroyed ? "ok" : "FAILED", st,
+	      removed ? "ok" : "FAILED", dst);
+}
+
 void RDNA4Device::probeEDID() {
 	// Default-on since the AUX path was verified on hardware (2026-07-11);
 	// "rdna4-noedid=1" opts out if a sink misbehaves.
@@ -2349,6 +2504,24 @@ int underflowSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req
 		(void)gSleepTestDev->underflowFlags(true);
 	return 0;
 }
+// debug.rdna4_hdcp (rdna4-hdcp=1): write an AUX index to authenticate HDCP 1.4 on the display it reaches, -1 - index to
+// end it; read = the last start's result (the protection level, or the failed step as a negative number).
+int gHdcpLast;
+int hdcpSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
+	int value = gHdcpLast;
+	const int err = sysctl_handle_int(oidp, &value, 0, req);
+	if (err || !req->newptr)
+		return err;
+	if (!gSleepTestDev || value < -8 || value > 7)
+		return EINVAL;
+	if (value >= 0)
+		gHdcpLast = gSleepTestDev->hdcp1Start(static_cast<uint8_t>(value));
+	else
+		gSleepTestDev->hdcp1Stop(static_cast<uint8_t>(-1 - value));
+	return 0;
+}
+SYSCTL_PROC(_debug, OID_AUTO, rdna4_hdcp, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, hdcpSysctl, "I",
+	    "AMDRadeonRDNA4: write an AUX index to start HDCP 1.4 on that display, -1 - index to end it; read the last result");
 SYSCTL_PROC(_debug, OID_AUTO, rdna4_underflow, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, underflowSysctl, "I",
 	    "AMDRadeonRDNA4: the display planes' sticky underflow flags (3 bits each, HUBP0 lowest); write to clear");
 SYSCTL_PROC(_debug, OID_AUTO, rdna4_otghz, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, otgHzSysctl, "I",
@@ -2902,6 +3075,7 @@ bool RDNA4Device::init(IOPCIDevice *pci, IOService *ownerService) {
 		sysctl_register_oid(&sysctl__debug_rdna4_head2sleep);
 		sysctl_register_oid(&sysctl__debug_rdna4_otghz);
 		sysctl_register_oid(&sysctl__debug_rdna4_underflow);
+		sysctl_register_oid(&sysctl__debug_rdna4_hdcp);
 		sysctl_register_oid(&sysctl__debug_rdna4_hpdmask);
 		sysctl_register_oid(&sysctl__debug_rdna4_rot180);
 	}
