@@ -12,11 +12,25 @@ otherwise). The newest version is on top. How versions and branches work is in `
   were checked by translation only.
 - **OpenGL front-buffer probe on HiDPI** (AizawaHikaru233). Scale the viewport and scissor rectangles to the GL surface's pixel dimensions.
   On RX 9070 XT with Tahoe 26.6.2 and a 2× display all 8 cases (7 distinct widths) passed the composited pixel check with the installed driver.
-- **SMU compute profile and GFXOFF hold** (#110). Accepted compute submissions request DEFAULT|COMPUTE (0x21).
-  Graphics submissions keep GFXOFF from cycling without extending COMPUTE. Both windows default to two seconds
-  and exclude WindowServer. Metal dispatches on the graphics ring need the matching Metal bundle for the compute hint.
-  Native Vulkan, VCN and JPEG submissions are outside this policy. The earlier combined policy ran on an RX 9070 XT
-  with Tahoe 26.6.2. The split policy has host tests but has not been boot-tested.
+- **SMU compute profile and GFXOFF hold** (#110). Accepted compute submissions request DEFAULT|COMPUTE (0x21) for two
+  seconds. Graphics submissions only keep GFXOFF from cycling, for 250 ms (`debug.rdna4_gfxoff_gfx_ms`), without
+  extending COMPUTE. WindowServer is excluded. Metal dispatches on the graphics ring need the matching Metal bundle for
+  the compute hint. Native Vulkan, VCN and JPEG submissions are outside this policy. On an RX 9070 XT with Tahoe 26.6.2,
+  with Safari left open, GFXOFF turned on about 1040 times in 11 idle minutes and the profile did not change; the
+  card drew 46 W, the same as with the hold off. The full suite passed.
+- **Screen capture of video surfaces** (#105, AizawaHikaru233). When WindowServer writes an IOSurface it does not hold,
+  the driver waits for the GPU before reporting the frame done; two-plane video surfaces get their seed bumped and are
+  refreshed outside WindowServer. Screen recording and remote desktop no longer show old frames. On an RX 9070 XT with
+  Tahoe 26.6.2 the author's ScreenCaptureKit probe went from 68-72 stale frames of 90 to none (one or two torn frames
+  remain, as without it); the full suite passed.
+- **Runtime locking and page-table updates** (#117, AizawaHikaru233). Sparse page-table updates are batched, VRAM keeps
+  first-fit allocation, `rtLock` is released while waiting on fences, the paravirtual host indexes its present sources
+  and bounds its translated shader cache, and imported host buffer map and unmap messages stop after 8 per client. On an
+  RX 9070 XT with Tahoe 26.6.2 the full suite passed with the same frame rates as before.
+- **Steam's SDL3 shaders** (#119, jclsn). The translator accepts older AIR's seven-operand 2D gradient sample, and a
+  fragment input the vertex function never writes reads zeros (as in RADV and radeonsi) instead of failing the
+  pipeline, in the Metal driver and the paravirtual host. The author saw Steam draw its window on Sequoia 15.8.2. On an
+  RX 9070 XT with Tahoe 26.6.2 the full suite passed; Steam itself was not run there.
 
 ## 0.5.5 (2026-12-12)
 
