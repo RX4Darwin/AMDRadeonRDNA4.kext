@@ -5,6 +5,12 @@ otherwise). The newest version is on top. How versions and branches work is in `
 
 ## After 0.5.7 (on `next`, no number yet)
 
+- **The display clock comes down again.** A mode faster than 650 MHz raises DISPCLK and DPPCLK (1400 MHz for
+  3840x2160@144 over DSC); a switch to a slower mode now lowers them to what the lit displays need, instead of
+  leaving them up until reboot.
+- **Faster modes for two more 2560x1440 DisplayPort monitors (#107).** Request timings up to 180 Hz for a VLK monitor
+  and 144/165 Hz for an ASUS VG32VQ1B in the boot display's table.
+
 ## 0.5.7 (2026-12-16)
 
 **In short** (on the RX 9070 XT, macOS Tahoe 26.6.2, Samsung 4K144 over DSC and Lenovo 1080p144, unless a line says otherwise).
