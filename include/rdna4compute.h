@@ -41,6 +41,7 @@
  * comparing it with a submitted fence value in user space avoids a syscall when the work is already done. */
 #define RDNA4_MEM_SEQNO_RO_PAGE 0x80000001u
 #define RDNA4_GFX_FENCE_SLOT    0x40u
+#define RDNA4_SDMA_FENCE_SLOT   0x80u   /* 32-bit SDMA1 copy fence dword, own 64B cache line */
 
 /* Largest kernarg block a dispatch carries; bytes past what the caller
  * passes, up to the kernel's own kernarg size, are zero. */
@@ -125,6 +126,10 @@ enum {
 	kRDNA4MethodSourceToken,
 	/* bytes, flags (RDNA4_VRAM_*) -> handle, GPU address (64 KiB aligned when DCC) */
 	kRDNA4MethodAllocFlags,
+	/* struct in: RDNA4SdmaCopyBatch -> fence value */
+	kRDNA4MethodSubmitSdmaCopy,
+	/* sdma fence value, timeout milliseconds -> elapsed nanoseconds */
+	kRDNA4MethodWaitSdmaFence,
 	kRDNA4MethodCount
 };
 
@@ -158,6 +163,9 @@ enum {
 /* SubmitGfxIb accepts a compute workload hint only when advertised. Older clients pass zero. */
 #define RDNA4_FLAG_GFX_WORKLOAD (1u << 10)
 #define RDNA4_GFX_IB_COMPUTE    (1ull << 0)   /* batch contains a compute dispatch */
+
+/* L1-B: SubmitSdmaCopy/WaitSdmaFence can run now (the SDMA1 queue 0 is up and this client has a fence page). Additive. */
+#define RDNA4_FLAG_SDMA_ASYNC (1u << 11)
 
 /* A compact view of the SMU 14.0.2/14.0.3 metrics table. */
 typedef struct {
@@ -215,6 +223,26 @@ typedef struct {
 static_assert(sizeof(RDNA4Dispatch) == 40 + RDNA4_MAX_KERNARG, "RDNA4Dispatch layout");
 #else
 _Static_assert(sizeof(RDNA4Dispatch) == 40 + RDNA4_MAX_KERNARG, "RDNA4Dispatch layout");
+#endif
+
+/* L1-B: one copy on the SDMA1 copy engine: client GPU VAs of VRAM buffers this client owns (linear, non-host, non-DCC). */
+#define RDNA4_SDMA_MAX_OPS 64u
+typedef struct {
+	uint64_t src_va;
+	uint64_t dst_va;
+	uint64_t bytes;
+} RDNA4SdmaCopyOp;
+
+typedef struct {
+	uint32_t after_gfx_fence;   /* 0: no wait; else SDMA1 polls this client's gfx fence >= value before copying */
+	uint32_t count;
+	RDNA4SdmaCopyOp ops[RDNA4_SDMA_MAX_OPS];
+} RDNA4SdmaCopyBatch;
+
+#ifdef __cplusplus
+static_assert(sizeof(RDNA4SdmaCopyBatch) == 8 + 24 * RDNA4_SDMA_MAX_OPS, "RDNA4SdmaCopyBatch layout");
+#else
+_Static_assert(sizeof(RDNA4SdmaCopyBatch) == 8 + 24 * RDNA4_SDMA_MAX_OPS, "RDNA4SdmaCopyBatch layout");
 #endif
 
 #endif /* RDNA4Compute_h */

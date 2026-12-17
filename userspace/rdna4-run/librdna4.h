@@ -60,6 +60,7 @@ kern_return_t rdna4_open(rdna4_t *dev);
 void          rdna4_close(rdna4_t *dev);
 /* Read the client's last completed gfx fence directly from the mapped read-only page (no syscall). Returns 1 on success, 0 if unmapped. */
 int           rdna4_peek_gfx_fence(const rdna4_t *dev, uint32_t *fence_out);
+int           rdna4_peek_sdma_fence(const rdna4_t *dev, uint32_t *fence_out);
 kern_return_t rdna4_info(rdna4_t *dev, rdna4_info_t *out);
 kern_return_t rdna4_sensors(rdna4_t *dev, RDNA4Sensors *out);
 kern_return_t rdna4_sensors_ex(rdna4_t *dev, RDNA4SensorsEx *out);
@@ -130,6 +131,10 @@ kern_return_t rdna4_submit_gfx_ib(rdna4_t *dev, const rdna4_buffer_t *buf, uint6
 kern_return_t rdna4_submit_gfx_ib_flags(rdna4_t *dev, const rdna4_buffer_t *buf, uint64_t offsetBytes,
                                         uint32_t dwords, uint64_t flags, uint64_t *fence);
 kern_return_t rdna4_wait_gfx_fence(rdna4_t *dev, uint64_t fence, uint32_t timeoutMs, uint64_t *ns);
+
+/* L1-B: batched VRAM->VRAM copies on the SDMA1 copy engine (RDNA4_FLAG_SDMA_ASYNC). */
+kern_return_t rdna4_submit_sdma_copy(rdna4_t *dev, uint32_t after_gfx_fence, const RDNA4SdmaCopyOp *ops, uint32_t count, uint64_t *fence);
+kern_return_t rdna4_wait_sdma_fence(rdna4_t *dev, uint64_t fence, uint32_t timeoutMs, uint64_t *ns);
 
 kern_return_t rdna4_wait_vblank(rdna4_t *dev, uint32_t timeoutMs, uint64_t *count,
                                 uint64_t *timeNs);

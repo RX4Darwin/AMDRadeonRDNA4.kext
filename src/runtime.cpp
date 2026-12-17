@@ -2054,6 +2054,8 @@ IOReturn RDNA4Compute::rtOpenInner(const void *owner) {
 	c->fenceCpu = poolDw(qoff + kVmFence);
 	c->gfxFenceCpu = poolDw(qoff + kVmFence + kGfxFenceSlot);   // W12k: the client's gfx fence dword, in the same page (zeroed just above)
 	c->gfxFenceMc = poolMc(qoff + kVmFence + kGfxFenceSlot);
+	c->sdmaFenceCpu = poolDw(qoff + kVmFence + kSdmaFenceSlot);
+	c->sdmaFenceMc = poolMc(qoff + kVmFence + kSdmaFenceSlot);
 	const uint64_t qva = c->nextVa; c->nextVa += 0x1000;
 	const uint64_t eva = c->nextVa; c->nextVa += 0x1000;
 	const uint64_t rva = c->nextVa; c->nextVa += 0x1000;
@@ -2166,6 +2168,8 @@ IOReturn RDNA4Compute::rtOpenShared(const void *owner, uint32_t slot, RtClient *
 	 * SubmitGfxIb 'resource shortage', gfx-client 'setup'); rtOpenInner sets the same two fields. */
 	c->gfxFenceCpu = poolDw(qoff + kVmFence + kGfxFenceSlot);
 	c->gfxFenceMc = poolMc(qoff + kVmFence + kGfxFenceSlot);
+	c->sdmaFenceCpu = poolDw(qoff + kVmFence + kSdmaFenceSlot);
+	c->sdmaFenceMc = poolMc(qoff + kVmFence + kSdmaFenceSlot);
 	/* The same VA slots as the HQD path (six pages), of which the queue's four stay unmapped, then the IB page. */
 	c->nextVa += 4 * 0x1000;
 	c->fenceVa = c->nextVa; c->nextVa += 0x1000;
@@ -2228,6 +2232,8 @@ IOReturn RDNA4Compute::rtOpenPooled(const void *owner, uint32_t slot, RtClient *
 	 * 'resource shortage' and the gfx client self-test fails 'setup' (Kiln's boot 13 + rdna4-vmshared=2 dry run). */
 	c->gfxFenceCpu = poolDw(c->poolOff + kVmFence + kGfxFenceSlot);
 	c->gfxFenceMc = poolMc(c->poolOff + kVmFence + kGfxFenceSlot);
+	c->sdmaFenceCpu = poolDw(c->poolOff + kVmFence + kSdmaFenceSlot);
+	c->sdmaFenceMc = poolMc(c->poolOff + kVmFence + kSdmaFenceSlot);
 	c->nextVa += 4 * 0x1000;
 	c->fenceVa = c->nextVa; c->nextVa += 0x1000;
 	c->kernargVa = c->nextVa; c->nextVa += 0x1000;
@@ -2535,6 +2541,8 @@ IOReturn RDNA4Compute::rtInfo(const void *owner, uint64_t out[9]) {
 		out[2] |= RDNA4_FLAG_RESUMED;
 	if (vmEnabled && c && gfxClientReady() == kIOReturnSuccess)
 		out[2] |= RDNA4_FLAG_GFX | RDNA4_FLAG_GFX_WORKLOAD;
+	if (vmEnabled && c && sdma1Up)
+		out[2] |= RDNA4_FLAG_SDMA_ASYNC;
 	if (vmEnabled && c && scratchEngines())
 		out[2] |= RDNA4_FLAG_SCRATCH;
 	return kIOReturnSuccess;
@@ -2810,6 +2818,7 @@ IOReturn RDNA4Compute::allocLocked(const void *owner, uint64_t bytes, uint64_t &
 	b.mc = dev ? vramMc(off) : poolMc(off);
 	b.gen = generation;
 	b.device = dev;
+	b.dcc = dcc;
 	if (c) {
 		b.va = vaTake(*c, bytes);
 		if (!b.va || !vmMap(*c, b.va, b.mc, bytes, true, dcc)) {   /* IBs live in user buffers: R|W|X like Mesa (ac_linux_drm.c:235) */
@@ -4056,6 +4065,9 @@ void RDNA4Compute::gfxClientReset() {
 		if (c.gfxFenceCpu)
 			*c.gfxFenceCpu = 0;
 		c.gfxFence = 0;
+		if (c.sdmaFenceCpu)
+			*c.sdmaFenceCpu = 0;
+		c.sdmaFence = 0;
 	}
 	if (rtLock)
 		IOLockUnlock(rtLock);
@@ -4836,6 +4848,108 @@ IOReturn RDNA4Compute::rtWaitGfxFence(const void *owner, uint32_t fence, uint32_
 	return kIOReturnTimeout;
 }
 
+// L1-B: batched VRAM->VRAM copies on the SDMA1 copy engine (physical MC addresses resolved from the caller's own linear buffers,
+// VMID0 as rtPresentCopy). Host, foreign and DCC buffers are refused (kIOReturnUnsupported) so the caller falls back to CP_DMA.
+IOReturn RDNA4Compute::rtSubmitSdmaCopy(const void *owner, const RDNA4SdmaCopyBatch &batch, uint64_t &fence) {
+	Locked g(rtLock);
+	checkPresentationTimeoutLocked();
+	const IOReturn state = ownerStateLocked(owner);
+	if (state != kIOReturnSuccess)
+		return state;
+	if (!vmEnabled)
+		return kIOReturnUnsupported;
+	RtClient *c = vmClientFor(owner);
+	if (!c || !c->sdmaFenceCpu || !c->sdmaFenceMc || !sdma1Up)
+		return kIOReturnUnsupported;
+	if (!batch.count || batch.count > RDNA4_SDMA_MAX_OPS)
+		return kIOReturnBadArgument;
+	static constexpr uint64_t kChunk = 4ull << 20;   // sdma_v7_0's copy_max_bytes
+	uint64_t srcMc[RDNA4_SDMA_MAX_OPS], dstMc[RDNA4_SDMA_MAX_OPS], bytes[RDNA4_SDMA_MAX_OPS];
+	const uint32_t cap = bufferCap();
+	uint64_t need = 4 * (Sdma::kPollDwords + Sdma::kFenceDwords);
+	for (uint32_t i = 0; i < batch.count; i++) {
+		const RDNA4SdmaCopyOp &op = batch.ops[i];
+		if (!op.bytes || (op.bytes & 3) || op.bytes > (256ull << 20) || (op.src_va & 3) || (op.dst_va & 3))
+			return kIOReturnBadArgument;
+		auto resolve = [&](uint64_t va, uint64_t len, uint64_t &mc) -> bool {
+			if (va < len)
+				return false;
+			for (uint32_t s = 0; s < cap; s++) {
+				const RtBuffer &b = buffers[s];
+				if (b.owner != owner || b.host || b.foreign || b.dcc || !b.va || !b.mc)
+					continue;
+				if (va >= b.va && va - b.va <= b.bytes && len <= b.bytes - (va - b.va)) {
+					mc = b.mc + (va - b.va);
+					return true;
+				}
+			}
+			return false;
+		};
+		if (!resolve(op.src_va, op.bytes, srcMc[i]) || !resolve(op.dst_va, op.bytes, dstMc[i]))
+			return kIOReturnUnsupported;
+		bytes[i] = op.bytes;
+		need += 4 * Sdma::kCopyDwords * ((op.bytes + kChunk - 1) / kChunk);
+	}
+	const uint64_t done = *poolDw(kSdma1RptrOffset) | static_cast<uint64_t>(*poolDw(kSdma1RptrOffset + 4)) << 32;
+	if (sdma1Ring.wptr() - done + need > sdma1Ring.sizeBytes() / 2)
+		return kIOReturnBusy;
+	(void)gcEnsureAwake(0xfffffff4u);
+	const uint32_t value = nextFence(c->sdmaFence);
+	uint32_t pkt[8];
+	bool ok = true;
+	if (batch.after_gfx_fence && c->gfxFenceMc)
+		ok = sdma1Ring.emit(pkt, Sdma::pollMemAtLeast(pkt, c->gfxFenceMc, batch.after_gfx_fence));
+	for (uint32_t i = 0; ok && i < batch.count; i++)
+		for (uint64_t at = 0; ok && at < bytes[i]; at += kChunk)
+			ok = sdma1Ring.emit(pkt, Sdma::copyLinear(pkt, srcMc[i] + at, dstMc[i] + at,
+			                                         static_cast<uint32_t>(bytes[i] - at < kChunk ? bytes[i] - at : kChunk)));
+	ok = ok && sdma1Ring.emit(pkt, Sdma::fence(pkt, c->sdmaFenceMc, value));
+	if (!ok)
+		return kIOReturnNoResources;
+	c->sdmaFence = value;
+	sdma1Kick(sdma1Ring.wptr());
+	fence = value;
+	return kIOReturnSuccess;
+}
+
+IOReturn RDNA4Compute::rtWaitSdmaFence(const void *owner, uint32_t fence, uint32_t timeoutMs, uint64_t &ns) {
+	ns = 0;
+	volatile uint32_t *own = nullptr;
+	{
+		Locked g(rtLock);
+		RtClient *c = ownerStateLocked(owner) == kIOReturnSuccess ? vmClientFor(owner) : nullptr;
+		if (!c || !c->sdmaFenceCpu)
+			return kIOReturnNoResources;
+		if (timeoutMs > RDNA4_MAX_TIMEOUT_MS || static_cast<int32_t>(fence - c->sdmaFence) > 0)
+			return kIOReturnBadArgument;
+		own = c->sdmaFenceCpu;
+	}
+	const uint64_t t0 = mach_absolute_time();
+	for (uint32_t polls = 0; own && polls < 200; polls++) {
+		if (fenceReached(*own, fence)) {
+			absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+			return kIOReturnSuccess;
+		}
+		IODelay(10);
+	}
+	const uint32_t waitMs = timeoutMs ? timeoutMs : 1000;
+	uint64_t span = 0;
+	nanoseconds_to_absolutetime(static_cast<uint64_t>(waitMs) * 1000000, &span);
+	const uint64_t t1 = mach_absolute_time();
+	for (;;) {
+		if (own && fenceReached(*own, fence)) {
+			absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+			return kIOReturnSuccess;
+		}
+		if (sleepAbortWanted())
+			return kIOReturnAborted;
+		if (mach_absolute_time() - t1 > span)
+			break;
+		IOSleep(1);
+	}
+	return kIOReturnTimeout;
+}
+
 IOReturn RDNA4Compute::rtFenceMemory(const void *owner, IOOptionBits *options, IOMemoryDescriptor **memory) {
 	if (!memory)
 		return kIOReturnBadArgument;
@@ -5529,6 +5643,9 @@ void RDNA4Compute::discardRuntimeLocked() {
 		c.kernargCpu = c.fenceCpu = nullptr;
 		c.gfxFenceCpu = nullptr;                 // W12k: the ring is re-initialised by the wake's stageGfxRing; nothing of this client is pending
 		c.gfxFenceMc = 0;
+		c.sdmaFenceCpu = nullptr;
+		c.sdmaFenceMc = 0;
+		c.sdmaFence = 0;
 		c.gfxOutstanding = 0;
 	}
 	bzero(vmidUsed, sizeof(vmidUsed));
@@ -5669,6 +5786,8 @@ bool RDNA4Compute::sleepRestoreLocked() {
 			*c.fenceCpu = c.fence;
 		if (c.gfxFenceCpu)
 			*c.gfxFenceCpu = c.gfxFence;
+		if (c.sdmaFenceCpu)
+			*c.sdmaFenceCpu = c.sdmaFence;
 		kept++;
 	}
 	if (ok)

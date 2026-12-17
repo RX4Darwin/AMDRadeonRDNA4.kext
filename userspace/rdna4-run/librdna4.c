@@ -23,7 +23,7 @@ static void mapSeqnoPage(rdna4_t *dev) {
 	mach_vm_size_t size = 0;
 	if (IOConnectMapMemory64(dev->conn, RDNA4_MEM_SEQNO_RO_PAGE, mach_task_self(), &addr, &size,
 	                         kIOMapAnywhere | kIOMapReadOnly) == KERN_SUCCESS &&
-	    addr && size >= RDNA4_GFX_FENCE_SLOT + sizeof(uint32_t)) {
+	    addr && size >= RDNA4_SDMA_FENCE_SLOT + sizeof(uint32_t)) {
 		dev->seqno_page = (const volatile uint32_t *)(uintptr_t)addr;
 		dev->seqno_size = size;
 	}
@@ -41,6 +41,15 @@ int rdna4_peek_gfx_fence(const rdna4_t *dev, uint32_t *fence_out) {
 	if (!dev || !dev->seqno_page)
 		return 0;
 	const uint32_t v = *(const volatile uint32_t *)((const volatile uint8_t *)dev->seqno_page + RDNA4_GFX_FENCE_SLOT);
+	if (fence_out)
+		*fence_out = v;
+	return 1;
+}
+
+int rdna4_peek_sdma_fence(const rdna4_t *dev, uint32_t *fence_out) {
+	if (!dev || !dev->seqno_page)
+		return 0;
+	const uint32_t v = *(const volatile uint32_t *)((const volatile uint8_t *)dev->seqno_page + RDNA4_SDMA_FENCE_SLOT);
 	if (fence_out)
 		*fence_out = v;
 	return 1;
@@ -346,6 +355,42 @@ kern_return_t rdna4_wait_gfx_fence(rdna4_t *dev, uint64_t fence, uint32_t timeou
 	kern_return_t kr = IOConnectCallScalarMethod(dev->conn, kRDNA4MethodWaitGfxFence, in, 2, &out, &n);
 	if (ns)
 		*ns = out;
+	return kr;
+}
+
+// L1-B: batched VRAM->VRAM copies on the SDMA1 copy engine.
+kern_return_t rdna4_submit_sdma_copy(rdna4_t *dev, uint32_t after_gfx_fence, const RDNA4SdmaCopyOp *ops, uint32_t count, uint64_t *fence) {
+	if (!dev || !ops || !count || count > RDNA4_SDMA_MAX_OPS)
+		return kIOReturnBadArgument;
+	RDNA4SdmaCopyBatch batch = {};
+	batch.after_gfx_fence = after_gfx_fence;
+	batch.count = count;
+	memcpy(batch.ops, ops, count * sizeof(ops[0]));
+	uint64_t out = 0;
+	uint32_t n = 1;
+	kern_return_t kr = IOConnectCallMethod(dev->conn, kRDNA4MethodSubmitSdmaCopy, NULL, 0, &batch, sizeof(batch), &out, &n, NULL, NULL);
+	if (kr == KERN_SUCCESS && fence)
+		*fence = out;
+	return kr;
+}
+
+kern_return_t rdna4_wait_sdma_fence(rdna4_t *dev, uint64_t fence, uint32_t timeoutMs, uint64_t *ns) {
+	if (fence > UINT32_MAX)
+		return kIOReturnBadArgument;
+	if (dev && dev->seqno_page && fence) {
+		const uint32_t cur = *(const volatile uint32_t *)((const volatile uint8_t *)dev->seqno_page + RDNA4_SDMA_FENCE_SLOT);
+		if ((int32_t)(cur - (uint32_t)fence) >= 0) {
+			if (ns)
+				*ns = 0;
+			return KERN_SUCCESS;
+		}
+	}
+	const uint64_t in[2] = { fence, timeoutMs };
+	uint64_t out = 0;
+	uint32_t n = 1;
+	kern_return_t kr = IOConnectCallScalarMethod(dev->conn, kRDNA4MethodWaitSdmaFence, in, 2, &out, &n);
+	if (ns)
+		*ns = (kr == KERN_SUCCESS) ? out : 0;
 	return kr;
 }
 

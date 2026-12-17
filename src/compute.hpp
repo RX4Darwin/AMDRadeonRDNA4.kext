@@ -1058,6 +1058,8 @@ public:
 	// W12k: a client's own gfx IB on the kernel's gfx ring (runtime.cpp, docs/w12k-gfx-submit.md)
 	IOReturn rtSubmitGfxIb(const void *owner, uint64_t ibVa, uint64_t dwords, uint64_t flags, uint64_t &fence);
 	IOReturn rtWaitGfxFence(const void *owner, uint32_t fence, uint32_t timeoutMs, uint64_t &ns);
+	IOReturn rtSubmitSdmaCopy(const void *owner, const RDNA4SdmaCopyBatch &batch, uint64_t &fence);
+	IOReturn rtWaitSdmaFence(const void *owner, uint32_t fence, uint32_t timeoutMs, uint64_t &ns);
 	// A read-only device-memory descriptor of the client's fence page (clientMemoryForType RDNA4_MEM_SEQNO_RO_PAGE).
 	IOReturn rtFenceMemory(const void *owner, IOOptionBits *options, IOMemoryDescriptor **memory);
 	// Wait until a client on another gfx queue (MES or queue 1) finishes all IBs submitted so far before Ring 0 / SDMA1 / compute presents its VRAM surface.
@@ -1173,6 +1175,7 @@ private:
 		bool        device { false };          // from the device heap
 		bool        host { false };
 		bool        foreign { false };         // VRAM that is not the runtime's (rtMapVram): only the VA is given back
+		bool        dcc { false };             // mapped with AMDGPU_PTE_DCC (gfx12 inline compression)
 		bool        mapped { false };          // rtMapPages: pages the runtime did not allocate, not counted in the host quota
 		IOMemoryDescriptor *hostMemory { nullptr };
 		bool        hostImported { false };   // rtImportHost: the client's own range, prepared (wired) here
@@ -1215,6 +1218,9 @@ private:
 		volatile uint32_t *gfxFenceCpu { nullptr };
 		uint64_t gfxFenceMc { 0 };
 		uint32_t gfxFence { 0 };
+		volatile uint32_t *sdmaFenceCpu { nullptr };
+		uint64_t sdmaFenceMc { 0 };
+		uint32_t sdmaFence { 0 };
 		uint32_t gfxFences[kMaxGfxIbOutstanding] {};
 		uint32_t gfxOutstanding { 0 };
 		uint8_t  gfxQueue { 0 };          // debug.rdna4_gfxq1: the gfx queue it submits to while queue 1 is up (1: not WindowServer or the kext)
@@ -1484,6 +1490,7 @@ private:
 	// so the two never use the ring at the same time. Everything below runs under rtLock.
 	static constexpr uint32_t kMaxGfxOutstanding = 128;    // submissions in the ring across all clients (15 dwords each, 22 with the pool's ring fence: 2816 of 4096)
 	static constexpr uint32_t kGfxFenceSlot = 0x40;        // bytes into the client's fence page
+	static constexpr uint32_t kSdmaFenceSlot = 0x80;       // bytes into the client's fence page: L1-B SDMA1 fence dword (own cache line)
 	bool     gfxWedged { false };                          // a client gfx IB timed out: the gfx ring is given up until the next bring-up
 	bool     gfxParked { false };                          // gfxPark halted PFP/ME (probe boots)
 	uint32_t gfxClientPending { 0 };                       // client submissions not yet retired, all clients

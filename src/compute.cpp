@@ -4060,8 +4060,9 @@ bool RDNA4Compute::stageSdma() {
 	put("FillGuardsIntact", guards);
 	publish();
 
-	uint32_t presentAsync = 0;
-	sdma1Up = !bad && guards && PE_parse_boot_argn("rdna4-presentasync", &presentAsync, sizeof(presentAsync)) && presentAsync && sdma1Start();
+	uint32_t sdma1En = 1;
+	(void)PE_parse_boot_argn("rdna4-sdma1", &sdma1En, sizeof(sdma1En));
+	sdma1Up = !bad && guards && sdma1En && sdma1Start();
 
 	return !bad && guards;
 }
