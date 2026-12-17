@@ -139,8 +139,9 @@ Not a route: MediaExtension (above).
    hidden frames, tiles, error resilience; show_existing_frame, 3x2 tiles, loop restoration, 10-bit) bit for bit as the CPU
    decode (dav1d for AV1). Pictures a stream shows again (VP9's and AV1's show_existing_frame) are kept in an output layer
    per DPB slot: RADV's distinct-DPB decodes keep each DPB layer's planes together, so the DPB cannot be copied out as a
-   Vulkan image. Not done: film grain (not applied), frame size changes and superres (declined), AV1 global motion (parsed,
-   never met in a test clip). System-wide use needs the bundle linked into `/Library/Video/Plug-Ins` (the package does it;
+   Vulkan image. Film grain (2026-12-17) and a size change at a key frame (2026-12-17: the session made again, the surfaces
+   follow) are done, bit for bit as dav1d and ffmpeg. Not done: a size change at an inter frame (reference scaling) and
+   superres (declined), AV1 global motion (parsed, never met in a test clip). System-wide use needs the bundle linked into `/Library/Video/Plug-Ins` (the package does it;
    on the rig it waits for a `sudo ln -s`), then VideoToolbox picks it from its `Info.plist` (gated on the kext's
    `RDNA4VideoDecode` key, published with `rdna4-vcn=1`).
    **`/Library/Video/Plug-Ins` is closed to us (read 2026-11-29, Tahoe 26.6.2).** CoreMedia's FigRegistry marks every

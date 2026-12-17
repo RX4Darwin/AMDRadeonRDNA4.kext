@@ -387,7 +387,6 @@ public:
 			tiles.pMiRowStarts = f.miRowStarts;
 			tiles.pWidthInSbsMinus1 = f.widthInSbsMinus1;
 			tiles.pHeightInSbsMinus1 = f.heightInSbsMinus1;
-			pic.flags.apply_grain = 0;   // ponytail: no film grain (the profile's filmGrainSupport is off); VCN can apply it
 			pic.pTileInfo = &tiles;
 			pic.pQuantization = &quantization;
 			pic.pSegmentation = &segmentation;
@@ -395,7 +394,8 @@ public:
 			pic.pCDEF = &cdef;
 			pic.pLoopRestoration = &restoration;
 			pic.pGlobalMotion = &motion;
-			pic.pFilmGrain = nullptr;
+			StdVideoAV1FilmGrain grain = f.filmGrain;   // (VCN adds it to the shown picture, not the references)
+			pic.pFilmGrain = pic.flags.apply_grain ? &grain : nullptr;
 			info.pStdPictureInfo = &pic;
 			info.frameHeaderOffset = f.headerOffset;
 			info.tileCount = uint32_t(f.tileOffsets.size());
@@ -447,7 +447,7 @@ private:
 	};
 
 	bool setUp() {
-		profile_.av1 = { VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_PROFILE_INFO_KHR, nullptr, STD_VIDEO_AV1_PROFILE_MAIN, VK_FALSE };
+		profile_.av1 = { VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_PROFILE_INFO_KHR, nullptr, STD_VIDEO_AV1_PROFILE_MAIN, VK_TRUE };   // (film grain)
 		VkVideoDecodeAV1CapabilitiesKHR caps { VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_CAPABILITIES_KHR };
 		return vkv::queryProfile(profile_.p, &profile_.av1, VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR, tenBits_, &caps) &&
 		       vkv::create(session_, profile_.p, width_, height_, kAV1Slots, true) && setParameters();

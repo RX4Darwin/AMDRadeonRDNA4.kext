@@ -14,6 +14,8 @@ otherwise). The newest version is on top. How versions and branches work is in `
   picture with a new SPS) are decoded on at the new size: the decoder makes its session again and VideoToolbox's
   surfaces follow. Before, every frame after the change was dropped, and VP9's inter frames came out garbled at the old
   size.
+- **AV1 film grain.** AV1 videos that carry film grain get it again: VCN adds the grain to each shown picture,
+  byte-identical to dav1d's at 8 and 10 bits. Before, the grain was left out.
 
 ## 0.5.7 (2026-12-16)
 
