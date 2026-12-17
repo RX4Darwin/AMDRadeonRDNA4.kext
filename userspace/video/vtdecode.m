@@ -58,7 +58,8 @@ static void decoded(void *ref, void *frameRef, OSStatus status, VTDecodeInfoFlag
 	frames++;
 }
 
-// Annex B H.264: the format from the first SPS and PPS, one length-prefixed sample per slice NAL unit.
+// Annex B H.264: the format from the first SPS and PPS, one length-prefixed sample per slice NAL unit, any SPS and PPS before it
+// inside that sample (as an avc3 stream carries them: a new size comes in-band).
 static CMVideoFormatDescriptionRef annexB(NSData *file, NSMutableArray *samples) {
 	const uint8_t *p = file.bytes;
 	const size_t n = file.length;
@@ -93,15 +94,20 @@ static CMVideoFormatDescriptionRef annexB(NSData *file, NSMutableArray *samples)
 	CMVideoFormatDescriptionRef format = NULL;
 	if (CMVideoFormatDescriptionCreateFromH264ParameterSets(NULL, 2, sets, sizes, 4, &format))
 		return NULL;
+	NSMutableData *unit = [NSMutableData data];
 	for (NSData *nal in nals) {
 		const uint8_t type = ((const uint8_t *)nal.bytes)[0] & 0x1f;
-		if (type != 1 && type != 5)
+		if (type != 1 && type != 5 && type != 7 && type != 8)
 			continue;
-		const size_t len = nal.length + 4;
-		uint8_t *buf = malloc(len);
 		const uint32_t be = CFSwapInt32HostToBig((uint32_t)nal.length);
-		memcpy(buf, &be, 4);
-		memcpy(buf + 4, nal.bytes, nal.length);
+		[unit appendBytes:&be length:4];
+		[unit appendData:nal];
+		if (type == 7 || type == 8)
+			continue;
+		const size_t len = unit.length;
+		uint8_t *buf = malloc(len);
+		memcpy(buf, unit.bytes, len);
+		unit.length = 0;
 		CMBlockBufferRef block = NULL;
 		CMBlockBufferCreateWithMemoryBlock(NULL, buf, len, kCFAllocatorMalloc, NULL, 0, len, 0, &block);
 		CMSampleBufferRef sample = NULL;

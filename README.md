@@ -223,7 +223,8 @@ units (WMMA) at 53 TFLOPS in FP16. See *Compute runtime* below.
 - Audio over HDMI (DisplayPort audio runs on each DisplayPort display, heard on the rig's Samsung).
 - HDCP: protected content (Apple TV app purchases and rentals, DRM streams in Safari) does not play. The PSP's HDCP
   trusted application is not loaded, and FairPlay is unlikely to accept the driver's own video decode anyway (issue #109).
-- Hardware video: not yet HEVC long-term references, AV1 film grain, frame size changes within a stream.
+- Hardware video: not yet HEVC long-term references, AV1 film grain, or a size change at an inter frame (VP9 and AV1
+  reference scaling); a size change at a key frame is followed for H.264, VP9 and AV1 (not tried for HEVC).
 - Preempting an app's graphics work: MES runs the apps' queues in turn, but without a register shadow it cannot interrupt a
   frame that is already running. A draw that hangs on an app's queue still needs a reboot, as it did on the graphics ring.
 - A card that is not the boot display: the driver finds its memory from the display the firmware lit, so with another

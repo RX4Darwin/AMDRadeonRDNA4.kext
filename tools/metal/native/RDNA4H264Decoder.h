@@ -22,7 +22,10 @@ public:
 	// Whether the parameter sets given so far describe a stream decoded here, and its (cropped) picture size.
 	bool ready(uint32_t &width, uint32_t &height) const;
 	// One picture: its NAL units, header bytes included (parameter sets are taken, SEI and the like skipped), into `surface`.
+	// An IDR picture may change the size (the session is made again for it); ready() then gives the new one.
 	Result decode(const uint8_t *const *nals, const size_t *sizes, size_t count, IOSurfaceRef surface);
+	// The last picture into `surface` again (one of its new size, after a size change).
+	bool showAgain(IOSurfaceRef surface);
 
 private:
 	struct State;

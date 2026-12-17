@@ -60,12 +60,18 @@ struct Decoder::State {
 		const h264::Sps &sps = sps_[pps.spsId];
 		if (!sps.valid || !supported(sps))
 			return unsupported;
+		if (session_.session && (sps.width() != session_.width || sps.height() != session_.height)) {
+			if (!first.idr()) {
+				LOG("h264: size changed to %ux%u at a picture that is not IDR", sps.width(), sps.height());
+				return unsupported;
+			}
+			LOG("h264: size changed from %ux%u to %ux%u", session_.width, session_.height, sps.width(), sps.height());
+			vkv::destroy(session_);
+			dpb_.reset();
+			dirty_ = true;   // (the parameters belong to the session)
+		}
 		if (!session_.session && !setUp(sps))
 			return failed;
-		if (sps.width() != session_.width || sps.height() != session_.height) {
-			LOG("h264: size changed to %ux%u within a session", sps.width(), sps.height());
-			return unsupported;
-		}
 		if (dirty_ && !updateParameters())
 			return failed;
 
@@ -110,13 +116,17 @@ struct Decoder::State {
 		dpb_.end(sps, first);
 		if (!ok)
 			return failed;
-		uint32_t w, h;
-		cropped(sps, w, h);
-		return vkv::copyOut(session_, surface, 0, 0, w, h) ? Decoder::ok : Decoder::failed;
+		cropped(sps, shownW_, shownH_);
+		return vkv::copyOut(session_, surface, 0, 0, shownW_, shownH_) ? Decoder::ok : Decoder::failed;
 	}
 
+	bool showAgain(IOSurfaceRef surface) { return shownW_ && vkv::copyOut(session_, surface, 0, 0, shownW_, shownH_); }
+
 	bool ready(uint32_t &w, uint32_t &h) const {
-		w = h = 0;
+		w = shownW_;   // (the last picture's: the stream may have changed size since its first parameter sets)
+		h = shownH_;
+		if (w)
+			return true;
 		const h264::Sps *sps = activeSps();
 		if (!sps || !supported(*sps))
 			return false;
@@ -288,6 +298,7 @@ struct Decoder::State {
 	h264::Pps pps_[256];
 	std::vector<uint8_t> spsBytes_[32], ppsBytes_[256];
 	bool dirty_ = true;
+	uint32_t shownW_ = 0, shownH_ = 0;   // the last picture's (cropped) size
 	h264::Dpb dpb_ { kH264Slots };
 	struct {
 		VkVideoDecodeH264ProfileInfoKHR h264 {};
@@ -302,6 +313,7 @@ Decoder::Decoder() : s_(new State) {}
 Decoder::~Decoder() = default;
 bool Decoder::parameterSet(const uint8_t *nal, size_t size) { return s_->parameterSet(nal, size); }
 bool Decoder::ready(uint32_t &width, uint32_t &height) const { return s_->ready(width, height); }
+bool Decoder::showAgain(IOSurfaceRef surface) { return s_->showAgain(surface); }
 Decoder::Result Decoder::decode(const uint8_t *const *nals, const size_t *sizes, size_t count, IOSurfaceRef surface) {
 	return s_->decode(nals, sizes, count, surface);
 }

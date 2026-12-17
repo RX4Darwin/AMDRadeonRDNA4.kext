@@ -79,6 +79,7 @@ struct Decoder::State {
 	vkv::Session session;
 	Parser parser;
 	int32_t names[8] { -1, -1, -1, -1, -1, -1, -1, -1 };   // the eight reference frames' DPB slots (-1: none yet)
+	int32_t shownSlot = -1;   // the last picture shown
 
 	bool setUp() {
 		profileInfo = { VK_STRUCTURE_TYPE_VIDEO_DECODE_VP9_PROFILE_INFO_KHR, nullptr, tenBits ? STD_VIDEO_VP9_PROFILE_2 : STD_VIDEO_VP9_PROFILE_0 };
@@ -92,6 +93,14 @@ struct Decoder::State {
 Decoder::Decoder(uint32_t width, uint32_t height, int tenBits) : s_(new State { width, height, tenBits }) {}
 Decoder::~Decoder() = default;
 bool Decoder::tenBits() const { return s_->tenBits == 1; }
+void Decoder::size(uint32_t &width, uint32_t &height) const {
+	width = s_->width;
+	height = s_->height;
+}
+bool Decoder::showAgain(IOSurfaceRef surface) {
+	State &s = *s_;
+	return s.shownSlot >= 0 && s.session.session && vkv::copyOut(s.session, surface, 0, 0, s.width, s.height, s.shownSlot);
+}
 
 Decoder::Result Decoder::decode(const uint8_t *p, size_t n, IOSurfaceRef surface, bool &shown, bool everyFrame) {
 	State &s = *s_;
@@ -112,11 +121,23 @@ Decoder::Result Decoder::decode(const uint8_t *p, size_t n, IOSurfaceRef surface
 			if (slot < 0 || !s.session.session || !vkv::copyOut(s.session, surface, 0, 0, s.width, s.height, slot))
 				return badData;
 			s.parser.decoded(f);
+			s.shownSlot = slot;
 			shown = true;
 			continue;
 		}
 		if (s.tenBits < 0)
 			s.tenBits = f.bitDepth == 10;
+		if (f.keyFrame && (f.width != s.width || f.height != s.height) && (f.bitDepth == 10) == bool(s.tenBits)) {
+			// A key frame refreshes every reference: the session made again at its size. (An inter frame's references at
+			// another size would need reference scaling: still refused below.)
+			LOG("size changed from %ux%u to %ux%u at a key frame", s.width, s.height, f.width, f.height);
+			vkv::destroy(s.session);
+			s.width = f.width;
+			s.height = f.height;
+			for (int32_t &name : s.names)
+				name = -1;
+			s.shownSlot = -1;
+		}
 		if (f.width != s.width || f.height != s.height || (f.bitDepth == 10) != bool(s.tenBits)) {
 			LOG("a %ux%u %u-bit frame in a %ux%u session: not decoded", f.width, f.height, f.bitDepth, s.width, s.height);
 			return unsupported;
@@ -165,6 +186,8 @@ Decoder::Result Decoder::decode(const uint8_t *p, size_t n, IOSurfaceRef surface
 			if (!vkv::copyOut(s.session, surface, 0, 0, s.width, s.height))
 				return failed;
 			shown |= f.showFrame;
+			if (f.showFrame)
+				s.shownSlot = slot;
 		}
 	}
 	return ok;

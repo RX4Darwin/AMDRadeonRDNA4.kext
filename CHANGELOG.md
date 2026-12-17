@@ -10,6 +10,10 @@ otherwise). The newest version is on top. How versions and branches work is in `
   leaving them up until reboot.
 - **Faster modes for two more 2560x1440 DisplayPort monitors (#107).** Request timings up to 180 Hz for a VLK monitor
   and 144/165 Hz for an ASUS VG32VQ1B in the boot display's table.
+- **Videos that change size keep playing.** H.264, VP9 and AV1 streams whose size changes at a key frame (an IDR
+  picture with a new SPS) are decoded on at the new size: the decoder makes its session again and VideoToolbox's
+  surfaces follow. Before, every frame after the change was dropped, and VP9's inter frames came out garbled at the old
+  size.
 
 ## 0.5.7 (2026-12-16)
 

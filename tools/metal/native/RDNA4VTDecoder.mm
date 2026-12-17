@@ -90,6 +90,8 @@ public:
 	virtual OSType pixelFormat() const { return kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange; }
 	// A sample, before a surface is taken for it: a JPEG image's sampling decides its pixel format.
 	virtual void look(const uint8_t *, size_t) {}
+	// After a sample changed the stream's size (size() then differs from the surfaces'): its picture into `surface` again.
+	virtual bool showAgain(IOSurfaceRef) { return false; }
 };
 
 // ---- H.264 -----------------------------------------------------------------------------------------------------------------
@@ -154,6 +156,7 @@ public:
 
 	// The output size VideoToolbox's pixel buffers need (the cropped picture).
 	void size(uint32_t &w, uint32_t &h) const override { decoder_.ready(w, h); }
+	bool showAgain(IOSurfaceRef surface) override { return decoder_.showAgain(surface); }
 
 private:
 	uint32_t lengthSize_ = 4;
@@ -202,17 +205,15 @@ public:
 		return kVTVideoDecoderMalfunctionErr;
 	}
 
-	void size(uint32_t &w, uint32_t &h) const override {
-		w = width_;
-		h = height_;
-	}
+	void size(uint32_t &w, uint32_t &h) const override { decoder_->size(w, h); }
+	bool showAgain(IOSurfaceRef surface) override { return decoder_->showAgain(surface); }
 	OSType pixelFormat() const override {
 		return tenBits_ ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
 	}
 
 private:
 	std::unique_ptr<vp9::Decoder> decoder_;
-	uint32_t width_ = 0, height_ = 0;
+	uint32_t width_ = 0, height_ = 0;   // (the format description's)
 	bool tenBits_ = false;
 };
 
@@ -310,8 +311,10 @@ public:
 			return kVTVideoDecoderBadDataErr;
 		}
 		const av1::Sequence &seq = parser_.sequence();
-		if (parser_.sequenceChanged() && session_.session && !setParameters())
-			return kVTVideoDecoderMalfunctionErr;
+		if (parser_.sequenceChanged() && session_.session && !setParameters()) {
+			LOG("av1: the new sequence header does not fit the session: made again at the key frame");   // (a larger size)
+			vkv::destroy(session_);
+		}
 		for (const av1::Frame &f : frames) {
 			if (f.showExisting) {   // a reference shown again (a key frame shown so refreshes them all)
 				const int32_t slot = names_[f.showIdx];
@@ -320,8 +323,22 @@ public:
 				if (f.pic.refresh_frame_flags)
 					for (int32_t &name : names_)
 						name = slot;
+				shownSlot_ = slot;
 				shown = true;
 				continue;
+			}
+			if ((f.width != width_ || f.height != height_ || !session_.session) && f.pic.frame_type == STD_VIDEO_AV1_FRAME_TYPE_KEY &&
+			    f.pic.refresh_frame_flags == 0xff) {
+				// A key frame that refreshes every reference: the session made again at its size (an inter frame at another size
+				// would need reference scaling: still refused below).
+				if (f.width != width_ || f.height != height_)
+					LOG("av1: size changed from %ux%u to %ux%u at a key frame", width_, height_, f.width, f.height);
+				vkv::destroy(session_);
+				width_ = f.width;
+				height_ = f.height;
+				for (int32_t &name : names_)
+					name = -1;
+				shownSlot_ = -1;
 			}
 			if (f.width != width_ || f.height != height_ || (seq.color.BitDepth == 10) != tenBits_ || f.pic.flags.use_superres) {
 				LOG("av1: a %ux%u %u-bit frame%s in a %ux%u session: not decoded", f.width, f.height, seq.color.BitDepth,
@@ -402,6 +419,7 @@ public:
 			if (f.showFrame) {
 				if (!vkv::copyOut(session_, surface, 0, 0, width_, height_))
 					return kVTVideoDecoderMalfunctionErr;
+				shownSlot_ = slot;
 				shown = true;
 			}
 		}
@@ -411,6 +429,9 @@ public:
 	void size(uint32_t &w, uint32_t &h) const override {
 		w = width_;
 		h = height_;
+	}
+	bool showAgain(IOSurfaceRef surface) override {
+		return shownSlot_ >= 0 && session_.session && vkv::copyOut(session_, surface, 0, 0, width_, height_, shownSlot_);
 	}
 	OSType pixelFormat() const override {
 		return tenBits_ ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
@@ -449,6 +470,7 @@ private:
 	av1::Parser parser_;
 	SlotInfo slotInfo_[kAV1Slots];
 	int32_t names_[8];   // the eight reference frames' DPB slots (-1: none yet)
+	int32_t shownSlot_ = -1;   // the last picture shown
 	uint32_t width_ = 0, height_ = 0;
 	bool tenBits_ = false;
 };
@@ -461,6 +483,7 @@ struct Decoder {
 	vkv::Lease vkLease;   // held for the session's lifetime, released when all decoders close
 	std::unique_ptr<Codec> codec;
 	OSType format = 0;   // the surfaces' pixel format VideoToolbox was last given
+	uint32_t width = 0, height = 0;   // and their size
 };
 
 Decoder *state(CMBaseObjectRef o) { return *static_cast<Decoder **>(CMBaseObjectGetDerivedStorage(o)); }
@@ -495,6 +518,8 @@ OSStatus setAttributes(Decoder *d) {
 	uint32_t w, h;
 	d->codec->size(w, h);
 	d->format = d->codec->pixelFormat();
+	d->width = w;
+	d->height = h;
 	NSDictionary *attributes = @{
 		(id)kCVPixelBufferPixelFormatTypeKey : @(d->format),
 		(id)kCVPixelBufferWidthKey : @(w),
@@ -555,6 +580,19 @@ OSStatus decodeFrame(VTVideoDecoderRef decoder, VTVideoDecoderFrame frame, CMSam
 				status = d->codec->decode(bytes.data(), n, CVPixelBufferGetIOSurface(out), shown);
 			else
 				status = kVTAllocationFailedErr;
+			uint32_t w, h;
+			d->codec->size(w, h);
+			if (!status && shown && (w != d->width || h != d->height)) {   // the stream changed size: a surface of the new size
+				LOG("size changed from %ux%u to %ux%u", d->width, d->height, w, h);
+				CFRelease(out);
+				out = nullptr;
+				setAttributes(d);
+				pool = VTDecoderSessionGetPixelBufferPool(d->session);
+				if (pool && CVPixelBufferPoolCreatePixelBuffer(nullptr, pool, &out) == kCVReturnSuccess && CVPixelBufferGetIOSurface(out))
+					status = d->codec->showAgain(CVPixelBufferGetIOSurface(out)) ? noErr : kVTVideoDecoderMalfunctionErr;
+				else
+					status = kVTAllocationFailedErr;
+			}
 		}
 	}
 	if (status)
