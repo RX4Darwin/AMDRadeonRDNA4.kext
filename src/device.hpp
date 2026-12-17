@@ -493,9 +493,12 @@ private:
 	void probeHdcp(size_t connector, bool viaAux, uint8_t inst);
 public:
 	int  hdcp1Start(uint8_t aux);   // debug.rdna4_hdcp
-	void hdcp1Stop(uint8_t aux);
+	int  hdcp2Start(uint8_t aux);
+	void hdcpStop(uint8_t aux);
+	int  hdcpLevel(uint8_t aux);
 private:
-	uint32_t hdcp1Session[8] {};   // by AUX index: session + 1, 0 none
+	int  hdcpAddDisplay(uint8_t aux, uint8_t &dig, uint8_t &link);
+	uint32_t hdcp1Session[8] {}, hdcp2Session[8] {};   // by AUX index: session + 1, 0 none
 	// AUX engine of the sink whose EDID we cached — the target for DPCD
 	// power writes.
 	uint8_t sinkAuxInst  { 0 };

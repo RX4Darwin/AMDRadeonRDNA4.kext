@@ -54,10 +54,24 @@ Opt-in: `rdna4-hdcp=1`. Off by default.
    fail. Also ruled out: the auth interrupt masks (with the destination set
    to the host or to the DMU; AUTH_SUCCESS_INT latches and nobody acks it),
    and the PSP loading the DMCUB firmware itself as Linux does
-   (`psp_load_non_psp_fw`, with rdna4-dmubload=1). No lead left; next would
-   be comparing register state with a Linux boot doing HDCP on this card.
-4. **HDCP 2.x** (`hdcp2_execution.c`): the AKE/LC/SKE message exchange, the
-   TA preparing and checking each message.
+   (`psp_load_non_psp_fw`, with rdna4-dmubload=1). The Samsung (AUX0, DIG0)
+   fails exactly like the Lenovo, so it is not the display. No lead left;
+   next would be comparing register state with a Linux boot doing HDCP on
+   this card.
+4. **HDCP 2.x** (`hdcp2_execution.c`): written for a DP sink that is no
+   repeater (`sysctl debug.rdna4_hdcp=8+aux`, `16+aux` reads the open
+   session's level). On the Samsung (2026-12-17, RxCaps 02 00 02) every
+   step passes: CREATE_SESSION_V2, AKE_Init, the certificate, No_Stored_km,
+   H' and pairing info, the locality check on the first try, SKE_Send_Eks
+   with stream type 0, SET_ENCRYPTION (status 0). The sink never raises
+   REAUTH_REQ or a link integrity failure (RxStatus 0x00). But
+   `HDCP2_GET_ENCRYPTION_STATUS` says protection level 0, at once and 5 s
+   later, so whether the link really encrypts is unknown: Linux never reads
+   that command for HDCP 2, and no public DCN 4.01 register shows HDCP 2
+   state (`HDCP_LINK0_STATUS` stays 0x30000300, it is HDCP 1.4's).
+   `HDCP2_ENABLE_DP_STREAM_ENCRYPTION` is refused (status 1) on single
+   stream, as Linux's MST-only use suggests. The same pattern as 1.4: the
+   protocol passes, the TA does not report encryption.
 5. **HDMI**, the same over DDC.
 6. **Tell macOS**: report the link's real protection level where
    IOFramebuffer asks for it. Never report protection the link does not have.

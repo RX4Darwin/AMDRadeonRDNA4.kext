@@ -4244,6 +4244,39 @@ HDCP_AT(out_msg.hdcp1_create_session.aksv_primary, HdcpTa::kH1OutAksv);
 HDCP_AT(out_msg.hdcp1_create_session.ainfo_primary, HdcpTa::kH1OutAinfo);
 HDCP_AT(out_msg.hdcp1_first_part_authentication.authentication_status, HdcpTa::kH1OutAuth);
 HDCP_AT(out_msg.hdcp1_get_encryption_status.protection_level, HdcpTa::kH1OutLevel);
+HDCP_AT(in_msg.hdcp2_create_session_v2.negotiate_content_type, HdcpTa::kH2InNegotiate);
+HDCP_AT(out_msg.hdcp2_create_session_v2.session_handle, HdcpTa::kH2OutSession);
+HDCP_AT(in_msg.hdcp2_prepare_process_authentication_message_v2.process.msg1_desc, HdcpTa::kH2InDesc);
+HDCP_AT(in_msg.hdcp2_prepare_process_authentication_message_v2.process.msg3_desc.msg_size, HdcpTa::kH2InDesc + 20);
+HDCP_AT(in_msg.hdcp2_prepare_process_authentication_message_v2.process.receiver_message, HdcpTa::kH2InRx);
+HDCP_AT(in_msg.hdcp2_prepare_process_authentication_message_v2.prepare.msg1_id, HdcpTa::kH2InPrep1);
+HDCP_AT(in_msg.hdcp2_prepare_process_authentication_message_v2.prepare.msg2_id, HdcpTa::kH2InPrep2);
+HDCP_AT(out_msg.hdcp2_prepare_process_authentication_message_v2.process.is_km_stored, HdcpTa::kH2OutKmStored);
+HDCP_AT(out_msg.hdcp2_prepare_process_authentication_message_v2.process.is_repeater, HdcpTa::kH2OutRepeater);
+HDCP_AT(out_msg.hdcp2_prepare_process_authentication_message_v2.process.msg1_status, HdcpTa::kH2OutMsg1);
+HDCP_AT(out_msg.hdcp2_prepare_process_authentication_message_v2.process.msg2_status, HdcpTa::kH2OutMsg2);
+HDCP_AT(out_msg.hdcp2_prepare_process_authentication_message_v2.prepare.transmitter_message, HdcpTa::kH2OutTx);
+HDCP_AT(out_msg.hdcp2_get_encryption_status.protection_level, HdcpTa::kH2OutLevel);
+static_assert(TA_HDCP_COMMAND__HDCP2_DESTROY_SESSION == HdcpTa::kH2Destroy &&
+              TA_HDCP_COMMAND__HDCP2_SET_ENCRYPTION == HdcpTa::kH2SetEncryption &&
+              TA_HDCP_COMMAND__HDCP2_GET_ENCRYPTION_STATUS == HdcpTa::kH2Status &&
+              TA_HDCP_COMMAND__HDCP2_CREATE_SESSION_V2 == HdcpTa::kH2Create &&
+              TA_HDCP_COMMAND__HDCP2_PREPARE_PROCESS_AUTHENTICATION_MSG_V2 == HdcpTa::kH2Message &&
+              TA_HDCP2_CONTENT_TYPE_NEGOTIATION_TYPE__MAX_SUPPORTED == HdcpTa::kH2NegotiateMax, "HDCP 2 commands");
+static_assert(TA_HDCP_HDCP2_MSG_ID__NULL_MESSAGE == HdcpTa::H2Null && TA_HDCP_HDCP2_MSG_ID__AKE_INIT == HdcpTa::H2AkeInit &&
+              TA_HDCP_HDCP2_MSG_ID__AKE_SEND_CERT == HdcpTa::H2AkeSendCert &&
+              TA_HDCP_HDCP2_MSG_ID__AKE_NO_STORED_KM == HdcpTa::H2AkeNoStoredKm &&
+              TA_HDCP_HDCP2_MSG_ID__AKE_STORED_KM == HdcpTa::H2AkeStoredKm &&
+              TA_HDCP_HDCP2_MSG_ID__AKE_SEND_H_PRIME == HdcpTa::H2AkeSendHPrime &&
+              TA_HDCP_HDCP2_MSG_ID__AKE_SEND_PAIRING_INFO == HdcpTa::H2AkeSendPairingInfo &&
+              TA_HDCP_HDCP2_MSG_ID__LC_INIT == HdcpTa::H2LcInit && TA_HDCP_HDCP2_MSG_ID__LC_SEND_L_PRIME == HdcpTa::H2LcSendLPrime &&
+              TA_HDCP_HDCP2_MSG_ID__SKE_SEND_EKS == HdcpTa::H2SkeSendEks &&
+              TA_HDCP_HDCP2_MSG_ID__SIGNAL_CONTENT_STREAM_TYPE_DP == HdcpTa::H2ContentStreamTypeDp &&
+              TA_HDCP_HDCP2_MSG_ID_MAX_SIZE__AKE_SEND_CERT == HdcpTa::kH2CertSize &&
+              TA_HDCP_HDCP2_MSG_ID_MAX_SIZE__AKE_SEND_H_PRIME == HdcpTa::kH2HPrimeSize &&
+              TA_HDCP_HDCP2_MSG_ID_MAX_SIZE__AKE_SEND_PAIRING_INFO == HdcpTa::kH2PairingSize &&
+              TA_HDCP_HDCP2_MSG_ID_MAX_SIZE__LC_SEND_L_PRIME == HdcpTa::kH2LPrimeSize &&
+              TA_HDCP__HDCP2_RX_BUF_MAX_SIZE == HdcpTa::kH2InPrep1 - HdcpTa::kH2InRx, "HDCP 2 messages");
 static_assert(sizeof(ta_hdcp_shared_memory) <= Psp::kTaShmSize, "HDCP shared memory fits");
 static_assert(TA_DTM_COMMAND__TOPOLOGY_UPDATE_V3 == HdcpTa::kDtmTopologyV3 && TA_DTM_STATUS__GENERIC_FAILURE == HdcpTa::kDtmGenericFail &&
               TA_DTM_HDCP_VERSION_MAX_SUPPORTED__2_3 == HdcpTa::kMaxVersion23 && TA_DTM_ENCODER_TYPE__DIG == HdcpTa::kEncoderDig &&

@@ -54,6 +54,28 @@ constexpr uint32_t kH1Authenticated = 4, kH1FirstPartComplete = 2, kH1Revoked = 
 
 constexpr uint32_t kGetSrm = 19;   // TA_HDCP_COMMAND__HDCP_GET_SRM
 
+// HDCP 2.x
+constexpr uint32_t kH2Destroy = 9, kH2SetEncryption = 11, kH2Status = 12, kH2Create = 14, kH2Message = 15;
+constexpr uint32_t kH2NegotiateMax = 3;   // TA_HDCP2_CONTENT_TYPE_NEGOTIATION_TYPE__MAX_SUPPORTED
+// ta_hdcp2_msg_id; TA_HDCP_HDCP2_MSG_ID_MAX_SIZE__ of the sink's, each with its id byte
+constexpr uint32_t H2Null = 1, H2AkeInit = 2, H2AkeSendCert = 3, H2AkeNoStoredKm = 4, H2AkeStoredKm = 5,
+                   H2AkeSendHPrime = 7, H2AkeSendPairingInfo = 8, H2LcInit = 9, H2LcSendLPrime = 10, H2SkeSendEks = 11,
+                   H2ContentStreamTypeDp = 129;
+constexpr uint32_t kH2CertSize = 534, kH2HPrimeSize = 33, kH2PairingSize = 17, kH2LPrimeSize = 33;
+// hdcp2_create_session_v2 input / output
+constexpr uint32_t kH2InNegotiate = kIn + 4;
+constexpr uint32_t kH2OutSession  = kOut;
+// hdcp2_prepare_process_authentication_message_v2 input: process.msgN_desc (id, size), receiver_message, prepare.msgN_id
+constexpr uint32_t kH2InDesc  = kIn + 4;     // three (id, size) pairs
+constexpr uint32_t kH2InRx    = kIn + 28;
+constexpr uint32_t kH2InPrep1 = kIn + 572, kH2InPrep2 = kIn + 576;
+// ... output: process.is_km_stored, process.msg1_status, msg2_status; prepare.transmitter_message
+constexpr uint32_t kH2OutKmStored = kOut + 8, kH2OutRepeater = kOut + 16;
+constexpr uint32_t kH2OutMsg1     = kOut + 20, kH2OutMsg2 = kOut + 24;
+constexpr uint32_t kH2OutTx       = kOut + 56;
+// hdcp2_get_encryption_status output (hdcp2_type at kOut)
+constexpr uint32_t kH2OutLevel = kOut + 4;
+
 } // namespace HdcpTa
 
 #endif /* HdcpTa_hpp */
