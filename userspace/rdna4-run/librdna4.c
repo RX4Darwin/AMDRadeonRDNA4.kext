@@ -55,6 +55,27 @@ int rdna4_peek_sdma_fence(const rdna4_t *dev, uint32_t *fence_out) {
 	return 1;
 }
 
+int rdna4_peek_gfx_timeline(const rdna4_t *dev, uint64_t *val_out) {
+	if (!dev || !dev->seqno_page || dev->seqno_size < RDNA4_GFX_FENCE_SLOT + sizeof(uint64_t))
+		return 0;
+	const uint64_t v = *(const volatile uint64_t *)((const volatile uint8_t *)dev->seqno_page + RDNA4_GFX_FENCE_SLOT);
+	if (val_out)
+		*val_out = v;
+	return 1;
+}
+
+int rdna4_peek_timeline(const rdna4_t *dev, uint32_t slot, uint64_t *val_out) {
+	if (!dev || !dev->seqno_page || slot >= RDNA4_TIMELINE_SLOTS)
+		return 0;
+	const uint64_t off = RDNA4_TIMELINE_BASE + (uint64_t)slot * 64;
+	if (dev->seqno_size < off + sizeof(uint64_t))
+		return 0;
+	const uint64_t v = *(const volatile uint64_t *)((const volatile uint8_t *)dev->seqno_page + off);
+	if (val_out)
+		*val_out = v;
+	return 1;
+}
+
 /* The kext's runtime ABI against the one this library was built for: a kext of another release is refused here, with both versions
  * named, rather than failing later in ways that do not say why (docs/packaging-plan.md). A kext that does not answer passes. */
 static kern_return_t checkAbi(rdna4_t *dev, kern_return_t opened) {
@@ -389,6 +410,31 @@ kern_return_t rdna4_wait_sdma_fence(rdna4_t *dev, uint64_t fence, uint32_t timeo
 	uint64_t out = 0;
 	uint32_t n = 1;
 	kern_return_t kr = IOConnectCallScalarMethod(dev->conn, kRDNA4MethodWaitSdmaFence, in, 2, &out, &n);
+	if (ns)
+		*ns = (kr == KERN_SUCCESS) ? out : 0;
+	return kr;
+}
+
+kern_return_t rdna4_timeline_signal(rdna4_t *dev, uint32_t slot, uint64_t value) {
+	if (!dev || slot >= RDNA4_TIMELINE_SLOTS || !value)
+		return kIOReturnBadArgument;
+	const uint64_t in[2] = { slot, value };
+	return IOConnectCallScalarMethod(dev->conn, kRDNA4MethodTimelineSignal, in, 2, NULL, NULL);
+}
+
+kern_return_t rdna4_timeline_wait(rdna4_t *dev, uint32_t slot, uint64_t value, uint32_t timeoutMs, uint64_t *ns) {
+	if (!dev || slot >= RDNA4_TIMELINE_SLOTS)
+		return kIOReturnBadArgument;
+	uint64_t cur = 0;
+	if (rdna4_peek_timeline(dev, slot, &cur) && cur >= value) {
+		if (ns)
+			*ns = 0;
+		return KERN_SUCCESS;
+	}
+	const uint64_t in[3] = { slot, value, timeoutMs };
+	uint64_t out = 0;
+	uint32_t n = 1;
+	kern_return_t kr = IOConnectCallScalarMethod(dev->conn, kRDNA4MethodTimelineWait, in, 3, &out, &n);
 	if (ns)
 		*ns = (kr == KERN_SUCCESS) ? out : 0;
 	return kr;

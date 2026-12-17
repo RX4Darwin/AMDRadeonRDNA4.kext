@@ -42,6 +42,10 @@
 #define RDNA4_MEM_SEQNO_RO_PAGE 0x80000001u
 #define RDNA4_GFX_FENCE_SLOT    0x40u
 #define RDNA4_SDMA_FENCE_SLOT   0x80u   /* 32-bit SDMA1 copy fence dword, own 64B cache line */
+/* L1-C: 64-bit timeline slots (each 64B cache-line aligned) in the same read-only page: slot `s` lives at
+ * RDNA4_TIMELINE_BASE + s * 64. The gfx fence slot itself (0x40) is written as a 64-bit timeline by RELEASE_MEM DATA_SEL=2. */
+#define RDNA4_TIMELINE_BASE     0x200u
+#define RDNA4_TIMELINE_SLOTS    32u
 
 /* Largest kernarg block a dispatch carries; bytes past what the caller
  * passes, up to the kernel's own kernarg size, are zero. */
@@ -130,6 +134,10 @@ enum {
 	kRDNA4MethodSubmitSdmaCopy,
 	/* sdma fence value, timeout milliseconds -> elapsed nanoseconds */
 	kRDNA4MethodWaitSdmaFence,
+	/* slot, value -> : raise timeline slot (64-bit monotonic, read-only page) */
+	kRDNA4MethodTimelineSignal,
+	/* slot, value, timeout milliseconds -> elapsed nanoseconds */
+	kRDNA4MethodTimelineWait,
 	kRDNA4MethodCount
 };
 
@@ -163,9 +171,14 @@ enum {
 /* SubmitGfxIb accepts a compute workload hint only when advertised. Older clients pass zero. */
 #define RDNA4_FLAG_GFX_WORKLOAD (1u << 10)
 #define RDNA4_GFX_IB_COMPUTE    (1ull << 0)   /* batch contains a compute dispatch */
+/* L1-C: bit 1 in the low 32 bits requests the gfx ring to WAIT_REG_MEM on this client's SDMA fence dword >= (flags >> 32)
+ * before running the IB (hardware GFX<->SDMA1 dependency, no CPU wait). */
+#define RDNA4_GFX_IB_WAIT_SDMA  (1ull << 1)
 
 /* L1-B: SubmitSdmaCopy/WaitSdmaFence can run now (the SDMA1 queue 0 is up and this client has a fence page). Additive. */
 #define RDNA4_FLAG_SDMA_ASYNC (1u << 11)
+/* L1-C: 64-bit timeline slots and hardware gfx-waits-sdma (SubmitGfxIb WAIT_SDMA flag). Additive. */
+#define RDNA4_FLAG_TIMELINE   (1u << 12)
 
 /* A compact view of the SMU 14.0.2/14.0.3 metrics table. */
 typedef struct {

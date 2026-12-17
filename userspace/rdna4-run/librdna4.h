@@ -136,6 +136,12 @@ kern_return_t rdna4_wait_gfx_fence(rdna4_t *dev, uint64_t fence, uint32_t timeou
 kern_return_t rdna4_submit_sdma_copy(rdna4_t *dev, uint32_t after_gfx_fence, const RDNA4SdmaCopyOp *ops, uint32_t count, uint64_t *fence);
 kern_return_t rdna4_wait_sdma_fence(rdna4_t *dev, uint64_t fence, uint32_t timeoutMs, uint64_t *ns);
 
+/* L1-C: 64-bit timeline slots in the mapped fence page (RDNA4_TIMELINE_BASE + slot*64) and the gfx timeline at RDNA4_GFX_FENCE_SLOT. */
+int           rdna4_peek_gfx_timeline(const rdna4_t *dev, uint64_t *val_out);
+int           rdna4_peek_timeline(const rdna4_t *dev, uint32_t slot, uint64_t *val_out);
+kern_return_t rdna4_timeline_signal(rdna4_t *dev, uint32_t slot, uint64_t value);
+kern_return_t rdna4_timeline_wait(rdna4_t *dev, uint32_t slot, uint64_t value, uint32_t timeoutMs, uint64_t *ns);
+
 kern_return_t rdna4_wait_vblank(rdna4_t *dev, uint32_t timeoutMs, uint64_t *count,
                                 uint64_t *timeNs);
 /* Present a 256-byte-aligned ARGB8888 slice of a device buffer. The returned

@@ -28,6 +28,7 @@ enum Op : uint32_t {
 	OpReleaseMem     = 0x49,
 	OpAcquireMem     = 0x58,
 	OpIndirectBuffer = 0x3f,
+	OpWaitRegMem     = 0x3c,
 	OpSetContextReg  = 0x69,
 	OpSetShReg       = 0x76,
 	OpSetUconfigReg  = 0x79,
@@ -81,6 +82,11 @@ uint32_t setContextRegs(uint32_t *out, uint32_t offset, const uint32_t *values, 
 // order on the ring, so it reports the state the CP itself holds at that point of the stream.
 uint32_t copyDataRegToMem(uint32_t *out, uint32_t regDword, uint64_t addr);
 uint32_t releaseMem(uint32_t *out, uint64_t addr, uint32_t seq, bool interrupt = false);
+// 64-bit RELEASE_MEM (same 8 dwords, DATA_SEL 2): the low dword stays the timeline word of L1-A (RDNA4_GFX_FENCE_SLOT).
+uint32_t releaseMem64(uint32_t *out, uint64_t addr, uint64_t seq, bool interrupt = false);
+// PACKET3_WAIT_REG_MEM (MEM_SPACE=1, FUNC ">=", 32-bit, ENGINE=PFP): the gfx CP waits in hardware for a dword in memory to reach
+// `value` before it proceeds. 7 dwords.
+uint32_t waitRegMemAtLeast(uint32_t *out, uint64_t addr, uint32_t value);
 // The GPU clock (64 bits) to `addr` when the CP reaches this packet: RADV's top-of-pipe timestamp (radv_write_timestamp: COPY_DATA from
 // COPY_DATA_TIMESTAMP, 64-bit count, write confirm). 6 dwords.
 uint32_t copyDataTimestamp(uint32_t *out, uint64_t addr);

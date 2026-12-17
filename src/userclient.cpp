@@ -191,8 +191,10 @@ const IOExternalMethodDispatch RDNA4ComputeClient::kMethods[kRDNA4MethodCount] =
 	{ sAllocFlags, 2,          0,                          2,           0 },
 	{ sSubmitSdmaCopy, 0,      sizeof(RDNA4SdmaCopyBatch), 1,          0 },
 	{ sWaitSdmaFence, 2,       0,                          1,           0 },
+	{ sTimelineSignal, 2,      0,                          0,           0 },
+	{ sTimelineWait, 3,        0,                          1,           0 },
 };
-static_assert(kRDNA4MethodCount == 31, "kMethods has one entry per selector");
+static_assert(kRDNA4MethodCount == 33, "kMethods has one entry per selector");
 
 // What a client that is not root may call: its own buffers, programs and submissions. Not the display (present, restore, vblank), the
 // sensors, the sleep test or the quiesce.
@@ -203,7 +205,8 @@ static constexpr uint64_t kLocalSelectors = 1ull << kRDNA4MethodInfo | 1ull << k
                                             1ull << kRDNA4MethodSubmitGfxIb | 1ull << kRDNA4MethodWaitGfxFence | 1ull << kRDNA4MethodImportHost |
                                             1ull << kRDNA4MethodTranslate | 1ull << kRDNA4MethodPresentSource | 1ull << kRDNA4MethodShareSource |
                                             1ull << kRDNA4MethodMapSource | 1ull << kRDNA4MethodSourceToken |
-                                            1ull << kRDNA4MethodSubmitSdmaCopy | 1ull << kRDNA4MethodWaitSdmaFence;
+                                            1ull << kRDNA4MethodSubmitSdmaCopy | 1ull << kRDNA4MethodWaitSdmaFence |
+                                            1ull << kRDNA4MethodTimelineSignal | 1ull << kRDNA4MethodTimelineWait;
 
 IOReturn RDNA4ComputeClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
                                             IOExternalMethodDispatch *, OSObject *, void *) {
@@ -484,6 +487,15 @@ IOReturn RDNA4ComputeClient::sWaitSdmaFence(OSObject *t, void *, IOExternalMetho
 	return self(t)->compute->rtWaitSdmaFence(t, static_cast<uint32_t>(a->scalarInput[0]),
 	                                         static_cast<uint32_t>(a->scalarInput[1]),
 	                                         a->scalarOutput[0]);
+}
+
+IOReturn RDNA4ComputeClient::sTimelineSignal(OSObject *t, void *, IOExternalMethodArguments *a) {
+	return self(t)->compute->rtTimelineSignal(t, static_cast<uint32_t>(a->scalarInput[0]), a->scalarInput[1]);
+}
+
+IOReturn RDNA4ComputeClient::sTimelineWait(OSObject *t, void *, IOExternalMethodArguments *a) {
+	return self(t)->compute->rtTimelineWait(t, static_cast<uint32_t>(a->scalarInput[0]), a->scalarInput[1],
+	                                        static_cast<uint32_t>(a->scalarInput[2]), a->scalarOutput[0]);
 }
 
 IOReturn RDNA4ComputeClient::clientMemoryForType(UInt32 type, IOOptionBits *options,

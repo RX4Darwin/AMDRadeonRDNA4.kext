@@ -97,6 +97,8 @@ private:
 	static IOReturn sWaitGfxFence(OSObject *t, void *, IOExternalMethodArguments *a);
 	static IOReturn sSubmitSdmaCopy(OSObject *t, void *, IOExternalMethodArguments *a);
 	static IOReturn sWaitSdmaFence(OSObject *t, void *, IOExternalMethodArguments *a);
+	static IOReturn sTimelineSignal(OSObject *t, void *, IOExternalMethodArguments *a);
+	static IOReturn sTimelineWait(OSObject *t, void *, IOExternalMethodArguments *a);
 	static IOReturn sImportHost(OSObject *t, void *, IOExternalMethodArguments *a);
 	static IOReturn sTranslate(OSObject *t, void *, IOExternalMethodArguments *a);
 	static IOReturn sPresentSource(OSObject *t, void *, IOExternalMethodArguments *a);

@@ -2382,11 +2382,12 @@ static BOOL pwsBarrierOn(void)
 	return on;
 }
 
-// L1-B: large linear VRAM-to-VRAM copies on SDMA1 instead of CP_DMA in the gfx ring (RDNA4_FLAG_SDMA_ASYNC).
+// L1-B/L1-C: opt-in SDMA1 offload for gpuBarrier copies (RDNA4_SDMA_COPY=1). Synchronous gpuBarrier copies stay on inline
+// CP_DMA by default: offloading multi-row copies breaks 128-slot batches and adds GFX<->SDMA1 round-trip latency.
 static BOOL sdmaCopyOn(void)
 {
 	static const char *const env = getenv("RDNA4_SDMA_COPY");
-	static const BOOL on = !(env && env[0] && !atoi(env));
+	static const BOOL on = env && atoi(env) == 1;
 	return on;
 }
 
@@ -2395,6 +2396,14 @@ static uint64_t sdmaMinBytes(void)
 	static const char *const env = getenv("RDNA4_SDMA_MIN_BYTES");
 	static const uint64_t v = env && env[0] ? strtoull(env, NULL, 10) : 262144ull;
 	return v;
+}
+
+// L1-C: the gfx ring waits in hardware (WAIT_REG_MEM on the client's SDMA fence) for the pending SDMA copies instead of the CPU blocking.
+static BOOL hwSdmaWaitOn(void)
+{
+	static const char *const env = getenv("RDNA4_HW_SDMA_WAIT");
+	static const BOOL on = !(env && env[0] && !atoi(env));
+	return on;
 }
 
 // Private render targets in the card's memory (_vramTarget), unless RDNA4_RTHOST is set (host memory, as before 2026-11-24).
@@ -11639,6 +11648,7 @@ RDNA4_ANSWER_MISSING
 	BOOL _gfxWorkloadHint, _batchHasCompute;
 	uint32_t _batchFirst, _batchCount;   // the slots written and not yet submitted (queueSlot, flushBatch): consecutive, from _batchFirst
 	BOOL _sdmaAsync;                     // kext advertises RDNA4_FLAG_SDMA_ASYNC (SDMA1 up)
+	BOOL _timelineSync;                  // kext advertises RDNA4_FLAG_TIMELINE (hardware GFX wait on SDMA fence)
 	uint32_t _pendingSdmaFence;          // the last SDMA1 copy batch not yet waited for (0: none)
 	uint32_t _batchTail;                 // dwords in the batch's last slot, before its padding
 	BOOL _overlapRun;                    // draws overlapping on the card since the last barrier, in this batch: their caches unflushed
@@ -11944,6 +11954,7 @@ static const uint32_t kGfxScratchWaveBytes = (16u << 10) | 256u;
 		}
 		_gfxWorkloadHint = (info.flags & RDNA4_FLAG_GFX_WORKLOAD) != 0;
 		_sdmaAsync = (info.flags & RDNA4_FLAG_SDMA_ASYNC) != 0;
+		_timelineSync = (info.flags & RDNA4_FLAG_TIMELINE) != 0;
 		const uint64_t ringBytes = rdna4_tri_ring_bytes() + RDNA4_TRIRUN_RING_SLACK;
 		static const uint8_t zeros[65536] = {};
 		if ((kr = rdna4_alloc(&_gpu, ringBytes, &_rings)) || (!_spare.handle && (kr = rdna4_alloc(&_gpu, sizeof zeros, &_spare))) ||
@@ -12251,8 +12262,13 @@ static void padSlot(uint32_t *page, uint32_t n)
 {
 	if (!_batchCount)
 		return nil;
-	if (NSError *sdma = [self waitPendingSdma])   // the draws behind it may read what the copy wrote
-		return sdma;
+	// L1-C: with the timeline capability the gfx IB itself waits in hardware for the pending SDMA copies (WAIT_REG_MEM on the
+	// client's SDMA fence) instead of the CPU blocking here; otherwise fall back to [self waitPendingSdma].
+	const BOOL waitSdmaInHw = _pendingSdmaFence && _timelineSync && hwSdmaWaitOn();
+	if (_pendingSdmaFence && !waitSdmaInHw) {
+		if (NSError *sdma = [self waitPendingSdma])   // the draws behind it may read what the copy wrote
+			return sdma;
+	}
 	if (_overlapRun || _clComputeRun) {   // the run's caches written back and waited for, behind its last slot: nothing after this IB finds them dirty
 		uint32_t *page = (uint32_t *)(_ibCpu + (uint64_t)(_batchFirst + _batchCount - 1) * RDNA4_TRIRUN_PAGE);
 		uint32_t tail = _batchTail;
@@ -12277,7 +12293,11 @@ static void padSlot(uint32_t *page, uint32_t n)
 	const uint64_t t0 = nowUs();
 	uint64_t fence = 0;
 	const uint32_t first = _batchFirst, count = _batchCount;
-	const uint64_t flags = _gfxWorkloadHint && _batchHasCompute ? RDNA4_GFX_IB_COMPUTE : 0;
+	uint64_t flags = _gfxWorkloadHint && _batchHasCompute ? RDNA4_GFX_IB_COMPUTE : 0;
+	if (waitSdmaInHw) {
+		flags |= RDNA4_GFX_IB_WAIT_SDMA | (static_cast<uint64_t>(_pendingSdmaFence) << 32);
+		_pendingSdmaFence = 0;
+	}
 	_batchHasCompute = NO;
 	_batchCount = 0;
 	_batchRingsSet = NO; _batchPreambleSet = NO; _batchPrimResetDirty = NO;
@@ -12313,17 +12333,13 @@ static void padSlot(uint32_t *page, uint32_t n)
 // NO to fall back to CP_DMA in the gfx ring (host/upload copies, fills, small copies, old kext, ring full).
 - (BOOL)trySdmaCopy:(const RDNA4Copy *)copies count:(uint32_t)count flushAfter:(BOOL)flushAfter error:(NSError **)errOut
 {
-	if (!_sdmaAsync || !sdmaCopyOn() || !copies || !count || count > RDNA4_SDMA_MAX_OPS)
+	if (!_sdmaAsync || !sdmaCopyOn() || !copies || !count)
 		return NO;
 	uint64_t total = 0;
-	RDNA4SdmaCopyOp ops[RDNA4_SDMA_MAX_OPS];
 	for (uint32_t i = 0; i < count; i++) {
 		const RDNA4Copy &c = copies[i];
 		if (!c.src || !c.bytes || ((c.src | c.dst | c.bytes) & 3))
 			return NO;
-		ops[i].src_va = c.src;
-		ops[i].dst_va = c.dst;
-		ops[i].bytes = c.bytes;
 		total += c.bytes;
 	}
 	if (total < sdmaMinBytes())
@@ -12336,16 +12352,45 @@ static void padSlot(uint32_t *page, uint32_t n)
 			return YES;
 		}
 	}
+	uint32_t afterGfx = (uint32_t)_lastFence;
 	uint64_t sdmaFence = 0;
-	const kern_return_t kr = rdna4_submit_sdma_copy(&_gpu, (uint32_t)_lastFence, ops, count, &sdmaFence);
-	if (kr == kIOReturnUnsupported || kr == kIOReturnBusy)
-		return NO;
-	if (kr) {
-		if (errOut)
-			*errOut = rdna4Error([NSString stringWithFormat:@"%u copies on the SDMA engine", count], kr);
-		return YES;
+	for (uint32_t base = 0; base < count; base += RDNA4_SDMA_MAX_OPS) {
+		const uint32_t n = MIN(count - base, RDNA4_SDMA_MAX_OPS);
+		RDNA4SdmaCopyOp ops[RDNA4_SDMA_MAX_OPS];
+		for (uint32_t i = 0; i < n; i++) {
+			ops[i].src_va = copies[base + i].src;
+			ops[i].dst_va = copies[base + i].dst;
+			ops[i].bytes = copies[base + i].bytes;
+		}
+		uint64_t fence = 0;
+		kern_return_t kr = kIOReturnBusy;
+		for (int tries = 0; tries < 50; tries++) {
+			kr = rdna4_submit_sdma_copy(&_gpu, afterGfx, ops, n, &fence);
+			if (kr != kIOReturnBusy)
+				break;
+			if (_pendingSdmaFence) {
+				NSError *why = [self waitPendingSdma];
+				if (why) {
+					if (errOut)
+						*errOut = why;
+					return YES;
+				}
+			}
+			usleep(200);
+		}
+		if (kr == kIOReturnUnsupported && base == 0)
+			return NO;
+		if (kr) {
+			if (errOut)
+				*errOut = rdna4Error([NSString stringWithFormat:@"%u copies on the SDMA engine", n], kr);
+			return YES;
+		}
+		_pendingSdmaFence = (uint32_t)fence;
+		sdmaFence = fence;
+		afterGfx = 0;   // later chunks wait on the SDMA1 ring's own order
 	}
-	_pendingSdmaFence = (uint32_t)sdmaFence;
+	if (!sdmaFence)
+		return NO;
 	_overlapRun = NO;
 	_runDepth = 0;
 	_runStencil = 0;
@@ -12463,6 +12508,13 @@ static void padSlot(uint32_t *page, uint32_t n)
 	// (RDNA4_DRAWTIME) its end on the card's clock, as a draw's, and what it filled and copied: a barrier's own time
 	const BOOL timed = drawTimeOn() && n + 8 + 1 <= RDNA4_TRIRUN_PAGE / 4;
 	if (timed) {
+		if (!_batchCount && n + 8 + 6 + 1 <= RDNA4_TRIRUN_PAGE / 4) {
+			const uint64_t at = _misc.gpu + (uint64_t)slot * kMiscBytes + 16;   // the clock as the CP starts the batch
+			const uint32_t start[6] = { 0xc0044000u, 9u | 5u << 8 | 1u << 16 | 1u << 20, 0, 0, (uint32_t)at, (uint32_t)(at >> 32) };
+			memmove(ib + 6, ib, n * 4);
+			memcpy(ib, start, sizeof start);
+			n += 6;
+		}
 		const uint64_t at = _misc.gpu + (uint64_t)slot * kMiscBytes + 8;
 		const uint32_t stamp[8] = { Pm4::header(Pm4::OpReleaseMem, 6), 0x528u, 3u << 29, (uint32_t)at, (uint32_t)(at >> 32), 0, 0, 0 };
 		memcpy(ib + n, stamp, sizeof stamp);
