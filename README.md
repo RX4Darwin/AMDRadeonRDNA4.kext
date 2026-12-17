@@ -222,8 +222,10 @@ units (WMMA) at 53 TFLOPS in FP16. See *Compute runtime* below.
 - HDR on a second display or over HDMI (it runs on a DisplayPort boot display whose EDID takes HDR10, with the HDR
   metadata (PQ) and BT.2020, at 10 bits a component); the mastering data is left to the monitor.
 - Audio over HDMI (DisplayPort audio runs on each DisplayPort display, heard on the rig's Samsung).
-- HDCP: protected content (Apple TV app purchases and rentals, DRM streams in Safari) does not play. The PSP's HDCP
-  trusted application is not loaded, and FairPlay is unlikely to accept the driver's own video decode anyway (issue #109).
+- HDCP: protected content (Apple TV app purchases and rentals, DRM streams in Safari) does not play. `rdna4-hdcp=1` loads
+  the PSP's HDCP trusted application and runs the HDCP 1.4 and 2.2 handshakes as a test (`debug.rdna4_hdcp`), but the
+  application never reports the link encrypted ([docs/hdcp-plan.md](docs/hdcp-plan.md)); FairPlay is unlikely to accept
+  the driver's own video decode anyway (issue #109).
 - Metal occlusion queries: a visibility result always answers "visible" (no occlusion counters yet), so occlusion
   culling draws everything. No tessellation, indirect command buffers or placement heaps either.
 - Hardware video: not yet a size change at an inter frame (VP9 and AV1 reference scaling); a size change at a key

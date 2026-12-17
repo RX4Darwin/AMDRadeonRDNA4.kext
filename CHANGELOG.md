@@ -32,6 +32,11 @@ otherwise). The newest version is on top. How versions and branches work is in `
   Visibility results answer "visible" (boolean 1, counting the viewport's pixels) instead of leaving the buffer
   unwritten: occlusion culling draws everything rather than nothing.
 
+- **HDCP test path (opt-in, does not encrypt yet).** With `rdna4-hdcp=1` the kext loads the PSP's ASD, HDCP and DTM
+  trusted applications from AMD's `psp_14_0_*_ta.bin`, reads each sink's HDCP capability, and runs the HDCP 1.4 and 2.2
+  handshakes on a DisplayPort link through `sysctl debug.rdna4_hdcp`. The handshakes complete on the link, but the HDCP
+  application never reports encryption; what was ruled out is in `docs/hdcp-plan.md`. Without the boot-arg nothing changes.
+
 ## 0.5.7 (2026-12-16)
 
 **In short** (on the RX 9070 XT, macOS Tahoe 26.6.2, Samsung 4K144 over DSC and Lenovo 1080p144, unless a line says otherwise).
