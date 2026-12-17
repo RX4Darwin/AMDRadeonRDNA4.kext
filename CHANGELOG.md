@@ -3,7 +3,15 @@
 What each version adds, and what of it has run on the card (RX 9070 XT, macOS Big Sur 11.6.6 unless a line says
 otherwise). The newest version is on top. How versions and branches work is in `CONTRIBUTING.md`.
 
-## After 0.5.7 (on `next`, no number yet)
+## 0.5.8 (2026-12-17)
+
+**In short** (on the RX 9070 XT, macOS Tahoe 26.6.2, Samsung 4K144 over DSC and Lenovo 1080p144, unless a line says otherwise).
+Window and screen-area recordings are no longer green (#123), Weather's wind map draws (#108), MoltenVK games that bind dynamic
+vertex strides draw (#111, DYSMANTLE), and more of Metal's calls are answered (#122). Hardware video follows a size change and
+adds AV1 film grain, and HEVC long-term references decode correctly. The display clock comes down again after a fast mode,
+two more 2560x1440 monitors get their fast modes (#107), and an opt-in HDCP test path is in (no encryption yet).
+The release build passed the suite (Metal probes, vkQuake, vkQuake2, MetalQuake, Quake 2 (Metal), OpenMW, OpenMW RTX, Daggerfall
+Unity, Safari) with no hangs or crashes.
 
 - **The display clock comes down again.** A mode faster than 650 MHz raises DISPCLK and DPPCLK (1400 MHz for
   3840x2160@144 over DSC); a switch to a slower mode now lowers them to what the lit displays need, instead of
