@@ -2423,6 +2423,14 @@ static BOOL directPackIbOn(void)
 	return on;
 }
 
+// Write stage tables into the slot itself. RDNA4_DIRECT_MISC=0 rebuilds and copies them for every draw.
+static BOOL directMiscOn(void)
+{
+	static const char *const env = diagEnv("RDNA4_DIRECT_MISC");
+	static const BOOL on = !env || !env[0] || atoi(env) != 0;
+	return on;
+}
+
 // L1-C: the gfx ring waits in hardware (WAIT_REG_MEM on the client's SDMA fence) for the pending SDMA copies instead of the CPU blocking.
 static BOOL hwSdmaWaitOn(void)
 {
@@ -11707,6 +11715,9 @@ RDNA4_ANSWER_MISSING
 	// A slot's level tables as they stand in its state page (draw:): ready, the spare texel's T# everywhere but the textures of held
 	bool _levelsReady[kSlots];
 	uint16_t _levelsHeld[kSlots][2];
+	// The same invariant for level 0, independent of the level tables: compute may overwrite just the first 4 KiB.
+	bool _tablesReady[kSlots];
+	uint16_t _texHeld[kSlots][2];
 	uint32_t _spareWords[8];   // the spare texel's T#, once made
 	bool _spareWordsMade;
 	rdna4_buffer_t _idle;   // gpuBarrierCopyFrom:'s word: the card's end-of-pipe write of _idleSeq, waited for
@@ -13004,6 +13015,8 @@ enum { kCopyLayouts = 2 * kSlots };
 	    _batchTail + 66 <= RDNA4_TRIRUN_PAGE / 4 && _clPackOff + alignedKa <= kMiscBytes) {
 		const uint32_t tailSlot = _batchFirst + _batchCount - 1;
 		uint8_t *kernarg = _miscCpu + (uint64_t)tailSlot * kMiscBytes + _clPackOff;
+		if (_clPackOff < kMiscTables)
+			_tablesReady[tailSlot] = false;
 		if (_clPackOff + kernargBytes > kMiscTables)
 			_levelsReady[tailSlot] = false;
 		memset(kernarg, 0, kernargBytes);
@@ -13081,6 +13094,7 @@ enum { kCopyLayouts = 2 * kSlots };
 	if (taken)
 		return taken;
 	uint8_t *kernarg = _miscCpu + (uint64_t)slot * kMiscBytes + 0x100;
+	_tablesReady[slot] = false;
 	if (0x100 + kernargBytes > kMiscTables)
 		_levelsReady[slot] = false;
 	memset(kernarg, 0, kernargBytes);
@@ -13436,8 +13450,8 @@ enum { kCopyLayouts = 2 * kSlots };
 	static const BOOL noDraw = getenv("RDNA4_NODRAW") != nullptr;
 	if (noDraw)
 		return nil;
-	static uint32_t ib[RDNA4_TRIRUN_PAGE / 4];   // built here and copied into the slot's pages: draws are made on the work queue only
-	static uint64_t misc[kMiscBytes / 8];
+	static uint32_t ib[RDNA4_TRIRUN_PAGE / 4];   // built here and copied into the slot's IB page: draws are made on the work queue only
+	static uint64_t misc[kMiscBytes / 8];   // staging for RDNA4_DIRECT_MISC=0
 	// Draws into the same targets overlap on the card across both GL and native Metal apps (WindowServer, Chrome, Electron): each used to
 	// flush caches and drain behind every draw. Switching target/depth/stencil ends the run with a barrier, as does batch end. RDNA4_OVERLAP=0 or 1 decides.
 	static const char *const overlapEnv = getenv("RDNA4_OVERLAP");
@@ -13570,59 +13584,6 @@ enum { kCopyLayouts = 2 * kSlots };
 			place = (uint16_t)(at - ib);
 		}
 		ib[place] = patch[i].value;
-	}
-	// The stages' tables in the state page (unbound buffers: a zeroed spare, as the PV host), the fence word at +0 zeroed.
-	const BOOL levels = (vs[7] | ps[7]) >> 16 & 1;   // a stage samples at explicit LODs: levels 1-7 of each texture (one level: level 0's T#)
-	// the whole page for those and for textures past 15 (+0x4200) or texture handles (+0x4c00), else the tables
-	const BOOL highTextures = (([p texturesOf:0] | [p texturesOf:1]) >> 16) != 0;
-	// Without those, the tables below are the first 4 KB; the level tables past them are brought up to date in the slot's page itself
-	const size_t miscBytes = highTextures ? kMiscBytes : kMiscTables;
-	memset(misc, 0, miscBytes);
-	for (unsigned st = 0; st < 2; st++)
-		for (unsigned k = 0; k < kTableBuffers; k++) {
-			// 28-30 past both tables, as the PV host's (MoltenVK binds vertex buffers from 30 down: left at 0, vkQuake's world draws
-			// read address 0 and hung the gfx ring, 2026-11-21)
-			const uint32_t at = k >= 28 ? RDNA4_MTLC_HIGH_BUFFERS + 0x20 * st + 8 * (k - 28)
-			                            : 0x400 + 0x400 * st + (k < 8 ? 8 * k : RDNA4_MTLC_TABLE_MORE_BUFFERS + 8 * (k - 8));
-			misc[at / 8] = d->table[st][k] ?: _spare.gpu;
-		}
-	auto *vertexRecords = (uint32_t *)((uint8_t *)misc + 0x400 + RDNA4_MTLC_TABLE_ATTRIBUTES);
-	memcpy(vertexRecords, p.attributes, 16 * 16);
-	for (uint32_t bits = d->dynamicAttributes; bits; bits &= bits - 1) {
-		const unsigned a = __builtin_ctz(bits);
-		vertexRecords[4 * a + 1] = d->strides[a];
-	}
-	((uint32_t *)misc)[(0x800 + RDNA4_MTLC_TABLE_ATTACHMENT) / 4] = d->attachment;
-	((uint32_t *)misc)[(0x800 + RDNA4_MTLC_TABLE_ALPHA_TO_COVERAGE) / 4] = p.alphaToCoverage;
-	((uint32_t *)misc)[(0x400 + RDNA4_MTLC_TABLE_LAYER) / 4] = d->layer;
-	// the target as an image, for shaders that read it (framebuffer fetch: RDNA4_MTLC_TABLE_FRAMEBUFFER). ponytail: a pixel the same draw
-	// covers twice reads its first write, not the value from before the draw (the PV host's reads a staged copy).
-	[t descriptor:(uint32_t *)((uint8_t *)misc + 0x800 + RDNA4_MTLC_TABLE_FRAMEBUFFER)];
-	if (!_spareWordsMade) {
-		[self spareImage:_spareWords];
-		_spareWordsMade = _spare.handle != 0;
-	}
-	const uint32_t *spare = _spareWords;
-	uint32_t bound[2] = {};   // the textures 0-15 of each stage that have a T#
-	static const uint32_t none[8] = {};
-	static_assert(0x800 + RDNA4_MTLC_TEXTURE_AT(kTextures) <= kMiscBytes, "textures 16-30 fit the state page");
-	static_assert(0x800 + RDNA4_MTLC_TABLE_TEXTURE_HANDLES + 8 * kMaxTextures <= kMiscBytes, "the texture handles fit the state page");
-	static_assert(0x400 + RDNA4_MTLC_TABLE_TEXTURE_HANDLES >= 0x800 + RDNA4_MTLC_TEXTURE_AT(kTextures) &&
-	              0x400 + RDNA4_MTLC_TABLE_TEXTURE_HANDLES + 8 * kMaxTextures <= 0x800 + RDNA4_MTLC_TABLE_TEXTURE_HANDLES,
-	              "the vertex stage's handles between the fragment stage's textures 16-30 and its handles");
-	for (unsigned st = 0; st < 2; st++) {   // the T#s at RDNA4_MTLC_TEXTURE_AT(n), the S#s at +576 + 16 n of the stage's table (include/rdna4mtlc.h)
-		uint8_t *table = (uint8_t *)misc + 0x400 + 0x400 * st;
-		for (unsigned k = 0; k < (highTextures ? kTextures : kStageTextures); k++) {   // unbound: the spare texel (here and at every level)
-			const bool has = memcmp(d->textures[st][k], none, 32) != 0;
-			memcpy(table + RDNA4_MTLC_TEXTURE_AT(k), has ? d->textures[st][k] : spare, 32);
-			if (has && k < kStageTextures)
-				bound[st] |= 1u << k;
-		}
-		for (unsigned k = 0; k < kStageTextures; k++)
-			memcpy(table + RDNA4_MTLC_TABLE_SAMPLERS + 16 * k, d->samplers[st][k], 16);
-		uint64_t *handle = (uint64_t *)(table + RDNA4_MTLC_TABLE_TEXTURE_HANDLES);   // 0-30: their T#s just written, 31-127: recorded
-		for (unsigned k = 0; d->handles && k < kMaxTextures; k++)
-			handle[k] = k < kTextures ? miscGpu + 0x400 + 0x400 * st + RDNA4_MTLC_TEXTURE_AT(k) : d->handles[st * kHandleTextures + (k - kTextures)];
 	}
 	// The draw in place of the template's DRAW_INDEX_AUTO: blend colour, the fragment inputs, the stages' tables (USER_DATA_GS_0/1, _PS_0/1),
 	// the first vertex and base instance (USER_DATA_GS_2/3), NUM_INSTANCES, DRAW_INDEX_AUTO.
@@ -13763,8 +13724,83 @@ enum { kCopyLayouts = 2 * kSlots };
 		[_drawnInFlight removeAllObjects];
 		statAdd(kStatBarriers, 1);
 	}
+	// The stream fits. Only now touch the slot's state page: a rejected draw leaves its tables intact.
+	const BOOL levels = (vs[7] | ps[7]) >> 16 & 1;   // a stage samples at explicit LODs: levels 1-7 of each texture (one level: level 0's T#)
+	// Textures past 15 (+0x4200) and handles (+0x4c00) need the whole page. Otherwise level tables are updated separately below.
+	const BOOL highTextures = (([p texturesOf:0] | [p texturesOf:1]) >> 16) != 0 || d->handles != NULL;
+	const size_t miscBytes = highTextures ? kMiscBytes : kMiscTables;
+	const BOOL directMisc = directMiscOn();
+	uint64_t *const dstMisc = directMisc ? (uint64_t *)(_miscCpu + (uint64_t)slot * kMiscBytes) : misc;
+	const BOOL incrementalTables = directMisc && !highTextures && _tablesReady[slot];
+	if (incrementalTables)
+		dstMisc[0] = dstMisc[1] = dstMisc[2] = 0;   // fence and both GPU timestamps
+	else
+		memset(dstMisc, 0, miscBytes);
+	for (unsigned st = 0; st < 2; st++)
+		for (unsigned k = 0; k < kTableBuffers; k++) {
+			// 28-30 past both tables, as the PV host's (MoltenVK binds vertex buffers from 30 down: left at 0, vkQuake's world draws
+			// read address 0 and hung the gfx ring, 2026-11-21)
+			const uint32_t at = k >= 28 ? RDNA4_MTLC_HIGH_BUFFERS + 0x20 * st + 8 * (k - 28)
+			                            : 0x400 + 0x400 * st + (k < 8 ? 8 * k : RDNA4_MTLC_TABLE_MORE_BUFFERS + 8 * (k - 8));
+			dstMisc[at / 8] = d->table[st][k] ?: _spare.gpu;
+		}
+	auto *vertexRecords = (uint32_t *)((uint8_t *)dstMisc + 0x400 + RDNA4_MTLC_TABLE_ATTRIBUTES);
+	memcpy(vertexRecords, p.attributes, 16 * 16);
+	for (uint32_t bits = d->dynamicAttributes; bits; bits &= bits - 1) {
+		const unsigned a = __builtin_ctz(bits);
+		vertexRecords[4 * a + 1] = d->strides[a];
+	}
+	((uint32_t *)dstMisc)[(0x800 + RDNA4_MTLC_TABLE_ATTACHMENT) / 4] = d->attachment;
+	((uint32_t *)dstMisc)[(0x800 + RDNA4_MTLC_TABLE_ALPHA_TO_COVERAGE) / 4] = p.alphaToCoverage;
+	((uint32_t *)dstMisc)[(0x400 + RDNA4_MTLC_TABLE_LAYER) / 4] = d->layer;
+	// the target as an image, for shaders that read it (framebuffer fetch: RDNA4_MTLC_TABLE_FRAMEBUFFER). ponytail: a pixel the same draw
+	// covers twice reads its first write, not the value from before the draw (the PV host's reads a staged copy).
+	[t descriptor:(uint32_t *)((uint8_t *)dstMisc + 0x800 + RDNA4_MTLC_TABLE_FRAMEBUFFER)];
+	if (!_spareWordsMade) {
+		[self spareImage:_spareWords];
+		_spareWordsMade = _spare.handle != 0;
+	}
+	const uint32_t *spare = _spareWords;
+	uint32_t bound[2] = {};   // the textures 0-15 of each stage that have a T#
+	static const uint32_t none[8] = {};
+	static_assert(0x800 + RDNA4_MTLC_TEXTURE_AT(kTextures) <= kMiscBytes, "textures 16-30 fit the state page");
+	static_assert(0x800 + RDNA4_MTLC_TABLE_TEXTURE_HANDLES + 8 * kMaxTextures <= kMiscBytes, "the texture handles fit the state page");
+	static_assert(0x400 + RDNA4_MTLC_TABLE_TEXTURE_HANDLES >= 0x800 + RDNA4_MTLC_TEXTURE_AT(kTextures) &&
+	              0x400 + RDNA4_MTLC_TABLE_TEXTURE_HANDLES + 8 * kMaxTextures <= 0x800 + RDNA4_MTLC_TABLE_TEXTURE_HANDLES,
+	              "the vertex stage's handles between the fragment stage's textures 16-30 and its handles");
+	static_assert(sizeof(d->samplers[0]) == kStageTextures * 16, "one contiguous S# table per stage");
+	for (unsigned st = 0; st < 2; st++) {   // the T#s at RDNA4_MTLC_TEXTURE_AT(n), the S#s at +576 + 16 n of the stage's table (include/rdna4mtlc.h)
+		uint8_t *table = (uint8_t *)dstMisc + 0x400 + 0x400 * st;
+		if (incrementalTables) {
+			// Refresh every bound image, and restore the spare over any binding this slot lost since its last draw.
+			uint32_t mine = 0;
+			for (unsigned k = 0; k < kStageTextures; k++) {
+				const uint32_t *tx = d->textures[st][k];
+				if (tx[0] | tx[1] | tx[2] | tx[3] | tx[4] | tx[5] | tx[6] | tx[7])
+					mine |= 1u << k;
+			}
+			for (uint32_t dirty = mine | _texHeld[slot][st]; dirty; dirty &= dirty - 1) {
+				const uint32_t k = (uint32_t)__builtin_ctz(dirty);
+				memcpy(table + RDNA4_MTLC_TEXTURE_AT(k), mine >> k & 1 ? d->textures[st][k] : spare, 32);
+			}
+			bound[st] = mine;
+		} else {
+			for (unsigned k = 0; k < (highTextures ? kTextures : kStageTextures); k++) {   // unbound: the spare texel (here and at every level)
+				const bool has = memcmp(d->textures[st][k], none, 32) != 0;
+				memcpy(table + RDNA4_MTLC_TEXTURE_AT(k), has ? d->textures[st][k] : spare, 32);
+				if (has && k < kStageTextures)
+					bound[st] |= 1u << k;
+			}
+		}
+		if (directMisc && !highTextures)
+			_texHeld[slot][st] = (uint16_t)bound[st];
+		memcpy(table + RDNA4_MTLC_TABLE_SAMPLERS, d->samplers[st], kStageTextures * 16);
+		uint64_t *handle = (uint64_t *)(table + RDNA4_MTLC_TABLE_TEXTURE_HANDLES);   // 0-30: their T#s just written, 31-127: recorded
+		for (unsigned k = 0; d->handles && k < kMaxTextures; k++)
+			handle[k] = k < kTextures ? miscGpu + 0x400 + 0x400 * st + RDNA4_MTLC_TEXTURE_AT(k) : d->handles[st * kHandleTextures + (k - kTextures)];
+	}
+	_tablesReady[slot] = directMisc && !highTextures && _spareWordsMade;
 	const BOOL timed = drawTimeOn() && total + 8u + finishReserve <= RDNA4_TRIRUN_PAGE / 4;
-	misc[2] = 0;
 	if (timed && !_batchCount && total + 8u + 6u + finishReserve <= RDNA4_TRIRUN_PAGE / 4) {   // a batch's first: the clock as the CP starts it, at +16
 		const uint64_t at = miscGpu + 16;   // COPY_DATA: GPU_CLOCK_COUNT (9), 64 bits, to memory, confirmed
 		const uint32_t start[6] = { 0xc0044000u, 9u | 5u << 8 | 1u << 16 | 1u << 20, 0, 0, (uint32_t)at, (uint32_t)(at >> 32) };
@@ -13793,7 +13829,7 @@ enum { kCopyLayouts = 2 * kSlots };
 		for (unsigned st = 0; st < 2; st++)
 			for (uint32_t level = 1; level < RDNA4_MTLC_LEVELS; level++)
 				for (unsigned k = 0; k < kStageTextures; k++)
-					memcpy((uint8_t *)misc + kMiscTables + levelAt(st, k, level), levelImage(st, k, level), 32);
+					memcpy((uint8_t *)dstMisc + kMiscTables + levelAt(st, k, level), levelImage(st, k, level), 32);
 	} else if (levels) {
 		// Into the slot's page: the textures this draw binds, and the spare texel's over those the page still has from an earlier draw.
 		// The rest of its 224 T#s hold that already. (All of them built, zeroed and copied for every draw was a third of a draw's cost.)
@@ -13822,7 +13858,8 @@ enum { kCopyLayouts = 2 * kSlots };
 		total += [self idleBarrier:ib + total];
 	statAdd(kStatBuildUs, nowUs() - t0);
 	t0 = nowUs();
-	memcpy(_miscCpu + (uint64_t)slot * kMiscBytes, misc, miscBytes);
+	if (!directMisc)
+		memcpy(_miscCpu + (uint64_t)slot * kMiscBytes, misc, miscBytes);
 	if (highTextures)   // (over the level tables)
 		_levelsReady[slot] = false;
 	memcpy([self slotIbDst:slot], ib, total * 4);
