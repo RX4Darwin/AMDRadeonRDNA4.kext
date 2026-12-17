@@ -2439,6 +2439,14 @@ static BOOL fastPm4On(void)
 	return on;
 }
 
+// RDNA4_DELTA_DRAW=0 keeps the full fast-PM4 prefix on every draw.
+static BOOL deltaDrawOn(void)
+{
+	static const char *const env = diagEnv("RDNA4_DELTA_DRAW");
+	static const BOOL on = !env || !env[0] || atoi(env) != 0;
+	return on;
+}
+
 // L1-C: the gfx ring waits in hardware (WAIT_REG_MEM on the client's SDMA fence) for the pending SDMA copies instead of the CPU blocking.
 static BOOL hwSdmaWaitOn(void)
 {
@@ -11079,6 +11087,15 @@ static uint32_t stripBatchPreamble(uint32_t *ib, uint32_t total, int overlapMode
 
 // Same layout as stripBatchPreamble: run-first keeps the initial acquire, in-run drops it too.
 // Only the draw sequence between the prefix and the final RELEASE_MEM varies in length.
+struct DeltaDrawState {
+	uint8_t kind;
+	uint32_t staticLen;
+	uint64_t code, target, rings;
+	uint32_t patchValues[64];
+	uint32_t staticSeq[80];
+};
+static_assert(sizeof(DeltaDrawState::patchValues) / sizeof(uint32_t) >= 40, "delta draw patch cache capacity");
+
 struct FastDrawTemplate {
 	bool valid;
 	uint32_t rawLen, drawAt, prefixLen[2], prefix[2][320], tail[8];
@@ -11844,6 +11861,8 @@ RDNA4_ANSWER_MISSING
 	BOOL _overlapRun;                    // draws overlapping on the card since the last barrier, in this batch: their caches unflushed
 	BOOL _batchRingsSet;                 // current batch has already programmed the GE attribute/pos/prim rings
 	BOOL _batchPreambleSet, _batchPrimResetDirty;
+	BOOL _deltaDrawStateValid;
+	DeltaDrawState _deltaDrawState;
 	BOOL _clComputeRun;                  // OpenCL dispatches chaining across slots in this batch (L0/L1 invalidated per dispatch, idleBarrier at batch end)
 	BOOL _clRunInvalidatedL2;
 	BOOL _clRunTouchedHost;
@@ -12487,6 +12506,7 @@ static void padSlot(uint32_t *page, uint32_t n)
 
 - (void)queueSlot:(uint32_t)slot dwords:(uint32_t)n
 {
+	_deltaDrawStateValid = NO;
 	_slotDwords[slot] = n;
 	if (!packIbOn())
 		padSlot((uint32_t *)(_ibCpu + (uint64_t)slot * RDNA4_TRIRUN_PAGE), n);
@@ -12505,6 +12525,7 @@ static void padSlot(uint32_t *page, uint32_t n)
 
 - (NSError *)flushBatch
 {
+	_deltaDrawStateValid = NO;
 	if (!_batchCount)
 		return nil;
 	// L1-C: with the timeline capability the gfx IB itself waits in hardware for the pending SDMA copies (WAIT_REG_MEM on the
@@ -12662,11 +12683,11 @@ static void padSlot(uint32_t *page, uint32_t n)
 	}
 	if (!sdmaFence)
 		return NO;
+	_deltaDrawStateValid = NO;
 	_overlapRun = NO;
 	_runDepth = 0;
 	_runStencil = 0;
 	_gpuIdleSynced = NO;   // the next gfx draw/barrier emits ACQUIRE_MEM (invalidates L0/L1/GL1)
-	[_drawnInFlight removeAllObjects];
 	statAdd(kStatSelfReads, 1);
 	statAdd(kStatSelfReadBytes, total);
 	if (flushAfter) {
@@ -12709,6 +12730,7 @@ static void padSlot(uint32_t *page, uint32_t n)
 // `uploads`: every copy's source is memory of the CPU's, read past the L2 (SRC_SEL 0).
 - (NSError *)gpuBarrier:(const RDNA4Copy *)copies count:(uint32_t)count fresh:(BOOL)fresh flushAfter:(BOOL)flushAfter uploads:(BOOL)uploads
 {
+	_deltaDrawStateValid = NO;
 	// the gfx buffers made first, as a draw does (a pass whose first work is a clear, GL's into its window's buffer, reached them unmade:
 	// a null IB page, 2026-11-21)
 	if (!self.gfx)
@@ -13090,6 +13112,7 @@ enum { kCopyLayouts = 2 * kSlots };
 - (NSError *)dispatchOnRing:(const rdna4_program_t *)k groups:(const uint32_t[3])groups size:(const uint32_t[3])size args:(const uint8_t *)args length:(uint32_t)argsLength
                      indices:(RDNA4IndexJob)job privateBytes:(uint32_t)privateBytes concurrent:(BOOL)concurrent vramOnly:(BOOL)vramOnly
 {
+	_deltaDrawStateValid = NO;
 	_batchPreambleSet = NO; _batchPrimResetDirty = NO;
 	const uint64_t kernargBytes = MAX((uint64_t)argsLength, k->kernargBytes);
 	if (kernargBytes > kMiscBytes - 0x100)
@@ -13704,6 +13727,7 @@ enum { kCopyLayouts = 2 * kSlots };
 			PUT(p.inputCntl[k]);
 	}
 	PUT(0xc0016900u), PUT(0x191), PUT(p.sprite ? 0x86bu : 0x869u);   // SPI_INTERP_CONTROL_0
+	const uint32_t staticEnd = m;
 	for (unsigned st = 0; st < 2; st++) {
 		const uint64_t table = miscGpu + 0x400 + 0x400 * st;
 		PUT(0xc0027600u), PUT(st ? 0x0c : 0x8c), PUT((uint32_t)table), PUT((uint32_t)(table >> 32));
@@ -13773,6 +13797,25 @@ enum { kCopyLayouts = 2 * kSlots };
 	const BOOL wantStrip = overlap && overlapMode >= 1 && _batchPreambleSet && !_batchPrimResetDirty && preambleSkipOn();
 	const FastDrawTemplate &ft = fastDrawTemplate(kind);
 	const BOOL useFast = fastPm4On() && wantStrip && ft.valid && placesReady[kind] && !scratchUsed && !needLeading;
+	constexpr size_t kPatchCount = sizeof patch / sizeof patch[0];
+	static_assert(kPatchCount <= sizeof(_deltaDrawState.patchValues) / sizeof(_deltaDrawState.patchValues[0]), "delta patch capacity");
+	const uint32_t dynDwords = m - staticEnd;
+	const BOOL deltaCandidate = deltaDrawOn() && overlap && exports == 1 && !split && !besideAlpha && !primResetStrip &&
+	                            !scratchUsed && !leadingBarrier && !finishBarrier && !drawTimeOn() && ft.valid &&
+	                            staticEnd <= sizeof(_deltaDrawState.staticSeq) / sizeof(_deltaDrawState.staticSeq[0]) &&
+	                            dynDwords == (d->indexGpu ? 23u : 17u);
+	BOOL deltaHit = NO;
+	if (deltaCandidate && useFast && overlapMode == 2 && _overlapRun && _batchCount > 0 && _batchRingsSet && _deltaDrawStateValid &&
+	    _deltaDrawState.kind == (uint8_t)kind && _deltaDrawState.staticLen == staticEnd &&
+	    _deltaDrawState.code == p.code && _deltaDrawState.target == t.gpuBase && _deltaDrawState.rings == rings &&
+	    memcmp(_deltaDrawState.staticSeq, seq, (size_t)staticEnd * 4) == 0) {
+		deltaHit = YES;
+		for (size_t i = 0; i < kPatchCount; i++)
+			if (_deltaDrawState.patchValues[i] != patch[i].value) {
+				deltaHit = NO;
+				break;
+			}
+	}
 	const BOOL ibWroteDirect = useFast && directPackIbOn();
 	uint32_t *dstIb = ib;
 	uint32_t total = 0;
@@ -13797,16 +13840,22 @@ enum { kCopyLayouts = 2 * kSlots };
 		stripped = YES;
 		if (ibWroteDirect)
 			dstIb = [self slotIbDst:slot];
-		memcpy(dstIb, ft.prefix[mi], prefixLen * 4);
-		const uint64_t va[3] = { code, code + (outs ? RDNA4_TRICOL_PS_OFFSET : RDNA4_TRI_PS_OFFSET), target };
-		for (uint32_t i = 0; i < ft.relocCount[mi]; i++) {
-			const auto &r = ft.relocs[mi][i];
-			dstIb[r.dword] = (uint32_t)((va[r.sym] >> r.shift) & r.mask);
+		if (deltaHit) {
+			total = dynDwords + 8;
+			memcpy(dstIb, seq + staticEnd, (size_t)dynDwords * 4);
+		} else {
+			memcpy(dstIb, ft.prefix[mi], prefixLen * 4);
+			const uint64_t va[3] = { code, code + (outs ? RDNA4_TRICOL_PS_OFFSET : RDNA4_TRI_PS_OFFSET), target };
+			for (uint32_t i = 0; i < ft.relocCount[mi]; i++) {
+				const auto &r = ft.relocs[mi][i];
+				dstIb[r.dword] = (uint32_t)((va[r.sym] >> r.shift) & r.mask);
+			}
+			for (size_t i = 0; i < sizeof patch / sizeof patch[0]; i++)
+				dstIb[places[kind][i] - shift] = patch[i].value;
+			memcpy(dstIb + prefixLen, seq, m * 4);
+			total = prefixLen + m + 8;
 		}
-		for (size_t i = 0; i < sizeof patch / sizeof patch[0]; i++)
-			dstIb[places[kind][i] - shift] = patch[i].value;
-		memcpy(dstIb + prefixLen, seq, m * 4);
-		uint32_t *tail = dstIb + prefixLen + m;
+		uint32_t *tail = dstIb + total - 8;
 		memcpy(tail, ft.tail, sizeof ft.tail);
 		tail[ft.fenceLo] = (uint32_t)miscGpu;
 		tail[ft.fenceHi] = (uint32_t)(miscGpu >> 32);
@@ -14021,6 +14070,19 @@ enum { kCopyLayouts = 2 * kSlots };
 	_slotVerts[slot] = (uint64_t)d->count * MAX(d->instances, 1u);
 	[self queueSlot:slot dwords:total];
 	pad.queued = true;
+	if (deltaCandidate && !inlineFinish) {
+		if (!deltaHit) {
+			_deltaDrawState.kind = (uint8_t)kind;
+			_deltaDrawState.staticLen = staticEnd;
+			_deltaDrawState.code = p.code;
+			_deltaDrawState.target = t.gpuBase;
+			_deltaDrawState.rings = rings;
+			for (size_t i = 0; i < kPatchCount; i++)
+				_deltaDrawState.patchValues[i] = patch[i].value;
+			memcpy(_deltaDrawState.staticSeq, seq, (size_t)staticEnd * 4);
+		}
+		_deltaDrawStateValid = YES;
+	}
 	if (!overlap || overlapMode == 0)
 		_batchRingsSet = YES;
 	_batchPreambleSet = YES;
