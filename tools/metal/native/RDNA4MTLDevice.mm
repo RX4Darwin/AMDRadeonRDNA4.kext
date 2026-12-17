@@ -8967,9 +8967,15 @@ static NSError *colourOnly(id<MTLTexture> t)
 	       : rdna4Error(@"a blit of a texture that is not a colour texture of this device in the CPU's memory", 0);
 }
 
+static BOOL cardRowKernelCopyOn()
+{
+	static const char *const env = diagEnv("RDNA4_CARD_KERNELCOPY");
+	return !env || !env[0] || atoi(env) != 0;
+}
+
 // A copy of `rows` rows of `rowBytes` from `src` (rows `srcPitch` apart) to `dst` (`dstPitch` apart) on the card, behind the draws before it:
-// one copy where both sides' rows are contiguous, else one a row, 128 to a barrier (a 4 KiB IB page). For textures the CPU cannot reach
-// (private render targets in the card's memory, _vramTarget): their blits were refused (colourOnly).
+// one copy where both sides' rows are contiguous, else a plane kernel where possible or one copy a row, 120 to a barrier (a 4 KiB IB page).
+// For textures the CPU cannot reach (private render targets in the card's memory, _vramTarget): their blits were refused (colourOnly).
 static NSError *cardRowCopyNow(RDNA4MTLDevice *device, uint64_t src, NSUInteger srcPitch, uint64_t dst, NSUInteger dstPitch,
                                NSUInteger rowBytes, NSUInteger rows, BOOL srcIsHost = NO)
 {
@@ -8981,6 +8987,18 @@ static NSError *cardRowCopyNow(RDNA4MTLDevice *device, uint64_t src, NSUInteger 
 	if (rows == 1 || (srcPitch == rowBytes && dstPitch == rowBytes)) {
 		const RDNA4Copy all = { src, dst, (uint64_t)rows * rowBytes, 0 };
 		return [device gpuBarrier:&all count:1 fresh:YES flushAfter:NO uploads:srcIsHost];
+	}
+	// The plane kernel indexes uint4s with 32-bit offsets and copies rows in parallel.
+	if (rows >= 4 && dstPitch >= rowBytes && cardRowKernelCopyOn()) {
+		const __uint128_t srcSpan = (__uint128_t)(rows - 1) * srcPitch + rowBytes;
+		const __uint128_t dstSpan = (__uint128_t)(rows - 1) * dstPitch + rowBytes;
+		const bool indexSafe = srcSpan <= (uint64_t)UINT32_MAX * 16 && dstSpan <= (uint64_t)UINT32_MAX * 16;
+		const bool disjoint = (src <= dst) ? (dst - src >= srcSpan) : (src - dst >= dstSpan);
+		if (indexSafe && disjoint) {
+			NSError *why = nil;
+			if ([device copyRowsByKernel:src pitch:srcPitch to:dst pitch:dstPitch rowBytes:rowBytes rows:rows error:&why])
+				return why;
+		}
 	}
 	RDNA4Copy batch[120];
 	for (NSUInteger y = 0; y < rows;) {
