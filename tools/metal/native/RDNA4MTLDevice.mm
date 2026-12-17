@@ -2431,6 +2431,14 @@ static BOOL directMiscOn(void)
 	return on;
 }
 
+// RDNA4_FAST_PM4=0 keeps the full template, packet walk and preamble removal on every draw.
+static BOOL fastPm4On(void)
+{
+	static const char *const env = diagEnv("RDNA4_FAST_PM4");
+	static const BOOL on = !env || !env[0] || atoi(env) != 0;
+	return on;
+}
+
 // L1-C: the gfx ring waits in hardware (WAIT_REG_MEM on the client's SDMA fence) for the pending SDMA copies instead of the CPU blocking.
 static BOOL hwSdmaWaitOn(void)
 {
@@ -11069,6 +11077,95 @@ static uint32_t stripBatchPreamble(uint32_t *ib, uint32_t total, int overlapMode
 	return total;
 }
 
+// Same layout as stripBatchPreamble: run-first keeps the initial acquire, in-run drops it too.
+// Only the draw sequence between the prefix and the final RELEASE_MEM varies in length.
+struct FastDrawTemplate {
+	bool valid;
+	uint32_t rawLen, drawAt, prefixLen[2], prefix[2][320], tail[8];
+	struct FastReloc { uint16_t dword; uint8_t sym, shift; uint32_t mask; };
+	FastReloc relocs[2][16];
+	uint32_t relocCount[2];
+	uint8_t fenceLo, fenceHi;
+};
+
+static const FastDrawTemplate &fastDrawTemplate(int kind)
+{
+	static FastDrawTemplate tmpl[2];   // like the register positions, initialised on the draw work queue
+	static bool inited[2];
+	FastDrawTemplate &t = tmpl[kind];
+	if (inited[kind])
+		return t;
+	inited[kind] = true;   // any unexpected layout leaves valid false: use the full builder
+	const uint32_t *raw = kind ? Gfx12DrawCol::kColStream : Gfx12Draw::kStream;
+	t.rawLen = kind ? rdna4_tricol_ib_dwords() : rdna4_tri_ib_dwords();
+	if (t.rawLen != (kind ? 492u : 489u) || raw[3] != 0xc0065800u || raw[46] != 0xc0017600u || raw[47] != 0xaeu ||
+	    raw[245] != 0xc0017900u || raw[246] != 0x266u)
+		return t;
+	t.drawAt = t.rawLen - 11;
+	if (raw[t.drawAt] != 0xc0012d00u || raw[t.drawAt + 3] != 0xc0064900u)
+		return t;
+	uint32_t tmp[492];
+	memcpy(tmp, raw, t.rawLen * 4);
+	if (!overlapStream(tmp, t.rawLen, 2) || tmp[3] != 0xc0061000u ||
+	    memcmp(tmp + 11, raw + 11, (46 - 11) * 4) || memcmp(tmp + 245, raw + 245, (t.drawAt - 245) * 4))
+		return t;
+	memcpy(t.tail, tmp + t.drawAt + 3, sizeof t.tail);
+	for (unsigned mi = 0; mi < 2; mi++) {
+		const uint32_t skip = mi ? 8 : 0;
+		t.prefixLen[mi] = t.drawAt - 199 - skip;
+		if (t.prefixLen[mi] > sizeof t.prefix[mi] / 4)
+			return t;
+		memcpy(t.prefix[mi], raw, 3 * 4);
+		memcpy(t.prefix[mi] + 3, raw + 3 + skip, (46 - 3 - skip) * 4);
+		memcpy(t.prefix[mi] + 46 - skip, raw + 245, (t.drawAt - 245) * 4);
+	}
+	// Map each generated symbol by name. Only VS, PS and CB survive in the compact prefixes.
+	static const uint8_t symbols[2][7] = {
+		{ Gfx12Draw::kVs, Gfx12Draw::kPs, Gfx12Draw::kCb, Gfx12Draw::kAttrRing, Gfx12Draw::kPosRing, Gfx12Draw::kPrimRing, Gfx12Draw::kFence },
+		{ Gfx12DrawCol::kColVs, Gfx12DrawCol::kColPs, Gfx12DrawCol::kColCb, Gfx12DrawCol::kColAttrRing,
+		  Gfx12DrawCol::kColPosRing, Gfx12DrawCol::kColPrimRing, Gfx12DrawCol::kColFence }
+	};
+	auto indexRelocs = [&](const auto &relocs) {
+		for (const auto &r : relocs) {
+			const uint32_t d = r.dword;
+			uint8_t sym = 0;
+			while (sym < 7 && symbols[kind][sym] != r.sym)
+				sym++;
+			if (d >= t.rawLen || (d >= 3 && d < 11) || r.shift >= 64)
+				return false;
+			if (d >= 46 && d < 245) {
+				if (sym < 3 || sym > 5)
+					return false;
+				continue;   // GE rings already set by this batch
+			}
+			if (sym == 6) {
+				if (r.mask != 0xffffffffu || d < t.drawAt + 3)
+					return false;
+				const uint32_t off = d - (t.drawAt + 3);
+				if (off == 3 && !r.shift && !t.fenceLo)
+					t.fenceLo = off;
+				else if (off == 4 && r.shift == 32 && !t.fenceHi)
+					t.fenceHi = off;
+				else
+					return false;
+				continue;
+			}
+			if (sym >= 3 || d >= t.drawAt)
+				return false;
+			for (unsigned mi = 0; mi < 2; mi++) {
+				const uint32_t at = d - (d >= 245 ? 199 : 0) - (mi && d >= 11 ? 8 : 0);
+				uint32_t &count = t.relocCount[mi];
+				if (at >= t.prefixLen[mi] || count >= sizeof t.relocs[mi] / sizeof t.relocs[mi][0])
+					return false;
+				t.relocs[mi][count++] = { (uint16_t)at, sym, r.shift, r.mask };
+			}
+		}
+		return t.fenceLo == 3 && t.fenceHi == 4 && t.relocCount[0] == 8 && t.relocCount[1] == 8;
+	};
+	t.valid = kind ? indexRelocs(Gfx12DrawCol::kColRelocs) : indexRelocs(Gfx12Draw::kRelocs);
+	return t;
+}
+
 static uint32_t floatBits(float f)
 {
 	uint32_t u;
@@ -13450,7 +13547,7 @@ enum { kCopyLayouts = 2 * kSlots };
 	static const BOOL noDraw = getenv("RDNA4_NODRAW") != nullptr;
 	if (noDraw)
 		return nil;
-	static uint32_t ib[RDNA4_TRIRUN_PAGE / 4];   // built here and copied into the slot's IB page: draws are made on the work queue only
+	static uint32_t ib[RDNA4_TRIRUN_PAGE / 4];   // staging for draws not built directly in the packed IB (work queue only)
 	static uint64_t misc[kMiscBytes / 8];   // staging for RDNA4_DIRECT_MISC=0
 	// Draws into the same targets overlap on the card across both GL and native Metal apps (WindowServer, Chrome, Electron): each used to
 	// flush caches and drain behind every draw. Switching target/depth/stencil ends the run with a barrier, as does batch end. RDNA4_OVERLAP=0 or 1 decides.
@@ -13529,11 +13626,6 @@ enum { kCopyLayouts = 2 * kSlots };
 	if (sx >= sx2 || sy >= sy2)
 		return nil;   // nothing inside the scissor rectangle
 	const uint64_t rings = self.gfxRings;
-	const rdna4_tri_va where = { p.code, t.gpuBase, rings, miscGpu };
-	const rdna4_tricol_va whereCol = { p.code, t.gpuBase, rings, miscGpu };
-	const uint32_t n = outs ? rdna4_tricol_record(ib, &whereCol) : rdna4_tri_record(ib, &where);
-	if (!n)
-		return rdna4Error(@"the stream builder refused the draw's addresses", 0);
 	const uint32_t width = (uint32_t)t.width, height = (uint32_t)t.height, pitch = (uint32_t)(t.rowBytes / t.bpp);
 	const float *v = d->viewport;
 	// Metal's point, line, line strip, triangle, triangle strip: DI_PT_* and the NGG stage's output primitive
@@ -13574,17 +13666,6 @@ enum { kCopyLayouts = 2 * kSlots };
 		{ 0x69, 0x2fc, kCentroid[logSamples] }, { 0x69, 0x2fd, kCentroid[logSamples] }, { 0x69, 0x2fe, kLocs[logSamples] },
 		{ 0x69, 0x302, kLocs[logSamples] }, { 0x69, 0x306, kLocs[logSamples] }, { 0x69, 0x30a, kLocs[logSamples] }, { 0x69, 0x317, kMaxDist[logSamples] },
 	};
-	for (size_t i = 0; i < sizeof patch / sizeof patch[0]; i++) {
-		static uint16_t places[2][sizeof patch / sizeof patch[0]];   // where each register is in a stream of this kind: walking there 60 times a draw was slow
-		uint16_t &place = places[outs ? 1 : 0][i];
-		if (!place) {
-			const uint32_t *at = streamReg(ib, n, patch[i].opcode, patch[i].reg);
-			if (!at)
-				return rdna4Error([NSString stringWithFormat:@"the stream lacks register 0x%x", patch[i].reg], 0);
-			place = (uint16_t)(at - ib);
-		}
-		ib[place] = patch[i].value;
-	}
 	// The draw in place of the template's DRAW_INDEX_AUTO: blend colour, the fragment inputs, the stages' tables (USER_DATA_GS_0/1, _PS_0/1),
 	// the first vertex and base instance (USER_DATA_GS_2/3), NUM_INSTANCES, DRAW_INDEX_AUTO.
 	uint32_t seq[512], m = 0;
@@ -13672,21 +13753,9 @@ enum { kCopyLayouts = 2 * kSlots };
 			PUT(0xc0012d00u), PUT(d->count), PUT(2);
 	}
 #undef PUT
-	uint32_t total = 0;
-	for (uint32_t i = 0; i + 3 <= n; i++)
-		if (ib[i] == 0xc0012d00u && n - 3 + m <= sizeof ib / 4) {
-			memmove(&ib[i + m], &ib[i + 3], (n - i - 3) * 4);
-			memcpy(&ib[i], seq, m * 4);
-			total = n - 3 + m;
-			break;
-		}
-	if (!total)
-		return rdna4Error(@"the stream has no draw to replace, or the draw does not fit its page", 0);
 	const int overlapMode = needLeading
 	                      ? (skipBatchRingsOn() && _batchCount > 0 && _batchRingsSet ? 1 : 0)
 	                      : (_overlapRun ? 2 : (skipBatchRingsOn() && _batchCount > 0 && _batchRingsSet ? 1 : 0));
-	if (overlap && (total + 16 > RDNA4_TRIRUN_PAGE / 4 || !overlapStream(ib, total, overlapMode)))   // (the run's end barrier fits behind it)
-		return rdna4Error([NSString stringWithFormat:@"a draw's stream of %u dwords cannot overlap", total], 0);
 	// a shader with scratch (SCRATCH_EN in either stage's RSRC2): the ring set first (SPI_TMPRING_SIZE, SPI_GFX_SCRATCH_BASE_LO, _HI).
 	// One whose lanes need more than the ring's slot holds for a wave of 64 is refused: it would write into the next wave's.
 	const BOOL scratchUsed = (vs[4] | ps[4]) & 1;
@@ -13695,34 +13764,109 @@ enum { kCopyLayouts = 2 * kSlots };
 		return rdna4Error([NSString stringWithFormat:@"%@: %u bytes of scratch a lane, more than the ring's %u", p.names, p.scratchBytes,
 		                                             kGfxScratchWaveBytes / 64], 0);
 
-	uint32_t tmpring = 0;
-	const uint64_t scratch = scratchUsed && total + 5 + 16 <= RDNA4_TRIRUN_PAGE / 4 ? [self gfxScratch:&tmpring] : 0;
-
-	if (scratch) {
-		const uint32_t ring[5] = { 0xc0036900u, 0x1ba, tmpring, (uint32_t)(scratch >> 8), (uint32_t)(scratch >> 40) };
-
-		memmove(ib + 5, ib, total * 4);
-		memcpy(ib, ring, sizeof ring);
-		total += 5;
-	}
-
 	const BOOL primResetStrip = d->indexGpu && (d->type == 2 || d->type == 4);
-	const uint32_t beforeStrip = total;
-	if (overlap && overlapMode >= 1 && _batchPreambleSet && !_batchPrimResetDirty && preambleSkipOn())
-		total = stripBatchPreamble(ib, total, overlapMode);
-	const BOOL stripped = (total != beforeStrip);
 	const uint32_t barDwords = pwsBarrierOn() ? 16u : 15u;
 	const uint32_t finishReserve = 16u;
-	if (needLeading) {
-		if (total + barDwords + finishReserve > RDNA4_TRIRUN_PAGE / 4)
-			return rdna4Error([NSString stringWithFormat:@"a copy draw's stream of %u dwords has no room for leading barrier", total], 0);
-		memmove(ib + barDwords, ib, (size_t)total * 4);
-		total += [self idleBarrier:ib];
-		_overlapRun = NO;
-		_runDepth = 0;
-		_runStencil = 0;
-		[_drawnInFlight removeAllObjects];
-		statAdd(kStatBarriers, 1);
+	static uint16_t places[2][sizeof patch / sizeof patch[0]];   // first matching register in the full stream
+	static bool placesReady[2];
+	const int kind = outs ? 1 : 0;
+	const BOOL wantStrip = overlap && overlapMode >= 1 && _batchPreambleSet && !_batchPrimResetDirty && preambleSkipOn();
+	const FastDrawTemplate &ft = fastDrawTemplate(kind);
+	const BOOL useFast = fastPm4On() && wantStrip && ft.valid && placesReady[kind] && !scratchUsed && !needLeading;
+	const BOOL ibWroteDirect = useFast && directPackIbOn();
+	uint32_t *dstIb = ib;
+	uint32_t total = 0;
+	BOOL stripped = NO;
+	if (useFast) {
+		// Keep both shared recorders' alignment and 48-bit end checks, even for the omitted ring writes.
+		const uint64_t code = p.code, target = t.gpuBase;
+		const uint32_t ringAlign = outs ? RDNA4_TRICOL_RING_ALIGN : RDNA4_TRI_RING_ALIGN;
+		if ((code & 0xff) || (target & 0xff) || (rings & (ringAlign - 1)) || (miscGpu & 3) ||
+		    ((code | target | rings | miscGpu) >> 48) || ((code + (outs ? RDNA4_TRICOL_CODE_BYTES : RDNA4_TRI_CODE_BYTES)) >> 48) ||
+		    ((target + (outs ? RDNA4_TRICOL_TARGET_BYTES : RDNA4_TRI_TARGET_BYTES)) >> 48) ||
+		    ((rings + (outs ? Gfx12DrawCol::kColRingBytes : Gfx12Draw::kRingBytes)) >> 48) || ((miscGpu + 4) >> 48))
+			return rdna4Error(@"the stream builder refused the draw's addresses", 0);
+		const uint32_t unstrippedTotal = ft.rawLen - 3 + m;
+		if (unstrippedTotal > sizeof ib / 4)
+			return rdna4Error(@"the stream has no draw to replace, or the draw does not fit its page", 0);
+		if (unstrippedTotal + 16 > RDNA4_TRIRUN_PAGE / 4)
+			return rdna4Error([NSString stringWithFormat:@"a draw's stream of %u dwords cannot overlap", unstrippedTotal], 0);
+		const unsigned mi = overlapMode >= 2 ? 1 : 0;
+		const uint32_t shift = mi ? 207u : 199u, prefixLen = ft.prefixLen[mi];
+		total = prefixLen + m + 8;
+		stripped = YES;
+		if (ibWroteDirect)
+			dstIb = [self slotIbDst:slot];
+		memcpy(dstIb, ft.prefix[mi], prefixLen * 4);
+		const uint64_t va[3] = { code, code + (outs ? RDNA4_TRICOL_PS_OFFSET : RDNA4_TRI_PS_OFFSET), target };
+		for (uint32_t i = 0; i < ft.relocCount[mi]; i++) {
+			const auto &r = ft.relocs[mi][i];
+			dstIb[r.dword] = (uint32_t)((va[r.sym] >> r.shift) & r.mask);
+		}
+		for (size_t i = 0; i < sizeof patch / sizeof patch[0]; i++)
+			dstIb[places[kind][i] - shift] = patch[i].value;
+		memcpy(dstIb + prefixLen, seq, m * 4);
+		uint32_t *tail = dstIb + prefixLen + m;
+		memcpy(tail, ft.tail, sizeof ft.tail);
+		tail[ft.fenceLo] = (uint32_t)miscGpu;
+		tail[ft.fenceHi] = (uint32_t)(miscGpu >> 32);
+	} else {
+		const rdna4_tri_va where = { p.code, t.gpuBase, rings, miscGpu };
+		const rdna4_tricol_va whereCol = { p.code, t.gpuBase, rings, miscGpu };
+		const uint32_t n = outs ? rdna4_tricol_record(ib, &whereCol) : rdna4_tri_record(ib, &where);
+		if (!n)
+			return rdna4Error(@"the stream builder refused the draw's addresses", 0);
+		bool compactPlaces = ft.valid;
+		for (size_t i = 0; i < sizeof patch / sizeof patch[0]; i++) {
+			uint16_t &place = places[kind][i];
+			if (!place) {
+				const uint32_t *at = streamReg(ib, n, patch[i].opcode, patch[i].reg);
+				if (!at)
+					return rdna4Error([NSString stringWithFormat:@"the stream lacks register 0x%x", patch[i].reg], 0);
+				place = (uint16_t)(at - ib);
+			}
+			if (place < 245 || place >= ft.drawAt)
+				compactPlaces = false;
+			ib[place] = patch[i].value;
+		}
+		placesReady[kind] = compactPlaces;
+		for (uint32_t i = 0; i + 3 <= n; i++)
+			if (ib[i] == 0xc0012d00u && n - 3 + m <= sizeof ib / 4) {
+				memmove(&ib[i + m], &ib[i + 3], (n - i - 3) * 4);
+				memcpy(&ib[i], seq, m * 4);
+				total = n - 3 + m;
+				break;
+			}
+		if (!total)
+			return rdna4Error(@"the stream has no draw to replace, or the draw does not fit its page", 0);
+		if (overlap && (total + 16 > RDNA4_TRIRUN_PAGE / 4 || !overlapStream(ib, total, overlapMode)))   // (the run's end barrier fits behind it)
+			return rdna4Error([NSString stringWithFormat:@"a draw's stream of %u dwords cannot overlap", total], 0);
+		uint32_t tmpring = 0;
+		const uint64_t scratch = scratchUsed && total + 5 + 16 <= RDNA4_TRIRUN_PAGE / 4 ? [self gfxScratch:&tmpring] : 0;
+
+		if (scratch) {
+			const uint32_t ring[5] = { 0xc0036900u, 0x1ba, tmpring, (uint32_t)(scratch >> 8), (uint32_t)(scratch >> 40) };
+
+			memmove(ib + 5, ib, total * 4);
+			memcpy(ib, ring, sizeof ring);
+			total += 5;
+		}
+
+		const uint32_t beforeStrip = total;
+		if (wantStrip)
+			total = stripBatchPreamble(ib, total, overlapMode);
+		stripped = (total != beforeStrip);
+		if (needLeading) {
+			if (total + barDwords + finishReserve > RDNA4_TRIRUN_PAGE / 4)
+				return rdna4Error([NSString stringWithFormat:@"a copy draw's stream of %u dwords has no room for leading barrier", total], 0);
+			memmove(ib + barDwords, ib, (size_t)total * 4);
+			total += [self idleBarrier:ib];
+			_overlapRun = NO;
+			_runDepth = 0;
+			_runStencil = 0;
+			[_drawnInFlight removeAllObjects];
+			statAdd(kStatBarriers, 1);
+		}
 	}
 	// The stream fits. Only now touch the slot's state page: a rejected draw leaves its tables intact.
 	const BOOL levels = (vs[7] | ps[7]) >> 16 & 1;   // a stage samples at explicit LODs: levels 1-7 of each texture (one level: level 0's T#)
@@ -13804,14 +13948,14 @@ enum { kCopyLayouts = 2 * kSlots };
 	if (timed && !_batchCount && total + 8u + 6u + finishReserve <= RDNA4_TRIRUN_PAGE / 4) {   // a batch's first: the clock as the CP starts it, at +16
 		const uint64_t at = miscGpu + 16;   // COPY_DATA: GPU_CLOCK_COUNT (9), 64 bits, to memory, confirmed
 		const uint32_t start[6] = { 0xc0044000u, 9u | 5u << 8 | 1u << 16 | 1u << 20, 0, 0, (uint32_t)at, (uint32_t)(at >> 32) };
-		memmove(ib + 6, ib, total * 4);
-		memcpy(ib, start, sizeof start);
+		memmove(dstIb + 6, dstIb, total * 4);
+		memcpy(dstIb, start, sizeof start);
 		total += 6;
 	}
 	if (timed) {   // RELEASE_MEM: BOTTOM_OF_PIPE_TS, EVENT_INDEX 5, DATA_SEL 3 (the 64-bit GPU clock)
 		const uint64_t at = miscGpu + 8;
 		const uint32_t stamp[8] = { Pm4::header(Pm4::OpReleaseMem, 6), 0x528u, 3u << 29, (uint32_t)at, (uint32_t)(at >> 32), 0, 0, 0 };
-		memcpy(ib + total, stamp, sizeof stamp);
+		memcpy(dstIb + total, stamp, sizeof stamp);
 		total += 8;
 	}
 	// Each level's own image (a texture of fewer levels: its last), unbound ones the spare texel's. Level `level` of stage st's texture k:
@@ -13855,14 +13999,15 @@ enum { kCopyLayouts = 2 * kSlots };
 	}
 	const BOOL inlineFinish = finishBarrier && (total + barDwords <= RDNA4_TRIRUN_PAGE / 4);
 	if (inlineFinish)
-		total += [self idleBarrier:ib + total];
+		total += [self idleBarrier:dstIb + total];
 	statAdd(kStatBuildUs, nowUs() - t0);
 	t0 = nowUs();
 	if (!directMisc)
 		memcpy(_miscCpu + (uint64_t)slot * kMiscBytes, misc, miscBytes);
 	if (highTextures)   // (over the level tables)
 		_levelsReady[slot] = false;
-	memcpy([self slotIbDst:slot], ib, total * 4);
+	if (!ibWroteDirect)
+		memcpy([self slotIbDst:slot], ib, total * 4);
 	if (!directPackIbOn())
 		__sync_synchronize();   // direct packing publishes the whole batch once, in flushBatch
 	statAdd(kStatWriteUs, nowUs() - t0);
