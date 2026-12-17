@@ -2415,6 +2415,14 @@ static BOOL packIbOn(void)
 	return on;
 }
 
+// Keep the layout fixed across all appends to an open batch.
+static BOOL directPackIbOn(void)
+{
+	static const char *const env = diagEnv("RDNA4_DIRECT_PACK_IB");
+	static const BOOL on = packIbOn() && (!env || !env[0] || atoi(env) != 0);
+	return on;
+}
+
 // L1-C: the gfx ring waits in hardware (WAIT_REG_MEM on the client's SDMA fence) for the pending SDMA copies instead of the CPU blocking.
 static BOOL hwSdmaWaitOn(void)
 {
@@ -11723,6 +11731,7 @@ RDNA4_ANSWER_MISSING
 	BOOL _timelineSync;                  // kext advertises RDNA4_FLAG_TIMELINE (hardware GFX wait on SDMA fence)
 	uint32_t _pendingSdmaFence;          // the last SDMA1 copy batch not yet waited for (0: none)
 	uint32_t _batchTail;                 // dwords in the batch's last slot, before its padding
+	uint32_t _batchPackedDwords;         // total dwords from _batchFirst, including appends to the last slot
 	uint32_t _slotDwords[kSlots];        // L3-A: each slot's real dwords (without the 4 KiB NOP padding)
 	BOOL _overlapRun;                    // draws overlapping on the card since the last barrier, in this batch: their caches unflushed
 	BOOL _batchRingsSet;                 // current batch has already programmed the GE attribute/pos/prim rings
@@ -12349,18 +12358,40 @@ static void padSlot(uint32_t *page, uint32_t n)
 		page[n] = 0xc0001000u | (room - 2) << 16;   // NOP: a header and room - 1 dwords skipped
 }
 
+// takeSlot waits for each page and flushes before wrap. A packed slot starts no later than its own page;
+// the same batch fence protects all those pages. State and timestamps still use the original slot number.
+- (uint32_t *)slotIbDst:(uint32_t)slot
+{
+	if (directPackIbOn()) {
+		const uint32_t baseSlot = _batchCount ? _batchFirst : slot;
+		return (uint32_t *)(_ibCpu + (uint64_t)baseSlot * RDNA4_TRIRUN_PAGE) + _batchPackedDwords;
+	}
+	return (uint32_t *)(_ibCpu + (uint64_t)slot * RDNA4_TRIRUN_PAGE);
+}
+
+- (uint32_t *)batchTailDst
+{
+	if (directPackIbOn())
+		return (uint32_t *)(_ibCpu + (uint64_t)_batchFirst * RDNA4_TRIRUN_PAGE) + _batchPackedDwords;
+	const uint32_t tailSlot = _batchFirst + _batchCount - 1;
+	return (uint32_t *)(_ibCpu + (uint64_t)tailSlot * RDNA4_TRIRUN_PAGE) + _batchTail;
+}
+
 - (void)queueSlot:(uint32_t)slot dwords:(uint32_t)n
 {
 	_slotDwords[slot] = n;
 	if (!packIbOn())
 		padSlot((uint32_t *)(_ibCpu + (uint64_t)slot * RDNA4_TRIRUN_PAGE), n);
 	_pendingBatch.store(1, std::memory_order_release);
-	if (!_batchCount)
+	if (!_batchCount) {
 		_batchFirst = slot;
-	if (!_batchCount && _slotKind[slot])
-		_slotKind[slot] |= kSlotBatchFirst;
+		_batchPackedDwords = 0;
+		if (_slotKind[slot])
+			_slotKind[slot] |= kSlotBatchFirst;
+	}
 	_batchCount++;
 	_batchTail = n;
+	_batchPackedDwords += n;
 	_gpuIdleSynced = NO;
 }
 
@@ -12376,17 +12407,20 @@ static void padSlot(uint32_t *page, uint32_t n)
 			return sdma;
 	}
 	if (_overlapRun || _clComputeRun) {   // the run's caches written back and waited for, behind its last slot: nothing after this IB finds them dirty
-		uint32_t *page = (uint32_t *)(_ibCpu + (uint64_t)(_batchFirst + _batchCount - 1) * RDNA4_TRIRUN_PAGE);
-		uint32_t tail = _batchTail;
+		uint32_t *dst = [self batchTailDst];
+		uint32_t added = 0;
 		if (_clConcurrentOpen) {
-			page[tail++] = Pm4::header(Pm4::OpEventWrite, 0);
-			page[tail++] = 7u | 4u << 8;   // EVENT_WRITE: CS_PARTIAL_FLUSH, EVENT_INDEX 4
+			dst[added++] = Pm4::header(Pm4::OpEventWrite, 0);
+			dst[added++] = 7u | 4u << 8;   // EVENT_WRITE: CS_PARTIAL_FLUSH, EVENT_INDEX 4
 			_clConcurrentOpen = NO;
 		}
-		tail += [self idleBarrier:page + tail];
-		_slotDwords[_batchFirst + _batchCount - 1] = tail;
+		added += [self idleBarrier:dst + added];
+		_batchTail += added;
+		_batchPackedDwords += added;
+		const uint32_t tailSlot = _batchFirst + _batchCount - 1;
+		_slotDwords[tailSlot] = _batchTail;
 		if (!packIbOn())
-			padSlot(page, tail);
+			padSlot((uint32_t *)(_ibCpu + (uint64_t)tailSlot * RDNA4_TRIRUN_PAGE), _batchTail);
 		if (_clComputeRun && _clRunTouchedHost)
 			[self invalidateComputeL2];
 		_overlapRun = NO;
@@ -12401,12 +12435,15 @@ static void padSlot(uint32_t *page, uint32_t n)
 	uint32_t submitDwords = count * (RDNA4_TRIRUN_PAGE / 4);
 	if (packIbOn() && count) {
 		uint32_t *const batchBase = (uint32_t *)(_ibCpu + (uint64_t)first * RDNA4_TRIRUN_PAGE);
-		uint32_t packed = _slotDwords[first];
-		for (uint32_t i = 1; i < count; i++) {
-			const uint32_t len = _slotDwords[first + i];
-			if (len) {
-				memmove(batchBase + packed, batchBase + (size_t)i * (RDNA4_TRIRUN_PAGE / 4), (size_t)len * 4);
-				packed += len;
+		uint32_t packed = _batchPackedDwords;
+		if (!directPackIbOn()) {
+			packed = _slotDwords[first];
+			for (uint32_t i = 1; i < count; i++) {
+				const uint32_t len = _slotDwords[first + i];
+				if (len) {
+					memmove(batchBase + packed, batchBase + (size_t)i * (RDNA4_TRIRUN_PAGE / 4), (size_t)len * 4);
+					packed += len;
+				}
 			}
 		}
 		if (!packed) {
@@ -12425,6 +12462,7 @@ static void padSlot(uint32_t *page, uint32_t n)
 	}
 	_batchHasCompute = NO;
 	_batchCount = 0;
+	_batchPackedDwords = 0;
 	_batchRingsSet = NO; _batchPreambleSet = NO; _batchPrimResetDirty = NO;
 	const kern_return_t kr = [self submitIb:(uint64_t)first * RDNA4_TRIRUN_PAGE dwords:submitDwords flags:flags fence:&fence];
 	statAdd(kStatSubmitUs, nowUs() - t0);
@@ -12651,7 +12689,7 @@ static void padSlot(uint32_t *page, uint32_t n)
 		                                               count, uploads ? 1 : 0, flushAfter ? 1 : 0];
 		_slotVerts[slot] = 0;
 	}
-	memcpy(_ibCpu + (uint64_t)slot * RDNA4_TRIRUN_PAGE, ib, n * 4);
+	memcpy([self slotIbDst:slot], ib, n * 4);
 	_slotKind[slot] = timed ? kSlotBarrier | kSlotDraw : drawTimeOn() ? kSlotBarrier : 0;
 	[self queueSlot:slot dwords:n];   // (_lastSlot stays the last draw's: its stream fence is what drainGfx checks)
 	_gpuIdleSynced = (count == 0 || flushAfter);
@@ -12908,13 +12946,16 @@ enum { kCopyLayouts = 2 * kSlots };
 		return nil;
 	if (_clComputeRun && _batchCount > 0 && _batchTail + 2 <= RDNA4_TRIRUN_PAGE / 4) {
 		const uint32_t tailSlot = _batchFirst + _batchCount - 1;
-		uint32_t *page = (uint32_t *)(_ibCpu + (uint64_t)tailSlot * RDNA4_TRIRUN_PAGE);
-		page[_batchTail++] = Pm4::header(Pm4::OpEventWrite, 0);
-		page[_batchTail++] = 7u | 4u << 8;   // EVENT_WRITE: CS_PARTIAL_FLUSH, EVENT_INDEX 4
+		uint32_t *dst = [self batchTailDst];
+		dst[0] = Pm4::header(Pm4::OpEventWrite, 0);
+		dst[1] = 7u | 4u << 8;   // EVENT_WRITE: CS_PARTIAL_FLUSH, EVENT_INDEX 4
+		_batchTail += 2;
+		_batchPackedDwords += 2;
 		_slotDwords[tailSlot] = _batchTail;
 		if (!packIbOn())
-			padSlot(page, _batchTail);
-		__sync_synchronize();
+			padSlot((uint32_t *)(_ibCpu + (uint64_t)tailSlot * RDNA4_TRIRUN_PAGE), _batchTail);
+		if (!directPackIbOn())
+			__sync_synchronize();
 		_clConcurrentOpen = NO;
 		return nil;
 	}
@@ -13018,13 +13059,14 @@ enum { kCopyLayouts = 2 * kSlots };
 			ib[n++] = Pm4::header(Pm4::OpEventWrite, 0), ib[n++] = 7u | 4u << 8;   // EVENT_WRITE: CS_PARTIAL_FLUSH, EVENT_INDEX 4
 			_clConcurrentOpen = NO;
 		}
-		uint32_t *page = (uint32_t *)(_ibCpu + (uint64_t)tailSlot * RDNA4_TRIRUN_PAGE);
-		memcpy(page + _batchTail, ib, n * 4);
+		memcpy([self batchTailDst], ib, n * 4);
 		_batchTail += n;
+		_batchPackedDwords += n;
 		_slotDwords[tailSlot] = _batchTail;
 		if (!packIbOn())
-			padSlot(page, _batchTail);
-		__sync_synchronize();
+			padSlot((uint32_t *)(_ibCpu + (uint64_t)tailSlot * RDNA4_TRIRUN_PAGE), _batchTail);
+		if (!directPackIbOn())
+			__sync_synchronize();
 		_clPackOff += (uint32_t)alignedKa;
 		_clProgGpu = k->gpu;
 		_clRsrc1 = (uint32_t)k->rsrc1;
@@ -13147,8 +13189,9 @@ enum { kCopyLayouts = 2 * kSlots };
 		_clRunInvalidatedL2 = NO;
 		_clRunTouchedHost = NO;
 	}
-	memcpy(_ibCpu + (uint64_t)slot * RDNA4_TRIRUN_PAGE, ib, n * 4);
-	__sync_synchronize();
+	memcpy([self slotIbDst:slot], ib, n * 4);
+	if (!directPackIbOn())
+		__sync_synchronize();
 	// Packed dispatches append to this batch. Draws and copies do not clear its hint.
 	_batchHasCompute = YES;
 	_slotKind[slot] = drawTimeOn() ? kSlotDispatch : 0;
@@ -13426,7 +13469,7 @@ enum { kCopyLayouts = 2 * kSlots };
 	} pad = { self, slot, false };
 	uint64_t t0 = nowUs();
 	kern_return_t kr = KERN_SUCCESS;
-	const uint64_t miscGpu = _misc.gpu + (uint64_t)slot * kMiscBytes, ibOffset = (uint64_t)slot * RDNA4_TRIRUN_PAGE;
+	const uint64_t miscGpu = _misc.gpu + (uint64_t)slot * kMiscBytes;
 	const uint32_t *vs = p.vs, *ps = p.ps, outs = p.outs, ins = p.ins;
 	const BOOL noColour = (ps[7] >> 31) || p.exportsNothing || d->depthOnly || unformatted;
 	// dual-source blending (the fragment header's bit 18: the colour and its [[color(0), index(1)]]; Sublime Text's subpixel text through
@@ -13782,8 +13825,9 @@ enum { kCopyLayouts = 2 * kSlots };
 	memcpy(_miscCpu + (uint64_t)slot * kMiscBytes, misc, miscBytes);
 	if (highTextures)   // (over the level tables)
 		_levelsReady[slot] = false;
-	memcpy(_ibCpu + ibOffset, ib, total * 4);
-	__sync_synchronize();   // in memory before the card reads them
+	memcpy([self slotIbDst:slot], ib, total * 4);
+	if (!directPackIbOn())
+		__sync_synchronize();   // direct packing publishes the whole batch once, in flushBatch
 	statAdd(kStatWriteUs, nowUs() - t0);
 	if (kr)
 		return rdna4Error([NSString stringWithFormat:@"a draw of %u vertices (%u dwords)", d->count, total], kr);
