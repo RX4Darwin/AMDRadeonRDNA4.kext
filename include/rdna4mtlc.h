@@ -75,3 +75,7 @@ enum { kMtlcNext = 0, kMtlcDeliver = 1 };
 #define RDNA4_MTLC_LEVEL_FIRST 0xbc0u
 #define RDNA4_MTLC_LEVEL_STRIDE 0x800u
 #define RDNA4_MTLC_LEVELS 8u
+/* The pitch (in pixels) of an unbound texture slot's T#: a 1x1 linear image of the zeroed spare buffer, at a pitch no real 1x1 texture has
+ * (its one texel is all that is read). air.is_null_texture_* tests it: DEPTH (pitch - 1, low 14 bits) and PITCH_MSB of word 4 all ones,
+ * WIDTH_HI and HEIGHT of word 2 zero. */
+#define RDNA4_MTLC_SPARE_PITCH 65536u

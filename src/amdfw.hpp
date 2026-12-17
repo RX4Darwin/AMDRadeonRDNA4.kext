@@ -63,6 +63,21 @@ struct PspPackage {
 // only by some boards, are skipped as amdgpu does by default).
 bool parsePsp(const uint8_t *data, size_t size, PspPackage &out);
 
+// ta_fw_type: the trusted applications in a psp_*_ta.bin (amdgpu_ucode.h).
+enum TaPart : uint32_t {
+	TaAsd = 1, TaXgmi, TaRas, TaHdcp, TaDtm, TaRap, TaSecureDisplay, TaXgmiAux,
+	TaPartCount,
+};
+
+struct TaPackage {
+	Blob     part[TaPartCount];
+	uint32_t version[TaPartCount];
+	uint32_t count;
+};
+
+// ta_firmware_header_v2_0: the PSP's own driver (ASD) and the applications that run on it.
+bool parseTa(const uint8_t *data, size_t size, TaPackage &out);
+
 // --- GC 12 firmware set ----------------------------------------------------------
 //
 // What the PSP loads into the TMR for the RLC autoload, in the order amdgpu

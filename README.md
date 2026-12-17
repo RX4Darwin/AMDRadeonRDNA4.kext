@@ -117,7 +117,8 @@ AIR and are translated to gfx1201 by a helper (`tools/metal/m3/air2amdgpu.cpp`, 
 
 - The desktop: WindowServer composites on the card, scanned out by the card's display engine. The login window, the
   Dock, Liquid Glass with its blurred glass, apps' windows, the animated wallpapers.
-- Compute and blits; draws of every form (indexed, instanced, indirect, primitive restart), vertex descriptors, up to
+- Compute (indirect dispatches too) and blits; draws of every form (indexed, instanced, indirect, primitive restart),
+  vertex descriptors (dynamic strides too), up to
   eight colour attachments, blending (dual-source blending too), the depth and stencil tests, 2x and 4x multisampling,
   sRGB, textures with mip levels, texture views and arrays, 3D textures, IOSurfaces.
 - **Ray tracing**: acceleration structures (primitive and instance) and ray queries in shaders — MetalQuake's
@@ -214,8 +215,6 @@ units (WMMA) at 53 TFLOPS in FP16. See *Compute runtime* below.
 - Display Stream Compression (DSC) beyond one mode: 3840x2160 at 144 Hz works on the DisplayPort boot display behind
   a 3840x2160 OpenCore console, beside a second display too. Not on a second display itself, not in other DSC modes
   (4K120), and not after the monitor is unplugged while it runs.
-- Lowering the display clock again: a mode faster than 650 MHz raises it (700 MHz for 2560x1440@144, 1400 MHz for
-  4K144 over DSC), and it stays there until reboot.
 - Modes larger than the OpenCore console on a DisplayPort boot display (from a separate surface) only when it is the
   only display connected; with a second display the desktop stays at the console's size or smaller. Not for an HDMI
   boot display.
@@ -223,9 +222,14 @@ units (WMMA) at 53 TFLOPS in FP16. See *Compute runtime* below.
 - HDR on a second display or over HDMI (it runs on a DisplayPort boot display whose EDID takes HDR10, with the HDR
   metadata (PQ) and BT.2020, at 10 bits a component); the mastering data is left to the monitor.
 - Audio over HDMI (DisplayPort audio runs on each DisplayPort display, heard on the rig's Samsung).
-- HDCP: protected content (Apple TV app purchases and rentals, DRM streams in Safari) does not play. The PSP's HDCP
-  trusted application is not loaded, and FairPlay is unlikely to accept the driver's own video decode anyway (issue #109).
-- Hardware video: not yet HEVC long-term references, AV1 film grain, frame size changes within a stream.
+- HDCP: protected content (Apple TV app purchases and rentals, DRM streams in Safari) does not play. `rdna4-hdcp=1` loads
+  the PSP's HDCP trusted application and runs the HDCP 1.4 and 2.2 handshakes as a test (`debug.rdna4_hdcp`), but the
+  application never reports the link encrypted ([docs/hdcp-plan.md](docs/hdcp-plan.md)); FairPlay is unlikely to accept
+  the driver's own video decode anyway (issue #109).
+- Metal occlusion queries: a visibility result always answers "visible" (no occlusion counters yet), so occlusion
+  culling draws everything. No tessellation, indirect command buffers or placement heaps either.
+- Hardware video: not yet a size change at an inter frame (VP9 and AV1 reference scaling); a size change at a key
+  frame is followed for H.264, VP9 and AV1 (not tried for HEVC).
 - Preempting an app's graphics work: MES runs the apps' queues in turn, but without a register shadow it cannot interrupt a
   frame that is already running. A draw that hangs on an app's queue still needs a reboot, as it did on the graphics ring.
 - A card that is not the boot display: the driver finds its memory from the display the firmware lit, so with another

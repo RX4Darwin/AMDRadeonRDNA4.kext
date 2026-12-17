@@ -3,6 +3,58 @@
 What each version adds, and what of it has run on the card (RX 9070 XT, macOS Big Sur 11.6.6 unless a line says
 otherwise). The newest version is on top. How versions and branches work is in `CONTRIBUTING.md`.
 
+## 0.5.8 (2026-12-17)
+
+**In short** (on the RX 9070 XT, macOS Tahoe 26.6.2, Samsung 4K144 over DSC and Lenovo 1080p144, unless a line says otherwise).
+Window and screen-area recordings are no longer green (#123), Weather's wind map draws (#108), MoltenVK games that bind dynamic
+vertex strides draw (#111, DYSMANTLE), and more of Metal's calls are answered (#122). Hardware video follows a size change and
+adds AV1 film grain, and HEVC long-term references decode correctly. The display clock comes down again after a fast mode,
+two more 2560x1440 monitors get their fast modes (#107), and an opt-in HDCP test path is in (no encryption yet).
+The release build passed the suite (Metal probes, vkQuake, vkQuake2, MetalQuake, Quake 2 (Metal), OpenMW, OpenMW RTX, Daggerfall
+Unity, Safari) with no hangs or crashes.
+
+- **The display clock comes down again.** A mode faster than 650 MHz raises DISPCLK and DPPCLK (1400 MHz for
+  3840x2160@144 over DSC); a switch to a slower mode now lowers them to what the lit displays need, instead of
+  leaving them up until reboot.
+- **Faster modes for two more 2560x1440 DisplayPort monitors (#107).** Request timings up to 180 Hz for a VLK monitor
+  and 144/165 Hz for an ASUS VG32VQ1B in the boot display's table.
+- **Videos that change size keep playing.** H.264, VP9 and AV1 streams whose size changes at a key frame (an IDR
+  picture with a new SPS) are decoded on at the new size: the decoder makes its session again and VideoToolbox's
+  surfaces follow. Before, every frame after the change was dropped, and VP9's inter frames came out garbled at the old
+  size.
+- **AV1 film grain.** AV1 videos that carry film grain get it again: VCN adds the grain to each shown picture,
+  byte-identical to dav1d's at 8 and 10 bits. Before, the grain was left out.
+- **HEVC long-term references.** HEVC streams that keep pictures as long-term references (from the slice header or
+  the SPS's list) decode correctly; before, pictures predicted from them came out wrong. Checked with the HEVC
+  conformance streams LTRPSPS_A, RPS_E and RPS_F: every frame as the reference decoder's. Long-term pictures named
+  with POC MSB cycles follow AMD's driver but no test stream has them.
+
+- **Dynamic vertex strides (#111).** Vertex buffers whose layout stride is `MTLBufferLayoutStrideDynamic` (macOS 14) take
+  the stride given when they are bound (`setVertexBuffer:offset:attributeStride:atIndex:` and the three other calls of
+  that family); each draw keeps the stride bound when it was recorded. MoltenVK binds Vulkan's dynamic vertex strides
+  this way, and DYSMANTLE drew nothing without it. The patch is LuisFellp's; the rest of the family is added beside it.
+- **More of Metal's calls (#122).** Indirect compute dispatches (the group counts read when the dispatch runs, after
+  what wrote them), `newTextureViewWithDescriptor:`, the compute encoder's `attributeStride` calls (bound as without a
+  stride: kernels here take no `[[stage_in]]`), and calls that need nothing here (fences on compute and blit encoders,
+  the render encoder's barriers, `useResource:usage:`, `useHeap:`, debug groups) answered instead of logged as missing.
+  Visibility results answer "visible" (boolean 1, counting the viewport's pixels) instead of leaving the buffer
+  unwritten: occlusion culling draws everything rather than nothing.
+
+- **Weather's wind map draws (#108).** It was a black square: two of its wind shaders test whether a texture is bound
+  (`is_null_texture`), and MPS's Lanczos scale samples with a texel offset computed at run time. The translator took neither, so
+  their draws and dispatches were left out. An unbound texture slot's T# now has a pitch no real texture has (65536 pixels),
+  which `is_null_texture` tests, and a run-time offset moves the coordinates instead (by whole texels for a sampler of pixel
+  coordinates, by texels over the texture's size otherwise). New `test/texture-null-offset-probe.m`.
+- **Recordings of a window or part of the screen are no longer green (#123).** WindowServer crops the frame into a
+  two-plane video surface; when that surface's rows were of a pitch the card cannot draw in place, what it drew stayed
+  in a copy in VRAM and never reached the surface, and the encoder read untouched memory (green, or luma only). Planes
+  WindowServer draws into now get a copy in host memory, written back after the draw. Full-screen recordings were
+  not affected.
+- **HDCP test path (opt-in, does not encrypt yet).** With `rdna4-hdcp=1` the kext loads the PSP's ASD, HDCP and DTM
+  trusted applications from AMD's `psp_14_0_*_ta.bin`, reads each sink's HDCP capability, and runs the HDCP 1.4 and 2.2
+  handshakes on a DisplayPort link through `sysctl debug.rdna4_hdcp`. The handshakes complete on the link, but the HDCP
+  application never reports encryption; what was ruled out is in `docs/hdcp-plan.md`. Without the boot-arg nothing changes.
+
 ## 0.5.7 (2026-12-16)
 
 **In short** (on the RX 9070 XT, macOS Tahoe 26.6.2, Samsung 4K144 over DSC and Lenovo 1080p144, unless a line says otherwise).

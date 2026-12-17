@@ -26,6 +26,7 @@ _rdna4_fw_\name\()_end:
 #ifdef AMDRadeonRDNA4_FW_NAVI48
 // Navi 48: PSP 14.0.3, SMU 14.0.3, the GC 12.0.1 set for the RLC autoload (stage 3), and SDMA 7.0.1.
 	FWBLOB n48_psp_sos, "lib/linux-firmware/amdgpu/psp_14_0_3_sos.bin"
+	FWBLOB n48_psp_ta,  "lib/linux-firmware/amdgpu/psp_14_0_3_ta.bin"
 	FWBLOB n48_smu,     "lib/linux-firmware/amdgpu/smu_14_0_3.bin"
 	FWBLOB n48_sdma,    "lib/linux-firmware/amdgpu/sdma_7_0_1.bin"
 	FWBLOB n48_pfp,     "lib/linux-firmware/amdgpu/gc_12_0_1_pfp.bin"
@@ -39,6 +40,7 @@ _rdna4_fw_\name\()_end:
 #ifdef AMDRadeonRDNA4_FW_NAVI44
 // Navi 44: PSP 14.0.2, SMU 14.0.2, the GC 12.0.0 set, and SDMA 7.0.0.
 	FWBLOB n44_psp_sos, "lib/linux-firmware/amdgpu/psp_14_0_2_sos.bin"
+	FWBLOB n44_psp_ta,  "lib/linux-firmware/amdgpu/psp_14_0_2_ta.bin"
 	FWBLOB n44_smu,     "lib/linux-firmware/amdgpu/smu_14_0_2.bin"
 	FWBLOB n44_sdma,    "lib/linux-firmware/amdgpu/sdma_7_0_0.bin"
 	FWBLOB n44_pfp,     "lib/linux-firmware/amdgpu/gc_12_0_0_pfp.bin"

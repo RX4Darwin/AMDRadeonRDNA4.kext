@@ -68,6 +68,7 @@ namespace N48N { struct Ib; }   // n48n.hpp
 #include "vmid.hpp"
 #include "pipe.hpp"
 #include "psp.hpp"
+#include "hdcpta.hpp"
 #include "rdna4compute.h"
 #include "clientwork.hpp"
 #include "sdma.hpp"
@@ -315,6 +316,16 @@ private:
 	// pool at kVcnOffset: shared state (4 KiB), ring (4 KiB), the IB test's fence, IB and decoder message,
 	// stack (128 KiB), context (512 KiB), the IB test's encoder session (128 KiB + 4 KiB).
 	void stageVcn();
+	void stageHdcp();
+public:
+	// HDCP's trusted applications, once stageHdcp loaded them: a command for DTM (dtm) or HDCP, its input already in
+	// the shared buffer hdcpShm(dtm). False if they are not loaded or the PSP failed it; else the application's status.
+	volatile uint8_t *hdcpShm(bool dtm);
+	bool hdcpRun(bool dtm, uint32_t cmd, uint32_t &status);
+private:
+	uint32_t hdcpDtmSession { 0 }, hdcpSession { 0 };
+	bool     hdcpUp { false };
+	static constexpr uint32_t kDtmShm = Psp::kTaShmOffset, kHdcpShm = Psp::kTaShmOffset + Psp::kTaShmSize;
 	bool vcnVmTest();       // an MM hub address space for VCN (context kVcnTestVmid) mapping the VCN block
 	void logMmhubFault();
 	bool mmHubInit();        // mmhub_v4_1_0_gart_enable for VMID0-physical use: the MM hub's contexts translate after it

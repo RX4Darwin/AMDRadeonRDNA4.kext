@@ -20,8 +20,12 @@ public:
 	// One sample (a frame or a superframe) into `surface` (two planes, NV12 or P010). `shown`: whether it had a picture to show.
 	// With `everyFrame`, the sample's last frame goes into the surface even when hidden (AppleGVA shows a hidden frame later from
 	// the surface it decoded into); else only a shown one does (a show_existing_frame copies the reference it names).
+	// A key frame may change the size (the session is made again for it); size() then gives the new one.
 	Result decode(const uint8_t *p, size_t n, IOSurfaceRef surface, bool &shown, bool everyFrame = false);
 	bool tenBits() const;
+	void size(uint32_t &width, uint32_t &height) const;
+	// The last picture shown into `surface` again (one of its new size, after a size change).
+	bool showAgain(IOSurfaceRef surface);
 
 private:
 	struct State;

@@ -370,10 +370,9 @@ uint32_t RDNA4Device::dispclkTargetKHz() const
 
 /*
  * DISPCLK and DPPCLK for a mode of this pixel clock: what DML asks for one pipe comes to about 4 % above it (1384.6 MHz
- * at 1332.75, 3840x2160@144 over DSC); rounded up to 100 MHz, never under dispclkTargetKHz. Raised when a mode needs
- * more than is held, never lowered: the lit pipes' DPP clocks are fractions of DPPCLK (their DTOs), so a higher one
- * only runs them faster. False if the firmware did not meet it or it is above kDispclkCeilingKHz.
- * ponytail: held until reboot after a fast mode; lowering needs every lit pipe's DTO set again, as Linux does.
+ * at 1332.75, 3840x2160@144 over DSC); rounded up to 100 MHz, never under dispclkTargetKHz. Raised before a switch to
+ * a mode that needs more than is held (raiseDispclkFor; false if the firmware did not meet it or it is above
+ * kDispclkCeilingKHz), lowered after one that needs less (lowerDispclk).
  */
 uint32_t RDNA4Device::dispclkForKHz(uint32_t pixelKHz) const
 {
@@ -411,6 +410,31 @@ bool RDNA4Device::raiseDispclkFor(uint32_t pixelKHz, bool odm2)
 		dcfclkOdm2Held = true;
 	}
 	return true;
+}
+
+/*
+ * After a mode switch: DISPCLK and DPPCLK down to what the lit pipes need now, the boot pipe's mode and each lit extra
+ * pipe's, never under dispclkTargetKHz. Every pipe's DPP DTO is 0xff/0xff (the tables' dccg401_update_dpp_dto): it runs
+ * at DPPCLK itself, so a lower one that still covers its mode is safe. The extra pipes never raise it; this keeps what
+ * their modes need too. A refused lowering leaves a clock higher, so `held` is still a floor.
+ */
+void RDNA4Device::lowerDispclk()
+{
+	const uint32_t target = dispclkTargetKHz();
+
+	if (!smu || !target || dispclkHeldKHz <= target || !liveTimingValid)
+		return;
+	uint32_t need = dispclkForKHz(odm2Lit ? (liveTiming.pixelClockKHz + 1) / 2 : liveTiming.pixelClockKHz);
+	for (const ExtraPipe &e : extra)
+		if (e.lit)
+			need = max(need, dispclkForKHz(e.target.now.pixelClockKHz));
+	if (need >= dispclkHeldKHz)
+		return;
+	KLOG("DISPCLK: %u kHz held, %u kHz is enough for the lit modes now", dispclkHeldKHz, need);
+	(void)smuSetHardMin(kPpclkDispclk, "DISPCLK (lowered for the mode)", need / 1000);
+	(void)smuSetHardMin(kPpclkDppclk, "DPPCLK (lowered for the mode)", need / 1000);
+	dispclkHeldKHz = need;
+	logDispclkDivider();
 }
 
 void RDNA4Device::releaseOdm2Dcfclk()

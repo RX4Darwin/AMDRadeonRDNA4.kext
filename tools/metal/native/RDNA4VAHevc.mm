@@ -255,10 +255,7 @@ bool decode(Decoder &d, const uint8_t *data, IOSurfaceRef surface) {
 		memset(d.slotUsed, 0, sizeof(d.slotUsed));
 
 	// The references: the slice header's short-term set as POCs, found among the kept pictures (AMD's decodeRPS).
-	// ponytail: long-term references not handled (no stream here has them); they would come from S+0x1b4 on.
-	if (w(header, 0x1b4) || w(header, 0x1b8))
-		LOG("long-term references (%u, %u) not handled", w(header, 0x1b4), w(header, 0x1b8));
-	bool inSet[kSlots] {};
+	bool inSet[kSlots] {}, longTerm[kSlots] {};
 	uint32_t before = 0, after = 0;
 	const uint32_t negatives = std::min(w(header, 0x108), 16u), positives = std::min(w(header, 0x10c), 16u);
 	for (uint32_t i = 0; i < negatives + positives; i++) {
@@ -281,6 +278,36 @@ bool decode(Decoder &d, const uint8_t *data, IOSurfaceRef surface) {
 		if (used && !negative && after < 8)
 			pic.RefPicSetStCurrAfter[after++] = uint8_t(s);
 	}
+	// The long-term set, as AMD's decodeRPS reads it (docs/avd-interface.md): num_long_term_sps + num_long_term_pics entries
+	// (w S+0x1b4, w S+0x1b8), each with PocLsbLt (w S+0x7bc[i]) and UsedByCurrPicLt (b S+0x7fc[i]) already taken from the SPS's
+	// list or the slice (checked on the card against all 600 long-term pictures of the conformance streams LTRPSPS_A and RPS_E,
+	// 2026-12-17), and delta_poc_msb_present_flag (b S+0x24c[i]) with DeltaPocMsbCycleLt (w S+0x80c[i]). A long-term picture is
+	// the kept one, not in the short-term set, with that full POC, or those POC LSBs without an MSB (H.265 8.3.2).
+	// ponytail: the MSB path follows AMD's offsets but no test stream has it.
+	const uint32_t ltCount = std::min(w(header, 0x1b4) + w(header, 0x1b8), 16u);
+	const uint32_t maxLsb = 1u << (d.sps.log2_max_pic_order_cnt_lsb_minus4 + 4);
+	uint32_t ltCurr = 0;
+	for (uint32_t i = 0; i < ltCount; i++) {
+		const uint32_t lsb = w(header, 0x7bc + 4 * i);
+		const bool msb = b(header, 0x24c + i);
+		const int32_t full = poc - int32_t(w(header, 0x80c + 4 * i) * maxLsb) - int32_t(uint32_t(poc) & (maxLsb - 1)) + int32_t(lsb);
+		uint32_t s = kSlots, matches = 0;
+		for (uint32_t t = 0; t < kSlots; t++) {
+			const bool same = msb ? d.slotPoc[t] == full : (uint32_t(d.slotPoc[t]) & (maxLsb - 1)) == lsb;
+			if (d.slotUsed[t] && !inSet[t] && t != slot && same && matches++ == 0)
+				s = t;   // (the first match)
+		}
+		if (matches > 1)
+			LOG("POC %d: %u kept pictures for long-term POC LSB %u", poc, matches, lsb);
+		if (s == kSlots) {
+			if (b(header, 0x7fc + i))
+				LOG("POC %d: long-term reference (POC LSB %u) missing", poc, lsb);
+			continue;
+		}
+		inSet[s] = longTerm[s] = true;
+		if (b(header, 0x7fc + i) && ltCurr < 8)
+			pic.RefPicSetLtCurr[ltCurr++] = uint8_t(s);
+	}
 
 	if (slot >= kSlots) {
 		LOG("slot %u out of range", slot);
@@ -295,6 +322,7 @@ bool decode(Decoder &d, const uint8_t *data, IOSurfaceRef surface) {
 		if (!inSet[s] || s == slot)
 			continue;
 		refInfo[s].PicOrderCntVal = d.slotPoc[s];
+		refInfo[s].flags.used_for_long_term_reference = longTerm[s];
 		refs[refCount++] = { int32_t(s), &slotInfo[s] };
 	}
 	refInfo[slot].PicOrderCntVal = poc;

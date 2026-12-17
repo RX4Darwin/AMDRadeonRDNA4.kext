@@ -52,6 +52,9 @@ enum BlCmd : uint32_t {
 
 // GPCOM command ids (psp_gfx_cmd_id) and LOAD_IP_FW types used here.
 enum Cmd : uint32_t {
+	CmdLoadTa            = 0x01,
+	CmdInvokeCmd         = 0x03,
+	CmdLoadAsd           = 0x04,
 	CmdLoadIpFw          = 0x06,
 	CmdLoadToc           = 0x20,
 	CmdAutoloadRlc       = 0x21,
@@ -74,6 +77,8 @@ constexpr uint32_t kRingSize     = 0x1000;           // 64 frames
 constexpr uint32_t kCmdOffset    = kRingOffset + 0x1000;
 constexpr uint32_t kCmdSize      = 0x1000;
 constexpr uint32_t kFenceOffset  = kRingOffset + 0x2000;
+constexpr uint32_t kTaShmOffset  = kRingOffset + 0x10000;   // trusted applications' shared buffers (kTaShmSize each)
+constexpr uint32_t kTaShmSize    = 0x4000;           // PSP_HDCP_SHARED_MEM_SIZE, PSP_DTM_SHARED_MEM_SIZE
 constexpr uint32_t kStageOffset  = 2u << 20;         // LOAD_IP_FW payloads
 constexpr uint32_t kMinWindow    = 4u << 20;
 
@@ -89,6 +94,7 @@ constexpr uint32_t kCmdId           = 8;
 constexpr uint32_t kCmdArgs         = 28;    // union psp_gfx_commands
 constexpr uint32_t kResp            = 864;   // struct psp_gfx_resp
 constexpr uint32_t kRespStatus      = kResp + 0;
+constexpr uint32_t kRespSession     = kResp + 4;
 constexpr uint32_t kRespFwAddrLo    = kResp + 8;
 constexpr uint32_t kRespFwAddrHi    = kResp + 12;
 constexpr uint32_t kRespTmrSize     = kResp + 16;
@@ -118,6 +124,7 @@ struct Result {
 
 struct Response {
 	uint32_t status;
+	uint32_t sessionId;   // LOAD_TA, LOAD_ASD
 	uint32_t fwAddrLo, fwAddrHi;
 	uint32_t tmrSize;
 	uint32_t uresp[8];
@@ -151,6 +158,17 @@ public:
 
 	// AUTOLOAD_RLC: all GC firmware is in the TMR, let the RLC boot GFX.
 	Result autoloadRlc();
+
+	// LOAD_TA / LOAD_ASD (psp_ta_load): copy a trusted application to the
+	// private buffer and have the PSP start it with the shared buffer at
+	// `shmOffset` (window offset, 4 KiB aligned; size 0 for none). Fails
+	// unless the PSP answers status 0; `session` names it for invokeTa.
+	Result loadTa(const AmdFw::Blob &app, uint32_t loadCmd, uint32_t shmOffset, uint32_t shmSize,
+	              uint32_t &session);
+
+	// INVOKE_CMD (psp_ta_invoke): run `taCmd` in a loaded application; the
+	// command's input and output are in its shared buffer.
+	Result invokeTa(uint32_t session, uint32_t taCmd);
 
 	uint32_t fenceValue() const { return fence; }
 

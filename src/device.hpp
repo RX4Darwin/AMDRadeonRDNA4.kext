@@ -314,6 +314,7 @@ public:
 	uint32_t dispclkHeldKHz { 0 };
 	uint32_t dispclkForKHz(uint32_t pixelKHz) const;
 	bool raiseDispclkFor(uint32_t pixelKHz, bool odm2 = false);
+	void lowerDispclk();
 	void releaseOdm2Dcfclk();
 	bool dcfclkOdm2Held { false };
 	DpTrain::Result retrainBootLink(const char *why);
@@ -489,6 +490,15 @@ private:
 	bool scdcConfigureWait(uint8_t line, uint8_t tmdsConfig);
 	void scdcRefresh();
 	void probeEDID();
+	void probeHdcp(size_t connector, bool viaAux, uint8_t inst);
+public:
+	int  hdcp1Start(uint8_t aux);   // debug.rdna4_hdcp
+	int  hdcp2Start(uint8_t aux);
+	void hdcpStop(uint8_t aux);
+	int  hdcpLevel(uint8_t aux);
+private:
+	int  hdcpAddDisplay(uint8_t aux, uint8_t &dig, uint8_t &link);
+	uint32_t hdcp1Session[8] {}, hdcp2Session[8] {};   // by AUX index: session + 1, 0 none
 	// AUX engine of the sink whose EDID we cached — the target for DPCD
 	// power writes.
 	uint8_t sinkAuxInst  { 0 };
