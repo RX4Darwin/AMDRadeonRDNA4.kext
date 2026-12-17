@@ -3103,8 +3103,11 @@ static void bumpPlanarSurfaceSeed(IOSurfaceRef surface)
 		_rowBytes = (d.width * _fm->bpp + 255) & ~(NSUInteger)255;
 		// A video plane's copy (its planes start 32 bytes in) in VRAM, shared by the textures WindowServer makes of the surface every frame
 		// and filled by the card only (refreshOnCard): in host memory each composed frame sampled the 4K wallpaper's 25 MB over PCIe, and the
-		// command buffers took 13 to 17 ms on the card while it played (2026-12-02).
-		if (isWindowServer())
+		// command buffers took 13 to 17 ms on the card while it played (2026-12-02). Not a plane WindowServer draws into: the write-back
+		// copies from host memory only, and a cropped screen recording's 420v planes (WindowServer's capture of a window or a rectangle)
+		// never reached the surface: the video came out green (issue #123).
+		const BOOL drawnPlane = planar && (d.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite));
+		if (isWindowServer() && !drawnPlane)
 			_sharedShadow = sharedShadow(device, surface, plane, _rowBytes, d.height, planar);
 		_memory = _sharedShadow ? _sharedShadow.memory
 		                        : [[RDNA4MTLBuffer alloc] initWithDevice:device length:_rowBytes * d.height options:MTLResourceStorageModeShared];
