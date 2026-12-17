@@ -67,6 +67,25 @@ const char *pspPartName(uint32_t part) {
 	}
 }
 
+// psp_fw_bin_desc entries (type, version, offset, size), the payloads at ucode_array_offset + offset: shared by the
+// sOS package (psp_firmware_header_v2_x) and the trusted applications' file (ta_firmware_header_v2_0).
+static bool parseDescs(const uint8_t *d, size_t n, const Common &c, size_t descBase, uint32_t count,
+                       uint32_t typeCount, Blob *part, uint32_t *version) {
+	if (count >= 32 || !inside(n, descBase, static_cast<uint64_t>(count) * 16))
+		return false;
+	for (uint32_t i = 0; i < count; i++) {
+		const uint8_t *desc = d + descBase + i * 16;
+		uint32_t type = le32(desc), ver = le32(desc + 4);
+		uint64_t off = static_cast<uint64_t>(c.ucodeArrayOffsetBytes) + le32(desc + 8);
+		uint32_t len = le32(desc + 12);
+		if (type == 0 || type >= typeCount || !len || !inside(n, off, len))
+			return false;
+		part[type] = { d + off, len };
+		version[type] = ver;
+	}
+	return true;
+}
+
 bool parsePsp(const uint8_t *d, size_t n, PspPackage &out) {
 	out = PspPackage {};
 	Common c;
@@ -83,20 +102,22 @@ bool parsePsp(const uint8_t *d, size_t n, PspPackage &out) {
 			return false;
 		count -= auxIndex;
 	}
-	if (count >= 32 || !inside(n, descBase, static_cast<uint64_t>(count) * 16))
+	if (!parseDescs(d, n, c, descBase, count, PspPartCount, out.part, out.version))
 		return false;
-	for (uint32_t i = 0; i < count; i++) {
-		const uint8_t *desc = d + descBase + i * 16;
-		uint32_t type = le32(desc), ver = le32(desc + 4);
-		uint64_t off = static_cast<uint64_t>(c.ucodeArrayOffsetBytes) + le32(desc + 8);
-		uint32_t len = le32(desc + 12);
-		if (type == 0 || type >= PspPartCount || !len || !inside(n, off, len))
-			return false;
-		out.part[type] = { d + off, len };
-		out.version[type] = ver;
-	}
 	out.count = count;
 	return out.part[PspSos].valid() && out.part[PspSysDrv].valid();
+}
+
+bool parseTa(const uint8_t *d, size_t n, TaPackage &out) {
+	out = TaPackage {};
+	Common c;
+	if (!parseCommon(d, n, c) || c.headerMajor != 2 || n < 36)
+		return false;
+	const uint32_t count = le32(d + 32);
+	if (!parseDescs(d, n, c, 36, count, TaPartCount, out.part, out.version))
+		return false;
+	out.count = count;
+	return true;
 }
 
 // ---------------------------------------------------------------------------

@@ -36,6 +36,7 @@
 #include "../src/fwset.hpp"
 #include "../src/sku.hpp"
 #include "../src/psp.hpp"
+#include "../src/hdcpta.hpp"
 #include "../src/sdma.hpp"
 #include "../src/ih.hpp"
 #include "../src/smu_metrics.h"
@@ -4141,6 +4142,7 @@ struct FakePsp {
 	bool payloadOk { false };
 	bool bootloaderStuck { false };
 	uint32_t forceStatus { 0 };   // response status the sOS writes
+	uint32_t taArgs[6] {};        // the last LOAD_TA / LOAD_ASD / INVOKE_CMD arguments
 	int flushes { 0 };
 
 	uint8_t *at(uint64_t mc) { return vram.data() + (mc - mcBase); }
@@ -4181,6 +4183,16 @@ struct FakePsp {
 				p->gpcom.push_back(id);
 				if (id == Psp::CmdLoadToc)
 					p->set(cmd + Psp::Layout::kRespTmrSize, 0x1400000);
+				if (id == Psp::CmdLoadTa || id == Psp::CmdLoadAsd || id == Psp::CmdInvokeCmd) {
+					for (int k = 0; k < 6; k++)
+						p->taArgs[k] = p->get(cmd + 28 + 4 * k);
+					if (id != Psp::CmdInvokeCmd) {
+						uint64_t app = p->taArgs[0] | (static_cast<uint64_t>(p->taArgs[1]) << 32);
+						p->payloadOk = p->expect && p->taArgs[2] == p->expectSize &&
+						               !memcmp(p->at(app), p->expect, p->expectSize);
+						p->set(cmd + Psp::Layout::kRespSession, 0x40 + id);
+					}
+				}
 				if (id == Psp::CmdLoadIpFw) {
 					uint64_t fw = p->get(cmd + 28) | (static_cast<uint64_t>(p->get(cmd + 32)) << 32);
 					p->fwSize = p->get(cmd + 36);
@@ -4195,6 +4207,90 @@ struct FakePsp {
 		}
 	}
 };
+
+// src/hdcpta.hpp against amdgpu's own layouts (modules/hdcp/hdcp_psp.h, MIT).
+namespace LinuxHdcp {
+typedef uint8_t u8;
+typedef uint32_t u32;
+typedef uint64_t u64;
+struct psp_context;
+struct amdgpu_firmware_info;
+struct psp_gfx_cmd_resp;
+#include "../lib/linux/drivers/gpu/drm/amd/display/modules/hdcp/hdcp_psp.h"
+#define DTM_AT(f, v) static_assert(offsetof(ta_dtm_shared_memory, f) == (v), #f)
+#define HDCP_AT(f, v) static_assert(offsetof(ta_hdcp_shared_memory, f) == (v), #f)
+DTM_AT(cmd_id, HdcpTa::kDtmCmd);
+DTM_AT(dtm_status, HdcpTa::kDtmStatus);
+DTM_AT(dtm_in_message.topology_update_v3.display_handle, HdcpTa::kDtmIn + 4 * HdcpTa::DisplayHandle);
+DTM_AT(dtm_in_message.topology_update_v3.controller, HdcpTa::kDtmIn + 4 * HdcpTa::Controller);
+DTM_AT(dtm_in_message.topology_update_v3.ddc_line, HdcpTa::kDtmIn + 4 * HdcpTa::DdcLine);
+DTM_AT(dtm_in_message.topology_update_v3.link_enc, HdcpTa::kDtmIn + 4 * HdcpTa::LinkEnc);
+DTM_AT(dtm_in_message.topology_update_v3.stream_enc, HdcpTa::kDtmIn + 4 * HdcpTa::StreamEnc);
+DTM_AT(dtm_in_message.topology_update_v3.dp_mst_vcid, HdcpTa::kDtmIn + 4 * HdcpTa::MstVcid);
+DTM_AT(dtm_in_message.topology_update_v3.is_assr, HdcpTa::kDtmIn + 4 * HdcpTa::IsAssr);
+DTM_AT(dtm_in_message.topology_update_v3.encoder_type, HdcpTa::kDtmIn + 4 * HdcpTa::EncoderType);
+DTM_AT(dtm_in_message.topology_update_v3.dio_output_id, HdcpTa::kDtmIn + 4 * HdcpTa::DioOutputId);
+static_assert(sizeof(ta_dtm_topology_update_input_v3) == 4 * HdcpTa::DtmV3Count, "DTM v3 size");
+HDCP_AT(cmd_id, HdcpTa::kCmd);
+HDCP_AT(hdcp_status, HdcpTa::kStatus);
+HDCP_AT(in_msg, HdcpTa::kIn);
+HDCP_AT(out_msg, HdcpTa::kOut);
+HDCP_AT(in_msg.hdcp1_first_part_authentication.bksv_primary, HdcpTa::kH1InBksv);
+HDCP_AT(in_msg.hdcp1_first_part_authentication.bcaps, HdcpTa::kH1InBcaps);
+HDCP_AT(in_msg.hdcp1_first_part_authentication.r0_prime_primary, HdcpTa::kH1InR0p);
+HDCP_AT(out_msg.hdcp1_create_session.session_handle, HdcpTa::kH1OutSession);
+HDCP_AT(out_msg.hdcp1_create_session.an_primary, HdcpTa::kH1OutAn);
+HDCP_AT(out_msg.hdcp1_create_session.aksv_primary, HdcpTa::kH1OutAksv);
+HDCP_AT(out_msg.hdcp1_create_session.ainfo_primary, HdcpTa::kH1OutAinfo);
+HDCP_AT(out_msg.hdcp1_first_part_authentication.authentication_status, HdcpTa::kH1OutAuth);
+HDCP_AT(out_msg.hdcp1_get_encryption_status.protection_level, HdcpTa::kH1OutLevel);
+HDCP_AT(in_msg.hdcp2_create_session_v2.negotiate_content_type, HdcpTa::kH2InNegotiate);
+HDCP_AT(out_msg.hdcp2_create_session_v2.session_handle, HdcpTa::kH2OutSession);
+HDCP_AT(in_msg.hdcp2_prepare_process_authentication_message_v2.process.msg1_desc, HdcpTa::kH2InDesc);
+HDCP_AT(in_msg.hdcp2_prepare_process_authentication_message_v2.process.msg3_desc.msg_size, HdcpTa::kH2InDesc + 20);
+HDCP_AT(in_msg.hdcp2_prepare_process_authentication_message_v2.process.receiver_message, HdcpTa::kH2InRx);
+HDCP_AT(in_msg.hdcp2_prepare_process_authentication_message_v2.prepare.msg1_id, HdcpTa::kH2InPrep1);
+HDCP_AT(in_msg.hdcp2_prepare_process_authentication_message_v2.prepare.msg2_id, HdcpTa::kH2InPrep2);
+HDCP_AT(out_msg.hdcp2_prepare_process_authentication_message_v2.process.is_km_stored, HdcpTa::kH2OutKmStored);
+HDCP_AT(out_msg.hdcp2_prepare_process_authentication_message_v2.process.is_repeater, HdcpTa::kH2OutRepeater);
+HDCP_AT(out_msg.hdcp2_prepare_process_authentication_message_v2.process.msg1_status, HdcpTa::kH2OutMsg1);
+HDCP_AT(out_msg.hdcp2_prepare_process_authentication_message_v2.process.msg2_status, HdcpTa::kH2OutMsg2);
+HDCP_AT(out_msg.hdcp2_prepare_process_authentication_message_v2.prepare.transmitter_message, HdcpTa::kH2OutTx);
+HDCP_AT(out_msg.hdcp2_get_encryption_status.protection_level, HdcpTa::kH2OutLevel);
+static_assert(TA_HDCP_COMMAND__HDCP2_DESTROY_SESSION == HdcpTa::kH2Destroy &&
+              TA_HDCP_COMMAND__HDCP2_SET_ENCRYPTION == HdcpTa::kH2SetEncryption &&
+              TA_HDCP_COMMAND__HDCP2_GET_ENCRYPTION_STATUS == HdcpTa::kH2Status &&
+              TA_HDCP_COMMAND__HDCP2_CREATE_SESSION_V2 == HdcpTa::kH2Create &&
+              TA_HDCP_COMMAND__HDCP2_PREPARE_PROCESS_AUTHENTICATION_MSG_V2 == HdcpTa::kH2Message &&
+              TA_HDCP2_CONTENT_TYPE_NEGOTIATION_TYPE__MAX_SUPPORTED == HdcpTa::kH2NegotiateMax, "HDCP 2 commands");
+static_assert(TA_HDCP_HDCP2_MSG_ID__NULL_MESSAGE == HdcpTa::H2Null && TA_HDCP_HDCP2_MSG_ID__AKE_INIT == HdcpTa::H2AkeInit &&
+              TA_HDCP_HDCP2_MSG_ID__AKE_SEND_CERT == HdcpTa::H2AkeSendCert &&
+              TA_HDCP_HDCP2_MSG_ID__AKE_NO_STORED_KM == HdcpTa::H2AkeNoStoredKm &&
+              TA_HDCP_HDCP2_MSG_ID__AKE_STORED_KM == HdcpTa::H2AkeStoredKm &&
+              TA_HDCP_HDCP2_MSG_ID__AKE_SEND_H_PRIME == HdcpTa::H2AkeSendHPrime &&
+              TA_HDCP_HDCP2_MSG_ID__AKE_SEND_PAIRING_INFO == HdcpTa::H2AkeSendPairingInfo &&
+              TA_HDCP_HDCP2_MSG_ID__LC_INIT == HdcpTa::H2LcInit && TA_HDCP_HDCP2_MSG_ID__LC_SEND_L_PRIME == HdcpTa::H2LcSendLPrime &&
+              TA_HDCP_HDCP2_MSG_ID__SKE_SEND_EKS == HdcpTa::H2SkeSendEks &&
+              TA_HDCP_HDCP2_MSG_ID__SIGNAL_CONTENT_STREAM_TYPE_DP == HdcpTa::H2ContentStreamTypeDp &&
+              TA_HDCP_HDCP2_MSG_ID_MAX_SIZE__AKE_SEND_CERT == HdcpTa::kH2CertSize &&
+              TA_HDCP_HDCP2_MSG_ID_MAX_SIZE__AKE_SEND_H_PRIME == HdcpTa::kH2HPrimeSize &&
+              TA_HDCP_HDCP2_MSG_ID_MAX_SIZE__AKE_SEND_PAIRING_INFO == HdcpTa::kH2PairingSize &&
+              TA_HDCP_HDCP2_MSG_ID_MAX_SIZE__LC_SEND_L_PRIME == HdcpTa::kH2LPrimeSize &&
+              TA_HDCP__HDCP2_RX_BUF_MAX_SIZE == HdcpTa::kH2InPrep1 - HdcpTa::kH2InRx, "HDCP 2 messages");
+static_assert(sizeof(ta_hdcp_shared_memory) <= Psp::kTaShmSize, "HDCP shared memory fits");
+static_assert(TA_DTM_COMMAND__TOPOLOGY_UPDATE_V3 == HdcpTa::kDtmTopologyV3 && TA_DTM_STATUS__GENERIC_FAILURE == HdcpTa::kDtmGenericFail &&
+              TA_DTM_HDCP_VERSION_MAX_SUPPORTED__2_3 == HdcpTa::kMaxVersion23 && TA_DTM_ENCODER_TYPE__DIG == HdcpTa::kEncoderDig &&
+              TA_DTM_DIO_OUTPUT_TYPE__DIRECT == HdcpTa::kDioDirect, "DTM values");
+static_assert(TA_HDCP_COMMAND__HDCP1_CREATE_SESSION == HdcpTa::kH1Create && TA_HDCP_COMMAND__HDCP1_DESTROY_SESSION == HdcpTa::kH1Destroy &&
+              TA_HDCP_COMMAND__HDCP1_FIRST_PART_AUTHENTICATION == HdcpTa::kH1FirstPart &&
+              TA_HDCP_COMMAND__HDCP1_ENABLE_ENCRYPTION == HdcpTa::kH1Enable &&
+              TA_HDCP_COMMAND__HDCP1_GET_ENCRYPTION_STATUS == HdcpTa::kH1Status && TA_HDCP_COMMAND__HDCP_GET_SRM == HdcpTa::kGetSrm &&
+              TA_HDCP_AUTHENTICATION_STATUS__HDCP1_AUTHENTICATED == HdcpTa::kH1Authenticated &&
+              TA_HDCP_AUTHENTICATION_STATUS__HDCP1_FIRST_PART_COMPLETE == HdcpTa::kH1FirstPartComplete &&
+              TA_HDCP_AUTHENTICATION_STATUS__HDCP1_KSV_REVOKED == HdcpTa::kH1Revoked, "HDCP values");
+#undef DTM_AT
+#undef HDCP_AT
+} // namespace LinuxHdcp
 
 static int testPsp() {
 	int failures = 0;
@@ -4265,11 +4361,46 @@ static int testPsp() {
 	                  "psp: LOAD_IP_FW(SMU) %s type %u size %u payload %s", r.what, fake.fwType,
 	                  fake.fwSize, fake.payloadOk ? "ok" : "MISMATCH");
 
+	// The trusted applications (psp_14_0_3_ta.bin): ASD, HDCP, DTM, RAS; LOAD_TA with a shared buffer, INVOKE_CMD.
+	std::vector<uint8_t> taFile;
+	if (readFile("lib/linux-firmware/amdgpu/psp_14_0_3_ta.bin", taFile)) {
+		AmdFw::TaPackage ta;
+		failures += check(AmdFw::parseTa(taFile.data(), taFile.size(), ta) && ta.count == 4 &&
+		                  ta.part[AmdFw::TaAsd].size == 243488 && ta.part[AmdFw::TaHdcp].size == 25220 &&
+		                  ta.part[AmdFw::TaDtm].size == 5704 && ta.part[AmdFw::TaRas].size == 12608 &&
+		                  ta.version[AmdFw::TaHdcp] == 0x17000053 && !ta.part[AmdFw::TaRap].valid(),
+		                  "psp: TA package contents (count %u)", ta.count);
+		failures += check(!AmdFw::parseTa(taFile.data(), 200, ta), "psp: truncated TA package accepted");
+		AmdFw::parseTa(taFile.data(), taFile.size(), ta);
+		uint32_t session = 0;
+		fake.expect = ta.part[AmdFw::TaHdcp].data;
+		fake.expectSize = ta.part[AmdFw::TaHdcp].size;
+		r = psp.loadTa(ta.part[AmdFw::TaHdcp], Psp::CmdLoadTa, Psp::kTaShmOffset, Psp::kTaShmSize, session);
+		const uint64_t shm = fake.mcBase + Psp::kTaShmOffset;
+		failures += check(r.ok && session == 0x41 && fake.payloadOk && fake.taArgs[3] == static_cast<uint32_t>(shm) &&
+		                  fake.taArgs[4] == static_cast<uint32_t>(shm >> 32) && fake.taArgs[5] == Psp::kTaShmSize,
+		                  "psp: LOAD_TA(HDCP) %s session 0x%x payload %s", r.what, session,
+		                  fake.payloadOk ? "ok" : "MISMATCH");
+		fake.expect = ta.part[AmdFw::TaAsd].data;
+		fake.expectSize = ta.part[AmdFw::TaAsd].size;
+		r = psp.loadTa(ta.part[AmdFw::TaAsd], Psp::CmdLoadAsd, 0, 0, session);
+		failures += check(r.ok && session == 0x44 && fake.payloadOk && !fake.taArgs[3] && !fake.taArgs[5],
+		                  "psp: LOAD_ASD %s session 0x%x", r.what, session);
+		r = psp.invokeTa(0x41, 19);
+		failures += check(r.ok && fake.taArgs[0] == 0x41 && fake.taArgs[1] == 19, "psp: INVOKE_CMD %s", r.what);
+		fake.forceStatus = 0xa;
+		failures += check(!psp.loadTa(ta.part[AmdFw::TaDtm], Psp::CmdLoadTa, Psp::kTaShmOffset + Psp::kTaShmSize,
+		                              Psp::kTaShmSize, session).ok && !session,
+		                  "psp: LOAD_TA with a nonzero PSP status should fail");
+		fake.forceStatus = 0;
+	}
+
 	// Run the ring past its 64 frames: wrap-around keeps fences in step.
 	bool wrapOk = true;
+	const size_t before = fake.gpcom.size();
 	for (int i = 0; i < 70 && wrapOk; i++)
 		wrapOk = psp.submit(Psp::CmdFbFwReservAddr, nullptr, 0, resp).ok;
-	failures += check(wrapOk && fake.gpcom.size() == 72 && psp.fenceValue() == 72,
+	failures += check(wrapOk && fake.gpcom.size() == before + 70 && psp.fenceValue() == before + 70,
 	                  "psp: ring wrap (%zu commands, fence %u)", fake.gpcom.size(), psp.fenceValue());
 	failures += check(fake.flushes >= 12, "psp: HDP flushes %d", fake.flushes);
 

@@ -221,6 +221,7 @@ Result Driver::submit(uint32_t cmdId, const uint32_t *args, uint32_t nargs, Resp
 		bus.delayUs(bus.ctx, 50);
 	}
 	resp.status   = get32(kCmdOffset + Layout::kRespStatus);
+	resp.sessionId = get32(kCmdOffset + Layout::kRespSession);
 	resp.fwAddrLo = get32(kCmdOffset + Layout::kRespFwAddrLo);
 	resp.fwAddrHi = get32(kCmdOffset + Layout::kRespFwAddrHi);
 	resp.tmrSize  = get32(kCmdOffset + Layout::kRespTmrSize);
@@ -259,6 +260,38 @@ Result Driver::loadIpFw(const AmdFw::Blob &ucode, uint32_t fwType, Response &res
 	                          ucode.size, fwType };
 	Result r = submit(CmdLoadIpFw, args, 4, resp, 5000);
 	r.what = r.ok ? "LOAD_IP_FW" : r.what;
+	return r;
+}
+
+Result Driver::loadTa(const AmdFw::Blob &app, uint32_t loadCmd, uint32_t shmOffset, uint32_t shmSize,
+                      uint32_t &session) {
+	session = 0;
+	if (!app.valid() || app.size > kFwPriSize || (shmSize && shmOffset + shmSize > win.size))
+		return { false, "LOAD_TA: application or shared buffer does not fit", app.size };
+	zero(kFwPriOffset, kFwPriSize);
+	copy(kFwPriOffset, app.data, app.size);
+	bus.flushHdp(bus.ctx);
+	const uint64_t mc = win.mc + kFwPriOffset, shm = shmSize ? win.mc + shmOffset : 0;
+	const uint32_t args[] = { static_cast<uint32_t>(mc), static_cast<uint32_t>(mc >> 32), app.size,
+	                          static_cast<uint32_t>(shm), static_cast<uint32_t>(shm >> 32), shmSize };
+	Response resp;
+	Result r = submit(loadCmd, args, 6, resp, 5000);
+	if (!r.ok)
+		return r;
+	if (resp.status)
+		return { false, "LOAD_TA: PSP status", resp.status };
+	session = resp.sessionId;
+	return { true, "LOAD_TA", session };
+}
+
+Result Driver::invokeTa(uint32_t session, uint32_t taCmd) {
+	bus.flushHdp(bus.ctx);
+	const uint32_t args[] = { session, taCmd };
+	Response resp;
+	Result r = submit(CmdInvokeCmd, args, 2, resp, 5000);
+	if (r.ok && resp.status)
+		return { false, "INVOKE_CMD: PSP status", resp.status };
+	r.what = r.ok ? "INVOKE_CMD" : r.what;
 	return r;
 }
 
