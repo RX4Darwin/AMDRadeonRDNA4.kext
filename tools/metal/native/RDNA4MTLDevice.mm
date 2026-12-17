@@ -2398,6 +2398,15 @@ static uint64_t sdmaMinBytes(void)
 	return v;
 }
 
+// A render pass's colour 0 and depth/stencil load-action clears as one fullscreen draw (the fragment writes the clear colour as well),
+// where both are the same target's. RDNA4_FUSED_CLEAR=0 turns it off for A/B.
+static BOOL fusedClearOn(void)
+{
+	static const char *const env = getenv("RDNA4_FUSED_CLEAR");
+	static const BOOL on = !(env && env[0] && !atoi(env));
+	return on;
+}
+
 // L1-C: the gfx ring waits in hardware (WAIT_REG_MEM on the client's SDMA fence) for the pending SDMA copies instead of the CPU blocking.
 static BOOL hwSdmaWaitOn(void)
 {
@@ -5901,6 +5910,9 @@ static uint32_t readCopyMargin(void)
 - (id)copyPipelineForFormat:(MTLPixelFormat)format;
 - (id)blitPipelineForFormat:(MTLPixelFormat)format;
 - (id)depthClearPipelineForDepth:(MTLPixelFormat)depthFormat stencil:(MTLPixelFormat)stencilFormat samples:(NSUInteger)samples;
+// A clear of colour 0 and of the depth and stencil by one draw: the depth clear's vertex (its z in buffer 0) with the colour clear's fragment.
+- (id)fusedClearPipelineForColor:(MTLPixelFormat)colorFormat depth:(MTLPixelFormat)depthFormat stencil:(MTLPixelFormat)stencilFormat
+                         samples:(NSUInteger)samples;
 // On the card, before the next draw: a wait for the draws in flight, then the copies (none: the wait alone)
 - (NSError *)gpuBarrier:(const RDNA4Copy *)copies count:(uint32_t)count;
 - (NSError *)gpuBarrier:(const RDNA4Copy *)copies count:(uint32_t)count fresh:(BOOL)fresh;   // fresh: the caches invalidated before the copies
@@ -7742,6 +7754,7 @@ struct DrawStep { RDNA4Draw d; DrawReads reads; std::vector<uint32_t> levels; };
 	RDNA4MTLTexture *first = nil;
 	NSUInteger clearAt[4], drawClears = 0;   // the colour clears made by draws once the pass is set up
 	MTLClearColor clearTo[4];
+	NSUInteger clearDrawStart = 0;   // the first colour clear still to do (1: the fused depth/stencil clear wrote attachment 0)
 	for (NSUInteger i = 0; i < 8; i++) {
 		MTLRenderPassColorAttachmentDescriptor *a = pass.colorAttachments[i];
 		if (!a.texture)
@@ -7856,11 +7869,34 @@ struct DrawStep { RDNA4Draw d; DrawReads reads; std::vector<uint32_t> levels; };
 		NSUInteger zOff = 0;
 		if (dsTarget && dsPipe)
 			[commandBuffer stage:&clearZVal length:sizeof clearZVal into:&zBuf offset:&zOff];
+		// Fused color 0 + depth/stencil clear: when the depth clear's draw targets colour attachment 0 (the depth's size and samples, and
+		// attachment 0 is its draw clear), write the colour too in the same draw and skip its own clear draw below.
+		BOOL fused = NO;
+		__unsafe_unretained id<MTLBuffer> cBuf = nil;
+		NSUInteger cOff = 0;
+		if (dsTarget && dsPipe && zBuf && zBuf.gpuAddress && _targets[0] && clearDrawStart < drawClears && clearAt[clearDrawStart] == 0 &&
+		    fusedClearOn() && dsTarget == _targets[0]) {
+			RDNA4MTLRenderPipeline *fp = (RDNA4MTLRenderPipeline *)[device fusedClearPipelineForColor:_targets[0].pixelFormat
+			                                                                                       depth:(clearZ ? _depth.pixelFormat : MTLPixelFormatInvalid)
+			                                                                                     stencil:(clearS ? _stencil.pixelFormat : MTLPixelFormatInvalid)
+			                                                                                     samples:ds.samples];
+			const MTLClearColor c = clearTo[clearDrawStart];
+			const float colour[4] = { (float)c.red, (float)c.green, (float)c.blue, (float)c.alpha };
+			if (fp)
+				[commandBuffer stage:colour length:sizeof colour into:&cBuf offset:&cOff];
+			if (fp && cBuf && cBuf.gpuAddress) {
+				dsPipe = fp;
+				fused = YES;
+			}
+		}
 		if (dsTarget && dsPipe && zBuf && zBuf.gpuAddress) {
 			[commandBuffer hold:dsTarget];
+			if (fused)
+				[commandBuffer hold:_targets[0]];
 			if (clearS)
 				[commandBuffer hold:_stencil];
 			const uint64_t zBufGpu = zBuf.gpuAddress + zOff;
+			const uint64_t cBufGpu = fused ? cBuf.gpuAddress + cOff : 0;
 			const uint32_t sRef = (sa.clearStencil & 0xff) * 0x101u;
 			__unsafe_unretained RDNA4MTLDevice *dev = device;
 			RDNA4MTLTexture *depthTex = clearZ ? _depth : nil;
@@ -7877,8 +7913,10 @@ struct DrawStep { RDNA4Draw d; DrawReads reads; std::vector<uint32_t> levels; };
 				cd.depthRange[1] = 1.0f;
 				cd.scissor[2] = cd.covered[2] = dsW;
 				cd.scissor[3] = cd.covered[3] = dsH;
-				cd.depthOnly = 1;
+				cd.depthOnly = fused ? 0 : 1;
 				cd.table[0][0] = zBufGpu;
+				if (fused)
+					cd.table[1][0] = cBufGpu;   // the colour clear's [buffer(0)]
 				cd.depthWidth = dsW;
 				cd.depthHeight = dsH;
 				if (depthTex) {
@@ -7894,8 +7932,14 @@ struct DrawStep { RDNA4Draw d; DrawReads reads; std::vector<uint32_t> levels; };
 					cd.stencilWriteMask = 0xffffu;
 					cd.stencilRef = sRef;
 				}
+				if (fused) {
+					if (NSError *heldSync = [dsTarget.held sync])
+						return heldSync;
+				}
 				NSError *why = [dev draw:&cd pipeline:dsPipe target:dsTarget beside:NULL];
 				if (!why) {
+					if (fused)
+						[commandBuffer drewInto:dsTarget];
 					if (depthTex)
 						[dev trackDrawWrite:depthTex];
 					if (stencilTex)
@@ -7903,6 +7947,8 @@ struct DrawStep { RDNA4Draw d; DrawReads reads; std::vector<uint32_t> levels; };
 				}
 				return why;
 			}];
+			if (fused)
+				clearDrawStart = 1;
 		} else {
 			[commandBuffer recordDraw:^NSError * {
 				RDNA4Copy fills[2];
@@ -7917,7 +7963,7 @@ struct DrawStep { RDNA4Draw d; DrawReads reads; std::vector<uint32_t> levels; };
 	}
 	// The colour clears no 32-bit fill makes, as draws: before, the CPU's (a drain, then 66 MB of a 4K RGBA16Float target every frame of
 	// MetalQuake's, 4-7 ms with the card idle) or not done at all for a target in the card's memory only (2026-11-24)
-	for (NSUInteger k = 0; k < drawClears; k++) {
+	for (NSUInteger k = clearDrawStart; k < drawClears; k++) {
 		RDNA4MTLTexture *t = _targets[clearAt[k]];
 		const MTLClearColor c = clearTo[k];
 		id<MTLRenderPipelineState> p = clearPipeline((RDNA4MTLDevice *)commandBuffer.device, t.pixelFormat, t.samples, clearAt[k]);
@@ -7936,7 +7982,7 @@ struct DrawStep { RDNA4Draw d; DrawReads reads; std::vector<uint32_t> levels; };
 		[self drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
 		_skipTargetRefresh = NO;
 	}
-	if (drawClears) {   // as a new pass is: no pipeline, fragment buffer 0 unbound
+	if (drawClears > clearDrawStart) {   // as a new pass is: no pipeline, fragment buffer 0 unbound
 		_pipeline = nil;
 		[self bind:1 buffer:nil offset:0 index:0];
 	}
@@ -12105,6 +12151,37 @@ static const uint32_t kGfxScratchWaveBytes = (16u << 10) | 256u;
 		RDNA4MTLRenderPipeline *p = d.vertexFunction ? [[RDNA4MTLRenderPipeline alloc] initWithDevice:self descriptor:d error:&error] : nil;
 		if (!p)
 			RLOG(@"RDNA4MTL: the depth clear pipeline (%@): %@", key, error.localizedDescription ?: @"no vertex function");
+		else
+			_depthClearPipelines[key] = p;
+		return p;
+	}
+}
+
+// A clear of colour 0 and of the depth and stencil by one draw: the depth clear's vertex (its z in buffer 0) with the colour clear's fragment.
+- (id)fusedClearPipelineForColor:(MTLPixelFormat)colorFormat depth:(MTLPixelFormat)depthFormat stencil:(MTLPixelFormat)stencilFormat samples:(NSUInteger)samples
+{
+	if (colorFormat == MTLPixelFormatInvalid || (depthFormat == MTLPixelFormatInvalid && stencilFormat == MTLPixelFormatInvalid))
+		return nil;
+	const NSUInteger sc = MAX(samples, (NSUInteger)1);
+	NSString *key = [NSString stringWithFormat:@"fused %lu %lu %lu %lu", (unsigned long)colorFormat, (unsigned long)depthFormat, (unsigned long)stencilFormat, (unsigned long)sc];
+	@synchronized(self) {
+		if (!_depthClearPipelines)
+			_depthClearPipelines = [NSMutableDictionary dictionary];
+		if (RDNA4MTLRenderPipeline *cached = _depthClearPipelines[key])
+			return cached;
+		id<MTLLibrary> library = bundleLibrary(self);
+		MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+		d.vertexFunction = [library newFunctionWithName:@"rdna4_depth_clear_vertex"];
+		d.fragmentFunction = [library newFunctionWithName:@"rdna4_clear_fragment0"];
+		d.colorAttachments[0].pixelFormat = colorFormat;
+		d.depthAttachmentPixelFormat = depthFormat;
+		d.stencilAttachmentPixelFormat = stencilFormat;
+		d.rasterSampleCount = sc;
+		NSError *error = nil;
+		RDNA4MTLRenderPipeline *p = d.vertexFunction && d.fragmentFunction
+		                          ? [[RDNA4MTLRenderPipeline alloc] initWithDevice:self descriptor:d error:&error] : nil;
+		if (!p)
+			RLOG(@"RDNA4MTL: the fused clear pipeline (%@): %@", key, error.localizedDescription ?: @"no vertex or fragment function");
 		else
 			_depthClearPipelines[key] = p;
 		return p;
