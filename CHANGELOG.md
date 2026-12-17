@@ -16,6 +16,10 @@ otherwise). The newest version is on top. How versions and branches work is in `
   size.
 - **AV1 film grain.** AV1 videos that carry film grain get it again: VCN adds the grain to each shown picture,
   byte-identical to dav1d's at 8 and 10 bits. Before, the grain was left out.
+- **HEVC long-term references.** HEVC streams that keep pictures as long-term references (from the slice header or
+  the SPS's list) decode correctly; before, pictures predicted from them came out wrong. Checked with the HEVC
+  conformance streams LTRPSPS_A, RPS_E and RPS_F: every frame as the reference decoder's. Long-term pictures named
+  with POC MSB cycles follow AMD's driver but no test stream has them.
 
 ## 0.5.7 (2026-12-16)
 

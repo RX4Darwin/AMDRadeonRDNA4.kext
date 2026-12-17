@@ -210,7 +210,8 @@ message's `curr_idx`), POC = decode data word 4}. For a new picture AMD reads th
 | b S+0x114[i], b S+0x124[i] | used_by_curr_pic_s0 / _s1 |
 | w S+0x134[i], w S+0x174[i] | DeltaPocS0 / DeltaPocS1 (a reference's POC = the current POC + delta) |
 | w S+0x1b4, w S+0x1b8 | num_long_term_sps, num_long_term_pics |
-| w S+0x7bc[i], b S+0x7fc[i], w S+0x80c[i], b S+0x24c[i] | the long-term entries: PocLsbLt, delta_poc_msb_present_flag, DeltaPocMsbCycleLt (shifted by log2_max_pic_order_cnt_lsb, from w S+0x20), used_by_curr_pic_lt |
+| w S+0x7bc[i], b S+0x7fc[i], w S+0x80c[i], b S+0x24c[i] | the long-term entries: PocLsbLt, UsedByCurrPicLt (both already resolved from the SPS's list or the slice: card-checked 2026-12-17 on all 600 long-term pictures of LTRPSPS_A and RPS_E), DeltaPocMsbCycleLt (shifted by log2_max_pic_order_cnt_lsb, from w S+0x20), delta_poc_msb_present_flag (the last two from AMD's code only) |
+| w S+0x1bc[i], w S+0x1fc[i], b S+0x23c[i] | the syntax itself (card-read): lt_idx_sps, poc_lsb_lt, used_by_curr_pic_lt_flag; SPS: lt_ref_pic_poc_lsb_sps[32] at sps+0x8de0, used_by_curr_pic_lt_sps_flag[32] at sps+0x8e60 |
 
 Used negative ones are StCurrBefore, used positive ones StCurrAfter, the rest StFoll; long-term ones LtCurr / LtFoll (matched by full
 POC, or by LSBs without an MSB). Each is looked up in the remembered pictures; the message gets `ref_pic_list[k]` = its slot,

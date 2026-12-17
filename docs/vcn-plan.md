@@ -117,8 +117,9 @@ Not a route: MediaExtension (above).
    VideoToolbox's hardware HEVC session runs through `tools/metal/native/RDNA4VA.mm` and `RDNA4VAHevc.mm`, RADV's Vulkan Video
    in the decoder service (reached through our accelerator, Mesa patch 0012). Main and Main 10, scaling lists, several slices,
    B-frame GOPs, 4K, HEIC tile decoding (the Wallpaper settings' previews) all card-verified, frames bit for bit as the CPU
-   decode; 4K60 at 74 frames/s. The driver declines when RADV cannot reach the card. Left: long-term references (logged, not
-   used), the copy into the output surface on the GPU instead of the CPU, a by-eye check in QuickTime and Safari.
+   decode; 4K60 at 74 frames/s. The driver declines when RADV cannot reach the card. Long-term references since 2026-12-17
+   (conformance streams LTRPSPS_A, RPS_E, RPS_F frame for frame as ffmpeg's, which matches their checksums; MSB cycles
+   untested). Left: the copy into the output surface on the GPU instead of the CPU, a by-eye check in QuickTime and Safari.
    **H.264 through AppleGVA: blocked (read 2026-11-29).** VideoToolbox's built-in "H.264 (GVA)" decoder needs only
    `IOGVACodec` and does reach our Create. With AMD's entries 0 (decoder, sub-kind 0x8), 20 (its kind-0x10 buddy, NV12 in and
    out) and 9 (a kind-0x80 "conversion" function whose buddy is the decoder; AppleGVA's `m_conv_cap`), a type-0 engine (its
