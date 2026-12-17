@@ -10500,7 +10500,25 @@ static kern_return_t glSetScale(uint64_t c, uint32_t options, const void *scale)
 }
 static kern_return_t glWaitForSurface(uint64_t c) { return glConnect(c) ? KERN_SUCCESS : gRealWaitForSurface(c); }
 
+// a page's protection now: read-only where it cannot be asked
+static vm_prot_t pageProtection(vm_address_t page)
+{
+	mach_vm_address_t addr = page;
+	mach_vm_size_t size = 0;
+	vm_region_basic_info_data_64_t info = {};
+	mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+	mach_port_t object = MACH_PORT_NULL;
+
+	if (mach_vm_region(mach_task_self(), &addr, &size, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &count, &object) != KERN_SUCCESS ||
+	    addr > page)
+		return VM_PROT_READ;
+
+	return info.protection;
+}
+
 // `image`'s import of `name` (its stub's pointer: jmpq *slot(%rip)) to `to`, the real one into *real. ponytail: x86_64 stubs only.
+// The slot's page gets its protection back: an image may keep its imports in a writable __DATA beside what the ObjC runtime
+// fixes up later (Mixxx's own build: left read-only, the runtime's fixups of its method lists faulted, 2026-12-17).
 static bool rebindImport(const struct mach_header_64 *image, const char *name, void *to, void **real)
 {
 	void *target = dlsym(RTLD_DEFAULT, name);
@@ -10516,11 +10534,14 @@ static bool rebindImport(const struct mach_header_64 *image, const char *name, v
 		if (*slot != target)
 			continue;
 		const vm_address_t page = (vm_address_t)slot & ~(vm_address_t)(vm_page_size - 1);
+		const vm_prot_t was = pageProtection(page);
+
 		if (vm_protect(mach_task_self(), page, vm_page_size, false, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS)
 			continue;
+
 		*real = target;
 		*slot = to;
-		vm_protect(mach_task_self(), page, vm_page_size, false, VM_PROT_READ);
+		vm_protect(mach_task_self(), page, vm_page_size, false, was);
 		done = true;
 	}
 	return done;
