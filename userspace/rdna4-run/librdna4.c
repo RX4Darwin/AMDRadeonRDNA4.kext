@@ -10,7 +10,41 @@
 #include <mach/mach.h>
 #include <mach/mach_error.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+
+static void mapSeqnoPage(rdna4_t *dev) {
+	dev->seqno_page = NULL;
+	dev->seqno_size = 0;
+	const char *env = getenv("RDNA4_SEQNO_PAGE");
+	if (env && env[0] && !atoi(env))
+		return;
+	mach_vm_address_t addr = 0;
+	mach_vm_size_t size = 0;
+	if (IOConnectMapMemory64(dev->conn, RDNA4_MEM_SEQNO_RO_PAGE, mach_task_self(), &addr, &size,
+	                         kIOMapAnywhere | kIOMapReadOnly) == KERN_SUCCESS &&
+	    addr && size >= RDNA4_GFX_FENCE_SLOT + sizeof(uint32_t)) {
+		dev->seqno_page = (const volatile uint32_t *)(uintptr_t)addr;
+		dev->seqno_size = size;
+	}
+}
+
+static void unmapSeqnoPage(rdna4_t *dev) {
+	if (dev->seqno_page && dev->conn != IO_OBJECT_NULL)
+		IOConnectUnmapMemory64(dev->conn, RDNA4_MEM_SEQNO_RO_PAGE, mach_task_self(),
+		                       (mach_vm_address_t)(uintptr_t)dev->seqno_page);
+	dev->seqno_page = NULL;
+	dev->seqno_size = 0;
+}
+
+int rdna4_peek_gfx_fence(const rdna4_t *dev, uint32_t *fence_out) {
+	if (!dev || !dev->seqno_page)
+		return 0;
+	const uint32_t v = *(const volatile uint32_t *)((const volatile uint8_t *)dev->seqno_page + RDNA4_GFX_FENCE_SLOT);
+	if (fence_out)
+		*fence_out = v;
+	return 1;
+}
 
 /* The kext's runtime ABI against the one this library was built for: a kext of another release is refused here, with both versions
  * named, rather than failing later in ways that do not say why (docs/packaging-plan.md). A kext that does not answer passes. */
@@ -26,6 +60,8 @@ static kern_return_t checkAbi(rdna4_t *dev, kern_return_t opened) {
 
 kern_return_t rdna4_open(rdna4_t *dev) {
 	dev->conn = IO_OBJECT_NULL;
+	dev->seqno_page = NULL;
+	dev->seqno_size = 0;
 	/* MACH_PORT_NULL: the default main port, on every macOS version. */
 	io_service_t svc = IOServiceGetMatchingService(MACH_PORT_NULL,
 	                                               IOServiceMatching(RDNA4_COMPUTE_SERVICE));
@@ -33,15 +69,24 @@ kern_return_t rdna4_open(rdna4_t *dev) {
 		return kIOReturnNotFound;
 	kern_return_t kr = IOServiceOpen(svc, mach_task_self(), 0, &dev->conn);
 	IOObjectRelease(svc);
-	return checkAbi(dev, kr);
+	kr = checkAbi(dev, kr);
+	if (kr == KERN_SUCCESS)
+		mapSeqnoPage(dev);
+	return kr;
 }
 
 kern_return_t rdna4_open_accelerator(rdna4_t *dev, io_service_t accelerator) {
 	dev->conn = IO_OBJECT_NULL;
-	return checkAbi(dev, IOServiceOpen(accelerator, mach_task_self(), RDNA4_NATIVE_UC_TYPE, &dev->conn));
+	dev->seqno_page = NULL;
+	dev->seqno_size = 0;
+	kern_return_t kr = checkAbi(dev, IOServiceOpen(accelerator, mach_task_self(), RDNA4_NATIVE_UC_TYPE, &dev->conn));
+	if (kr == KERN_SUCCESS)
+		mapSeqnoPage(dev);
+	return kr;
 }
 
 void rdna4_close(rdna4_t *dev) {
+	unmapSeqnoPage(dev);
 	if (dev->conn != IO_OBJECT_NULL)
 		IOServiceClose(dev->conn);
 	dev->conn = IO_OBJECT_NULL;
@@ -287,6 +332,14 @@ kern_return_t rdna4_submit_gfx_ib_flags(rdna4_t *dev, const rdna4_buffer_t *buf,
 kern_return_t rdna4_wait_gfx_fence(rdna4_t *dev, uint64_t fence, uint32_t timeoutMs, uint64_t *ns) {
 	if (fence > UINT32_MAX)
 		return kIOReturnBadArgument;
+	if (dev->seqno_page && fence) {
+		const uint32_t cur = *(const volatile uint32_t *)((const volatile uint8_t *)dev->seqno_page + RDNA4_GFX_FENCE_SLOT);
+		if ((int32_t)(cur - (uint32_t)fence) >= 0) {
+			if (ns)
+				*ns = 0;
+			return KERN_SUCCESS;
+		}
+	}
 	const uint64_t in[2] = { fence, timeoutMs };
 	uint64_t out = 0;
 	uint32_t n = 1;

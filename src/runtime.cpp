@@ -26,6 +26,7 @@
 #include "userclient.hpp"
 
 #include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOMessage.h>
 #include <IOKit/IODMACommand.h>
 #include <IOKit/IOLib.h>
@@ -4833,6 +4834,28 @@ IOReturn RDNA4Compute::rtWaitGfxFence(const void *owner, uint32_t fence, uint32_
 		return kIOReturnAborted;
 	}
 	return kIOReturnTimeout;
+}
+
+IOReturn RDNA4Compute::rtFenceMemory(const void *owner, IOOptionBits *options, IOMemoryDescriptor **memory) {
+	if (!memory)
+		return kIOReturnBadArgument;
+	*memory = nullptr;
+	Locked g(rtLock);
+	if (ownerStateLocked(owner) != kIOReturnSuccess || !rtReady || powerSleeping || !vmEnabled || !gfxMode)
+		return kIOReturnNotReady;
+	RtClient *c = vmClientFor(owner);
+	if (!c || !c->gfxFenceCpu || !poolCpu || !pool.size)
+		return kIOReturnNotReady;
+	const uintptr_t rel = reinterpret_cast<uintptr_t>(c->gfxFenceCpu) - reinterpret_cast<uintptr_t>(poolCpu);
+	if ((rel & 0xfffu) != RDNA4_GFX_FENCE_SLOT || (rel & ~uintptr_t(0xfffu)) + 0x1000 > pool.size)
+		return kIOReturnInternalError;
+	IODeviceMemory *mem = IODeviceMemory::withRange(sv.bar0Phys + pool.offset + (rel & ~uintptr_t(0xfffu)), 0x1000);
+	if (!mem)
+		return kIOReturnNoMemory;
+	if (options)
+		*options = kIOMapReadOnly;
+	*memory = mem;
+	return kIOReturnSuccess;
 }
 
 IOReturn RDNA4Compute::rtSyncClientGfx(const void *clientOwner, uint32_t timeoutMs, uint64_t &ns) {

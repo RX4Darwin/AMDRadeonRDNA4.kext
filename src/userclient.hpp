@@ -58,6 +58,8 @@ public:
 	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
 	                        IOExternalMethodDispatch *dispatch, OSObject *target,
 	                        void *reference) APPLE_KEXT_OVERRIDE;
+	IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options,
+	                             IOMemoryDescriptor **memory) APPLE_KEXT_OVERRIDE;
 
 private:
 	task_t        task;

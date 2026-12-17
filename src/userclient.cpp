@@ -466,3 +466,17 @@ IOReturn RDNA4ComputeClient::sWaitGfxFence(OSObject *t, void *, IOExternalMethod
 	                                        static_cast<uint32_t>(a->scalarInput[1]),
 	                                        a->scalarOutput[0]);
 }
+
+IOReturn RDNA4ComputeClient::clientMemoryForType(UInt32 type, IOOptionBits *options,
+                                                 IOMemoryDescriptor **memory) {
+	if (type != RDNA4_MEM_SEQNO_RO_PAGE)
+		return kIOReturnUnsupported;
+	if (!compute || !gate || closed || !memory)
+		return kIOReturnNotReady;
+	IOLockLock(gate);
+	const bool shut = closed;
+	IOLockUnlock(gate);
+	if (shut)
+		return kIOReturnNotOpen;
+	return compute->rtFenceMemory(this, options, memory);
+}

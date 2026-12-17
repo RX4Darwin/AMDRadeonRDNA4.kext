@@ -36,6 +36,12 @@
 #define RDNA4_NATIVE_UC_TYPE    0x52444e34u   /* 'RDN4' */
 #define RDNA4_COMPUTE_ABI       4u   /* 4: per-client GPUVM and one MEC queue per client */
 
+/* clientMemoryForType(): a 4 KiB read-only mapping of this client's fence page (BAR0 window into the compute pool).
+ * RDNA4_GFX_FENCE_SLOT is the byte offset of the client's 32-bit gfx fence dword (written by the ring's RELEASE_MEM);
+ * comparing it with a submitted fence value in user space avoids a syscall when the work is already done. */
+#define RDNA4_MEM_SEQNO_RO_PAGE 0x80000001u
+#define RDNA4_GFX_FENCE_SLOT    0x40u
+
 /* Largest kernarg block a dispatch carries; bytes past what the caller
  * passes, up to the kernel's own kernarg size, are zero. */
 #define RDNA4_MAX_KERNARG       2048u

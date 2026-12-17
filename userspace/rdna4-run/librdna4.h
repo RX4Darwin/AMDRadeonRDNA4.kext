@@ -31,6 +31,8 @@
 
 typedef struct {
 	io_connect_t conn;
+	const volatile uint32_t *seqno_page;    /* read-only client fence page, NULL if unavailable (RDNA4_SEQNO_PAGE=0 or old kext) */
+	mach_vm_size_t seqno_size;
 } rdna4_t;
 
 typedef struct {
@@ -56,6 +58,8 @@ typedef struct {
 
 kern_return_t rdna4_open(rdna4_t *dev);
 void          rdna4_close(rdna4_t *dev);
+/* Read the client's last completed gfx fence directly from the mapped read-only page (no syscall). Returns 1 on success, 0 if unmapped. */
+int           rdna4_peek_gfx_fence(const rdna4_t *dev, uint32_t *fence_out);
 kern_return_t rdna4_info(rdna4_t *dev, rdna4_info_t *out);
 kern_return_t rdna4_sensors(rdna4_t *dev, RDNA4Sensors *out);
 kern_return_t rdna4_sensors_ex(rdna4_t *dev, RDNA4SensorsEx *out);

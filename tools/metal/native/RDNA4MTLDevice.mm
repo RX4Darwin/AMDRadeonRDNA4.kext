@@ -12094,6 +12094,7 @@ static const uint32_t kGfxScratchWaveBytes = (16u << 10) | 256u;
 	const uint64_t t0 = nowUs();
 	// (a fence known to have passed is not asked for: the kext's call takes its lock, which every client's submits take: 44 us a slot
 	// on Mixxx's main thread, 693 ms in 5 s, 2026-11-30)
+	[self refreshFencePassed];
 	const BOOL passed = _slotFence[*slot] <= _fencePassed.load();
 	const kern_return_t kr = !passed ? rdna4_wait_gfx_fence(&_gpu, _slotFence[*slot], 2000, NULL) : KERN_SUCCESS;
 	statAdd(kStatSlotUs, nowUs() - t0);
@@ -12894,6 +12895,14 @@ enum { kCopyLayouts = 2 * kSlots };
 		;
 }
 
+// The client's read-only seqno page (L1-A): the last gfx fence the card has written is visible without a syscall or the kext's lock.
+- (void)refreshFencePassed
+{
+	uint32_t hw = 0;
+	if (rdna4_peek_gfx_fence(&_gpu, &hw) && hw)
+		[self fencePassed:hw];
+}
+
 - (uint64_t)vramRetireFence
 {
 	uint64_t sub = _submittedFence.load(std::memory_order_acquire);
@@ -12908,11 +12917,13 @@ enum { kCopyLayouts = 2 * kSlots };
 
 - (uint64_t)vramFencePassed
 {
+	[self refreshFencePassed];
 	return _fencePassed.load(std::memory_order_acquire);
 }
 
 - (BOOL)indexMemoryBusy:(uint64_t)at bytes:(uint64_t)bytes
 {
+	[self refreshFencePassed];
 	const uint64_t passed = _fencePassed.load();
 
 	for (uint32_t s = 0; s < kSlots; s++) {
