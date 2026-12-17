@@ -117,7 +117,8 @@ AIR and are translated to gfx1201 by a helper (`tools/metal/m3/air2amdgpu.cpp`, 
 
 - The desktop: WindowServer composites on the card, scanned out by the card's display engine. The login window, the
   Dock, Liquid Glass with its blurred glass, apps' windows, the animated wallpapers.
-- Compute and blits; draws of every form (indexed, instanced, indirect, primitive restart), vertex descriptors, up to
+- Compute (indirect dispatches too) and blits; draws of every form (indexed, instanced, indirect, primitive restart),
+  vertex descriptors (dynamic strides too), up to
   eight colour attachments, blending (dual-source blending too), the depth and stencil tests, 2x and 4x multisampling,
   sRGB, textures with mip levels, texture views and arrays, 3D textures, IOSurfaces.
 - **Ray tracing**: acceleration structures (primitive and instance) and ray queries in shaders — MetalQuake's
@@ -223,6 +224,8 @@ units (WMMA) at 53 TFLOPS in FP16. See *Compute runtime* below.
 - Audio over HDMI (DisplayPort audio runs on each DisplayPort display, heard on the rig's Samsung).
 - HDCP: protected content (Apple TV app purchases and rentals, DRM streams in Safari) does not play. The PSP's HDCP
   trusted application is not loaded, and FairPlay is unlikely to accept the driver's own video decode anyway (issue #109).
+- Metal occlusion queries: a visibility result always answers "visible" (no occlusion counters yet), so occlusion
+  culling draws everything. No tessellation, indirect command buffers or placement heaps either.
 - Hardware video: not yet a size change at an inter frame (VP9 and AV1 reference scaling); a size change at a key
   frame is followed for H.264, VP9 and AV1 (not tried for HEVC).
 - Preempting an app's graphics work: MES runs the apps' queues in turn, but without a register shadow it cannot interrupt a

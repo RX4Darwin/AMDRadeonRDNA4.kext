@@ -21,6 +21,17 @@ otherwise). The newest version is on top. How versions and branches work is in `
   conformance streams LTRPSPS_A, RPS_E and RPS_F: every frame as the reference decoder's. Long-term pictures named
   with POC MSB cycles follow AMD's driver but no test stream has them.
 
+- **Dynamic vertex strides (#111).** Vertex buffers whose layout stride is `MTLBufferLayoutStrideDynamic` (macOS 14) take
+  the stride given when they are bound (`setVertexBuffer:offset:attributeStride:atIndex:` and the three other calls of
+  that family); each draw keeps the stride bound when it was recorded. MoltenVK binds Vulkan's dynamic vertex strides
+  this way, and DYSMANTLE drew nothing without it. The patch is LuisFellp's; the rest of the family is added beside it.
+- **More of Metal's calls (#122).** Indirect compute dispatches (the group counts read when the dispatch runs, after
+  what wrote them), `newTextureViewWithDescriptor:`, the compute encoder's `attributeStride` calls (bound as without a
+  stride: kernels here take no `[[stage_in]]`), and calls that need nothing here (fences on compute and blit encoders,
+  the render encoder's barriers, `useResource:usage:`, `useHeap:`, debug groups) answered instead of logged as missing.
+  Visibility results answer "visible" (boolean 1, counting the viewport's pixels) instead of leaving the buffer
+  unwritten: occlusion culling draws everything rather than nothing.
+
 ## 0.5.7 (2026-12-16)
 
 **In short** (on the RX 9070 XT, macOS Tahoe 26.6.2, Samsung 4K144 over DSC and Lenovo 1080p144, unless a line says otherwise).
