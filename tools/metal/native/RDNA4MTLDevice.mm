@@ -11825,7 +11825,7 @@ enum { kCopyLayouts = 2 * kSlots };
 				_spare.handle = 0;
 		}
 	}
-	linearImage(t, _spare.gpu, 42, 4 | 5 << 3 | 6 << 6 | 7 << 9, 1, 1, 64);
+	linearImage(t, _spare.gpu, 42, 4 | 5 << 3 | 6 << 6 | 7 << 9, 1, 1, RDNA4_MTLC_SPARE_PITCH);
 }
 
 - (uint64_t)spareHandle

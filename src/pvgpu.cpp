@@ -5092,7 +5092,7 @@ bool RDNA4PvHost::stageTextures(uint32_t task, const Bindings &bound, uint32_t *
 		const uint32_t id = bound.texture[k];
 		TextureSource src;
 		if (!id) {   // a 1x1 texel of the spare buffer: an image instruction on an all-zero T# can stall the texture unit
-			linearImage(table + RDNA4_MTLC_TEXTURE_AT(k) / 4, mGfxSpare.gpu, 42, 4 | 5 << 3 | 6 << 6 | 7 << 9, 1, 1, 64);
+			linearImage(table + RDNA4_MTLC_TEXTURE_AT(k) / 4, mGfxSpare.gpu, 42, 4 | 5 << 3 | 6 << 6 | 7 << 9, 1, 1, RDNA4_MTLC_SPARE_PITCH);
 			continue;
 		}
 		bool earlier = false;   // the same texture in an earlier slot: its T#
@@ -5115,7 +5115,7 @@ bool RDNA4PvHost::stageTextures(uint32_t task, const Bindings &bound, uint32_t *
 		// Not a texture at all: a binding left from an earlier encoder whose id was used again (Xgc's slot 3 named a function), which the
 		// shader does not sample. The spare texel as for no binding; refused, it took the whole draw with it.
 		if (!ok && src.type != 2 && src.type != 3 && src.type != 5) {
-			linearImage(table + RDNA4_MTLC_TEXTURE_AT(k) / 4, mGfxSpare.gpu, 42, 4 | 5 << 3 | 6 << 6 | 7 << 9, 1, 1, 64);
+			linearImage(table + RDNA4_MTLC_TEXTURE_AT(k) / 4, mGfxSpare.gpu, 42, 4 | 5 << 3 | 6 << 6 | 7 << 9, 1, 1, RDNA4_MTLC_SPARE_PITCH);
 			ok = true;
 			continue;
 		}
@@ -7515,7 +7515,7 @@ void RDNA4PvHost::runDraw(uint32_t task, uint32_t target, uint32_t pipeline, con
 					pvstat("host: render: \"%s\" / \"%s\": %s texture %u (resource %u) at address 0: the spare texel instead", name[1], name[2],
 					       st ? "fragment" : "vertex", k, bound[st].texture[k]);
 
-				linearImage(t, mGfxSpare.gpu, 42, 4 | 5 << 3 | 6 << 6 | 7 << 9, 1, 1, 64);
+				linearImage(t, mGfxSpare.gpu, 42, 4 | 5 << 3 | 6 << 6 | 7 << 9, 1, 1, RDNA4_MTLC_SPARE_PITCH);
 			}
 		}
 

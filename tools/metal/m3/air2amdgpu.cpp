@@ -737,6 +737,24 @@ static std::string legalize(Function &k) {
 			Value *at = b.CreateIntToPtr(b.CreatePtrToInt(handle, b.getInt64Ty()), PointerType::get(ctx, 4));
 			return b.CreateAlignedLoad(FixedVectorType::get(b.getInt32Ty(), dwords), at, Align(16));
 		};
+		// Whether a texture is bound: an unbound slot holds the spare T#, of a pitch no real 1x1 texture has (RDNA4_MTLC_SPARE_PITCH).
+		// get_null_texture's null is null outright (Weather's wind map shaders test an optional texture, and their draws were left out).
+		// ponytail: a null that reaches here through a select or phi is loaded from; none seen.
+		if (name.starts_with("is_null_texture")) {
+			Value *t = c->getArgOperand(0)->stripPointerCasts();
+			auto *g = dyn_cast<CallInst>(t);
+			if (isa<ConstantPointerNull>(t) || (g && g->getCalledFunction() && g->getCalledFunction()->getName().starts_with("air.get_null_texture"))) {
+				r = b.getTrue();
+			} else {
+				Value *d = descriptor(c->getArgOperand(0), 8);
+				Value *pitch = b.CreateICmpEQ(b.CreateAnd(b.CreateExtractElement(d, 4), b.getInt32(0xffff)), b.getInt32(0xffff));
+				Value *size = b.CreateICmpEQ(b.CreateExtractElement(d, 2), b.getInt32(0));
+				r = b.CreateAnd(pitch, size);
+			}
+			c->replaceAllUsesWith(b.CreateZExtOrTrunc(r, c->getType()));
+			gone.push_back(c);
+			continue;
+		}
 		// Level `level` (0-7) of a draw's texture as an image of its own: its level 0 T#, else the host's level table entry past it
 		// (RDNA4_MTLC_LEVEL_FIRST; the shader marked rdna4-levels so the host writes it). Draws' shaders only: kernels' tables have none.
 		const bool drawStage = k.getCallingConv() == CallingConv::AMDGPU_PS || k.getCallingConv() == CallingConv::AMDGPU_GS;
@@ -783,6 +801,25 @@ static std::string legalize(Function &k) {
 				auto *offset = c->arg_size() > 6 ? dyn_cast<Constant>(c->getArgOperand(4)) : nullptr;
 				auto *level = c->arg_size() > 6 ? dyn_cast<ConstantInt>(c->getArgOperand(5)) : nullptr;
 				Value *value = c->arg_size() > 6 ? c->getArgOperand(6) : nullptr;
+				// A run-time offset (MPS's Lanczos scale steps through its taps with one: Weather's wind map came out black) moves the
+				// coordinates instead: by the offset itself for a sampler of pixel coordinates (S# FORCE_UNNORMALIZED, word 0 bit 15),
+				// else by offset / size, the size of the T#'s first visible level as get_width_texture_2d's.
+				if (!offset && level && !cube) {
+					Value *off = c->getArgOperand(4), *w1 = b.CreateExtractElement(t, 1), *w2 = b.CreateExtractElement(t, 2);
+					Value *samp = constSampler.count(c) ? static_cast<Value *>(constSampler[c]) : descriptor(c->getArgOperand(1), 4);
+					Value *pixels = b.CreateICmpNE(b.CreateAnd(b.CreateExtractElement(samp, uint64_t(0)), b.getInt32(1u << 15)), b.getInt32(0));
+					Value *first = b.CreateAnd(b.CreateLShr(w1, 25), 31);
+					auto step = [&](Value *minus1) {   // one texel in the sampler's coordinates
+						Value *s = b.CreateIntrinsic(Intrinsic::umax, {b.getInt32Ty()}, {b.CreateLShr(b.CreateAdd(minus1, b.getInt32(1)), first), b.getInt32(1)});
+						Value *one = ConstantFP::get(b.getFloatTy(), 1.0);
+						return b.CreateSelect(pixels, one, b.CreateFDiv(one, b.CreateUIToFP(s, b.getFloatTy())));
+					};
+					Value *sx = step(b.CreateOr(b.CreateLShr(w1, 30), b.CreateShl(b.CreateAnd(w2, 0x3fff), 2)));
+					Value *sy = step(b.CreateAnd(b.CreateLShr(w2, 14), 0x3fff));
+					x = b.CreateFAdd(x, b.CreateFMul(b.CreateSIToFP(b.CreateExtractElement(off, uint64_t(0)), b.getFloatTy()), sx));
+					y = b.CreateFAdd(y, b.CreateFMul(b.CreateSIToFP(b.CreateExtractElement(off, 1), b.getFloatTy()), sy));
+					offset = ConstantAggregateZero::get(off->getType());
+				}
 				if (!offset || !level)
 					return f->getName().str() + " with a run-time offset or level kind is not supported yet";
 				// A minimum LOD (min_lod_clamp): the _cl forms for an implicit LOD or a bias, an explicit LOD raised to it; outside a fragment

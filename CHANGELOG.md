@@ -32,6 +32,11 @@ otherwise). The newest version is on top. How versions and branches work is in `
   Visibility results answer "visible" (boolean 1, counting the viewport's pixels) instead of leaving the buffer
   unwritten: occlusion culling draws everything rather than nothing.
 
+- **Weather's wind map draws (#108).** It was a black square: two of its wind shaders test whether a texture is bound
+  (`is_null_texture`), and MPS's Lanczos scale samples with a texel offset computed at run time. The translator took neither, so
+  their draws and dispatches were left out. An unbound texture slot's T# now has a pitch no real texture has (65536 pixels),
+  which `is_null_texture` tests, and a run-time offset moves the coordinates instead (by whole texels for a sampler of pixel
+  coordinates, by texels over the texture's size otherwise). New `test/texture-null-offset-probe.m`.
 - **Recordings of a window or part of the screen are no longer green (#123).** WindowServer crops the frame into a
   two-plane video surface; when that surface's rows were of a pitch the card cannot draw in place, what it drew stayed
   in a copy in VRAM and never reached the surface, and the encoder read untouched memory (green, or luma only). Planes
