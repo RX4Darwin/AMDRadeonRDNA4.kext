@@ -1883,6 +1883,10 @@ enum { kWrittenRanges = 8 };   // ranges kept apart (more: the two nearest merge
 @property (readonly) BOOL sampleable;     // shaders may read it: a colour texture, or a depth texture's depth (not a Stencil8 one)
 @property (readonly) uint64_t depthBytes;    // a depth texture's depth (Depth32Float) from gpuBase, 0: none
 @property (readonly) uint64_t stencilBytes;  // its stencil (Stencil8) after the depth, 0: none
+@property (readonly) uint64_t hizGpu;        // its GFX12 HiZ surface (own uncompressed VRAM), 0: none
+@property (readonly) uint32_t hizWidth;      // HiZ width in 8x8 tiles (even)
+@property (readonly) uint32_t hizHeight;     // HiZ height in 8x8 tiles (even)
+@property BOOL hizValid;                     // YES after a full-surface depth clear; invalidated by depth writes with HiZ off or raw copies
 @property (readonly) uint32_t samples;       // 2 or 4: a multisampled texture's samples, in VRAM, 64KB_2D (as the PV host's msaaSurface); else 1
 @property (readonly) BOOL tiled2D;        // a 1x 2D private render target in SW_64KB_2D tiles (_tiledBytes bytes)
 @property (readonly) uint64_t tiledBytes; // its whole 64 KiB tiles' bytes (spanBytes when tiled2D)
@@ -2374,6 +2378,14 @@ static BOOL dccOn(void)
 	return on;
 }
 
+// GFX12 Hierarchical-Z (PA_SC_HIZ_*): RDNA4_HIZ=0 disables HiZ allocation and emission for A/B.
+static BOOL hizOn(void)
+{
+	static const char *const env = diagEnv("RDNA4_HIZ");
+	static const BOOL on = !env || !env[0] || atoi(env) != 0;
+	return on;
+}
+
 // GFX12 hardware Pixel Wait Sync (PWS) for idleBarrier: keeps full CACHE_FLUSH_AND_INV_TS + GL2_WB, replaces the memory write +
 // WAIT_REG_MEM polling loop with RELEASE_MEM(PWS_ENABLE) + ACQUIRE_MEM(CP_PFP, PWS_ENA). RDNA4_PWS_BARRIER=0 uses WAIT_REG_MEM.
 static BOOL pwsBarrierOn(void)
@@ -2779,6 +2791,9 @@ static void trimDirtyRects(std::vector<RDNA4DirtyRect> &rects)
 	uint64_t _tiledBytes;
 	BOOL _dcc;              // its VRAM mapped with AMDGPU_PTE_DCC (gfx12 inline compression)
 	uint64_t _depthBytes, _stencilBytes;
+	rdna4_buffer_t _hizVram;   // its GFX12 HiZ surface (64 KiB blocks, SW_64KB_2D), uncompressed
+	uint32_t _hizWidth, _hizHeight;
+	BOOL _hizValid;
 	// A depth (and stencil) cube or array or one with mip levels: its images other than level 0 of slice 0 (that one is itself), each a
 	// depth texture of its own made at first use (depthLevel:slice:). ponytail: as attachments only (EnvironmentMapping's cube passes); a
 	// shader sampling it reads level 0 of slice 0.
@@ -2820,8 +2835,16 @@ static void trimDirtyRects(std::vector<RDNA4DirtyRect> &rects)
 		rdna4Error([NSString stringWithFormat:@"a %lux%lu depth texture", (unsigned long)d.width, (unsigned long)d.height], kr);
 		return nil;
 	}
-	RTRACE(24, @"%s 64KB_2D depth: format %lu %lux%lu (%llu bytes), dcc=%d", isWindowServer() ? "WindowServer" : getprogname(), (unsigned long)d.pixelFormat,
-	       (unsigned long)d.width, (unsigned long)d.height, dsBytes, (int)_dcc);
+	// GFX12 HiZ (PA_SC_HIZ_*): 8x8-tile metadata (32 bits a tile) in SW_64KB_2D blocks, separate from the DCC-mapped depth VRAM.
+	if (hizOn() && _depthBytes && _samples == 1 && d.width <= 16384 && d.height <= 16384) {
+		const uint32_t hizW = (uint32_t)((((d.width + 7) >> 3) + 1) & ~1ull);
+		const uint32_t hizH = (uint32_t)((((d.height + 7) >> 3) + 1) & ~1ull);
+		const uint64_t hizBytes = (uint64_t)((hizW + 127) & ~127u) * ((hizH + 127) & ~127u) * 4ull;
+		if (!allocVram(device, hizBytes, &_hizVram, YES, YES, NO))
+			_hizWidth = hizW, _hizHeight = hizH;
+	}
+	RTRACE(24, @"%s 64KB_2D depth: format %lu %lux%lu (%llu bytes), dcc=%d hiz=%llu", isWindowServer() ? "WindowServer" : getprogname(), (unsigned long)d.pixelFormat,
+	       (unsigned long)d.width, (unsigned long)d.height, dsBytes, (int)_dcc, _hizVram.bytes);
 	_isDepth = YES;
 	_type = d.textureType;
 	_depthLevels = d.mipmapLevelCount;
@@ -3337,6 +3360,11 @@ static void bumpPlanarSurfaceSeed(IOSurfaceRef surface)
 		_isDepth = YES;
 		_vram = src->_vram;
 		_dcc = src->_dcc;
+		if (src == t) {
+			_hizVram = src->_hizVram;
+			_hizWidth = src->_hizWidth;
+			_hizHeight = src->_hizHeight;
+		}
 		if (validStencil) {
 			_offset = src->_offset + src->_depthBytes;
 			_depthBytes = 0;
@@ -3843,6 +3871,11 @@ static void bumpPlanarSurfaceSeed(IOSurfaceRef surface)
 - (BOOL)tiled2D { return _tiled2D; }
 - (uint64_t)tiledBytes { return _tiledBytes; }
 - (BOOL)dcc { return _dcc; }
+- (uint64_t)hizGpu { return _hizVram.handle ? _hizVram.gpu : 0; }
+- (uint32_t)hizWidth { return _hizWidth; }
+- (uint32_t)hizHeight { return _hizHeight; }
+- (BOOL)hizValid { return _parent && _parent->_hizVram.handle ? _parent.hizValid : _hizValid; }
+- (void)setHizValid:(BOOL)v { if (_parent && _parent->_hizVram.handle) _parent.hizValid = v; else _hizValid = v; }
 - (BOOL)managedInVram { return _managed && [self vramTarget]; }
 - (BOOL)mipInVram:(NSUInteger)level
 {
@@ -3922,6 +3955,11 @@ static void bumpPlanarSurfaceSeed(IOSurfaceRef surface)
 		const uint64_t bytes = ((_vram.bytes ?: 1) + 4095) & ~4095ull;
 		vramPoolPut(_device.gpu, bytes, _vram, retireFence, nullptr, 0, {}, _dcc);
 		_vram.handle = 0;
+	}
+	if (_hizVram.handle && !_parent) {
+		const uint64_t bytes = ((_hizVram.bytes ?: 1) + 4095) & ~4095ull;
+		vramPoolPut(_device.gpu, bytes, _hizVram, retireFence);
+		_hizVram.handle = 0;
 	}
 	if (_mipTail.handle) {
 		if (_largeMipBytes || _nativeMipChain) {
@@ -5811,6 +5849,8 @@ typedef struct {
 	uint32_t indexBytes;
 	uint64_t depthGpu;                  // the pass's Depth32Float attachment (0: none), its size, the state's test and write
 	uint32_t depthWidth, depthHeight, depthCompare, depthWrite;
+	uint64_t hizGpu;                    // the pass's GFX12 HiZ surface (0: HiZ off), in 8x8 tiles
+	uint32_t hizWidth, hizHeight;
 	uint64_t stencilGpu;                // the pass's Stencil8 attachment (0: none; the size the depth's), the state's words, the references
 	uint32_t stencilDepthControl, stencilControl, stencilReadMask, stencilWriteMask, stencilRef;
 	uint32_t depthOnly;                 // the pass has no colour attachment: drawn into a stand-in (standInFor:), colour not written
@@ -7964,6 +8004,11 @@ struct DrawStep { RDNA4Draw d; DrawReads reads; std::vector<uint32_t> levels; };
 					cd.depthGpu = depthTex.gpuBase;
 					cd.depthCompare = MTLCompareFunctionAlways;
 					cd.depthWrite = YES;
+					if (depthTex.hizGpu && !stencilTex) {
+						cd.hizGpu = depthTex.hizGpu;
+						cd.hizWidth = depthTex.hizWidth;
+						cd.hizHeight = depthTex.hizHeight;
+					}
 				}
 				if (stencilTex) {
 					cd.stencilGpu = stencilTex.gpuBase + stencilTex.depthBytes;
@@ -7981,8 +8026,10 @@ struct DrawStep { RDNA4Draw d; DrawReads reads; std::vector<uint32_t> levels; };
 				if (!why) {
 					if (fused)
 						[commandBuffer drewInto:dsTarget];
-					if (depthTex)
+					if (depthTex) {
+						depthTex.hizValid = cd.hizGpu != 0;
 						[dev trackDrawWrite:depthTex];
+					}
 					if (stencilTex)
 						[dev trackDrawWrite:stencilTex];
 				}
@@ -7991,7 +8038,10 @@ struct DrawStep { RDNA4Draw d; DrawReads reads; std::vector<uint32_t> levels; };
 			if (fused)
 				clearDrawStart = 1;
 		} else {
+			RDNA4MTLTexture *depthTex = clearZ ? _depth : nil;
 			[commandBuffer recordDraw:^NSError * {
+				if (depthTex)
+					depthTex.hizValid = NO;
 				RDNA4Copy fills[2];
 				uint32_t n = 0;
 				if (zfill.bytes)
@@ -8469,6 +8519,8 @@ struct DrawStep { RDNA4Draw d; DrawReads reads; std::vector<uint32_t> levels; };
 		__unsafe_unretained RDNA4MTLTexture *target = _targets[d.attachment];   // (the stand-in below kept by the device)
 		__unsafe_unretained RDNA4MTLDevice *device = (RDNA4MTLDevice *)self.device;
 		__unsafe_unretained RDNA4MTLTexture *depthTarget = _depth;   // (trackDrawWrite: once the draw ran)
+	const BOOL stencilActive = _stencil && _depthState && (_depthState.stencilDepthControl & 1u);
+	const BOOL depthExport = _pipeline && ((_pipeline.ps[7] >> 19) & 1);
 		// The other attachments it writes (Unity's deferred G-buffer: four): drawn with it by the colour block where the shader exports them
 		// all (mrtExports, below), else each a draw of its own after it into that attachment (RDNA4_MTLC_TABLE_ATTACHMENT picks the value
 		// the shader exports).
@@ -8710,6 +8762,15 @@ struct DrawStep { RDNA4Draw d; DrawReads reads; std::vector<uint32_t> levels; };
 						if (t.iosurface && (t.height == h || t.height == h2))
 							RLOG(@"RDNA4MTL surfseq: %llu %u at %u,%u %ux%u", nowUs(), IOSurfaceGetID(t.iosurface), dd.covered[0], dd.covered[1],
 							     dd.covered[2], dd.covered[3]);
+					}
+				}
+				if (dd.depthGpu && depthTarget && depthTarget.hizGpu) {
+					if (!stencilActive && !depthExport && depthTarget.hizValid) {
+						dd.hizGpu = depthTarget.hizGpu;
+						dd.hizWidth = depthTarget.hizWidth;
+						dd.hizHeight = depthTarget.hizHeight;
+					} else if (dd.depthWrite) {
+						depthTarget.hizValid = NO;
 					}
 				}
 				why = into ? [device draw:&dd pipeline:pipeline target:into beside:together ? &beside : NULL] : nil;
@@ -9105,6 +9166,8 @@ static BOOL copyDepthImage(RDNA4MTLCommandBuffer *cb, RDNA4MTLTexture *from, NSU
 	[cb hold:from];   // (and with them their images)
 	[cb hold:to];
 	cardRowCopy(cb, f.gpuBase, f.depthBytes, t.gpuBase, t.depthBytes, t.depthBytes, 1);
+	if (t.hizGpu)
+		[cb recordDraw:^NSError * { t.hizValid = NO; return nil; }];
 	return YES;
 }
 
@@ -11093,7 +11156,7 @@ struct DeltaDrawState {
 	uint32_t staticLen;
 	uint64_t code, target, rings;
 	uint32_t patchValues[64];
-	uint32_t staticSeq[80];
+	uint32_t staticSeq[112];
 };
 static_assert(sizeof(DeltaDrawState::patchValues) / sizeof(uint32_t) >= 40, "delta draw patch cache capacity");
 
@@ -11862,6 +11925,7 @@ RDNA4_ANSWER_MISSING
 	BOOL _overlapRun;                    // draws overlapping on the card since the last barrier, in this batch: their caches unflushed
 	BOOL _batchRingsSet;                 // current batch has already programmed the GE attribute/pos/prim rings
 	BOOL _batchPreambleSet, _batchPrimResetDirty;
+	BOOL _hwHizEnabled;                  // PA_SC_HIZ_INFO.SURFACE_ENABLE is 1 in the card's state (persists across batches and compute)
 	BOOL _deltaDrawStateValid;
 	DeltaDrawState _deltaDrawState;
 	BOOL _clComputeRun;                  // OpenCL dispatches chaining across slots in this batch (L0/L1 invalidated per dispatch, idleBarrier at batch end)
@@ -11874,7 +11938,7 @@ RDNA4_ANSWER_MISSING
 	uint32_t _clPackOff;                 // next 64-byte-aligned kernarg offset in _batchFirst + _batchCount - 1 when _clComputeRun
 	uint64_t _clProgGpu;                 // last compute state in the current packed run
 	uint32_t _clRsrc1, _clRsrc2, _clLds, _clTmpring, _clSize[3];
-	uint64_t _runColour[8], _runDepth, _runStencil;   // what the run draws into: colour by attachment, depth, stencil
+	uint64_t _runColour[8], _runDepth, _runStencil, _runHiz;   // what the run draws into: colour by attachment, depth, stencil, HiZ
 	uint64_t _runRange[kSlots][2];       // the index memory its draws read and its index jobs wrote, [start, end)
 	uint32_t _runRanges;
 	// What each slot's work may touch of memory the CPU's index jobs use, until the slot is taken again or a drain: [start, end) of what it
@@ -12556,6 +12620,7 @@ static void padSlot(uint32_t *page, uint32_t n)
 		_overlapRun = NO;
 		_runDepth = 0;
 		_runStencil = 0;
+		_runHiz = 0;
 		_clComputeRun = NO;
 		_clRunInvalidatedL2 = NO;
 		_clRunTouchedHost = NO;
@@ -12688,6 +12753,7 @@ static void padSlot(uint32_t *page, uint32_t n)
 	_overlapRun = NO;
 	_runDepth = 0;
 	_runStencil = 0;
+	_runHiz = 0;
 	_gpuIdleSynced = NO;   // the next gfx draw/barrier emits ACQUIRE_MEM (invalidates L0/L1/GL1)
 	statAdd(kStatSelfReads, 1);
 	statAdd(kStatSelfReadBytes, total);
@@ -12835,6 +12901,7 @@ static void padSlot(uint32_t *page, uint32_t n)
 	_overlapRun = NO;
 	_runDepth = 0;
 	_runStencil = 0;
+	_runHiz = 0;
 	_clComputeRun = NO;
 	_clRunInvalidatedL2 = NO;
 	_clRunTouchedHost = NO;
@@ -13323,6 +13390,7 @@ enum { kCopyLayouts = 2 * kSlots };
 		_overlapRun = NO;
 		_runDepth = 0;
 		_runStencil = 0;
+		_runHiz = 0;
 		if (!clCont)
 			_clRunTouchedHost = !vramOnly;
 		else if (!vramOnly)
@@ -13345,6 +13413,7 @@ enum { kCopyLayouts = 2 * kSlots };
 		_overlapRun = NO;
 		_runDepth = 0;
 		_runStencil = 0;
+		_runHiz = 0;
 		_clComputeRun = NO;
 		_clRunInvalidatedL2 = NO;
 		_clRunTouchedHost = NO;
@@ -13527,6 +13596,7 @@ enum { kCopyLayouts = 2 * kSlots };
 	[_drawnInFlight removeAllObjects];
 	_runDepth = 0;
 	_runStencil = 0;
+	_runHiz = 0;
 	const uint64_t fence = _lastFence;
 	const BOOL drew = _drawsInFlight;
 	_drawsInFlight = NO;
@@ -13610,7 +13680,9 @@ enum { kCopyLayouts = 2 * kSlots };
 		if (NSError *why = [self flushBatch])
 			return why;
 	[self invalidateComputeL2];
-	const bool depthMoved = (d->depthGpu && _runDepth && d->depthGpu != _runDepth) || (d->stencilGpu && _runStencil && d->stencilGpu != _runStencil);
+	const bool depthMoved = (d->depthGpu && _runDepth && d->depthGpu != _runDepth) ||
+	                        (d->stencilGpu && _runStencil && d->stencilGpu != _runStencil) ||
+	                        ((_runHiz || _runDepth) && d->hizGpu != _runHiz);
 	if (!leadingBarrier && _overlapRun && (!overlap || moved || depthMoved || (d->indexGpu && _runRanges >= kSlots)))
 		if (NSError *why = [self gpuBarrier:NULL count:0])
 			return why;
@@ -13733,6 +13805,17 @@ enum { kCopyLayouts = 2 * kSlots };
 		PUT(d->stencilGpu ? d->stencilControl : 0);
 		if (d->stencilGpu)   // DB_STENCIL_REF, DB_STENCIL_OPVAL (1: the increments' step), DB_STENCIL_READ_MASK, DB_STENCIL_WRITE_MASK
 			PUT(0xc0046900u), PUT(0x022), PUT(d->stencilRef), PUT(0x101), PUT(d->stencilReadMask), PUT(d->stencilWriteMask);
+	}
+	if (d->hizGpu) {
+		PUT(0xc0016900u), PUT(0x2e5), PUT(1u | (3u << 2));   // PA_SC_HIZ_INFO: SURFACE_ENABLE=1, FORMAT=0 unorm16, SW_MODE=SW_64KB_2D (3)
+		PUT(0xc0036900u), PUT(0x2e7);                         // PA_SC_HIZ_BASE, PA_SC_HIZ_BASE_EXT, PA_SC_HIZ_SIZE_XY
+		PUT((uint32_t)(d->hizGpu >> 8));
+		PUT((uint32_t)(d->hizGpu >> 40) & 0xffu);
+		PUT((d->hizWidth - 1) | ((d->hizHeight - 1) << 16));
+		PUT(0xc0016900u), PUT(0x293), PUT(0x060201b1u);       // PA_SC_MODE_CNTL_1: WALK_ALIGN8_PRIM_FITS_ST=0 with HiZ
+	} else if (_hwHizEnabled) {
+		PUT(0xc0016900u), PUT(0x2e5), PUT(0);                 // PA_SC_HIZ_INFO: SURFACE_ENABLE=0
+		PUT(0xc0016900u), PUT(0x293), PUT(0x060201b5u);       // PA_SC_MODE_CNTL_1: WALK_ALIGN8_PRIM_FITS_ST=1
 	}
 	if (d->depthGpu) {   // the viewport's depth range: z = znear + ndc z (Metal's 0..1) * (zfar - znear), kept between the two
 		// OpenGL's ndc z is -1..1 (DX_CLIP_SPACE_DEF off). Its renderer hands over the middle of its depth range as znear and the far end as
@@ -13939,6 +14022,7 @@ enum { kCopyLayouts = 2 * kSlots };
 			_overlapRun = NO;
 			_runDepth = 0;
 			_runStencil = 0;
+			_runHiz = 0;
 			[_drawnInFlight removeAllObjects];
 			statAdd(kStatBarriers, 1);
 		}
@@ -14113,6 +14197,7 @@ enum { kCopyLayouts = 2 * kSlots };
 		_batchRingsSet = YES;
 	_batchPreambleSet = YES;
 	_batchPrimResetDirty = primResetStrip ? YES : (stripped ? _batchPrimResetDirty : NO);
+	_hwHizEnabled = d->hizGpu != 0;
 	_lastSlot = slot;
 	_drawsInFlight = YES;
 	if (d->indexGpu)
@@ -14127,11 +14212,14 @@ enum { kCopyLayouts = 2 * kSlots };
 				_runColour[k] = other[k] ? other[k].gpuBase : 0;
 			_runDepth = d->depthGpu;
 			_runStencil = d->stencilGpu;
+			_runHiz = d->hizGpu;
 		} else {
 			if (d->depthGpu)
 				_runDepth = d->depthGpu;
 			if (d->stencilGpu)
 				_runStencil = d->stencilGpu;
+			if (d->hizGpu)
+				_runHiz = d->hizGpu;
 		}
 		_overlapRun = YES;
 		if (d->indexGpu)
@@ -14164,6 +14252,7 @@ enum { kCopyLayouts = 2 * kSlots };
 		_overlapRun = NO;
 		_runDepth = 0;
 		_runStencil = 0;
+		_runHiz = 0;
 		_gpuIdleSynced = YES;
 		[_drawnInFlight removeAllObjects];
 		statAdd(kStatBarriers, 1);
