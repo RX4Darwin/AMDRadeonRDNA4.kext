@@ -5991,6 +5991,7 @@ static uint32_t readCopyMargin(void)
 - (id)copyPipelineForFormat:(MTLPixelFormat)format;
 - (id)blitPipelineForFormat:(MTLPixelFormat)format;
 - (id)depthClearPipelineForDepth:(MTLPixelFormat)depthFormat stencil:(MTLPixelFormat)stencilFormat samples:(NSUInteger)samples;
+- (id)depthCopyPipelineForFormat:(MTLPixelFormat)format;
 // A clear of colour 0 and of the depth and stencil by one draw: the depth clear's vertex (its z in buffer 0) with the colour clear's fragment.
 - (id)fusedClearPipelineForColor:(MTLPixelFormat)colorFormat depth:(MTLPixelFormat)depthFormat stencil:(MTLPixelFormat)stencilFormat
                          samples:(NSUInteger)samples;
@@ -9148,8 +9149,6 @@ static BOOL copiesDepth(id<MTLTexture> from, id<MTLTexture> to)
 	if (![(id)from isKindOfClass:[RDNA4MTLTexture class]] || ![(id)to isKindOfClass:[RDNA4MTLTexture class]])
 		return NO;
 	const MTLPixelFormat format = from.pixelFormat;
-	if (((RDNA4MTLTexture *)from).dcc || ((RDNA4MTLTexture *)to).dcc)
-		return NO;   // compressed: the CP copies raw bytes (Central Hub ignores PTE.D), so never a whole-image DMA
 	return (format == MTLPixelFormatDepth32Float || format == MTLPixelFormatDepth16Unorm) && to.pixelFormat == format &&
 	       ((RDNA4MTLTexture *)from).isDepth && ((RDNA4MTLTexture *)to).isDepth && from.sampleCount == 1 && to.sampleCount == 1;
 }
@@ -9163,11 +9162,49 @@ static BOOL copyDepthImage(RDNA4MTLCommandBuffer *cb, RDNA4MTLTexture *from, NSU
 	// (depthLevel: answers the texture itself for an image it cannot give)
 	if ((f == from && (fromLevel || fromSlice)) || (t == to && (toLevel || toSlice)) || f.width != t.width || f.height != t.height)
 		return NO;
+	if (f == t)
+		return YES;
 	[cb hold:from];   // (and with them their images)
 	[cb hold:to];
-	cardRowCopy(cb, f.gpuBase, f.depthBytes, t.gpuBase, t.depthBytes, t.depthBytes, 1);
-	if (t.hizGpu)
-		[cb recordDraw:^NSError * { t.hizValid = NO; return nil; }];
+	if (!f.dcc && !t.dcc) {
+		cardRowCopy(cb, f.gpuBase, f.depthBytes, t.gpuBase, t.depthBytes, t.depthBytes, 1);
+		if (t.hizGpu)
+			[cb recordDraw:^NSError * { t.hizValid = NO; return nil; }];
+		return YES;
+	}
+	// DCC-compressed depth: CP DMA ignores PTE.D, so copy through the depth block itself (a fullscreen depth-write draw).
+	RDNA4MTLDevice *device = (RDNA4MTLDevice *)cb.device;
+	RDNA4MTLRenderPipeline *pipe = (RDNA4MTLRenderPipeline *)[device depthCopyPipelineForFormat:t.pixelFormat];
+	RDNA4MTLTexture *standIn = pipe ? [device standInFor:t] : nil;
+	if (!pipe || !standIn)
+		return NO;
+	[cb hold:standIn];
+	[cb recordDraw:^NSError * {
+		RDNA4Draw cd = {};
+		cd.type = MTLPrimitiveTypeTriangle;
+		cd.count = 3;
+		cd.instances = 1;
+		cd.viewport[2] = (float)t.width;
+		cd.viewport[3] = (float)t.height;
+		cd.depthRange[0] = 0.0f;
+		cd.depthRange[1] = 1.0f;
+		cd.scissor[2] = cd.covered[2] = (uint32_t)t.width;
+		cd.scissor[3] = cd.covered[3] = (uint32_t)t.height;
+		cd.depthOnly = 1;
+		cd.depthWidth = (uint32_t)t.width;
+		cd.depthHeight = (uint32_t)t.height;
+		cd.depthGpu = t.gpuBase;
+		cd.depthCompare = MTLCompareFunctionAlways;
+		cd.depthWrite = YES;
+		[f descriptor:cd.textures[1][0]];
+		NSError *why = [device draw:&cd pipeline:pipe target:standIn beside:NULL leadingBarrier:YES finishBarrier:YES];
+		if (!why) {
+			if (t.hizGpu)
+				t.hizValid = NO;
+			[device trackDrawWrite:t];
+		}
+		return why;
+	}];
 	return YES;
 }
 
@@ -9388,10 +9425,15 @@ static RDNA4MTLTexture *hostRowsOnCard(id<MTLTexture> t)
 		const NSUInteger depth = MAX(size.depth, (NSUInteger)1);
 		const NSUInteger rowBytes = size.width * t.bpp;
 		const NSUInteger need = size.height ? (depth - 1) * (bpi ?: bpr * size.height) + bpr * (size.height - 1) + rowBytes : 0;
-		const BOOL inBounds = size.width && size.height && offset + need <= from.length &&
-		                      origin.x + size.width <= t.width && origin.y + size.height <= t.height &&
-		                      (to.textureType != MTLTextureType3D || origin.z + depth <= t.depth);
-		if (t.tiled2D && inBounds && size.depth <= 1 && t.textureType == MTLTextureType2D) {
+		const BOOL paddedWholeRow = !origin.x && size.width > t.width && rowBytes <= ((t.width * t.bpp + 3) & ~(NSUInteger)3);
+		const NSUInteger copyW = paddedWholeRow ? t.width : size.width;
+		const BOOL tiledInBounds = size.width && size.height && offset + need <= from.length &&
+		                           origin.x + copyW <= t.width && origin.y + size.height <= t.height &&
+		                           (to.textureType != MTLTextureType3D || origin.z + depth <= t.depth);
+		const BOOL linearInBounds = size.width && size.height && offset + need <= from.length &&
+		                            origin.x * t.bpp + rowBytes <= t.rowBytes && origin.y + size.height <= t.height &&
+		                            (to.textureType != MTLTextureType3D || origin.z + depth <= t.depth);
+		if (t.tiled2D && tiledInBounds && size.depth <= 1 && t.textureType == MTLTextureType2D) {
 			// A tiled target: rows via the blit shader (256-byte-aligned buffer rows straight from the source; otherwise staged linear)
 			RDNA4MTLDevice *device = (RDNA4MTLDevice *)_commandBuffer.device;
 			RDNA4MTLRenderPipeline *blitPipe = (RDNA4MTLRenderPipeline *)[device blitPipelineForFormat:t.pixelFormat];
@@ -9399,7 +9441,7 @@ static RDNA4MTLTexture *hostRowsOnCard(id<MTLTexture> t)
 			const TextureFormat *rawFm = textureFormat((uint32_t)rawFmt);
 			const uint64_t srcAddr = from.gpuAddress + offset;
 			if (blitPipe && rawFm && !t.hasCustomSwizzle && from.gpuAddress && !((srcAddr | bpr) & 0xff) && !(bpr % t.bpp) &&
-			    bpr / t.bpp >= size.width && bpr / t.bpp <= 16384) {
+			    bpr / t.bpp >= copyW && bpr / t.bpp <= 16384) {
 				const int32_t delta[2] = { -(int32_t)origin.x, -(int32_t)origin.y };
 				__unsafe_unretained id<MTLBuffer> deltaBuf = nil;
 				NSUInteger deltaOff = 0;
@@ -9422,10 +9464,10 @@ static RDNA4MTLTexture *hostRowsOnCard(id<MTLTexture> t)
 						cd.depthRange[1] = 1.0f;
 						cd.scissor[0] = cd.covered[0] = (uint32_t)origin.x;
 						cd.scissor[1] = cd.covered[1] = (uint32_t)origin.y;
-						cd.scissor[2] = cd.covered[2] = (uint32_t)size.width;
+						cd.scissor[2] = cd.covered[2] = (uint32_t)copyW;
 						cd.scissor[3] = cd.covered[3] = (uint32_t)size.height;
 						cd.table[1][0] = deltaGpu;
-						linearImage(cd.textures[1][0], srcAddr, rawFm->gfx, rawFm->sel, (uint32_t)size.width, (uint32_t)size.height,
+						linearImage(cd.textures[1][0], srcAddr, rawFm->gfx, rawFm->sel, (uint32_t)copyW, (uint32_t)size.height,
 						            (uint32_t)(bpr / t.bpp));
 						NSError *why = [device draw:&cd pipeline:blitPipe target:rt beside:NULL leadingBarrier:YES finishBarrier:YES];
 						if (!why)
@@ -9436,21 +9478,22 @@ static RDNA4MTLTexture *hostRowsOnCard(id<MTLTexture> t)
 				}
 			}
 			// Staged through a linear shared texture of the copy's size, then blitted into the tiled target
-			MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:rawFmt width:size.width height:size.height
+			MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:rawFmt width:copyW height:size.height
 			                                                                              mipmapped:NO];
 			td.usage = MTLTextureUsageShaderRead;
 			td.storageMode = MTLStorageModeShared;
 			RDNA4MTLTexture *tmp = (RDNA4MTLTexture *)[device newTextureWithDescriptor:td];
 			if (!tmp)
 				return;
-			[self copyFromBuffer:from sourceOffset:offset sourceBytesPerRow:bpr sourceBytesPerImage:bpi sourceSize:size toTexture:tmp
-			destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
-			[self copyFromTexture:tmp sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:size toTexture:to
+			const MTLSize copySize = MTLSizeMake(copyW, size.height, 1);
+			[self copyFromBuffer:from sourceOffset:offset sourceBytesPerRow:bpr sourceBytesPerImage:bpi sourceSize:copySize toTexture:tmp
+				destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+			[self copyFromTexture:tmp sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:copySize toTexture:to
 				destinationSlice:slice destinationLevel:level destinationOrigin:origin];
 			return;
 		}
 		const uint64_t srcAddr = from.gpuAddress + offset, dstAddr = t.gpuBase + origin.z * t.slicePitch + origin.y * t.rowBytes + origin.x * t.bpp;
-		if (!t.tiled2D && inBounds && !((srcAddr | dstAddr | bpr | t.rowBytes | rowBytes) & 3) && !(depth > 1 && ((bpi | t.slicePitch) & 3))) {
+		if (!t.tiled2D && linearInBounds && !((srcAddr | dstAddr | bpr | t.rowBytes | rowBytes) & 3) && !(depth > 1 && ((bpi | t.slicePitch) & 3))) {
 			[_commandBuffer hold:from];
 			[_commandBuffer hold:to];
 			__unsafe_unretained RDNA4MTLCommandBuffer *cb = _commandBuffer;
@@ -9483,8 +9526,16 @@ static RDNA4MTLTexture *hostRowsOnCard(id<MTLTexture> t)
 
 	if (host && from.gpuAddress && offset + bpr * (size.height - 1) + host.bpp * size.width <= from.length &&
 	    !((src | bpr | dst | host.rowBytes | size.width * host.bpp) & 3)) {
-		cardRowCopy(_commandBuffer, src, bpr, dst, host.rowBytes, size.width * host.bpp, size.height);
-
+		[_commandBuffer hold:from];
+		[_commandBuffer hold:to];
+		__unsafe_unretained RDNA4MTLCommandBuffer *cb = _commandBuffer;
+		__unsafe_unretained RDNA4MTLDevice *device = (RDNA4MTLDevice *)cb.device;
+		const NSUInteger rowBytes = size.width * host.bpp;
+		const BOOL srcHost = !([(id)from isKindOfClass:[RDNA4MTLBuffer class]] && ((RDNA4MTLBuffer *)from).vram);
+		[cb recordDraw:^NSError * {
+			const uint64_t liveDst = host.gpuBase + origin.y * host.rowBytes + origin.x * host.bpp;
+			return cardRowCopyNow(device, src, bpr, liveDst, host.rowBytes, rowBytes, size.height, srcHost);
+		}];
 		return;
 	}
 
@@ -9554,22 +9605,24 @@ static RDNA4MTLTexture *hostRowsOnCard(id<MTLTexture> t)
 		t = cardOnly([cardOnly(from) level:level slice:slice]);
 	if (t && t.tiled2D && size.depth <= 1) {
 		// A tiled source: draw-blit it into a temporary linear shared texture of the copy's size, then copy that to the buffer
-		if (!size.width || !size.height)
+		if (!size.width || !size.height || origin.x >= t.width || origin.y >= t.height)
 			return;
 		RDNA4MTLDevice *device = (RDNA4MTLDevice *)_commandBuffer.device;
 		const MTLPixelFormat rawFmt = tiledRtRawFormat(t.pixelFormat);
 		if (rawFmt == MTLPixelFormatInvalid || t.textureType != MTLTextureType2D || !t.sampleable)
 			return;
-		MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:rawFmt width:size.width height:size.height
+		const NSUInteger copyW = MIN(size.width, t.width - origin.x);
+		const MTLSize copySize = MTLSizeMake(copyW, size.height, 1);
+		MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:rawFmt width:copyW height:size.height
 		                                                                              mipmapped:NO];
 		td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
 		td.storageMode = MTLStorageModeShared;
 		RDNA4MTLTexture *tmp = (RDNA4MTLTexture *)[device newTextureWithDescriptor:td];
 		if (!tmp)
 			return;
-		[self copyFromTexture:from sourceSlice:slice sourceLevel:level sourceOrigin:origin sourceSize:size toTexture:tmp
+		[self copyFromTexture:from sourceSlice:slice sourceLevel:level sourceOrigin:origin sourceSize:copySize toTexture:tmp
 			destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
-		[self copyFromTexture:tmp sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:size toBuffer:to
+		[self copyFromTexture:tmp sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:copySize toBuffer:to
 			destinationOffset:offset destinationBytesPerRow:bpr destinationBytesPerImage:bpi];
 		return;
 	}
@@ -11912,6 +11965,7 @@ RDNA4_ANSWER_MISSING
 	NSMutableDictionary<NSNumber *, RDNA4MTLRenderPipeline *> *_copyPipelines;   // self-read 2D shader copies by pixel format
 	NSMutableDictionary<NSNumber *, RDNA4MTLRenderPipeline *> *_blitPipelines;   // 2D sub-rect blit draws by pixel format
 	NSMutableDictionary<NSString *, RDNA4MTLRenderPipeline *> *_depthClearPipelines;   // fullscreen depth/stencil clear draws
+	NSMutableDictionary<NSNumber *, RDNA4MTLRenderPipeline *> *_depthCopyPipelines;    // fullscreen depth-to-depth copy draws
 	BOOL _drawsInFlight;                       // a draw since the last drainGfx: drainGfx checks _lastSlot's stream fence word
 	uint32_t _slot, _lastSlot;
 	BOOL _gfxWorkloadHint, _batchHasCompute;
@@ -12074,6 +12128,7 @@ static void abortStack(int sig)
 	_copyPipelines = nil;
 	_blitPipelines = nil;
 	_depthClearPipelines = nil;
+	_depthCopyPipelines = nil;
 	ringCodeCachePurge(&_gpu);
 	vramPoolPurge(&_gpu);
 	clImportCachePurge(&_gpu);
@@ -12381,6 +12436,37 @@ static const uint32_t kGfxScratchWaveBytes = (16u << 10) | 256u;
 			RLOG(@"RDNA4MTL: the depth clear pipeline (%@): %@", key, error.localizedDescription ?: @"no vertex function");
 		else
 			_depthClearPipelines[key] = p;
+		return p;
+	}
+}
+
+// A fullscreen draw copying one depth texture into another (SAME format, 1 sample): the depth block's own writes into a DCC-compressed
+// depth target (CP DMA ignores PTE.D). Used by copyDepthImage when either side has DCC.
+- (id)depthCopyPipelineForFormat:(MTLPixelFormat)format
+{
+	if (format != MTLPixelFormatDepth32Float && format != MTLPixelFormatDepth16Unorm)
+		return nil;
+	@synchronized(self) {
+		if (!_depthCopyPipelines)
+			_depthCopyPipelines = [NSMutableDictionary dictionary];
+		NSNumber *key = @(format);
+		if (RDNA4MTLRenderPipeline *cached = _depthCopyPipelines[key])
+			return cached;
+		id<MTLLibrary> library = bundleLibrary(self);
+		MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+		d.vertexFunction = [library newFunctionWithName:@"rdna4_clear_vertex"];
+		d.fragmentFunction = [library newFunctionWithName:@"rdna4_depth_copy_fragment"];
+		d.colorAttachments[0].pixelFormat = MTLPixelFormatInvalid;
+		d.depthAttachmentPixelFormat = format;
+		d.rasterSampleCount = 1;
+		NSError *error = nil;
+		RDNA4MTLRenderPipeline *p = d.vertexFunction && d.fragmentFunction
+		                            ? [[RDNA4MTLRenderPipeline alloc] initWithDevice:self descriptor:d error:&error] : nil;
+		if (!p)
+			RLOG(@"RDNA4MTL: the depth copy pipeline (format %lu): %@", (unsigned long)format,
+			     error.localizedDescription ?: @"no vertex or fragment function");
+		else
+			_depthCopyPipelines[key] = p;
 		return p;
 	}
 }

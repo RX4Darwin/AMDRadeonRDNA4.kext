@@ -44,3 +44,11 @@ vertex rdna4_clear_position rdna4_depth_clear_vertex(uint vid [[vertex_id]], con
 	const float2 uv = float2((vid << 1) & 2, vid & 2);
 	return { float4(uv * 2.0f - 1.0f, z, 1.0f) };
 }
+
+// A 2D depth copy as a draw (RDNA4MTLBlitEncoder copyDepthImage when either depth texture is DCC-compressed).
+struct rdna4_depth_out { float depth [[depth(any)]]; };
+fragment rdna4_depth_out rdna4_depth_copy_fragment(rdna4_clear_position in [[stage_in]],
+                                                   texture2d<float> src [[texture(0)]])
+{
+	return { src.read(uint2(in.position.xy)).x };
+}
