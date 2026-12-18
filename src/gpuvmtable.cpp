@@ -12,7 +12,7 @@
 namespace GpuVmTable {
 
 // The leaf PTE of a VRAM mapping of [va, end) at address `at` (physical `phys`): shared by the contiguous and the tree walkers.
-static uint64_t vramLeaf(const Policy &pol, uint64_t va, uint64_t end, uint64_t at, uint64_t phys, bool executable) {
+static uint64_t vramLeaf(const Policy &pol, uint64_t va, uint64_t end, uint64_t at, uint64_t phys, bool executable, bool dcc = false) {
 	/* amdgpu's composition for a VRAM BO on GC 12: VALID, READABLE, WRITEABLE, IS_PTE
 	 * (gart_pte_flags, amdgpu_ttm.c:1477; gmc_v12_0.c:794-796), EXECUTABLE when asked
 	 * (gmc_v12_0_get_vm_pte), MTYPE NC = 0, and no SNOOPED: amdgpu_ttm_tt_pde_flags adds it for
@@ -26,6 +26,8 @@ static uint64_t vramLeaf(const Policy &pol, uint64_t va, uint64_t end, uint64_t 
 	 * rdna4-vm-exec=0 restores the old R|W-only pages (negative control). */
 	if (executable || !pol.execOff)
 		flags |= GpuVm::kExecutable;
+	if (dcc)
+		flags |= GpuVm::kDcc;
 	flags = (flags | pol.pteSet) & ~pol.pteClear;   /* W22 diagnostics only, 0 otherwise */
 	/* FRAG=4 says this PTE is part of a contiguous, 64 KiB-aligned run of
 	 * sixteen: only when the whole aligned block lies inside this mapping
@@ -55,7 +57,8 @@ void denseRoot(uint64_t *shadow, uint64_t rootPhys) {
 			GpuVm::encodePde(rootPhys + densePdb0(gib), GpuVm::kValid, 1);
 }
 
-bool mapVram(const Access &a, const Policy &pol, uint64_t tableBytes, uint64_t va, uint64_t end, uint64_t physical, bool executable, Span &out) {
+bool mapVram(const Access &a, const Policy &pol, uint64_t tableBytes, uint64_t va, uint64_t end, uint64_t physical, bool executable, Span &out,
+             bool dcc) {
 	out = Span {};
 	if (!a.entry || !a.phys || end < va ||
 	    ((va | end | physical) & (GpuVm::kPageBytes - 1)) ||
@@ -86,7 +89,7 @@ bool mapVram(const Access &a, const Policy &pol, uint64_t tableBytes, uint64_t v
 		if (out.firstPt == ~0ull)
 			out.firstPt = ptOff;
 		out.lastPt = ptOff;
-		*pte = vramLeaf(pol, va, end, at, phys, executable);
+		*pte = vramLeaf(pol, va, end, at, phys, executable, dcc);
 	}
 	return true;
 }
@@ -172,7 +175,7 @@ static bool treePath(const Tree &t, uint64_t at, bool create, uint64_t *&ptEntri
 	return true;
 }
 
-bool treeMapVram(const Tree &t, const Policy &pol, uint64_t va, uint64_t end, uint64_t physical, bool executable) {
+bool treeMapVram(const Tree &t, const Policy &pol, uint64_t va, uint64_t end, uint64_t physical, bool executable, bool dcc) {
 	if (!t.page || !t.dirty || end < va ||
 	    ((va | end | physical) & (GpuVm::kPageBytes - 1)) ||
 	    va < GpuVm::kVaStart || end > GpuVm::kVaEnd ||
@@ -198,7 +201,7 @@ bool treeMapVram(const Tree &t, const Policy &pol, uint64_t va, uint64_t end, ui
 			}
 			ptKey = at >> 21;
 		}
-		pt[GpuVm::index(at, 3)] = vramLeaf(pol, va, end, at, phys, executable);
+		pt[GpuVm::index(at, 3)] = vramLeaf(pol, va, end, at, phys, executable, dcc);
 		t.dirty(t.context, ptId);
 	}
 	return true;

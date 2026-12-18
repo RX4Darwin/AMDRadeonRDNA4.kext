@@ -10,7 +10,71 @@
 #include <mach/mach.h>
 #include <mach/mach_error.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+
+static void mapSeqnoPage(rdna4_t *dev) {
+	dev->seqno_page = NULL;
+	dev->seqno_size = 0;
+	const char *env = getenv("RDNA4_SEQNO_PAGE");
+	if (env && env[0] && !atoi(env))
+		return;
+	mach_vm_address_t addr = 0;
+	mach_vm_size_t size = 0;
+	if (IOConnectMapMemory64(dev->conn, RDNA4_MEM_SEQNO_RO_PAGE, mach_task_self(), &addr, &size,
+	                         kIOMapAnywhere | kIOMapReadOnly) == KERN_SUCCESS &&
+	    addr && size >= RDNA4_SDMA_FENCE_SLOT + sizeof(uint32_t)) {
+		dev->seqno_page = (const volatile uint32_t *)(uintptr_t)addr;
+		dev->seqno_size = size;
+	}
+}
+
+static void unmapSeqnoPage(rdna4_t *dev) {
+	if (dev->seqno_page && dev->conn != IO_OBJECT_NULL)
+		IOConnectUnmapMemory64(dev->conn, RDNA4_MEM_SEQNO_RO_PAGE, mach_task_self(),
+		                       (mach_vm_address_t)(uintptr_t)dev->seqno_page);
+	dev->seqno_page = NULL;
+	dev->seqno_size = 0;
+}
+
+int rdna4_peek_gfx_fence(const rdna4_t *dev, uint32_t *fence_out) {
+	if (!dev || !dev->seqno_page)
+		return 0;
+	const uint32_t v = *(const volatile uint32_t *)((const volatile uint8_t *)dev->seqno_page + RDNA4_GFX_FENCE_SLOT);
+	if (fence_out)
+		*fence_out = v;
+	return 1;
+}
+
+int rdna4_peek_sdma_fence(const rdna4_t *dev, uint32_t *fence_out) {
+	if (!dev || !dev->seqno_page)
+		return 0;
+	const uint32_t v = *(const volatile uint32_t *)((const volatile uint8_t *)dev->seqno_page + RDNA4_SDMA_FENCE_SLOT);
+	if (fence_out)
+		*fence_out = v;
+	return 1;
+}
+
+int rdna4_peek_gfx_timeline(const rdna4_t *dev, uint64_t *val_out) {
+	if (!dev || !dev->seqno_page || dev->seqno_size < RDNA4_GFX_FENCE_SLOT + sizeof(uint64_t))
+		return 0;
+	const uint64_t v = *(const volatile uint64_t *)((const volatile uint8_t *)dev->seqno_page + RDNA4_GFX_FENCE_SLOT);
+	if (val_out)
+		*val_out = v;
+	return 1;
+}
+
+int rdna4_peek_timeline(const rdna4_t *dev, uint32_t slot, uint64_t *val_out) {
+	if (!dev || !dev->seqno_page || slot >= RDNA4_TIMELINE_SLOTS)
+		return 0;
+	const uint64_t off = RDNA4_TIMELINE_BASE + (uint64_t)slot * 64;
+	if (dev->seqno_size < off + sizeof(uint64_t))
+		return 0;
+	const uint64_t v = *(const volatile uint64_t *)((const volatile uint8_t *)dev->seqno_page + off);
+	if (val_out)
+		*val_out = v;
+	return 1;
+}
 
 /* The kext's runtime ABI against the one this library was built for: a kext of another release is refused here, with both versions
  * named, rather than failing later in ways that do not say why (docs/packaging-plan.md). A kext that does not answer passes. */
@@ -26,6 +90,8 @@ static kern_return_t checkAbi(rdna4_t *dev, kern_return_t opened) {
 
 kern_return_t rdna4_open(rdna4_t *dev) {
 	dev->conn = IO_OBJECT_NULL;
+	dev->seqno_page = NULL;
+	dev->seqno_size = 0;
 	/* MACH_PORT_NULL: the default main port, on every macOS version. */
 	io_service_t svc = IOServiceGetMatchingService(MACH_PORT_NULL,
 	                                               IOServiceMatching(RDNA4_COMPUTE_SERVICE));
@@ -33,15 +99,24 @@ kern_return_t rdna4_open(rdna4_t *dev) {
 		return kIOReturnNotFound;
 	kern_return_t kr = IOServiceOpen(svc, mach_task_self(), 0, &dev->conn);
 	IOObjectRelease(svc);
-	return checkAbi(dev, kr);
+	kr = checkAbi(dev, kr);
+	if (kr == KERN_SUCCESS)
+		mapSeqnoPage(dev);
+	return kr;
 }
 
 kern_return_t rdna4_open_accelerator(rdna4_t *dev, io_service_t accelerator) {
 	dev->conn = IO_OBJECT_NULL;
-	return checkAbi(dev, IOServiceOpen(accelerator, mach_task_self(), RDNA4_NATIVE_UC_TYPE, &dev->conn));
+	dev->seqno_page = NULL;
+	dev->seqno_size = 0;
+	kern_return_t kr = checkAbi(dev, IOServiceOpen(accelerator, mach_task_self(), RDNA4_NATIVE_UC_TYPE, &dev->conn));
+	if (kr == KERN_SUCCESS)
+		mapSeqnoPage(dev);
+	return kr;
 }
 
 void rdna4_close(rdna4_t *dev) {
+	unmapSeqnoPage(dev);
 	if (dev->conn != IO_OBJECT_NULL)
 		IOServiceClose(dev->conn);
 	dev->conn = IO_OBJECT_NULL;
@@ -94,6 +169,21 @@ kern_return_t rdna4_alloc(rdna4_t *dev, uint64_t bytes, rdna4_buffer_t *out) {
 	uint64_t o[2] = { 0 };
 	uint32_t n = 2;
 	kern_return_t kr = IOConnectCallScalarMethod(dev->conn, kRDNA4MethodAlloc, &bytes, 1, o, &n);
+	if (kr == KERN_SUCCESS) {
+		out->handle = o[0];
+		out->gpu = o[1];
+		out->bytes = bytes;
+	}
+	return kr;
+}
+
+kern_return_t rdna4_alloc_flags(rdna4_t *dev, uint64_t bytes, uint64_t flags, rdna4_buffer_t *out) {
+	if (!flags)
+		return rdna4_alloc(dev, bytes, out);
+	uint64_t o[2] = { 0 };
+	uint32_t n = 2;
+	uint64_t in[2] = { bytes, flags };
+	kern_return_t kr = IOConnectCallScalarMethod(dev->conn, kRDNA4MethodAllocFlags, in, 2, o, &n);
 	if (kr == KERN_SUCCESS) {
 		out->handle = o[0];
 		out->gpu = o[1];
@@ -272,12 +362,81 @@ kern_return_t rdna4_submit_gfx_ib_flags(rdna4_t *dev, const rdna4_buffer_t *buf,
 kern_return_t rdna4_wait_gfx_fence(rdna4_t *dev, uint64_t fence, uint32_t timeoutMs, uint64_t *ns) {
 	if (fence > UINT32_MAX)
 		return kIOReturnBadArgument;
+	if (dev->seqno_page && fence) {
+		const uint32_t cur = *(const volatile uint32_t *)((const volatile uint8_t *)dev->seqno_page + RDNA4_GFX_FENCE_SLOT);
+		if ((int32_t)(cur - (uint32_t)fence) >= 0) {
+			if (ns)
+				*ns = 0;
+			return KERN_SUCCESS;
+		}
+	}
 	const uint64_t in[2] = { fence, timeoutMs };
 	uint64_t out = 0;
 	uint32_t n = 1;
 	kern_return_t kr = IOConnectCallScalarMethod(dev->conn, kRDNA4MethodWaitGfxFence, in, 2, &out, &n);
 	if (ns)
 		*ns = out;
+	return kr;
+}
+
+// L1-B: batched VRAM->VRAM copies on the SDMA1 copy engine.
+kern_return_t rdna4_submit_sdma_copy(rdna4_t *dev, uint32_t after_gfx_fence, const RDNA4SdmaCopyOp *ops, uint32_t count, uint64_t *fence) {
+	if (!dev || !ops || !count || count > RDNA4_SDMA_MAX_OPS)
+		return kIOReturnBadArgument;
+	RDNA4SdmaCopyBatch batch = {};
+	batch.after_gfx_fence = after_gfx_fence;
+	batch.count = count;
+	memcpy(batch.ops, ops, count * sizeof(ops[0]));
+	uint64_t out = 0;
+	uint32_t n = 1;
+	kern_return_t kr = IOConnectCallMethod(dev->conn, kRDNA4MethodSubmitSdmaCopy, NULL, 0, &batch, sizeof(batch), &out, &n, NULL, NULL);
+	if (kr == KERN_SUCCESS && fence)
+		*fence = out;
+	return kr;
+}
+
+kern_return_t rdna4_wait_sdma_fence(rdna4_t *dev, uint64_t fence, uint32_t timeoutMs, uint64_t *ns) {
+	if (fence > UINT32_MAX)
+		return kIOReturnBadArgument;
+	if (dev && dev->seqno_page && fence) {
+		const uint32_t cur = *(const volatile uint32_t *)((const volatile uint8_t *)dev->seqno_page + RDNA4_SDMA_FENCE_SLOT);
+		if ((int32_t)(cur - (uint32_t)fence) >= 0) {
+			if (ns)
+				*ns = 0;
+			return KERN_SUCCESS;
+		}
+	}
+	const uint64_t in[2] = { fence, timeoutMs };
+	uint64_t out = 0;
+	uint32_t n = 1;
+	kern_return_t kr = IOConnectCallScalarMethod(dev->conn, kRDNA4MethodWaitSdmaFence, in, 2, &out, &n);
+	if (ns)
+		*ns = (kr == KERN_SUCCESS) ? out : 0;
+	return kr;
+}
+
+kern_return_t rdna4_timeline_signal(rdna4_t *dev, uint32_t slot, uint64_t value) {
+	if (!dev || slot >= RDNA4_TIMELINE_SLOTS || !value)
+		return kIOReturnBadArgument;
+	const uint64_t in[2] = { slot, value };
+	return IOConnectCallScalarMethod(dev->conn, kRDNA4MethodTimelineSignal, in, 2, NULL, NULL);
+}
+
+kern_return_t rdna4_timeline_wait(rdna4_t *dev, uint32_t slot, uint64_t value, uint32_t timeoutMs, uint64_t *ns) {
+	if (!dev || slot >= RDNA4_TIMELINE_SLOTS)
+		return kIOReturnBadArgument;
+	uint64_t cur = 0;
+	if (rdna4_peek_timeline(dev, slot, &cur) && cur >= value) {
+		if (ns)
+			*ns = 0;
+		return KERN_SUCCESS;
+	}
+	const uint64_t in[3] = { slot, value, timeoutMs };
+	uint64_t out = 0;
+	uint32_t n = 1;
+	kern_return_t kr = IOConnectCallScalarMethod(dev->conn, kRDNA4MethodTimelineWait, in, 3, &out, &n);
+	if (ns)
+		*ns = (kr == KERN_SUCCESS) ? out : 0;
 	return kr;
 }
 

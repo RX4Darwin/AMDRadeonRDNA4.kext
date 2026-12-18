@@ -97,6 +97,15 @@ static inline uint32_t colourInfo(uint32_t format, bool swap) {
 	}
 }
 
+// GFX12 CB_COLOR*_FDCC_CONTROL (0x28c70 / reg 0x31c): MAX_UNCOMPRESSED_BLOCK_SIZE=1 (256B, bit 2), MAX_COMPRESSED_BLOCK_SIZE=2
+// (256B, bits 5..6), COMPRESSION_MODE=0 (bits 26..27), ENABLE_MAX_COMP_FRAG_OVERRIDE=1 (bit 28), MAX_COMP_FRAGS (bits 29..30:
+// 2 for 4x MSAA, else 0). The mapping's AMDGPU_PTE_DCC decides whether the CB compresses.
+static inline uint32_t fdccControl(bool dcc, uint32_t logSamples) {
+	if (!dcc)
+		return 0u;
+	return (1u << 2) | (2u << 5) | (1u << 28) | ((logSamples >= 2 ? 2u : 0u) << 29);
+}
+
 // A double (its bits) as a whole number of magnitude below 2^30; false if it has a fraction or is larger (no floating point in the kernel).
 static inline bool wholeDouble(uint64_t bits, int64_t &out) {
 	out = 0;
@@ -315,11 +324,15 @@ static inline void linearImage(uint32_t *t, uint64_t gpu, uint32_t format, uint3
 // A multisampled 2D image's T# (as ac_build_gfx12_texture_descriptor for num_samples > 1): log2 of the samples in MAX_MIP and LAST_LEVEL,
 // BASE_LEVEL 0, SW_MODE 64KB_2D (3, the colour surface runDraw draws a multisampled attachment into, and its depth), TYPE 2D_MSAA (14);
 // of one sample (logSamples 0: a depth buffer) TYPE 2D (9).
-static inline void msaaImage(uint32_t *t, uint64_t gpu, uint32_t format, uint32_t sel, uint32_t w, uint32_t h, uint32_t logSamples) {
+static inline void msaaImage(uint32_t *t, uint64_t gpu, uint32_t format, uint32_t sel, uint32_t w, uint32_t h, uint32_t logSamples,
+                             bool dcc = false, bool writeCompress = false) {
 	linearImage(t, gpu, format, sel, w, h, 1);
 	t[1] |= logSamples << 12;
 	t[3] = sel | logSamples << 15 | 3u << 20 | (logSamples ? 14u : 9u) << 28;
 	t[4] = 0;
+	// GFX12 SQ_IMG_RSRC_WORD6: MAX_UNCOMPRESSED_BLOCK_SIZE=1 (256B, bit 15), MAX_COMPRESSED_BLOCK_SIZE=2 (256B, bits 17..18),
+	// WRITE_COMPRESS_ENABLE (bit 20), COMPRESSION_EN (bit 21). The mapping's AMDGPU_PTE_DCC decides whether the TC compresses.
+	t[6] = (1u << 15) | (dcc ? ((2u << 17) | (1u << 21) | (writeCompress ? (1u << 20) : 0u)) : 0u);
 }
 
 // A linear 3D image's T#, as linearImage: its slices `depth` deep, the hardware's own pitches: rows the row's bytes aligned to 128, slices

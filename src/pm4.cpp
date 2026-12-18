@@ -85,6 +85,31 @@ uint32_t releaseMem(uint32_t *out, uint64_t addr, uint32_t seq, bool interrupt) 
 	return 8;
 }
 
+uint32_t releaseMem64(uint32_t *out, uint64_t addr, uint64_t seq, bool interrupt) {
+	out[0] = header(OpReleaseMem, 6);
+	out[1] = kReleaseGcrSeq | kReleaseGcrGl2Wb | kReleaseCachePolicy3 | kEventCacheFlushTs |
+	         kReleaseEventIndex5;
+	out[2] = kReleaseData64 | (interrupt ? kReleaseIntSel2 : 0);
+	out[3] = static_cast<uint32_t>(addr) & ~7u;
+	out[4] = static_cast<uint32_t>(addr >> 32);
+	out[5] = static_cast<uint32_t>(seq);
+	out[6] = static_cast<uint32_t>(seq >> 32);
+	out[7] = 0;
+	return 8;
+}
+
+uint32_t waitRegMemAtLeast(uint32_t *out, uint64_t addr, uint32_t value) {
+	// dword 1: FUNC 5 (>=) | MEM_SPACE (1) << 4 | ENGINE (PFP = 0) ; dword 4: reference, dword 5: mask, dword 6: poll interval
+	out[0] = header(OpWaitRegMem, 5);
+	out[1] = 5u | (1u << 4) | (1u << 8);
+	out[2] = static_cast<uint32_t>(addr) & ~3u;
+	out[3] = static_cast<uint32_t>(addr >> 32);
+	out[4] = value;
+	out[5] = 0xffffffffu;
+	out[6] = 4;
+	return 7;
+}
+
 uint32_t copyDataTimestamp(uint32_t *out, uint64_t addr) {
 	constexpr uint32_t kSrcTimestamp = 9, kDstMemory = 5, kCount64 = 1u << 16;   // sid.h COPY_DATA_TIMESTAMP, COPY_DATA_DST_MEM, COUNT_SEL
 

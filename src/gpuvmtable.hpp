@@ -76,13 +76,14 @@ struct Tree {
 };
 
 // Same contract as mapVram / mapHost / unmap, for a Tree. The pages that changed are reported through Tree::dirty; the caller syncs them.
-bool treeMapVram(const Tree &t, const Policy &p, uint64_t va, uint64_t end, uint64_t physical, bool executable);
+bool treeMapVram(const Tree &t, const Policy &p, uint64_t va, uint64_t end, uint64_t physical, bool executable, bool dcc = false);
 bool treeMapHost(const Tree &t, const Policy &p, uint64_t va, uint64_t end, const uint64_t *pageBuses, bool executable, bool readOnly = false);
 void treeUnmap(const Tree &t, uint64_t va, uint64_t end);
 
 // Map [va, end) to `physical` upward (VRAM, no SNOOPED). The caller validated the alignment, `end` and the VA range. False on a failure that the old code
 // also returned false for (VA below kVaStart or past the image, `tableBytes`), or an entry the accessor refused; entries written before it stay written.
-bool mapVram(const Access &a, const Policy &p, uint64_t tableBytes, uint64_t va, uint64_t end, uint64_t physical, bool executable, Span &out);
+bool mapVram(const Access &a, const Policy &p, uint64_t tableBytes, uint64_t va, uint64_t end, uint64_t physical, bool executable, Span &out,
+             bool dcc = false);
 
 // Map [va, va + pages) to the bus addresses `pageBuses` (system memory, SNOOPED).
 bool mapHost(const Access &a, const Policy &p, uint64_t tableBytes, uint64_t va, uint64_t end, const uint64_t *pageBuses, bool executable, Span &out,

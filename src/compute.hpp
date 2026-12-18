@@ -1015,8 +1015,8 @@ public:
 	bool perfStarted { false };
 	IOReturn rtSleepTest(const void *owner, uint32_t phase);
 	IOReturn rtQuiesce(const void *owner);
-	IOReturn rtAlloc(const void *owner, uint64_t bytes, uint64_t &handle, uint64_t &gpu);
-	IOReturn allocLocked(const void *owner, uint64_t bytes, uint64_t &handle, uint64_t &gpu);
+	IOReturn rtAlloc(const void *owner, uint64_t bytes, uint64_t &handle, uint64_t &gpu, bool dcc = false);
+	IOReturn allocLocked(const void *owner, uint64_t bytes, uint64_t &handle, uint64_t &gpu, bool dcc = false);
 	IOReturn rtAllocHost(const void *owner, task_t task, uint64_t bytes, uint64_t flags,
 	                     uint64_t &handle, uint64_t &gpu, uint64_t &user);
 	// Pages that are not the runtime's (the paravirtual host's guest memory, pvgpu.cpp) at a fresh GPU VA of the client, by bus address; rtFree
@@ -1058,6 +1058,12 @@ public:
 	// W12k: a client's own gfx IB on the kernel's gfx ring (runtime.cpp, docs/w12k-gfx-submit.md)
 	IOReturn rtSubmitGfxIb(const void *owner, uint64_t ibVa, uint64_t dwords, uint64_t flags, uint64_t &fence);
 	IOReturn rtWaitGfxFence(const void *owner, uint32_t fence, uint32_t timeoutMs, uint64_t &ns);
+	IOReturn rtSubmitSdmaCopy(const void *owner, const RDNA4SdmaCopyBatch &batch, uint64_t &fence);
+	IOReturn rtWaitSdmaFence(const void *owner, uint32_t fence, uint32_t timeoutMs, uint64_t &ns);
+	IOReturn rtTimelineSignal(const void *owner, uint32_t slot, uint64_t value);
+	IOReturn rtTimelineWait(const void *owner, uint32_t slot, uint64_t value, uint32_t timeoutMs, uint64_t &ns);
+	// A read-only device-memory descriptor of the client's fence page (clientMemoryForType RDNA4_MEM_SEQNO_RO_PAGE).
+	IOReturn rtFenceMemory(const void *owner, IOOptionBits *options, IOMemoryDescriptor **memory);
 	// Wait until a client on another gfx queue (MES or queue 1) finishes all IBs submitted so far before Ring 0 / SDMA1 / compute presents its VRAM surface.
 	IOReturn rtSyncClientGfx(const void *clientOwner, uint32_t timeoutMs, uint64_t &ns);
 	bool rtGfxFenceDone(const void *owner, uint32_t fence);   // without waiting: whether the card has written `fence` yet
@@ -1171,6 +1177,7 @@ private:
 		bool        device { false };          // from the device heap
 		bool        host { false };
 		bool        foreign { false };         // VRAM that is not the runtime's (rtMapVram): only the VA is given back
+		bool        dcc { false };             // mapped with AMDGPU_PTE_DCC (gfx12 inline compression)
 		bool        mapped { false };          // rtMapPages: pages the runtime did not allocate, not counted in the host quota
 		IOMemoryDescriptor *hostMemory { nullptr };
 		bool        hostImported { false };   // rtImportHost: the client's own range, prepared (wired) here
@@ -1213,6 +1220,12 @@ private:
 		volatile uint32_t *gfxFenceCpu { nullptr };
 		uint64_t gfxFenceMc { 0 };
 		uint32_t gfxFence { 0 };
+		uint64_t gfxTimeline { 0 };
+		volatile uint64_t *timelineCpu { nullptr };
+		uint64_t timelineValues[RDNA4_TIMELINE_SLOTS] {};
+		volatile uint32_t *sdmaFenceCpu { nullptr };
+		uint64_t sdmaFenceMc { 0 };
+		uint32_t sdmaFence { 0 };
 		uint32_t gfxFences[kMaxGfxIbOutstanding] {};
 		uint32_t gfxOutstanding { 0 };
 		uint8_t  gfxQueue { 0 };          // debug.rdna4_gfxq1: the gfx queue it submits to while queue 1 is up (1: not WindowServer or the kext)
@@ -1451,7 +1464,7 @@ private:
 	void releaseClientSlot(RtClient &c);
 	static void classifyClientGfx(RtClient &c, const char *name);
 	bool vmTableSync(RtClient &client, uint32_t offset, uint32_t bytes);
-	bool vmMap(RtClient &client, uint64_t va, uint64_t mc, uint64_t bytes, bool executable);
+	bool vmMap(RtClient &client, uint64_t va, uint64_t mc, uint64_t bytes, bool executable, bool dcc = false);
 	bool vmSyncCpu(RtClient &client, uint64_t va, uint64_t end);
 	bool vmMapHost(RtClient &client, uint64_t va, const uint64_t *pageBuses,
 	               uint64_t bytes, bool executable, bool readOnly = false);   // readOnly: RDNA4_HOST_READ_ONLY, no WRITEABLE
@@ -1482,6 +1495,8 @@ private:
 	// so the two never use the ring at the same time. Everything below runs under rtLock.
 	static constexpr uint32_t kMaxGfxOutstanding = 128;    // submissions in the ring across all clients (15 dwords each, 22 with the pool's ring fence: 2816 of 4096)
 	static constexpr uint32_t kGfxFenceSlot = 0x40;        // bytes into the client's fence page
+	static constexpr uint32_t kSdmaFenceSlot = 0x80;       // bytes into the client's fence page: L1-B SDMA1 fence dword (own cache line)
+	static constexpr uint32_t kTimelineBase = 0x200;       // bytes into the client's fence page: L1-C 64-bit timeline slots
 	bool     gfxWedged { false };                          // a client gfx IB timed out: the gfx ring is given up until the next bring-up
 	bool     gfxParked { false };                          // gfxPark halted PFP/ME (probe boots)
 	uint32_t gfxClientPending { 0 };                       // client submissions not yet retired, all clients
@@ -1500,7 +1515,9 @@ private:
 		const void *owner;
 		uint64_t ibVa, asked, got;
 		uint32_t slot, dwords, fence, pid;
+		uint32_t afterSdma;
 		char name[16];
+		uint64_t value64;   // the L1-C 64-bit timeline value this held IB was given
 	};
 	GfxHeld  gfxHeld[kMaxGfxOutstanding] {};
 	uint32_t gfxHeldHead { 0 }, gfxHeldCount { 0 };
@@ -1512,7 +1529,7 @@ private:
 	// nothing else: ring 0's holding needs queue 1, which mode 6 does not use), so other clients' queues get the pipe between its IBs
 	bool     mesHolding(const RtClient &c) const { return mesDepth && !gfxHolding() && c.mesSlot >= 0 && c.gfxQueue == 0 && !c.gfxIsKernel; }
 	uint32_t gfxRing0Depth() const { return gfxClientPending - gfxQ1Pending - gfxHeldCount; }   // (after the clients' retire)
-	IOReturn gfxEmitNow(RtClient &c, uint64_t ibVa, uint32_t dwords, uint32_t value, bool onQ1, const GfxHeld *held);
+	IOReturn gfxEmitNow(RtClient &c, uint64_t ibVa, uint32_t dwords, uint32_t value, bool onQ1, const GfxHeld *held, uint32_t afterSdma, uint64_t value64);
 	// (mes.cpp, rtLock held) M4b: a client's MES gfx queue in slot `slot` (its pages mapped into its VA, ADD_QUEUE), its removal (REMOVE_QUEUE;
 	// its IBs drained first by the caller), and its doorbell
 	bool mesQueueAddLocked(RtClient &c, uint32_t slot);
@@ -1541,7 +1558,7 @@ private:
 	uint32_t gfxPendingCap() const { return timelineOn ? kMaxGfxOutstanding / 2 : kMaxGfxOutstanding; }
 	IOReturn gfxClientReady() const;                       // kIOReturnSuccess when a client may use the ring now
 	void     gfxClientRetire(RtClient &client);
-	IOReturn gfxClientEmit(RtClient &client, uint64_t ibVa, uint32_t dwords, uint32_t &fence);
+	IOReturn gfxClientEmit(RtClient &client, uint64_t ibVa, uint32_t dwords, uint32_t &fence, uint32_t afterSdma = 0);
 	bool     gfxClientWait(RtClient &client, uint32_t fence, uint32_t timeoutMs, uint64_t &ns, const char *why, bool pause = false,
 	                       uint32_t firstPoll = 0);   // firstPoll: the busy polls already made (rtWaitGfxFence's, unlocked)
 	bool     pauseUnlocked(const RtClient &client, const void *owner);

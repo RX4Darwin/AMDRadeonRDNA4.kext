@@ -31,6 +31,8 @@
 
 typedef struct {
 	io_connect_t conn;
+	const volatile uint32_t *seqno_page;    /* read-only client fence page, NULL if unavailable (RDNA4_SEQNO_PAGE=0 or old kext) */
+	mach_vm_size_t seqno_size;
 } rdna4_t;
 
 typedef struct {
@@ -56,6 +58,9 @@ typedef struct {
 
 kern_return_t rdna4_open(rdna4_t *dev);
 void          rdna4_close(rdna4_t *dev);
+/* Read the client's last completed gfx fence directly from the mapped read-only page (no syscall). Returns 1 on success, 0 if unmapped. */
+int           rdna4_peek_gfx_fence(const rdna4_t *dev, uint32_t *fence_out);
+int           rdna4_peek_sdma_fence(const rdna4_t *dev, uint32_t *fence_out);
 kern_return_t rdna4_info(rdna4_t *dev, rdna4_info_t *out);
 kern_return_t rdna4_sensors(rdna4_t *dev, RDNA4Sensors *out);
 kern_return_t rdna4_sensors_ex(rdna4_t *dev, RDNA4SensorsEx *out);
@@ -65,6 +70,7 @@ kern_return_t rdna4_sleep_test(rdna4_t *dev, uint32_t phase);
 kern_return_t rdna4_quiesce(rdna4_t *dev);
 
 kern_return_t rdna4_alloc(rdna4_t *dev, uint64_t bytes, rdna4_buffer_t *out);
+kern_return_t rdna4_alloc_flags(rdna4_t *dev, uint64_t bytes, uint64_t flags, rdna4_buffer_t *out);
 /* Allocate snooped system memory, mapped into the client's GPUVM and task. */
 kern_return_t rdna4_alloc_host(rdna4_t *dev, uint64_t bytes, rdna4_buffer_t *out,
                                 void **cpu);
@@ -125,6 +131,16 @@ kern_return_t rdna4_submit_gfx_ib(rdna4_t *dev, const rdna4_buffer_t *buf, uint6
 kern_return_t rdna4_submit_gfx_ib_flags(rdna4_t *dev, const rdna4_buffer_t *buf, uint64_t offsetBytes,
                                         uint32_t dwords, uint64_t flags, uint64_t *fence);
 kern_return_t rdna4_wait_gfx_fence(rdna4_t *dev, uint64_t fence, uint32_t timeoutMs, uint64_t *ns);
+
+/* L1-B: batched VRAM->VRAM copies on the SDMA1 copy engine (RDNA4_FLAG_SDMA_ASYNC). */
+kern_return_t rdna4_submit_sdma_copy(rdna4_t *dev, uint32_t after_gfx_fence, const RDNA4SdmaCopyOp *ops, uint32_t count, uint64_t *fence);
+kern_return_t rdna4_wait_sdma_fence(rdna4_t *dev, uint64_t fence, uint32_t timeoutMs, uint64_t *ns);
+
+/* L1-C: 64-bit timeline slots in the mapped fence page (RDNA4_TIMELINE_BASE + slot*64) and the gfx timeline at RDNA4_GFX_FENCE_SLOT. */
+int           rdna4_peek_gfx_timeline(const rdna4_t *dev, uint64_t *val_out);
+int           rdna4_peek_timeline(const rdna4_t *dev, uint32_t slot, uint64_t *val_out);
+kern_return_t rdna4_timeline_signal(rdna4_t *dev, uint32_t slot, uint64_t value);
+kern_return_t rdna4_timeline_wait(rdna4_t *dev, uint32_t slot, uint64_t value, uint32_t timeoutMs, uint64_t *ns);
 
 kern_return_t rdna4_wait_vblank(rdna4_t *dev, uint32_t timeoutMs, uint64_t *count,
                                 uint64_t *timeNs);

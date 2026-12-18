@@ -58,6 +58,8 @@ public:
 	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
 	                        IOExternalMethodDispatch *dispatch, OSObject *target,
 	                        void *reference) APPLE_KEXT_OVERRIDE;
+	IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options,
+	                             IOMemoryDescriptor **memory) APPLE_KEXT_OVERRIDE;
 
 private:
 	task_t        task;
@@ -73,6 +75,7 @@ private:
 	static const IOExternalMethodDispatch kMethods[kRDNA4MethodCount];
 	static IOReturn sInfo(OSObject *t, void *, IOExternalMethodArguments *a);
 	static IOReturn sAlloc(OSObject *t, void *, IOExternalMethodArguments *a);
+	static IOReturn sAllocFlags(OSObject *t, void *, IOExternalMethodArguments *a);
 	static IOReturn sFree(OSObject *t, void *, IOExternalMethodArguments *a);
 	static IOReturn sWrite(OSObject *t, void *, IOExternalMethodArguments *a);
 	static IOReturn sRead(OSObject *t, void *, IOExternalMethodArguments *a);
@@ -92,6 +95,10 @@ private:
 	static IOReturn sWaitFence(OSObject *t, void *, IOExternalMethodArguments *a);
 	static IOReturn sSubmitGfxIb(OSObject *t, void *, IOExternalMethodArguments *a);
 	static IOReturn sWaitGfxFence(OSObject *t, void *, IOExternalMethodArguments *a);
+	static IOReturn sSubmitSdmaCopy(OSObject *t, void *, IOExternalMethodArguments *a);
+	static IOReturn sWaitSdmaFence(OSObject *t, void *, IOExternalMethodArguments *a);
+	static IOReturn sTimelineSignal(OSObject *t, void *, IOExternalMethodArguments *a);
+	static IOReturn sTimelineWait(OSObject *t, void *, IOExternalMethodArguments *a);
 	static IOReturn sImportHost(OSObject *t, void *, IOExternalMethodArguments *a);
 	static IOReturn sTranslate(OSObject *t, void *, IOExternalMethodArguments *a);
 	static IOReturn sPresentSource(OSObject *t, void *, IOExternalMethodArguments *a);

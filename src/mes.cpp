@@ -273,12 +273,12 @@ bool RDNA4Compute::mesQueueAddLocked(RtClient &c, uint32_t slot) {
 		return false;
 	}
 	// The gfx pipe's own arbitration between its queues (amdgpu sets 1 for its high-priority gfx ring): MES's priority level alone did not
-	// let a client's queue go before WindowServer's work that came later (2026-12-02)
+	// let a client's queue go before WindowServer's work that came later (2026-12-02). Always give WindowServer high MES + HQD priority
+	// so heavy app workloads (e.g. Chrome/Skia) cannot starve desktop compositing.
 	const bool windowServer = c.gfxQueue == 0 && !c.gfxIsKernel;
 	MesQueueFor q { c.owner, c.pasid, c.rootPhys, va, mesShadow != 0,
-	                windowServer ? static_cast<uint8_t>(AMD_PRIORITY_LEVEL_NORMAL) : mesAppPriority,
-	                // HQD priority: WindowServer's above a Vulkan session's queue while debug.rdna4_n48nmes is on
-	                windowServer ? n48nMes != 0 : mesAppPriority >= AMD_PRIORITY_LEVEL_MEDIUM, c.proc[0] ? c.proc : "?" };
+	                windowServer ? static_cast<uint8_t>(AMD_PRIORITY_LEVEL_HIGH) : mesAppPriority,
+	                windowServer ? true : mesAppPriority >= AMD_PRIORITY_LEVEL_HIGH, c.proc[0] ? c.proc : "?" };
 	if (!mesQueueAddSlotLocked(q, slot))
 		return false;
 	c.mesSlot = static_cast<int8_t>(slot);
@@ -367,7 +367,7 @@ bool RDNA4Compute::mesQueueAddSlotLocked(const MesQueueFor &q, uint32_t slot) {
 	a.process_context_addr = poolMc(area + kMesUqProcCtx);
 	a.gang_quantum = 10000;       // 1 ms
 	a.gang_context_addr = poolMc(area + kMesUqGangCtx);
-	a.inprocess_gang_priority = AMD_PRIORITY_LEVEL_NORMAL;
+	a.inprocess_gang_priority = static_cast<MES_AMD_PRIORITY_LEVEL>(q.priority);
 	a.gang_global_priority_level = static_cast<MES_AMD_PRIORITY_LEVEL>(q.priority);
 	a.doorbell_offset = db;
 	a.mqd_addr = mqdMc;
@@ -382,8 +382,9 @@ bool RDNA4Compute::mesQueueAddSlotLocked(const MesQueueFor &q, uint32_t slot) {
 	mesSlotOwner[slot] = q.owner;
 	mesRing[slot].init(poolDw(area + kMesUqRing), ringVa, kMesUqRingSize);
 	mesTlbFlushLocked();   // (what another process left in MES's VMIDs' TLBs: gone before this one's first IB)
-	CLOG("mes: gfx queue slot %u for PASID %u (%s): doorbell 0x%x, its VA 0x%llx, priority %u%s", slot, q.pasid, q.name, db,
-	     static_cast<unsigned long long>(va), static_cast<unsigned>(q.priority), q.shadow ? ", register shadow" : "");
+	CLOG("mes: gfx queue slot %u for PASID %u (%s): doorbell 0x%x, its VA 0x%llx, priority %u%s%s", slot, q.pasid, q.name, db,
+	     static_cast<unsigned long long>(va), static_cast<unsigned>(q.priority), q.hqdHigh ? ", high-HQD" : "",
+	     q.shadow ? ", register shadow" : "");
 	return true;
 }
 

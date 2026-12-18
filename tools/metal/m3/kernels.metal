@@ -78,3 +78,10 @@ kernel void rdna4_copy_plane(device const uint4 *src [[buffer(0)]], device uint4
     if (p.x < layout[0] && p.y < layout[1])
         dst[p.y * layout[3] + p.x] = src[p.y * layout[2] + p.x];
 }
+
+kernel void rdna4_copy_plane4(device const uint *src [[buffer(0)]], device uint *dst [[buffer(1)]],
+                              constant uint *layout [[buffer(2)]], uint2 p [[thread_position_in_grid]])
+{
+    if (p.x < layout[0] && p.y < layout[1])
+        dst[p.y * layout[3] + p.x] = src[p.y * layout[2] + p.x];
+}

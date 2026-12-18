@@ -37,6 +37,12 @@ int main() {
 	EXPECT(p[0] == 0xc0064900u && p[1] == 0x00000528u && p[2] == 0x60000000u && p[3] == 0x00008018u && p[4] == 1u && !p[5] && !p[6] && !p[7]);
 	// with the stamps a submission is 37 dwords (+ the pool's fence): 64 of them fit the 2816 dwords n48n leaves the clients
 	EXPECT(64 * (6 + 3 + 4 + 8 + 8 + 8) <= 128 * 22);
+	// 64-bit fence (L1-C timeline): same 8 dwords, DATA_SEL 2, addr 8-byte aligned
+	EXPECT(Pm4::releaseMem64(p, 0x100005040ull, 0x0000000200000011ull) == 8);
+	EXPECT(((p[0] >> 8) & 0xff) == 0x49 && p[2] == (2u << 29) && p[3] == 0x00005040u && p[4] == 1u && p[5] == 0x11u && p[6] == 2u);
+	// WAIT_REG_MEM (FUNC >=, MEM_SPACE=1, PFP): 7 dwords
+	EXPECT(Pm4::waitRegMemAtLeast(p, 0x100005080ull, 7) == 7);
+	EXPECT(((p[0] >> 8) & 0xff) == 0x3c && p[1] == (5u | (1u << 4) | (1u << 8)) && p[2] == 0x00005080u && p[3] == 1u && p[4] == 7u && p[5] == 0xffffffffu && p[6] == 4u);
 	printf(failures ? "%d FAILURES\n" : "all W12k ring packet host tests passed\n", failures);
 	return failures != 0;
 }
